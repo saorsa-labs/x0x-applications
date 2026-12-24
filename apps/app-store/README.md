@@ -12,6 +12,10 @@
   directory, enforces loopback `127.0.0.1` only, and probes `GET /health` and authenticated
   `GET /agent` via `packages/x0x_base`. If `x0x` is not installed, it displays the bootstrapper
   stub status (`x0x not installed: auto-install will run here (pre-alpha stub)`).
+- **App Store auto-upgrade stub:** displays the pre-alpha self-update stub notice
+  (`App Store updates: auto-upgrade will run here (pre-alpha stub)`), reflecting the repository
+  rule that every app must implement safe verified auto-upgrade and auto-install `x0x`/`x0xd`
+  on startup if missing.
 - **Seeded catalog:** 3 invented first-party toy apps with synthetic 64-hex `ant::` content
   addresses, version lineage sequence numbers, `"Free"` pricing, and Web-of-Trust reviewer badges
   (`2 friends say good`, `unranked (new version)`, `1 friend flagged scam`).
