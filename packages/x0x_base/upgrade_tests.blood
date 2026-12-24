@@ -244,11 +244,11 @@ test "filesystem upgrade flow: stage+apply success, hash mismatch refused, healt
         })?
 
         // Before deadline: does not roll back yet.
-        assert recover_startup_journal("/apps/state/upgrade.json", now + 30)?.is_none()
+        assert recover_startup_journal("/apps/state/upgrade.json", "/apps/live", now + 30)?.is_none()
         assert std.sys.Fs.read_text("/apps/live/app-store")? == "crashed-v2"
 
         // At/past deadline: rolls back .previous -> live and records bad_seq.
-        let recovered = recover_startup_journal("/apps/state/upgrade.json", now + 60)?
+        let recovered = recover_startup_journal("/apps/state/upgrade.json", "/apps/live", now + 60)?
         assert recovered is .Some(StageState.RolledBack { from_seq: 2, to_seq: 1, .. })
         assert std.sys.Fs.read_text("/apps/live/app-store")? == "good-v1"
     }
@@ -272,5 +272,351 @@ test "filesystem upgrade flow: stage+apply success, hash mismatch refused, healt
         )
         assert refused is .Err(.GateRefused(_))
         assert std.sys.Fs.read_text("/apps/live/app-store")? == "v1-code"
+    }
+}
+
+test "prepared phase recovery leaves live and stale .previous intact, cleans only staged dir, and marks journal aborted" {
+    let now: u64 = 1_700_200_000
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/apps/live")?
+        std.sys.write_text("/apps/live/app-store", "good-v2-live")?
+        std.sys.Fs.make_dir_all("/apps/live.previous")?
+        std.sys.write_text("/apps/live.previous/app-store", "stale-v1-prev")?
+        std.sys.Fs.make_dir_all("/apps/.x0x-upgrade-stage-3-n1")?
+        std.sys.write_text("/apps/.x0x-upgrade-stage-3-n1/app-store", "staged-v3")?
+
+        write_journal_atomic("/apps/state/upgrade.json", UpgradeJournal {
+            status: "prepared"
+            seq: 3
+            previous_seq: 2
+            live_path: "/apps/live"
+            previous_path: "/apps/live.previous"
+            staged_path: "/apps/.x0x-upgrade-stage-3-n1"
+            sha256_hex: VALID_SHA256
+            started_at: now
+            deadline: now + HEALTH_CHECK_TIMEOUT_SECS
+        })?
+
+        // Even past deadline, recovering a `prepared` journal MUST NOT replace live with stale .previous!
+        let rec = recover_startup_journal("/apps/state/upgrade.json", "/apps/live", now + 120)?
+        assert rec.is_none()
+        assert std.sys.Fs.read_text("/apps/live/app-store")? == "good-v2-live"
+        // Stale .previous must never be deleted by prepared recovery either.
+        assert std.sys.Fs.read_text("/apps/live.previous/app-store")? == "stale-v1-prev"
+        // Leftover sibling staged dir is safely cleaned up.
+        assert !(std.sys.Fs.exists("/apps/.x0x-upgrade-stage-3-n1") ?? true)
+        let j = read_journal("/apps/state/upgrade.json")?
+        assert j.is_some()
+        if j is .Some(jv) {
+            assert jv.status == "aborted"
+        }
+    }
+}
+
+test "prepared phase recovery after live->previous crash restores live from .previous, cleans staged dir, marks aborted preserving bad_seq, and returns RolledBack" {
+    let now: u64 = 1_700_200_000
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/apps/live")?
+        std.sys.write_text("/apps/live/app-store", "good-v2-live")?
+        std.sys.Fs.make_dir_all("/apps/.x0x-upgrade-stage-3-n1")?
+        std.sys.write_text("/apps/.x0x-upgrade-stage-3-n1/app-store", "staged-v3")?
+
+        write_journal_atomic("/apps/state/upgrade.json", UpgradeJournal {
+            status: "prepared"
+            seq: 3
+            previous_seq: 2
+            live_path: "/apps/live"
+            previous_path: "/apps/live.previous"
+            staged_path: "/apps/.x0x-upgrade-stage-3-n1"
+            sha256_hex: VALID_SHA256
+            started_at: now
+            deadline: now + HEALTH_CHECK_TIMEOUT_SECS
+            bad_seq: .Some(99)
+        })?
+
+        // Simulate crash AFTER rename(live -> .previous) and BEFORE pending_health is persisted.
+        std.sys.Fs.rename("/apps/live", "/apps/live.previous")?
+        assert (try std.sys.Fs.lstat("/apps/live")) is .Err(std.sys.IoError { kind: .NotFound, .. })
+
+        // Recovery restores .previous -> live immediately (even before deadline), cleans staged dir,
+        // marks journal aborted while preserving prior bad_seq, and returns RolledBack.
+        let rec = recover_startup_journal("/apps/state/upgrade.json", "/apps/live", now + 5)?
+        assert rec is .Some(StageState.RolledBack { from_seq: 3, to_seq: 2, .. })
+        assert std.sys.Fs.read_text("/apps/live/app-store")? == "good-v2-live"
+        assert (try std.sys.Fs.lstat("/apps/live.previous")) is .Err(std.sys.IoError { kind: .NotFound, .. })
+        assert (try std.sys.Fs.lstat("/apps/.x0x-upgrade-stage-3-n1")) is .Err(std.sys.IoError { kind: .NotFound, .. })
+
+        let j = read_journal("/apps/state/upgrade.json")?
+        assert j.is_some()
+        if j is .Some(jv) {
+            assert jv.status == "aborted"
+            assert jv.bad_seq == .Some(99)
+        }
+
+        // Subsequent recovery is a no-op and keeps live intact.
+        assert recover_startup_journal("/apps/state/upgrade.json", "/apps/live", now + 120)?.is_none()
+        assert std.sys.Fs.read_text("/apps/live/app-store")? == "good-v2-live"
+    }
+}
+
+test "prepared phase recovery with live and .previous both missing fails closed without deleting staged dir or rewriting journal" {
+    let now: u64 = 1_700_200_000
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/apps/.x0x-upgrade-stage-3-n2")?
+        std.sys.write_text("/apps/.x0x-upgrade-stage-3-n2/app-store", "staged-v3")?
+
+        write_journal_atomic("/apps/state/upgrade.json", UpgradeJournal {
+            status: "prepared"
+            seq: 3
+            previous_seq: 2
+            live_path: "/apps/live"
+            previous_path: "/apps/live.previous"
+            staged_path: "/apps/.x0x-upgrade-stage-3-n2"
+            sha256_hex: VALID_SHA256
+            started_at: now
+            deadline: now + HEALTH_CHECK_TIMEOUT_SECS
+            bad_seq: .Some(7)
+        })?
+
+        let res = try recover_startup_journal("/apps/state/upgrade.json", "/apps/live", now + 120)
+        assert res is .Err(.IoError(_))
+        // Must not delete staged dir or anything else.
+        assert std.sys.Fs.read_text("/apps/.x0x-upgrade-stage-3-n2/app-store")? == "staged-v3"
+        // Must not rewrite journal to aborted.
+        let j = read_journal("/apps/state/upgrade.json")?
+        assert j.is_some()
+        if j is .Some(jv) {
+            assert jv.status == "prepared"
+            assert jv.bad_seq == .Some(7)
+        }
+    }
+}
+
+test "rename failure paths: first rename failure aborts cleanly, second rename failure rolls back with bad_seq, and double failure recovers on startup" {
+    let now: u64 = 1_700_200_000
+    let exp: u64 = now + 7200
+    let hbs = hb_map([(REVIEWER_A, now - 10)])
+    let v2_tar = x0x_base.archive.build_ustar_gzip([
+        (x0x_base.archive.ArchiveEntry { path: "app-store", kind: .RegularFile, mode: 0x01EDu32, size: 7 }, str_bytes("v2-code"))
+    ])
+    let v2_sha = std.enc.hex_32(std.crypto.sha256(v2_tar.view_of()))
+
+    // 1. Failure of first rename (live -> .previous): live intact, journal aborted (not pending), recovery is a no-op.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/apps/live")?
+        std.sys.write_text("/apps/live/app-store", "v1-live")?
+        std.sys.Fs.make_dir_all("/apps/live.previous")?
+        std.sys.write_text("/apps/live.previous/app-store", "old-v0")?
+        std.sys.Fs.write("/apps/v2.tar.gz", v2_tar.clone())?
+
+        let staged = stage_archive(
+            "/apps/v2.tar.gz", .TarGz, "/apps/live", "/apps/state/upgrade.json", "f1",
+            2, 1, now, exp, v2_sha.clone(), [REVIEWER_A], hbs.clone(), 0,
+        )?
+        let r = try apply_staged_impl(
+            staged, 1, "/apps/live", "/apps/state/upgrade.json",
+            [REVIEWER_A], hbs.clone(), 0,
+            || -> u64 { now + 5 },
+            { _ => true },
+            .FailFirst,
+        )
+        assert r is .Err(.IoError(_))
+        assert std.sys.Fs.read_text("/apps/live/app-store")? == "v1-live"
+        // Old .previous was removed BEFORE writing prepared.
+        assert !(std.sys.Fs.exists("/apps/live.previous") ?? true)
+        let j = read_journal("/apps/state/upgrade.json")?
+        assert j.is_some()
+        if j is .Some(jv) {
+            assert jv.status == "aborted"
+            assert jv.status != "pending_health" && jv.status != "prepared"
+        }
+        assert recover_startup_journal("/apps/state/upgrade.json", "/apps/live", now + 200)?.is_none()
+        assert std.sys.Fs.read_text("/apps/live/app-store")? == "v1-live"
+    }
+
+    // 2. Failure of second rename (staged -> live) with successful restore: live restored, journal rolled_back with bad_seq.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/apps/live")?
+        std.sys.write_text("/apps/live/app-store", "v1-live")?
+        std.sys.Fs.write("/apps/v2.tar.gz", v2_tar.clone())?
+
+        let staged = stage_archive(
+            "/apps/v2.tar.gz", .TarGz, "/apps/live", "/apps/state/upgrade.json", "f2",
+            2, 1, now, exp, v2_sha.clone(), [REVIEWER_A], hbs.clone(), 0,
+        )?
+        let r = try apply_staged_impl(
+            staged, 1, "/apps/live", "/apps/state/upgrade.json",
+            [REVIEWER_A], hbs.clone(), 0,
+            || -> u64 { now + 5 },
+            { _ => true },
+            .FailSecond,
+        )
+        assert r is .Err(.IoError(_))
+        assert std.sys.Fs.read_text("/apps/live/app-store")? == "v1-live"
+        assert !(std.sys.Fs.exists("/apps/live.previous") ?? true)
+        let j = read_journal("/apps/state/upgrade.json")?
+        assert j.is_some()
+        if j is .Some(jv) {
+            assert jv.status == "rolled_back"
+            assert jv.bad_seq == .Some(2)
+        }
+        // Subsequent startup recovery must NOT fail with "backup path missing".
+        assert recover_startup_journal("/apps/state/upgrade.json", "/apps/live", now + 200)?.is_none()
+    }
+
+    // 3. Failure of second rename AND restore failure: .previous exists, journal is pending_health, startup recovery restores live.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/apps/live")?
+        std.sys.write_text("/apps/live/app-store", "v1-live")?
+        std.sys.Fs.write("/apps/v2.tar.gz", v2_tar)?
+
+        let staged = stage_archive(
+            "/apps/v2.tar.gz", .TarGz, "/apps/live", "/apps/state/upgrade.json", "f3",
+            2, 1, now, exp, v2_sha, [REVIEWER_A], hbs, 0,
+        )?
+        let r = try apply_staged_impl(
+            staged, 1, "/apps/live", "/apps/state/upgrade.json",
+            [REVIEWER_A], hb_map([(REVIEWER_A, now - 10)]), 0,
+            || -> u64 { now + 5 },
+            { _ => true },
+            .FailSecondAndRestore,
+        )
+        assert r is .Err(.IoError(_))
+        assert std.sys.Fs.read_text("/apps/live.previous/app-store")? == "v1-live"
+        let j = read_journal("/apps/state/upgrade.json")?
+        assert j.is_some()
+        if j is .Some(jv) {
+            assert jv.status == "pending_health"
+        }
+        let rec = recover_startup_journal("/apps/state/upgrade.json", "/apps/live", now + 10)?
+        assert rec is .Some(StageState.RolledBack { from_seq: 2, to_seq: 1, .. })
+        assert std.sys.Fs.read_text("/apps/live/app-store")? == "v1-live"
+    }
+}
+
+test "recover_startup_journal rejects tampered live_path, previous_path, staged_path, and deadline as JournalCorrupt without touching any directory" {
+    let now: u64 = 1_700_200_000
+
+    let cases: Vec<(str, str, str, u64, u64)> = [
+        // Tampered live_path pointing at unrelated victim dir
+        ("/victim/dir", "/apps/live.previous", "/apps/.x0x-upgrade-stage-2", now, now + 60)
+        // Tampered previous_path
+        ("/apps/live", "/victim/dir", "/apps/.x0x-upgrade-stage-2", now, now + 60)
+        // Tampered staged_path pointing at unrelated dir
+        ("/apps/live", "/apps/live.previous", "/victim/dir", now, now + 60)
+        // Tampered staged_path pointing at .previous
+        ("/apps/live", "/apps/live.previous", "/apps/live.previous", now, now + 60)
+        // Tampered staged_path with .. traversal
+        ("/apps/live", "/apps/live.previous", "/apps/.x0x-upgrade-stage-2/../live", now, now + 60)
+        // Tampered staged_path in different parent
+        ("/apps/live", "/apps/live.previous", "/other/.x0x-upgrade-stage-2", now, now + 60)
+        // Tampered deadline = u64::MAX
+        ("/apps/live", "/apps/live.previous", "/apps/.x0x-upgrade-stage-2", now, U64_MAX)
+        // Tampered deadline > started_at + 60
+        ("/apps/live", "/apps/live.previous", "/apps/.x0x-upgrade-stage-2", now, now + 61)
+        // Tampered deadline < started_at
+        ("/apps/live", "/apps/live.previous", "/apps/.x0x-upgrade-stage-2", now, now - 1)
+        // Tampered started_at = u64::MAX (overflow attempt)
+        ("/apps/live", "/apps/live.previous", "/apps/.x0x-upgrade-stage-2", U64_MAX, U64_MAX)
+    ]
+
+    for c in cases {
+        let (lp, pp, sp, st_at, dl) = c
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/apps/live")?
+            std.sys.write_text("/apps/live/app-store", "live-intact")?
+            std.sys.Fs.make_dir_all("/apps/live.previous")?
+            std.sys.write_text("/apps/live.previous/app-store", "prev-intact")?
+            std.sys.Fs.make_dir_all("/victim/dir")?
+            std.sys.write_text("/victim/dir/secret", "keep-me")?
+
+            write_journal_atomic("/apps/state/upgrade.json", UpgradeJournal {
+                status: "pending_health"
+                seq: 2
+                previous_seq: 1
+                live_path: lp.clone()
+                previous_path: pp.clone()
+                staged_path: sp.clone()
+                sha256_hex: VALID_SHA256
+                started_at: st_at
+                deadline: dl
+            })?
+
+            let res = try recover_startup_journal("/apps/state/upgrade.json", "/apps/live", now + 120)
+            assert res is .Err(.JournalCorrupt(_))
+            assert std.sys.Fs.read_text("/apps/live/app-store")? == "live-intact"
+            assert std.sys.Fs.read_text("/apps/live.previous/app-store")? == "prev-intact"
+            assert std.sys.Fs.read_text("/victim/dir/secret")? == "keep-me"
+        }
+    }
+}
+
+test "apply_staged_with_health directly refuses bad_seq and reports accurate non-timeout health failure reason" {
+    let now: u64 = 1_700_200_000
+    let exp: u64 = now + 7200
+    let hbs = hb_map([(REVIEWER_A, now - 10)])
+    let v2_tar = x0x_base.archive.build_ustar_gzip([
+        (x0x_base.archive.ArchiveEntry { path: "app-store", kind: .RegularFile, mode: 0x01EDu32, size: 7 }, str_bytes("v2-code"))
+    ])
+    let v2_sha = std.enc.hex_32(std.crypto.sha256(v2_tar.view_of()))
+
+    // 1. Direct apply_staged_with_health refusal when journal records bad_seq == Some(2).
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/apps/live")?
+        std.sys.write_text("/apps/live/app-store", "v1-live")?
+        std.sys.Fs.write("/apps/v2.tar.gz", v2_tar.clone())?
+
+        let staged = stage_archive(
+            "/apps/v2.tar.gz", .TarGz, "/apps/live", "/apps/state/upgrade.json", "b1",
+            2, 1, now, exp, v2_sha.clone(), [REVIEWER_A], hbs.clone(), 0,
+        )?
+        // Journal now records bad_seq = Some(2) before apply runs.
+        write_journal_atomic("/apps/state/upgrade.json", UpgradeJournal {
+            status: "rolled_back"
+            seq: 2
+            previous_seq: 1
+            live_path: "/apps/live"
+            previous_path: "/apps/live.previous"
+            staged_path: "/apps/.x0x-upgrade-stage-2-b1"
+            sha256_hex: v2_sha.clone()
+            started_at: now
+            deadline: now + 60
+            bad_seq: .Some(2)
+        })?
+
+        let r = try apply_staged_with_health(
+            staged, 1, "/apps/live", "/apps/state/upgrade.json",
+            [REVIEWER_A], hbs.clone(), 0,
+            || -> u64 { now + 5 },
+            { _ => true },
+        )
+        assert r is .Err(.GateRefused(_))
+        assert std.sys.Fs.read_text("/apps/live/app-store")? == "v1-live"
+    }
+
+    // 2. Fast-failing probes that exhaust MAX_HEALTH_PROBES before deadline do NOT claim "timed out after 60s".
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/apps/live")?
+        std.sys.write_text("/apps/live/app-store", "v1-live")?
+        std.sys.Fs.write("/apps/v2.tar.gz", v2_tar)?
+
+        let staged = stage_archive(
+            "/apps/v2.tar.gz", .TarGz, "/apps/live", "/apps/state/upgrade.json", "p1",
+            2, 1, now, exp, v2_sha, [REVIEWER_A], hbs.clone(), 0,
+        )?
+        let res = apply_staged_with_health(
+            staged, 1, "/apps/live", "/apps/state/upgrade.json",
+            [REVIEWER_A], hbs, 0,
+            || -> u64 { now + 5 },
+            { _ => false },
+        )?
+        match res {
+            .RolledBack { from_seq: 2, to_seq: 1, reason } => {
+                assert reason.contains("probes")
+                assert !reason.contains("timed out")
+            }
+            _ => assert false
+        }
+        assert std.sys.Fs.read_text("/apps/live/app-store")? == "v1-live"
     }
 }

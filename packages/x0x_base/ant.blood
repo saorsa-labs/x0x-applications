@@ -21,6 +21,8 @@ pub const NETWORK_LOCAL: str = "local"
 pub const PROBE_TIMEOUT_NS: u64 = 2_000_000_000
 /// Default timeout for `ant file cost` / `ant file download` (60 seconds).
 pub const OP_TIMEOUT_NS: u64 = 60_000_000_000
+/// Maximum permitted app archive download size (reuses archive module total cap: 512 MiB).
+pub const MAX_DOWNLOAD_BYTES: u64 = x0x_base.archive.DEFAULT_MAX_TOTAL_BYTES
 
 @derive(Copy, Eq, Show)
 pub enum AntNetwork {
@@ -300,7 +302,9 @@ pub fn build_command(
 }
 
 /// Verifies a downloaded file's exact byte size AND constant-time SHA-256 against the
-/// signed AppManifest `(expected_sha256, expected_byte_size)`. Fails closed on any mismatch.
+/// signed AppManifest `(expected_sha256, expected_byte_size)`. Stats the file first and
+/// enforces `MAX_DOWNLOAD_BYTES` so oversized or wrong-sized files are refused without
+/// being fully read into memory. Fails closed on any mismatch.
 pub fn verify_downloaded_file(
     dest_path: str,
     expected_sha256: str,
@@ -312,6 +316,21 @@ pub fn verify_downloaded_file(
     }
     if expected_byte_size == 0 {
         fail AntError.SizeMismatch { actual: 0, expected: 0 }
+    }
+    if expected_byte_size > MAX_DOWNLOAD_BYTES {
+        fail AntError.SizeMismatch { actual: expected_byte_size, expected: MAX_DOWNLOAD_BYTES }
+    }
+    let st = try { std.sys.Fs.lstat(dest_path)? } catch {
+        _ => fail AntError.IoFailed("cannot stat downloaded file")
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail AntError.IoFailed("downloaded path is not a regular file")
+    }
+    if st.len > MAX_DOWNLOAD_BYTES {
+        fail AntError.SizeMismatch { actual: st.len, expected: MAX_DOWNLOAD_BYTES }
+    }
+    if st.len != expected_byte_size {
+        fail AntError.SizeMismatch { actual: st.len, expected: expected_byte_size }
     }
     let bytes = try { std.sys.Fs.read(dest_path)? } catch {
         _ => fail AntError.IoFailed("cannot read downloaded file")
@@ -428,10 +447,34 @@ pub fn quote_file_cost(
     parse_cost_json(out.stdout)?
 }
 
-/// Runs `ant --evm-network <preset> file download <ant_id> -o <dest> --json` with a caller-supplied
-/// scrubbed environment snapshot (safe on worker threads), then verifies BOTH byte size and SHA-256
-/// against the signed AppManifest. Removes any partial destination file on timeout, non-zero exit,
-/// abnormal termination, or post-download size/hash mismatch.
+/// Allocates a fresh sibling `.part` path confirmed non-existent before spawning `ant`.
+priv fn allocate_sibling_part_path(dest_path: str) -> str needs { std.sys.Fs } fails { AntError } {
+    let attempt: u64 = 0
+    while attempt < 64u64 {
+        let (pid, seq) = std.sys.Fs.temp_seed(dest_path)
+        let pid_abs: u64 = if pid < 0i32 { (0i64 - pid.to_i64()).to_u64() } else { pid.to_u64() }
+        let cand = "$dest_path.$pid_abs-$seq-$attempt.part"
+        match try std.sys.Fs.lstat(cand) {
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+                validate_cli_path(cand)?
+                return move cand
+            }
+            .Ok(_) => {
+                attempt += 1
+            }
+            .Err(_) => fail AntError.IoFailed("cannot check temporary download path")
+        }
+    }
+    fail AntError.IoFailed("failed to allocate unique sibling .part download path")
+}
+
+/// Runs `ant --evm-network <preset> file download <ant_id> -o <temp_part> --json` with a
+/// caller-supplied scrubbed environment snapshot (safe on worker threads), verifies BOTH
+/// byte size (bounded by `MAX_DOWNLOAD_BYTES`, non-zero) and SHA-256 on the temporary file,
+/// and atomically renames it onto `dest_path` ONLY on success.
+/// On ANY failure (spawn error, timeout, non-zero exit, signal, size/hash mismatch), removes
+/// only the temporary `.part` file and never modifies or deletes a pre-existing `dest_path`.
+/// Refuses if `dest_path` already exists as a directory.
 pub fn download_verified_with_env(
     program: str,
     ant_id: str,
@@ -445,36 +488,75 @@ pub fn download_verified_with_env(
     if !is_canonical_ant_id(expected_sha256) {
         fail AntError.InvalidAntId("expected_sha256 must be 64 lowercase hex")
     }
-    let args = build_download_args(ant_id, dest_path, network, allow_devnet)?
+    if expected_byte_size == 0 {
+        fail AntError.SizeMismatch { actual: 0, expected: 0 }
+    }
+    if expected_byte_size > MAX_DOWNLOAD_BYTES {
+        fail AntError.SizeMismatch { actual: expected_byte_size, expected: MAX_DOWNLOAD_BYTES }
+    }
+    if !is_canonical_ant_id(ant_id) {
+        fail AntError.InvalidAntId("ant_id must be canonical bare 64 lowercase hex")
+    }
+    validate_cli_path(dest_path)?
+    let _ = network_flag_value(network, allow_devnet)?
+
+    match try std.sys.Fs.lstat(dest_path) {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Dir {
+                fail AntError.UnsafePath("destination path is an existing directory")
+            }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+        .Err(_) => fail AntError.IoFailed("cannot inspect destination path")
+    }
+
+    let temp_path = allocate_sibling_part_path(dest_path)?
+    let args = build_download_args(ant_id, temp_path.clone(), network, allow_devnet)?
     let cmd = build_command(program, move args, env_vars, OP_TIMEOUT_NS, true)
     let out = try { std.sys.Process.run_status(cmd)? } catch {
         _ => {
-            let _ = try std.sys.Fs.remove(dest_path)
+            let _ = try std.sys.Fs.remove(temp_path)
             fail AntError.SpawnFailed("failed to execute ant file download")
         }
     }
     if out.timed_out {
-        let _ = try std.sys.Fs.remove(dest_path)
+        let _ = try std.sys.Fs.remove(temp_path)
         fail AntError.TimedOut
     }
     match out.status {
         .Code { code } => {
             if code != 0u8 {
-                let _ = try std.sys.Fs.remove(dest_path)
+                let _ = try std.sys.Fs.remove(temp_path)
                 fail AntError.CommandFailed { code, stderr: x0x_base.text.clean(out.stderr, 200) }
             }
         }
         _ => {
-            let _ = try std.sys.Fs.remove(dest_path)
+            let _ = try std.sys.Fs.remove(temp_path)
             fail AntError.SpawnFailed("ant file download terminated abnormally")
         }
     }
-    match try verify_downloaded_file(dest_path, expected_sha256, expected_byte_size) {
-        .Ok(verified) => move verified
+    let verified = match try verify_downloaded_file(temp_path, expected_sha256, expected_byte_size) {
+        .Ok(v) => v
         .Err(err) => {
-            let _ = try std.sys.Fs.remove(dest_path)
+            let _ = try std.sys.Fs.remove(temp_path)
             fail err
         }
+    }
+    // Re-check dest_path is not a directory before atomic replacement.
+    if (try std.sys.Fs.lstat(dest_path)) is .Ok(st) {
+        if st.kind == std.sys.FileKind.Dir {
+            let _ = try std.sys.Fs.remove(temp_path)
+            fail AntError.UnsafePath("destination path is an existing directory")
+        }
+    }
+    if (try std.sys.Fs.rename(temp_path, dest_path)).is_err() {
+        let _ = try std.sys.Fs.remove(temp_path)
+        fail AntError.IoFailed("failed to move verified download into destination path")
+    }
+    VerifiedDownload {
+        path: dest_path.clone()
+        byte_size: verified.byte_size
+        sha256: verified.sha256
     }
 }
 

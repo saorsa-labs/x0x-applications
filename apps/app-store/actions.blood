@@ -2,21 +2,27 @@
 ///
 /// Safety invariants:
 /// - Always runs off the UI thread via worker + channel.
-/// - `Scam` verdicts are blocked fail-closed before any download or install.
+/// - `Scam` verdicts, seeded pre-alpha fixtures (`source != .LiveStore`), incomplete trust
+///   data (`trust_complete == false`), and host target mismatches are blocked fail-closed
+///   before any download or install.
+/// - Download and install directories are strictly namespaced by validated
+///   `(dev_agent_id, target, app_id, seq)` so one developer can never collide with or
+///   overwrite another developer's app.
 /// - Download & Verify uses read-only `x0x_base.ant.download_verified_with_env`
-///   (`--evm-network arbitrum-one`, scrubbed env, zero payment) against the listing's
-///   `(ant_id, sha256, byte_size)`, then validates the archive in pure Blood.
-/// - Install requires explicit user confirmation AFTER verification, re-verifies SHA-256,
-///   extracts in pure Blood into sibling staging, atomically moves into the app's install dir,
-///   and NEVER auto-launches installed apps.
+///   (`--evm-network arbitrum-one`, scrubbed env, zero payment, fresh sibling `.part` file)
+///   against the listing's `(ant_id, sha256, byte_size)`, then validates the archive in pure Blood.
+/// - Install requires explicit user confirmation AFTER verification, refuses to clobber an
+///   existing install directory, reads the archive once into memory, verifies exact byte size
+///   and constant-time SHA-256 on that buffer, extracts from that same buffer into sibling
+///   staging, atomically moves into the final install dir, and NEVER auto-launches installed apps.
 /// - Check Updates / Auto-Install x0x reports `ChecksumPin.UnsetPreAlpha` honestly and NEVER
 ///   bypasses the compiled-in pin.
 namespace x0x_app_store.actions
 
 @derive(Eq, Show)
 pub enum ActionRequest {
-    DownloadAndVerify(x0x_app_store.catalog.AppListing)
-    InstallVerified { app: x0x_app_store.catalog.AppListing, archive_path: str }
+    DownloadAndVerify { app: x0x_app_store.catalog.AppListing, trust_complete: bool = true }
+    InstallVerified { app: x0x_app_store.catalog.AppListing, archive_path: str, trust_complete: bool = true }
     CheckUpdatesAndAutoInstallX0x
 }
 
@@ -57,11 +63,31 @@ pub fn status_line(status: ActionStatus) -> str {
     }
 }
 
-/// Checks whether a listing is eligible for manual download/install.
-/// Refuses `Scam` verdicts and invalid manifest fields fail-closed.
-pub fn check_listing_installable(app: x0x_app_store.catalog.AppListing) -> Result<(), str> {
+/// Checks whether a listing is eligible for manual download/install on the running host.
+/// Refuses `Scam` verdicts, seeded pre-alpha fixtures, incomplete trust data, host target
+/// mismatches, and invalid/unsafe manifest fields fail-closed.
+pub fn check_listing_installable(
+    app: x0x_app_store.catalog.AppListing,
+    trust_complete: bool = true,
+) -> Result<(), str> {
     if app.wot_tone == .Flagged {
         return .Err("Install blocked: trusted reviewer flagged this listing as scam.")
+    }
+    if app.source != .LiveStore {
+        return .Err("Download refused: seeded pre-alpha toy fixtures are not downloadable.")
+    }
+    if !trust_complete {
+        return .Err("Install blocked: trust data is incomplete (contacts, revocations, or reviewer scan failed).")
+    }
+    if !x0x_app_store.manifest.is_64_lower_hex(app.dev_agent_id) {
+        return .Err("Download refused: listing dev_agent_id is not canonical 64-hex.")
+    }
+    if !(x0x_app_store.manifest.check_target(app.target) is .Supported(_)) {
+        return .Err("Download refused: listing target is not a supported v1 native target.")
+    }
+    let host_target = x0x_app_store.manifest.current_host_target()
+    if host_target.is_empty() || app.target != host_target {
+        return .Err("Download refused: listing target '${x0x_base.text.clean(app.target, 32)}' does not match host target.")
     }
     if !x0x_app_store.catalog.valid_ant_id(app.ant_id) {
         return .Err("Download refused: listing ant_id is not canonical 64-hex.")
@@ -71,6 +97,12 @@ pub fn check_listing_installable(app: x0x_app_store.catalog.AppListing) -> Resul
     }
     if app.byte_size == 0 {
         return .Err("Download refused: listing byte_size is 0.")
+    }
+    if app.byte_size > x0x_base.ant.MAX_DOWNLOAD_BYTES {
+        return .Err("Download refused: listing byte_size exceeds maximum archive size.")
+    }
+    if app.seq == 0 {
+        return .Err("Download refused: listing seq must be >= 1.")
     }
     if (try x0x_app_store.manifest.validate_app_id(app.id)).is_err() {
         return .Err("Download refused: listing app_id is unsafe.")
@@ -96,6 +128,49 @@ priv fn app_store_root(data_dir: str) -> str {
     if data_dir.trim().is_empty() { "" } else { std.path.join(data_dir, "app-store") }
 }
 
+priv fn validate_path_namespace(app: x0x_app_store.catalog.AppListing) -> Result<(), str> {
+    if !x0x_app_store.manifest.is_64_lower_hex(app.dev_agent_id) {
+        return .Err("Invalid dev_agent_id path component (must be 64-lower-hex).")
+    }
+    if !(x0x_app_store.manifest.check_target(app.target) is .Supported(_)) {
+        return .Err("Invalid target path component (must be a supported v1 target).")
+    }
+    if (try x0x_app_store.manifest.validate_app_id(app.id)).is_err() {
+        return .Err("Invalid app_id path component.")
+    }
+    if app.seq == 0 {
+        return .Err("Invalid seq path component.")
+    }
+    .Ok(())
+}
+
+/// Computes the namespaced download archive path:
+/// `<data_dir>/app-store/downloads/<dev_agent_id>/<target>/<app_id>-seq<seq>.archive`.
+pub fn namespaced_download_path(data_dir: str, app: x0x_app_store.catalog.AppListing) -> Result<str, str> {
+    let root = app_store_root(data_dir)
+    if root.is_empty() {
+        return .Err("Cannot compute download path: x0x data directory is unset.")
+    }
+    validate_path_namespace(app.clone())?
+    let dl_dir = std.path.join(std.path.join(std.path.join(root, "downloads"), app.dev_agent_id), app.target)
+    .Ok(std.path.join(dl_dir, "${app.id}-seq${app.seq}.archive"))
+}
+
+/// Computes the namespaced app install directory:
+/// `<data_dir>/app-store/installed/<dev_agent_id>/<target>/<app_id>/seq-<seq>`.
+pub fn namespaced_install_dir(data_dir: str, app: x0x_app_store.catalog.AppListing) -> Result<str, str> {
+    let root = app_store_root(data_dir)
+    if root.is_empty() {
+        return .Err("Cannot compute install path: x0x data directory is unset.")
+    }
+    validate_path_namespace(app.clone())?
+    let app_root = std.path.join(
+        std.path.join(std.path.join(std.path.join(root, "installed"), app.dev_agent_id), app.target),
+        app.id,
+    )
+    .Ok(std.path.join(app_root, "seq-${app.seq}"))
+}
+
 /// Picks the best available `ant` executable (`"ant"` on PATH if valid, else `ant_fallback`).
 pub fn resolve_ant_program(ant_fallback: str, env_vars: Vec<(str, str)>) -> str needs { std.sys.Fs, std.sys.Process } {
     if x0x_base.ant.probe_program_with_env("ant", env_vars.clone()) is .Available(_) {
@@ -110,9 +185,11 @@ pub fn resolve_ant_program(ant_fallback: str, env_vars: Vec<(str, str)>) -> str 
 }
 
 /// Read-only Download & Verify (PRE-ALPHA):
-/// 1. Blocks Scam listings before touching the network or disk.
-/// 2. Downloads via `x0x_base.ant.download_verified_with_env` (read-only, arbitrum-one,
-///    scrubbed env, verifies exact byte_size and constant-time SHA-256).
+/// 1. Blocks Scam, seeded fixtures, incomplete trust, and target mismatches before touching
+///    the network or disk.
+/// 2. Downloads into `<data_dir>/app-store/downloads/<dev_agent_id>/<target>/<app_id>-seq<seq>.archive`
+///    via `x0x_base.ant.download_verified_with_env` (read-only, arbitrum-one, scrubbed env,
+///    fresh sibling `.part`, verifies exact byte_size and constant-time SHA-256).
 /// 3. Validates the downloaded archive in pure Blood (`inspect_archive_bytes`) before
 ///    marking it ready for explicit user install.
 pub fn execute_download_and_verify(
@@ -120,20 +197,19 @@ pub fn execute_download_and_verify(
     data_dir: str,
     ant_program: str,
     env_vars: Vec<(str, str)>,
+    trust_complete: bool = true,
 ) -> ActionStatus needs { std.sys.Fs, std.sys.Process } {
-    if check_listing_installable(app.clone()) is .Err(reason) {
+    if check_listing_installable(app.clone(), trust_complete) is .Err(reason) {
         return ActionStatus.Blocked(reason)
     }
-    let root = app_store_root(data_dir)
-    if root.is_empty() {
-        return ActionStatus.Failed("Cannot download: x0x data directory is unset.")
+    let archive_path = match namespaced_download_path(data_dir, app.clone()) {
+        .Ok(p) => p
+        .Err(reason) => return ActionStatus.Failed(reason)
     }
-    let dl_dir = std.path.join(root, "downloads")
-    if (try std.sys.Fs.make_dir_all(dl_dir)).is_err() {
+    let dl_dir = std.path.parent(archive_path) ?? ""
+    if dl_dir.is_empty() || (try std.sys.Fs.make_dir_all(dl_dir)).is_err() {
         return ActionStatus.Failed("Failed to create download staging directory.")
     }
-    let archive_path = std.path.join(dl_dir, "${app.id}-seq${app.seq}.archive")
-    let _ = try std.sys.Fs.remove(archive_path)
 
     let verified = match try x0x_base.ant.download_verified_with_env(
         ant_program,
@@ -155,6 +231,10 @@ pub fn execute_download_and_verify(
             let _ = try std.sys.Fs.remove(verified.path)
             return ActionStatus.Failed("Failed to read verified archive for inspection.")
         }
+    }
+    if bytes.len() != app.byte_size || !x0x_base.bootstrap.verify_sha256(bytes.view_of(), app.sha256) {
+        let _ = try std.sys.Fs.remove(verified.path)
+        return ActionStatus.Failed("Archive verification failed after download; file removed.")
     }
     let fmt = match x0x_base.archive.detect_format_bytes(bytes.view_of()) {
         .Some(f) => f
@@ -185,39 +265,74 @@ pub fn execute_download_and_verify(
 }
 
 /// Explicit Install (PRE-ALPHA):
-/// Re-checks Scam block, re-verifies SHA-256 + byte_size, extracts in pure Blood into
-/// sibling staging, and atomically moves into `<data_dir>/app-store/installed/<app_id>/seq-<seq>`.
-/// NEVER auto-launches the installed app.
+/// 1. Re-checks installability gates (Scam, LiveStore, trust_complete, host target, safe fields).
+/// 2. Refuses if `<data_dir>/app-store/installed/<dev_agent_id>/<target>/<app_id>/seq-<seq>`
+///    already exists (never deletes an existing install).
+/// 3. Stats and reads the archive ONCE into memory, verifies exact `byte_size` and
+///    constant-time SHA-256 on that buffer, and extracts from the exact same buffer into
+///    sibling staging before atomically renaming into `final_dir`.
+/// 4. NEVER auto-launches the installed app.
 pub fn execute_install_verified(
     app: x0x_app_store.catalog.AppListing,
     archive_path: str,
     data_dir: str,
+    trust_complete: bool = true,
 ) -> ActionStatus needs { std.sys.Fs } {
-    if check_listing_installable(app.clone()) is .Err(reason) {
+    if check_listing_installable(app.clone(), trust_complete) is .Err(reason) {
         return ActionStatus.Blocked(reason)
     }
-    let root = app_store_root(data_dir)
-    if root.is_empty() {
-        return ActionStatus.Failed("Cannot install: x0x data directory is unset.")
+    let final_dir = match namespaced_install_dir(data_dir, app.clone()) {
+        .Ok(p) => p
+        .Err(reason) => return ActionStatus.Failed(reason)
     }
-    if (try x0x_base.ant.verify_downloaded_file(archive_path, app.sha256, app.byte_size)).is_err() {
-        return ActionStatus.Failed("Install refused: staged archive failed SHA-256 or byte-size re-verification.")
+    let app_root = std.path.parent(final_dir) ?? ""
+    if app_root.is_empty() {
+        return ActionStatus.Failed("Install failed: cannot determine app install directory.")
     }
+
+    // Never clobber an existing installation: refuse cleanly if final_dir already exists.
+    match try std.sys.Fs.lstat(final_dir) {
+        .Ok(_) => return ActionStatus.Failed("Install refused: ${x0x_base.text.clean(app.id, 48)} seq ${app.seq} is already installed at $final_dir.")
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+        .Err(_) => return ActionStatus.Failed("Install failed: cannot inspect install destination.")
+    }
+
+    if (try x0x_base.ant.validate_cli_path(archive_path)).is_err() {
+        return ActionStatus.Failed("Install refused: archive path is unsafe.")
+    }
+    // Stat first to enforce MAX_DOWNLOAD_BYTES and exact byte_size before reading.
+    let st = match try std.sys.Fs.lstat(archive_path) {
+        .Ok(s) => s
+        .Err(_) => return ActionStatus.Failed("Install failed: cannot stat verified archive.")
+    }
+    if st.kind != std.sys.FileKind.File {
+        return ActionStatus.Failed("Install refused: archive path is not a regular file.")
+    }
+    if st.len > x0x_base.ant.MAX_DOWNLOAD_BYTES || st.len != app.byte_size {
+        return ActionStatus.Failed("Install refused: staged archive failed byte-size verification.")
+    }
+
+    // Single read: verify exact byte_size + constant-time SHA-256 and extract from this
+    // exact in-memory buffer (eliminating verify-then-read TOCTOU).
     let bytes = match try std.sys.Fs.read(archive_path) {
         .Ok(b) => b
         .Err(_) => return ActionStatus.Failed("Install failed: cannot read verified archive.")
+    }
+    if bytes.len() != app.byte_size {
+        return ActionStatus.Failed("Install refused: staged archive failed byte-size verification.")
+    }
+    if !x0x_base.bootstrap.verify_sha256(bytes.view_of(), app.sha256) {
+        return ActionStatus.Failed("Install refused: staged archive failed SHA-256 verification.")
     }
     let fmt = match x0x_base.archive.detect_format_bytes(bytes.view_of()) {
         .Some(f) => f
         .None => return ActionStatus.Failed("Install refused: unsupported archive format.")
     }
 
-    let app_root = std.path.join(std.path.join(root, "installed"), app.id)
     if (try std.sys.Fs.make_dir_all(app_root)).is_err() {
         return ActionStatus.Failed("Install failed: cannot create app install directory.")
     }
     let stage_dir = std.path.join(app_root, ".stage-seq-${app.seq}")
-    let final_dir = std.path.join(app_root, "seq-${app.seq}")
     let _ = try std.sys.Fs.remove_tree(stage_dir)
 
     match try x0x_base.archive.extract_archive_bytes(fmt, bytes.view_of(), stage_dir) {
@@ -228,7 +343,19 @@ pub fn execute_install_verified(
         }
     }
 
-    let _ = try std.sys.Fs.remove_tree(final_dir)
+    // Re-check final_dir does not exist right before atomic rename (never remove_tree(final_dir)).
+    match try std.sys.Fs.lstat(final_dir) {
+        .Ok(_) => {
+            let _ = try std.sys.Fs.remove_tree(stage_dir)
+            return ActionStatus.Failed("Install refused: ${x0x_base.text.clean(app.id, 48)} seq ${app.seq} is already installed at $final_dir.")
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+        .Err(_) => {
+            let _ = try std.sys.Fs.remove_tree(stage_dir)
+            return ActionStatus.Failed("Install failed: cannot inspect install destination.")
+        }
+    }
+
     if (try std.sys.Fs.rename(stage_dir, final_dir)).is_err() {
         let _ = try std.sys.Fs.remove_tree(stage_dir)
         return ActionStatus.Failed("Install failed: atomic move into $final_dir failed.")
@@ -258,12 +385,12 @@ pub fn run_action(
     arch: Option<x0x_base.bootstrap.Arch>,
 ) -> ActionStatus needs { std.sys.Fs, std.sys.Process } {
     match req {
-        .DownloadAndVerify(app) => {
+        .DownloadAndVerify { app, trust_complete } => {
             let prog = resolve_ant_program(ant_fallback, env_vars.clone())
-            execute_download_and_verify(app, data_dir, prog, env_vars)
+            execute_download_and_verify(app, data_dir, prog, env_vars, trust_complete)
         }
-        .InstallVerified { app, archive_path } => {
-            execute_install_verified(app, archive_path, data_dir)
+        .InstallVerified { app, archive_path, trust_complete } => {
+            execute_install_verified(app, archive_path, data_dir, trust_complete)
         }
         .CheckUpdatesAndAutoInstallX0x => {
             execute_check_updates_and_x0x(os, arch)
