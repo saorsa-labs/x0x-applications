@@ -49,9 +49,9 @@ priv struct VerifiedListingCandidate {
     publisher: str
 }
 
-/// Recognizes store topics belonging to the x0x App Store directory or publisher catalogs.
+/// Recognizes store topics under the `x0x/app-store/` namespace.
 pub fn is_app_store_topic(topic: str) -> bool {
-    topic.starts_with("x0x/app-store/") || topic.starts_with("app-store/")
+    topic.starts_with("x0x/app-store/")
 }
 
 priv fn wot_tone_for(v: x0x_base.wot.WotVerdict) -> x0x_app_store.catalog.WotTone {
@@ -73,6 +73,7 @@ priv fn decode_utf8(bytes: [u8]) -> Option<str> {
 priv fn try_parse_signed_manifest(
     ep: x0x_base.daemon.Endpoint,
     json_text: str,
+    revoked_ids: Vec<str>,
 ) -> Option<VerifiedListingCandidate> needs { http.Client } {
     let env = match try std.json.decode<SignedManifestEnvelope>(json_text) {
         .Ok(v) => v
@@ -93,8 +94,9 @@ priv fn try_parse_signed_manifest(
         .Ok(m) => m
         .Err(_) => return .None
     }
-    // Verify ML-DSA-65 signature + constant-time agent_id binding against manifest.dev_agent_id
-    // using the pinned manifest signing context constant.
+    if contains_str(revoked_ids, manifest.dev_agent_id) {
+        return .None
+    }
     let sig_ok = (try x0x_base.identity.verify_signed_record(
         ep,
         manifest.dev_agent_id,
@@ -130,7 +132,6 @@ priv fn try_parse_writer_verified_manifest(
         .Ok(m) => m
         .Err(_) => return .None
     }
-    // Fail closed unless the verified store writer matches the manifest's dev_agent_id.
     if writer_agent != manifest.dev_agent_id {
         return .None
     }
@@ -205,10 +206,13 @@ priv fn contains_str(list: Vec<str>, needle: str) -> bool {
     false
 }
 
-/// Evaluates WoT for a listing, failing closed if `GET /identity/revocations` failed:
-/// when `revocations_ok` is false, we cannot know whether any reviewer was revoked, so
-/// reviewer freshness is suppressed (`.None` heartbeat) and listings never become `Trusted`
-/// or `auto_apply_eligible` (good-only listings evaluate to `Unranked`).
+priv fn is_future_skewed(ts: u64, now_secs: u64) -> bool {
+    ts > now_secs && (ts - now_secs) > x0x_base.upgrade.MAX_FUTURE_SKEW_SECS
+}
+
+/// Evaluates WoT for a listing, failing closed if `GET /identity/revocations` failed or if
+/// the store scan was incomplete/truncated: suppresses reviewer freshness (`.None` heartbeat)
+/// so listings never become `Trusted` or `auto_apply_eligible` on incomplete trust state.
 pub fn evaluate_listing_wot(
     ant_id: str,
     sha256: str,
@@ -218,8 +222,14 @@ pub fn evaluate_listing_wot(
     attestations: Vec<x0x_base.wot.Attestation>,
     latest_heartbeat: Option<u64>,
     now_secs: u64,
+    dev_agent_id: str = "",
+    scan_complete: bool = true,
 ) -> x0x_base.wot.WotEvaluation {
-    let effective_heartbeat: Option<u64> = if revocations_ok { latest_heartbeat } else { .None }
+    let effective_heartbeat: Option<u64> = if revocations_ok && scan_complete {
+        latest_heartbeat
+    } else {
+        .None
+    }
     x0x_base.wot.evaluate(
         ant_id,
         sha256,
@@ -228,15 +238,17 @@ pub fn evaluate_listing_wot(
         attestations,
         effective_heartbeat,
         now_secs,
+        dev_agent_id,
     )
 }
 
-/// Loads, cryptographically verifies, sanitizes, and subjectively WoT-evaluates live
-/// app-store listings from local `x0xd` stores. Never downloads or installs binaries.
-/// Returns `live_mode: false` with empty `apps` when no verified live listings exist.
+/// Loads, cryptographically verifies, filters to `host_target`, sanitizes, and subjectively
+/// WoT-evaluates live app-store listings from local `x0xd` stores. Never downloads or installs.
+/// Returns `live_mode: false` with empty `apps` when no verified host-matching live listings exist.
 pub fn load_live_catalog(
     ep: x0x_base.daemon.Endpoint,
     now_secs: u64,
+    host_target: str,
 ) -> LiveCatalogResult needs { http.Client } {
     let stores = match try x0x_base.stores.list_stores(ep.clone()) {
         .Ok(s) => s
@@ -257,18 +269,40 @@ pub fn load_live_catalog(
     let trusted_ids = x0x_base.stores.trusted_contact_ids(contacts)
     let revoked_ids = x0x_base.stores.revoked_agent_ids(revocations)
 
+    let app_stores: Vec<x0x_base.stores.StoreSummary> = []
+    for st in stores {
+        if is_app_store_topic(st.topic) {
+            app_stores.push(st.clone())
+        }
+    }
+    app_stores.sort_by({ a, b =>
+        std.num.by_key(a, b, { s => s.topic.clone() })
+            .then(std.num.by_key(a, b, { s => s.id.clone() }))
+    })
+
+    let scan_complete = true
+    if app_stores.len() > MAX_STORES_TO_SCAN {
+        scan_complete = false
+    }
+
     let candidates: Vec<VerifiedListingCandidate> = []
     let attestations: Vec<x0x_base.wot.Attestation> = []
     let latest_heartbeat: Option<u64> = .None
     let scanned: u64 = 0
 
-    for st in stores {
+    for st in app_stores {
         if scanned >= MAX_STORES_TO_SCAN { break }
-        if !is_app_store_topic(st.topic) { continue }
         scanned += 1
         let keys = match try x0x_base.stores.list_keys(ep.clone(), st.topic) {
             .Ok(k) => k
-            .Err(_) => continue
+            .Err(_) => {
+                scan_complete = false
+                continue
+            }
+        }
+        keys.sort_by({ a, b => std.num.by_key(a, b, { k => k.key.clone() }) })
+        if keys.len() > MAX_KEYS_PER_STORE {
+            scan_complete = false
         }
         let seen_keys: u64 = 0
         for km in keys {
@@ -276,10 +310,19 @@ pub fn load_live_catalog(
             seen_keys += 1
             let entry = match try x0x_base.stores.get_value(ep.clone(), st.topic, km.key) {
                 .Ok(v) => v
-                .Err(_) => continue
+                .Err(_) => {
+                    scan_complete = false
+                    continue
+                }
             }
-            // Untrusted/unverified store entries are always dropped.
             if !entry.writer_verified { continue }
+            let writer_agent = match entry.writer_agent {
+                .Some(a) => a.clone()
+                .None => continue
+            }
+            if contains_str(revoked_ids.clone(), writer_agent) {
+                continue
+            }
             let json_text = match decode_utf8(entry.value_bytes.view_of()) {
                 .Some(s) => s
                 .None => continue
@@ -289,9 +332,11 @@ pub fn load_live_catalog(
                 if revocations_ok {
                     if try_parse_heartbeat(entry, json_text) is .Some((agent, ts)) {
                         if contains_str(trusted_ids.clone(), agent) && !contains_str(revoked_ids.clone(), agent) {
-                            latest_heartbeat = match latest_heartbeat {
-                                .None => .Some(ts)
-                                .Some(prev) => .Some(if ts > prev { ts } else { prev })
+                            if !is_future_skewed(ts, now_secs) {
+                                latest_heartbeat = match latest_heartbeat {
+                                    .None => .Some(ts)
+                                    .Some(prev) => .Some(if ts > prev { ts } else { prev })
+                                }
                             }
                         }
                     }
@@ -306,12 +351,22 @@ pub fn load_live_catalog(
                 continue
             }
 
-            if try_parse_signed_manifest(ep.clone(), json_text) is .Some(cand) {
-                candidates.push(move cand)
+            if try_parse_signed_manifest(ep.clone(), json_text, revoked_ids.clone()) is .Some(cand) {
+                if !contains_str(revoked_ids.clone(), cand.manifest.dev_agent_id)
+                    && cand.manifest.expiry > now_secs
+                    && x0x_app_store.manifest.decide_install(cand.manifest.clone(), host_target).allows_install()
+                {
+                    candidates.push(move cand)
+                }
                 continue
             }
             if try_parse_writer_verified_manifest(entry.clone(), json_text) is .Some(cand) {
-                candidates.push(move cand)
+                if !contains_str(revoked_ids.clone(), cand.manifest.dev_agent_id)
+                    && cand.manifest.expiry > now_secs
+                    && x0x_app_store.manifest.decide_install(cand.manifest.clone(), host_target).allows_install()
+                {
+                    candidates.push(move cand)
+                }
                 continue
             }
             if try_parse_attestation(entry, json_text) is .Some(att) {
@@ -320,21 +375,21 @@ pub fn load_live_catalog(
         }
     }
 
-    // Deduplicate by app_id, keeping the strictly highest monotonic seq.
-    let best_by_id = std.BTreeMap.new<str, VerifiedListingCandidate>()
+    // Deduplicate by (dev_agent_id, app_id, target) so one developer cannot displace another's app_id.
+    let best_by_key = std.BTreeMap.new<str, VerifiedListingCandidate>()
     for cand in candidates {
-        let app_id = cand.manifest.app_id.clone()
-        let keep = match best_by_id.get_cloned(app_id) {
+        let dedup_key = "${cand.manifest.app_id}/${cand.manifest.dev_agent_id}/${cand.manifest.target}"
+        let keep = match best_by_key.get_cloned(dedup_key) {
             .None => true
             .Some(prev) => cand.manifest.seq > prev.manifest.seq
         }
         if keep {
-            best_by_id.insert(move app_id, cand.clone())
+            best_by_key.insert(move dedup_key, cand.clone())
         }
     }
 
     let listings: Vec<x0x_app_store.catalog.AppListing> = []
-    let entries = best_by_id.entries_cloned()
+    let entries = best_by_key.entries_cloned()
     for pair in entries {
         let (_, cand) = pair
         let m = cand.manifest
@@ -347,7 +402,10 @@ pub fn load_live_catalog(
             attestations.clone(),
             latest_heartbeat,
             now_secs,
+            m.dev_agent_id,
+            scan_complete,
         )
+        let target_auto_ok = x0x_app_store.manifest.decide_auto_apply(m.clone(), host_target).allows_auto_apply()
         let badge = x0x_base.text.clean(x0x_base.wot.badge_label(eval), 48)
         listings.push(x0x_app_store.catalog.AppListing {
             id: x0x_base.text.clean(m.app_id, 64)
@@ -360,7 +418,7 @@ pub fn load_live_catalog(
             target: x0x_base.text.clean(m.target, 32)
             wot_badge: move badge
             wot_tone: wot_tone_for(eval.verdict)
-            auto_apply_eligible: eval.auto_apply_eligible
+            auto_apply_eligible: eval.auto_apply_eligible && target_auto_ok
             publisher: x0x_base.text.clean(cand.publisher, 48)
             summary: x0x_base.text.clean(cand.summary, 140)
             source: .LiveStore
