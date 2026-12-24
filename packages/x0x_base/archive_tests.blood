@@ -142,3 +142,146 @@ test "chained symlink escape sequence is blocked at the first symlink entry" {
     assert (try validate_entry(entries[1])) is .Err(ArchiveError.SpecialEntryKind)
     assert !is_safe_archive(entries)
 }
+
+test "validate_path rejects non-ASCII paths, Windows-illegal characters, and control characters" {
+    for bad in ["caf\u{00E9}.txt", "dir/\u{0130}nfo.txt", "bin/\u{202E}app", "\u{00DF}"] {
+        assert (try validate_path(bad)) is .Err(ArchiveError.NonAsciiPath)
+    }
+    for bad in ["a<b", "a>b", "a\"b", "a|b", "a?b", "a*b", "dir/file*.txt", "dir/foo|bar"] {
+        assert (try validate_path(bad)) is .Err(ArchiveError.IllegalCharacter)
+    }
+    for bad in ["a\tb", "a\nb", "a\rb", "a\u{007F}b"] {
+        assert (try validate_path(bad)) is .Err(ArchiveError.ControlCharacter)
+    }
+    assert is_safe_path("bin/x0x-0.67.2_arm64.bin")
+    assert is_safe_path("share/README (v1).txt")
+}
+
+test "validate_archive rejects file/directory prefix clashes in either order and case-insensitively" {
+    let file_then_child: Vec<ArchiveEntry> = [
+        ArchiveEntry { path: "a", kind: .RegularFile, mode: 0x01A4u32, size: 10 }
+        ArchiveEntry { path: "a/b", kind: .RegularFile, mode: 0x01A4u32, size: 10 }
+    ]
+    assert (try validate_archive(file_then_child)) is .Err(ArchiveError.PathPrefixConflict)
+
+    let child_then_file: Vec<ArchiveEntry> = [
+        ArchiveEntry { path: "a/b/c.txt", kind: .RegularFile, mode: 0x01A4u32, size: 10 }
+        ArchiveEntry { path: "a/b", kind: .RegularFile, mode: 0x01A4u32, size: 10 }
+    ]
+    assert (try validate_archive(child_then_file)) is .Err(ArchiveError.PathPrefixConflict)
+
+    let ci_prefix_clash: Vec<ArchiveEntry> = [
+        ArchiveEntry { path: "Bin", kind: .RegularFile, mode: 0x01A4u32, size: 10 }
+        ArchiveEntry { path: "bin/x0x", kind: .RegularFile, mode: 0x01EDu32, size: 10 }
+    ]
+    assert (try validate_archive(ci_prefix_clash)) is .Err(ArchiveError.PathPrefixConflict)
+
+    // Positive: directory entry followed by children is valid.
+    let valid_tree: Vec<ArchiveEntry> = [
+        ArchiveEntry { path: "bin/", kind: .Directory, mode: 0x01EDu32, size: 0 }
+        ArchiveEntry { path: "bin/x0x", kind: .RegularFile, mode: 0x01EDu32, size: 10 }
+        ArchiveEntry { path: "bin/x0xd", kind: .RegularFile, mode: 0x01EDu32, size: 20 }
+    ]
+    assert validate_archive(valid_tree)? == 30
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.into_vec()
+}
+
+test "pure-Blood tar.gz extractor extracts valid archives and refuses symlinks, traversal, PAX, and bombs" {
+    let valid_tar = build_ustar_gzip([
+        (ArchiveEntry { path: "bin/", kind: .Directory, mode: 0x01EDu32, size: 0 }, [])
+        (ArchiveEntry { path: "bin/x0x", kind: .RegularFile, mode: 0x01EDu32, size: 7 }, str_bytes("x0x-bin"))
+        (ArchiveEntry { path: "README.txt", kind: .RegularFile, mode: 0x01A4u32, size: 5 }, str_bytes("hello"))
+    ])
+    assert detect_format("x0x-macos-arm64.tar.gz") == .Some(.TarGz)
+    assert detect_format_bytes(valid_tar.view_of()) == .Some(.TarGz)
+
+    provide { std.sys.MemFs } {
+        let entries = extract_archive_bytes(.TarGz, valid_tar.view_of(), "/stage/out")?
+        assert entries.len() == 3
+        assert std.sys.Fs.read_text("/stage/out/bin/x0x")? == "x0x-bin"
+        assert std.sys.Fs.read_text("/stage/out/README.txt")? == "hello"
+    }
+
+    // Symlink in tar.gz => refused in Pass 1 before any file is written.
+    let symlink_tar = build_ustar_gzip([
+        (ArchiveEntry { path: "good.txt", kind: .RegularFile, mode: 0x01A4u32, size: 2 }, str_bytes("ok"))
+        (ArchiveEntry { path: "evil-link", kind: .Symlink, mode: 0x01FFu32, size: 0 }, [])
+    ])
+    provide { std.sys.MemFs } {
+        assert (try extract_archive_bytes(.TarGz, symlink_tar.view_of(), "/stage/sym")) is .Err(ArchiveError.SpecialEntryKind)
+        assert !(std.sys.Fs.exists("/stage/sym/good.txt") ?? true)
+    }
+
+    // Traversal in tar.gz => refused before writing anything.
+    let trav_tar = build_ustar_gzip([
+        (ArchiveEntry { path: "../escape", kind: .RegularFile, mode: 0x01A4u32, size: 3 }, str_bytes("bad"))
+    ])
+    provide { std.sys.MemFs } {
+        assert (try extract_archive_bytes(.TarGz, trav_tar.view_of(), "/stage/trav")) is .Err(ArchiveError.ParentTraversal)
+        assert !(std.sys.Fs.exists("/stage/escape") ?? true)
+    }
+
+    // PAX / Special entry in tar.gz => refused.
+    let pax_tar = build_ustar_gzip([
+        (ArchiveEntry { path: "pax", kind: .Special, mode: 0x01A4u32, size: 0 }, [])
+    ])
+    assert (try inspect_archive_bytes(.TarGz, pax_tar.view_of())) is .Err(ArchiveError.SpecialEntryKind)
+
+    // Gzip bomb exceeding tight total limit => refused.
+    let big_payload = std.bytes.Bytes.zeroed(16_384).into_vec()
+    let bomb_tar = build_ustar_gzip([
+        (ArchiveEntry { path: "bomb.bin", kind: .RegularFile, mode: 0x01A4u32, size: 16_384 }, move big_payload)
+    ])
+    let tight = ArchiveLimits { max_entries: 4, max_entry_bytes: 2048, max_total_bytes: 2048 }
+    assert (try inspect_archive_bytes(.TarGz, bomb_tar.view_of(), tight)) is .Err(ArchiveError.TotalSizeTooLarge)
+}
+
+test "pure-Blood zip extractor extracts deflated/stored archives and refuses symlinks, bad CRC, traversal, and bombs" {
+    let valid_zip = build_zip([
+        (ArchiveEntry { path: "bin/", kind: .Directory, mode: 0x01EDu32, size: 0 }, [])
+        (ArchiveEntry { path: "bin/x0x.exe", kind: .RegularFile, mode: 0x01EDu32, size: 9 }, str_bytes("win-x0x!!"))
+        (ArchiveEntry { path: "notes.txt", kind: .RegularFile, mode: 0x01A4u32, size: 4 }, str_bytes("note"))
+    ], true)
+    assert detect_format("x0x-windows-x64.zip") == .Some(.Zip)
+    assert detect_format_bytes(valid_zip.view_of()) == .Some(.Zip)
+
+    provide { std.sys.MemFs } {
+        let entries = extract_archive_bytes(.Zip, valid_zip.view_of(), "/stage/zipout")?
+        assert entries.len() == 3
+        assert std.sys.Fs.read_text("/stage/zipout/bin/x0x.exe")? == "win-x0x!!"
+        assert std.sys.Fs.read_text("/stage/zipout/notes.txt")? == "note"
+    }
+
+    // Symlink in zip => refused in Pass 1 before any write.
+    let sym_zip = build_zip([
+        (ArchiveEntry { path: "ok.txt", kind: .RegularFile, mode: 0x01A4u32, size: 2 }, str_bytes("hi"))
+        (ArchiveEntry { path: "link", kind: .Symlink, mode: 0x01FFu32, size: 0 }, [])
+    ], true)
+    provide { std.sys.MemFs } {
+        assert (try extract_archive_bytes(.Zip, sym_zip.view_of(), "/stage/zsym")) is .Err(ArchiveError.SpecialEntryKind)
+        assert !(std.sys.Fs.exists("/stage/zsym/ok.txt") ?? true)
+    }
+
+    // Corrupted CRC in stored zip => CrcMismatch.
+    let bad_crc_zip = build_zip([
+        (ArchiveEntry { path: "a.txt", kind: .RegularFile, mode: 0x01A4u32, size: 5 }, str_bytes("hello"))
+    ], false)
+    // Flip a byte in the stored payload (right after 30-byte LFH + 5-byte filename "a.txt").
+    let mutated = std.bytes.Bytes.with_capacity(bad_crc_zip.len())
+    mutated.push_bytes(bad_crc_zip.view_of())
+    mutated.set(35, mutated.byte(35) ^ 0xFFu8)
+    assert (try inspect_archive_bytes(.Zip, mutated.view_of())) is .Err(ArchiveError.CrcMismatch)
+
+    // Zip bomb exceeding tight limit => refused.
+    let big_zip_data = std.bytes.Bytes.zeroed(8192).into_vec()
+    let bomb_zip = build_zip([
+        (ArchiveEntry { path: "big.bin", kind: .RegularFile, mode: 0x01A4u32, size: 8192 }, move big_zip_data)
+    ], true)
+    let tight = ArchiveLimits { max_entries: 4, max_entry_bytes: 1024, max_total_bytes: 1024 }
+    assert (try inspect_archive_bytes(.Zip, bomb_zip.view_of(), tight)) is .Err(ArchiveError.EntryTooLarge)
+}

@@ -131,16 +131,43 @@ def check_exit(picture, run):
 
 
 def photograph(picture, run):
-    """On Linux/Windows capture the window externally before it exits."""
-    time.sleep(5)
-    if run.poll() is not None:
-        bad.append(f"{picture.name}: app stopped early, exit {run.returncode}")
-        return
-    colours = window_picture.save(run.pid, picture)
-    if colours < 16:
-        bad.append(f"{picture.name}: window is blank or missing ({colours} colours)")
-    run.kill()
-    run.wait()
+    """On Linux/Windows retry capturing the window for up to ~30s until non-blank and large enough."""
+    deadline = time.monotonic() + 30.0
+    last_colours = 0
+    last_detail = "no frame captured"
+    captured = False
+    try:
+        time.sleep(1.0)
+        while time.monotonic() < deadline:
+            if run.poll() is not None:
+                bad.append(f"{picture.name}: app stopped early, exit {run.returncode}")
+                return
+            try:
+                colours = window_picture.save(run.pid, picture)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                last_colours = 0
+                last_detail = str(exc)
+                time.sleep(0.5)
+                continue
+            last_colours = colours
+            if colours > 1 and picture.is_file():
+                ok, detail = png_non_blank(picture)
+                last_detail = detail
+                if ok:
+                    captured = True
+                    break
+            else:
+                last_detail = f"only {colours} colour(s)"
+            time.sleep(0.5)
+        if not captured:
+            bad.append(
+                f"{picture.name}: window is blank, too small, or missing after 30s "
+                f"({last_colours} colours; {last_detail})"
+            )
+    finally:
+        if run.poll() is None:
+            run.kill()
+        run.wait()
 
 
 def main():

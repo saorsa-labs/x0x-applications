@@ -3,13 +3,19 @@
 ///
 /// Every call targets loopback `127.0.0.1` only, sends `Authorization: Bearer` on
 /// authenticated routes, percent-encodes topic/key path segments, enforces the 2 KiB
-/// (2048 decoded byte) value ceiling on `PUT`, requires explicit owner-anchored or
-/// `self_keyed` join policy (never a permissive join), and treats any store entry whose
-/// `writer.verified` is not `true` as untrusted.
+/// (2048 decoded byte) value ceiling on generic `PUT`s and 16 KiB (16384 decoded bytes)
+/// ceiling on signed manifest envelopes (both `PUT` and `GET` decode), requires explicit
+/// owner-anchored or `self_keyed` join policy (never a permissive join), treats non-empty
+/// `evicted_keys` on `PUT` as an error, surfaces `published: false` as `SavedNotPublished`,
+/// and treats any store entry whose `writer.verified` is not `true` as untrusted.
 namespace x0x_base.stores
 
-/// Hard ceiling for `PUT /stores/:topic/:key` decoded value bytes (2 KiB).
+/// Hard ceiling for generic `PUT /stores/:topic/:key` decoded value bytes (2 KiB):
+/// attestations, heartbeats, and raw writer-verified manifests.
 pub const MAX_STORE_VALUE_BYTES: u64 = 2048
+
+/// Hard ceiling for `SignedManifestEnvelope` records on both `PUT` and `GET` decode (16 KiB).
+pub const MAX_SIGNED_ENVELOPE_BYTES: u64 = 16_384
 
 @derive(Eq, Show)
 pub enum StoreError {
@@ -17,10 +23,27 @@ pub enum StoreError {
     BadToken
     InvalidInput(str)
     ValueTooLarge { len: u64, limit: u64 }
+    EvictedKeys(Vec<str>)
     InvalidJoinPolicy(str)
     HttpError { status: u16, detail: str }
     TransportError(str)
     MalformedResponse(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PutOutcome {
+    /// Stored locally and published to gossip peers (HTTP 200, `published != false`).
+    Published
+    /// Stored locally but NOT published to gossip peers (HTTP 202 or `published: false`).
+    SavedNotPublished
+}
+
+@derive(Eq, Show)
+pub struct RevocationsResponse {
+    pub records: Vec<RevocationRecord>
+    pub unsendable_records: u64
+    /// False if `unsendable_records` is present and > 0 (fail closed).
+    pub complete: bool
 }
 
 @derive(Eq, Show)
@@ -130,6 +153,13 @@ pub struct EvaluateTrustRequest {
 @derive(std.Json, Eq, Show)
 priv struct OkEnvelope {
     pub ok: Option<bool> = .None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct PutValueResponseEnvelope {
+    pub ok: Option<bool> = .None
+    pub published: Option<bool> = .None
+    pub evicted_keys: Option<Vec<str>> = .None
 }
 
 @derive(std.Json, Eq, Show)
@@ -286,19 +316,18 @@ pub fn build_get_value_request(e: x0x_base.daemon.Endpoint, topic: str, key: str
     build_req(e, .Get, "/stores/$enc_topic/$enc_key")?
 }
 
-/// Builds a `PUT /stores/:topic/:key` request. Refuses payloads larger than
-/// `MAX_STORE_VALUE_BYTES` (2048 decoded bytes) BEFORE sending.
-pub fn build_put_value_request(
+priv fn build_put_request_with_limit(
     e: x0x_base.daemon.Endpoint,
     topic: str,
     key: str,
     value_bytes: [u8],
-    content_type: Option<str> = .None,
+    content_type: Option<str>,
+    max_bytes: u64,
 ) -> http.ClientRequest fails { StoreError } {
     require_valid_segment("topic", topic)?
     require_valid_segment("key", key)?
-    if value_bytes.len > MAX_STORE_VALUE_BYTES {
-        fail StoreError.ValueTooLarge { len: value_bytes.len, limit: MAX_STORE_VALUE_BYTES }
+    if value_bytes.len > max_bytes {
+        fail StoreError.ValueTooLarge { len: value_bytes.len, limit: max_bytes }
     }
     let enc_topic = encode_path_segment(topic)
     let enc_key = encode_path_segment(key)
@@ -309,6 +338,30 @@ pub fn build_put_value_request(
         content_type: content_type.clone()
     })
     (move req).with_json_body(body)
+}
+
+/// Builds a `PUT /stores/:topic/:key` request. Refuses payloads larger than
+/// `MAX_STORE_VALUE_BYTES` (2048 decoded bytes) BEFORE sending.
+pub fn build_put_value_request(
+    e: x0x_base.daemon.Endpoint,
+    topic: str,
+    key: str,
+    value_bytes: [u8],
+    content_type: Option<str> = .None,
+) -> http.ClientRequest fails { StoreError } {
+    build_put_request_with_limit(e, topic, key, value_bytes, content_type, MAX_STORE_VALUE_BYTES)?
+}
+
+/// Builds a `PUT /stores/:topic/:key` request for a `SignedManifestEnvelope`.
+/// Refuses payloads larger than `MAX_SIGNED_ENVELOPE_BYTES` (16 KiB) BEFORE sending.
+pub fn build_put_signed_envelope_request(
+    e: x0x_base.daemon.Endpoint,
+    topic: str,
+    key: str,
+    value_bytes: [u8],
+    content_type: Option<str> = .None,
+) -> http.ClientRequest fails { StoreError } {
+    build_put_request_with_limit(e, topic, key, value_bytes, content_type, MAX_SIGNED_ENVELOPE_BYTES)?
 }
 
 pub fn build_list_contacts_request(e: x0x_base.daemon.Endpoint) -> http.ClientRequest fails { StoreError } {
@@ -366,10 +419,33 @@ pub fn parse_list_keys_response(json_text: str) -> Vec<StoreKeyMeta> fails { Sto
     }
 }
 
-/// Parses a `GET /stores/:topic/:key` reply fail-closed.
+/// Parses a `PUT /stores/:topic/:key` reply fail-closed:
+/// - Requires `ok: true`.
+/// - Non-empty `evicted_keys` is treated as a failure (`StoreError.EvictedKeys`).
+/// - HTTP 202 or `published: false` surfaces as `PutOutcome.SavedNotPublished`.
+pub fn parse_put_value_response(status: u16, json_text: str) -> PutOutcome fails { StoreError } {
+    let env = try { std.json.decode<PutValueResponseEnvelope>(json_text)? } catch {
+        _ => fail StoreError.MalformedResponse("invalid PUT /stores/:topic/:key JSON")
+    }
+    if env.ok != .Some(true) {
+        fail StoreError.MalformedResponse("PUT /stores/:topic/:key reply missing ok:true")
+    }
+    if env.evicted_keys is .Some(evicted) {
+        if !evicted.is_empty() {
+            fail StoreError.EvictedKeys(move evicted)
+        }
+    }
+    if status == 202u16 || env.published == .Some(false) {
+        return .SavedNotPublished
+    }
+    .Published
+}
+
+/// Parses a `GET /stores/:topic/:key` reply fail-closed with an explicit decoded byte cap.
+/// Refuses oversized base64 payloads BEFORE decoding and enforces `value_bytes.len() <= max_bytes`.
 /// Entries without `writer.verified == true` and a valid 64-hex `writer.agent`
 /// are returned with `writer_verified = false` and `writer_agent = .None` (untrusted).
-pub fn parse_get_value_response(json_text: str) -> StoreEntry fails { StoreError } {
+pub fn parse_get_value_response_with_limit(json_text: str, max_bytes: u64) -> StoreEntry fails { StoreError } {
     let env = try { std.json.decode<GetValueEnvelope>(json_text)? } catch {
         _ => fail StoreError.MalformedResponse("invalid /stores/:topic/:key JSON")
     }
@@ -384,8 +460,17 @@ pub fn parse_get_value_response(json_text: str) -> StoreEntry fails { StoreError
         .Some(v) => v
         .None => fail StoreError.MalformedResponse("missing value in store reply")
     }
+    let max_b64 = ((max_bytes + 2) / 3) * 4
+    if value_b64.len() > max_b64 {
+        let est_len = (value_b64.len() / 4) * 3
+        let reported = if est_len > max_bytes { est_len } else { max_bytes + 1 }
+        fail StoreError.ValueTooLarge { len: reported, limit: max_bytes }
+    }
     let value_bytes = try { std.enc.base64_decode_vec_with(value_b64, .Standard, .Strict)? } catch {
         _ => fail StoreError.MalformedResponse("invalid base64 value in store reply")
+    }
+    if value_bytes.len() > max_bytes {
+        fail StoreError.ValueTooLarge { len: value_bytes.len(), limit: max_bytes }
     }
 
     let writer_verified = false
@@ -415,6 +500,11 @@ pub fn parse_get_value_response(json_text: str) -> StoreEntry fails { StoreError
         created_at: env.created_at
         updated_at: env.updated_at
     }
+}
+
+/// Parses a `GET /stores/:topic/:key` reply fail-closed, bounded at `MAX_SIGNED_ENVELOPE_BYTES` (16 KiB).
+pub fn parse_get_value_response(json_text: str) -> StoreEntry fails { StoreError } {
+    parse_get_value_response_with_limit(json_text, MAX_SIGNED_ENVELOPE_BYTES)?
 }
 
 pub fn parse_contacts_response(json_text: str) -> Vec<Contact> fails { StoreError } {
@@ -448,14 +538,27 @@ pub fn parse_trust_evaluate_response(json_text: str) -> TrustEvaluation fails { 
     }
 }
 
-pub fn parse_revocations_response(json_text: str) -> Vec<RevocationRecord> fails { StoreError } {
+/// Parses `GET /identity/revocations` including `unsendable_records`.
+/// If `unsendable_records` is present and > 0, `complete` is `false` (fail closed).
+/// If absent or 0, `complete` is `true`.
+pub fn parse_revocations_checked(json_text: str) -> RevocationsResponse fails { StoreError } {
     let env = try { std.json.decode<ListRevocationsEnvelope>(json_text)? } catch {
         _ => fail StoreError.MalformedResponse("invalid /identity/revocations JSON")
     }
-    match env.revocations {
+    let records = match env.revocations {
         .Some(list) => move list
         .None => fail StoreError.MalformedResponse("/identity/revocations reply missing revocations array")
     }
+    let unsendable = env.unsendable_records ?? 0u64
+    RevocationsResponse {
+        records: move records
+        unsendable_records: unsendable
+        complete: unsendable == 0u64
+    }
+}
+
+pub fn parse_revocations_response(json_text: str) -> Vec<RevocationRecord> fails { StoreError } {
+    parse_revocations_checked(json_text)?.records
 }
 
 /// Extracts all valid 64-lowercase-hex agent IDs whose `trust_level` is `"trusted"`.
@@ -489,7 +592,7 @@ pub fn revoked_agent_ids(records: Vec<RevocationRecord>) -> Vec<str> {
 
 // --- Live HTTP execution helpers ---
 
-priv fn execute_and_text(req: http.ClientRequest, ok_status_a: u16, ok_status_b: u16) -> str needs { http.Client } fails { StoreError } {
+priv fn execute_and_status_text(req: http.ClientRequest, ok_status_a: u16, ok_status_b: u16) -> (u16, str) needs { http.Client } fails { StoreError } {
     let resp = try { http.Client.execute(req)? } catch {
         http.ClientError.Request { .. } => fail StoreError.TransportError("x0xd loopback request failed")
         http.ClientError.Response { status, .. } => fail StoreError.HttpError { status, detail: "unexpected HTTP status" }
@@ -497,9 +600,16 @@ priv fn execute_and_text(req: http.ClientRequest, ok_status_a: u16, ok_status_b:
     if resp.status != ok_status_a && resp.status != ok_status_b {
         fail StoreError.HttpError { status: resp.status, detail: "unexpected HTTP status" }
     }
-    try { resp.text()? } catch {
+    let status = resp.status
+    let text = try { resp.text()? } catch {
         _ => fail StoreError.MalformedResponse("non-UTF-8 response body")
     }
+    (status, move text)
+}
+
+priv fn execute_and_text(req: http.ClientRequest, ok_status_a: u16, ok_status_b: u16) -> str needs { http.Client } fails { StoreError } {
+    let (_, text) = execute_and_status_text(req, ok_status_a, ok_status_b)?
+    move text
 }
 
 priv fn check_ok_envelope(json_text: str, label: str) fails { StoreError } {
@@ -544,14 +654,23 @@ pub fn list_keys(e: x0x_base.daemon.Endpoint, topic: str) -> Vec<StoreKeyMeta> n
     parse_list_keys_response(text)?
 }
 
-pub fn get_value(e: x0x_base.daemon.Endpoint, topic: str, key: str) -> StoreEntry needs { http.Client } fails { StoreError } {
+pub fn get_value_with_limit(
+    e: x0x_base.daemon.Endpoint,
+    topic: str,
+    key: str,
+    max_bytes: u64,
+) -> StoreEntry needs { http.Client } fails { StoreError } {
     let req = build_get_value_request(e, topic, key)?
     let text = execute_and_text(req, 200u16, 200u16)?
-    let entry = parse_get_value_response(text)?
+    let entry = parse_get_value_response_with_limit(text, max_bytes)?
     if entry.key != key {
         fail StoreError.MalformedResponse("store reply key does not match requested key")
     }
     move entry
+}
+
+pub fn get_value(e: x0x_base.daemon.Endpoint, topic: str, key: str) -> StoreEntry needs { http.Client } fails { StoreError } {
+    get_value_with_limit(e, topic, key, MAX_SIGNED_ENVELOPE_BYTES)?
 }
 
 pub fn put_value(
@@ -560,10 +679,22 @@ pub fn put_value(
     key: str,
     value_bytes: [u8],
     content_type: Option<str> = .None,
-) needs { http.Client } fails { StoreError } {
+) -> PutOutcome needs { http.Client } fails { StoreError } {
     let req = build_put_value_request(e, topic, key, value_bytes, content_type)?
-    let text = execute_and_text(req, 200u16, 202u16)?
-    check_ok_envelope(text, "PUT /stores/:topic/:key")?
+    let (status, text) = execute_and_status_text(req, 200u16, 202u16)?
+    parse_put_value_response(status, text)?
+}
+
+pub fn put_signed_envelope(
+    e: x0x_base.daemon.Endpoint,
+    topic: str,
+    key: str,
+    value_bytes: [u8],
+    content_type: Option<str> = .None,
+) -> PutOutcome needs { http.Client } fails { StoreError } {
+    let req = build_put_signed_envelope_request(e, topic, key, value_bytes, content_type)?
+    let (status, text) = execute_and_status_text(req, 200u16, 202u16)?
+    parse_put_value_response(status, text)?
 }
 
 pub fn list_contacts(e: x0x_base.daemon.Endpoint) -> Vec<Contact> needs { http.Client } fails { StoreError } {
@@ -582,8 +713,12 @@ pub fn evaluate_trust(
     parse_trust_evaluate_response(text)?
 }
 
-pub fn list_revocations(e: x0x_base.daemon.Endpoint) -> Vec<RevocationRecord> needs { http.Client } fails { StoreError } {
+pub fn list_revocations_checked(e: x0x_base.daemon.Endpoint) -> RevocationsResponse needs { http.Client } fails { StoreError } {
     let req = build_list_revocations_request(e)?
     let text = execute_and_text(req, 200u16, 200u16)?
-    parse_revocations_response(text)?
+    parse_revocations_checked(text)?
+}
+
+pub fn list_revocations(e: x0x_base.daemon.Endpoint) -> Vec<RevocationRecord> needs { http.Client } fails { StoreError } {
+    list_revocations_checked(e)?.records
 }

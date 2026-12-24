@@ -1,0 +1,148 @@
+namespace x0x_app_store.actions
+
+const VALID_ANT: str = "11a4f9c02b7e83d14056a9e2b3c4d5e67890ab12cd34ef560123456789abcdef"
+const DEV_ID: str = "e54550f72c4b50715cb5ab9d008a3d361408bf11cbfbba7906826cfa953662d2"
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.into_vec()
+}
+
+priv layer MockAntForActions(payload: Vec<u8>, move calls: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        calls.with_mutex({ mut c => c += 1 })
+        if cmd.args.len() == 1 && cmd.args[0] == "--version" {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 }
+                stdout: "ant 0.3.4-beta.2\n"
+                stderr: ""
+            }
+        }
+        // Find -o <dest> and write payload bytes.
+        let i: u64 = 0
+        while i + 1 < cmd.args.len() {
+            if cmd.args[i] == "-o" {
+                let _ = try std.sys.Fs.write(cmd.args[i + 1], payload.clone())
+                break
+            }
+            i += 1
+        }
+        std.sys.Output {
+            status: std.sys.Exit.Code { code: 0u8 }
+            stdout: "{}"
+            stderr: ""
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/test" }
+    fn pid() -> u32 { 1u32 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+priv fn make_listing(tone: x0x_app_store.catalog.WotTone, sha: str, byte_size: u64) -> x0x_app_store.catalog.AppListing {
+    x0x_app_store.catalog.AppListing {
+        id: "demo.tool"
+        name: "Demo Tool"
+        version: "1.0.0"
+        seq: 3
+        price: "Free"
+        ant_id: VALID_ANT
+        sha256: sha.clone()
+        byte_size
+        dev_agent_id: DEV_ID
+        target: "macos-aarch64"
+        wot_badge: "1 friend says good"
+        wot_tone: tone
+        auto_apply_eligible: false
+        publisher: "dev e54550f7..."
+        summary: "Test listing"
+        source: .LiveStore
+    }
+}
+
+test "action state machine blocks Scam verdicts before any ant subprocess or filesystem write" {
+    let tar = x0x_base.archive.build_ustar_gzip([
+        (x0x_base.archive.ArchiveEntry { path: "app", kind: .RegularFile, mode: 0x01EDu32, size: 4 }, str_bytes("code"))
+    ])
+    let sha = std.enc.hex_32(std.crypto.sha256(tar.view_of()))
+    let scam_app = make_listing(.Flagged, sha, tar.len())
+
+    provide { std.sys.MemFs } {
+        let calls = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move calls)
+        let proc_calls = calls.share()
+        provide { MockAntForActions(tar, move proc_calls) } {
+            let st = execute_download_and_verify(scam_app.clone(), "/data", "ant", [])
+            assert st is .Blocked(_)
+            assert status_line(st).contains("scam")
+            assert calls.with_mutex({ mut c => c }) == 0u64
+
+            let inst = execute_install_verified(scam_app, "/data/app-store/downloads/x.archive", "/data")
+            assert inst is .Blocked(_)
+        }
+    }
+}
+
+test "action state machine: Download & Verify -> VerifiedReady -> explicit Install extracts without launching" {
+    let tar = x0x_base.archive.build_ustar_gzip([
+        (x0x_base.archive.ArchiveEntry { path: "bin/", kind: .Directory, mode: 0x01EDu32, size: 0 }, [])
+        (x0x_base.archive.ArchiveEntry { path: "bin/demo", kind: .RegularFile, mode: 0x01EDu32, size: 9 }, str_bytes("demo-code"))
+    ])
+    let sha = std.enc.hex_32(std.crypto.sha256(tar.view_of()))
+    let app = make_listing(.Good, sha.clone(), tar.len())
+
+    provide { std.sys.MemFs } {
+        let calls = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move calls)
+        let proc_calls = calls.share()
+        provide { MockAntForActions(tar, move proc_calls) } {
+            let st = run_action(.DownloadAndVerify(app.clone()), "/data", "", [("PATH", "/bin")], .MacOs, .Some(.Arm64))
+            assert st is .VerifiedReady { .. }
+            let staged_archive = is_verified_for_app(st.clone(), app.clone())
+            assert staged_archive.is_some()
+            // Not installed yet until explicit second user action!
+            assert !(std.sys.Fs.exists("/data/app-store/installed/demo.tool/seq-3/bin/demo") ?? true)
+
+            if staged_archive is .Some(arch_path) {
+                let inst = run_action(.InstallVerified { app: app.clone(), archive_path: arch_path }, "/data", "", [], .MacOs, .Some(.Arm64))
+                assert inst is .Installed { .. }
+                assert status_line(inst).contains("NOT auto-launched")
+                assert std.sys.Fs.read_text("/data/app-store/installed/demo.tool/seq-3/bin/demo")? == "demo-code"
+            }
+        }
+    }
+}
+
+test "action state machine rejects hash mismatch and malicious symlink archives and removes staged file" {
+    let bad_sym_tar = x0x_base.archive.build_ustar_gzip([
+        (x0x_base.archive.ArchiveEntry { path: "evil", kind: .Symlink, mode: 0x01FFu32, size: 0 }, [])
+    ])
+    let sym_sha = std.enc.hex_32(std.crypto.sha256(bad_sym_tar.view_of()))
+    let app_sym = make_listing(.Unranked, sym_sha, bad_sym_tar.len())
+    let app_wrong_sha = make_listing(.Unranked, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", bad_sym_tar.len())
+
+    provide { std.sys.MemFs } {
+        let calls = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move calls)
+        let proc_calls = calls.share()
+        provide { MockAntForActions(bad_sym_tar, move proc_calls) } {
+            let r_sym = execute_download_and_verify(app_sym, "/data", "ant", [])
+            assert r_sym is .Failed(_)
+            assert !(std.sys.Fs.exists("/data/app-store/downloads/demo.tool-seq3.archive") ?? true)
+
+            let r_hash = execute_download_and_verify(app_wrong_sha, "/data", "ant", [])
+            assert r_hash is .Failed(_)
+            assert !(std.sys.Fs.exists("/data/app-store/downloads/demo.tool-seq3.archive") ?? true)
+        }
+    }
+}
+
+test "Check Updates / Auto-Install x0x reports pre-alpha UnsetPreAlpha pin honestly with zero subprocess or network calls" {
+    let st = execute_check_updates_and_x0x(.MacOs, .Some(.Arm64))
+    assert st is .Info(_)
+    let line = status_line(st)
+    assert line.contains(x0x_base.bootstrap.PRE_ALPHA_DISABLED_MESSAGE)
+    assert line.contains("pre-alpha")
+}

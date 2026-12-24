@@ -1,10 +1,32 @@
-/// Live x0xd store discovery, cryptographic verification, and subjective WoT evaluation
-/// for `apps/app-store`. Read-only: never downloads, installs, or mutates remote stores.
+/// Live x0xd store discovery, typed `<agent64>/...` key grammar, pre-filtered two-tier
+/// scan, `(topic, key, content_hash)` verification cache, cryptographic verification,
+/// and subjective WoT evaluation for `apps/app-store`.
+/// Read-only: never downloads app binaries, installs, or mutates remote stores.
 namespace x0x_app_store.live
 
-pub const MAX_STORES_TO_SCAN: u64 = 8
-pub const MAX_KEYS_PER_STORE: u64 = 32
+pub const MAX_STORES_TO_SCAN: u64 = 32
+pub const MAX_KEY_LIST_ROWS: u64 = 4096
+pub const MAX_MANIFESTS_PER_PUBLISHER: u64 = 16
+pub const MAX_MANIFESTS_PER_SCAN: u64 = 256
+pub const MAX_HEARTBEAT_BYTES: u64 = 512
+pub const MAX_ATTESTATION_BYTES: u64 = 2048
+pub const MAX_RAW_MANIFEST_BYTES: u64 = 2048
+pub const MAX_SIGNED_ENVELOPE_BYTES: u64 = x0x_base.stores.MAX_SIGNED_ENVELOPE_BYTES
+pub const MAX_SIGNED_MANIFEST_PAYLOAD_BYTES: u64 = 4096
+pub const MAX_CACHE_ENTRIES: u64 = 2048
 pub const MANIFEST_SIGN_CONTEXT: str = "x0x-app-store.manifest.v1"
+
+/// Canonical `self_keyed` key grammar bound to the writer's 64-lower-hex AgentId prefix:
+/// - `<agent64>/manifest/<app_id>/<target>` (<= 16_384 B envelope; raw <= 2048 B)
+/// - `<agent64>/attestation/<ant_id>/<sha256>` (<= 2048 B)
+/// - `<agent64>/heartbeat` (<= 512 B)
+@derive(Eq, Show)
+pub enum ParsedStoreKey {
+    Manifest { agent: str, app_id: str, target: str }
+    Attestation { agent: str, ant_id: str, sha256: str }
+    Heartbeat { agent: str }
+    Unknown
+}
 
 /// Optional signed envelope stored in a publisher/directory KV store when a detached
 /// ML-DSA-65 signature accompanies an `AppManifest`.
@@ -39,6 +61,8 @@ pub struct LiveCatalogResult {
     pub apps: Vec<x0x_app_store.catalog.AppListing>
     pub stores_scanned: u64
     pub live_mode: bool
+    pub trust_complete: bool = true
+    pub catalog_truncated: bool = false
 }
 
 priv struct VerifiedListingCandidate {
@@ -49,9 +73,111 @@ priv struct VerifiedListingCandidate {
     publisher: str
 }
 
+/// Cache of verified store entries keyed by `(topic, key, content_hash)` so unchanged
+/// keys are not re-fetched or re-verified on every poll cycle.
+pub struct CatalogCache {
+    priv manifests: std.BTreeMap<str, VerifiedListingCandidate> = std.BTreeMap.new<str, VerifiedListingCandidate>()
+    priv attestations: std.BTreeMap<str, x0x_base.wot.Attestation> = std.BTreeMap.new<str, x0x_base.wot.Attestation>()
+    priv heartbeats: std.BTreeMap<str, (str, u64)> = std.BTreeMap.new<str, (str, u64)>()
+}
+
+pub fn CatalogCache.new() -> CatalogCache {
+    CatalogCache {}
+}
+
+pub fn CatalogCache.len(c: CatalogCache) -> u64 {
+    c.manifests.len() + c.attestations.len() + c.heartbeats.len()
+}
+
+priv fn cache_key_for(topic: str, key: str, content_hash: Option<str>) -> Option<str> {
+    match content_hash {
+        .Some(h) => {
+            let trimmed = h.trim()
+            if trimmed.is_empty() { .None } else { .Some("$topic\u{0000}$key\u{0000}$trimmed") }
+        }
+        .None => .None
+    }
+}
+
+priv fn trim_cache_if_needed(mut cache: CatalogCache) {
+    if cache.len() >= MAX_CACHE_ENTRIES {
+        cache.manifests = std.BTreeMap.new<str, VerifiedListingCandidate>()
+        cache.attestations = std.BTreeMap.new<str, x0x_base.wot.Attestation>()
+        cache.heartbeats = std.BTreeMap.new<str, (str, u64)>()
+    }
+}
+
 /// Recognizes store topics under the `x0x/app-store/` namespace.
 pub fn is_app_store_topic(topic: str) -> bool {
     topic.starts_with("x0x/app-store/")
+}
+
+priv fn is_64_lower_hex(s: str) -> bool {
+    s.len() == 64 && std.enc.is_lower_hex(s)
+}
+
+/// Parses a store key against the canonical `<agent64>/...` grammar.
+/// Unknown or malformed keys return `ParsedStoreKey.Unknown` and are ignored before any GET.
+pub fn parse_store_key(key: str) -> ParsedStoreKey {
+    if key.len() <= 65 || key.byte(64) != '/' {
+        return .Unknown
+    }
+    let agent_v: view str = key[0..64]
+    let agent = "$agent_v"
+    if !is_64_lower_hex(agent) {
+        return .Unknown
+    }
+    let rest_v: view str = key[65..key.len()]
+    let rest = "$rest_v"
+    if rest == "heartbeat" {
+        return .Heartbeat { agent: move agent }
+    }
+    if rest.starts_with("attestation/") {
+        let tail_v: view str = rest[12..rest.len()]
+        let tail = "$tail_v"
+        // Exact format: <ant_id64>/<sha256_64> (64 + 1 + 64 = 129 bytes)
+        if tail.len() != 129 || tail.byte(64) != '/' {
+            return .Unknown
+        }
+        let ant_v: view str = tail[0..64]
+        let sha_v: view str = tail[65..129]
+        let ant_id = "$ant_v"
+        let sha256 = "$sha_v"
+        if !is_64_lower_hex(ant_id) || !is_64_lower_hex(sha256) {
+            return .Unknown
+        }
+        return .Attestation { agent: move agent, ant_id: move ant_id, sha256: move sha256 }
+    }
+    if rest.starts_with("manifest/") {
+        let tail_v: view str = rest[9..rest.len()]
+        let tail = "$tail_v"
+        // Exact format: <app_id>/<target> (exactly one '/')
+        let slash_pos: Option<u64> = .None
+        for i in 0..tail.len() {
+            if tail.byte(i) == '/' {
+                if slash_pos.is_some() {
+                    return .Unknown
+                }
+                slash_pos = .Some(i)
+            }
+        }
+        let sp = match slash_pos {
+            .Some(idx) => idx
+            .None => return .Unknown
+        }
+        if sp == 0 || sp + 1 >= tail.len() {
+            return .Unknown
+        }
+        let app_v: view str = tail[0..sp]
+        let tgt_v: view str = tail[(sp + 1)..tail.len()]
+        let app_id = "$app_v"
+        let target = "$tgt_v"
+        if (try x0x_app_store.manifest.validate_app_id(app_id)).is_err() {
+            return .Unknown
+        }
+        return .Manifest { agent: move agent, app_id: move app_id, target: move target }
+    }
+    .Unknown
 }
 
 priv fn wot_tone_for(v: x0x_base.wot.WotVerdict) -> x0x_app_store.catalog.WotTone {
@@ -73,7 +199,11 @@ priv fn decode_utf8(bytes: [u8]) -> Option<str> {
 priv fn try_parse_signed_manifest(
     ep: x0x_base.daemon.Endpoint,
     json_text: str,
-    revoked_ids: Vec<str>,
+    revoked_set: std.BTreeSet<str>,
+    key_prefix: str,
+    key_app_id: str,
+    key_target: str,
+    is_self_keyed: bool,
 ) -> Option<VerifiedListingCandidate> needs { http.Client } {
     let env = match try std.json.decode<SignedManifestEnvelope>(json_text) {
         .Ok(v) => v
@@ -82,9 +212,17 @@ priv fn try_parse_signed_manifest(
     if env.context != MANIFEST_SIGN_CONTEXT {
         return .None
     }
+    // Cap decoded manifest payload inside a signed envelope at 4096 bytes.
+    let max_payload_b64 = ((MAX_SIGNED_MANIFEST_PAYLOAD_BYTES + 2) / 3) * 4
+    if env.payload_b64.len() > max_payload_b64 {
+        return .None
+    }
     let payload_bytes = match try std.enc.base64_decode_vec_with(env.payload_b64, .Standard, .Strict) {
         .Ok(v) => v
         .Err(_) => return .None
+    }
+    if payload_bytes.len() > MAX_SIGNED_MANIFEST_PAYLOAD_BYTES {
+        return .None
     }
     let payload_text = match decode_utf8(payload_bytes.view_of()) {
         .Some(s) => s
@@ -94,7 +232,14 @@ priv fn try_parse_signed_manifest(
         .Ok(m) => m
         .Err(_) => return .None
     }
-    if contains_str(revoked_ids, manifest.dev_agent_id) {
+    // Enforce key/payload consistency and self_keyed dev_agent_id binding.
+    if manifest.app_id != key_app_id || manifest.target != key_target {
+        return .None
+    }
+    if is_self_keyed && manifest.dev_agent_id != key_prefix {
+        return .None
+    }
+    if revoked_set.contains(manifest.dev_agent_id) {
         return .None
     }
     let sig_ok = (try x0x_base.identity.verify_signed_record(
@@ -122,17 +267,29 @@ priv fn try_parse_signed_manifest(
 priv fn try_parse_writer_verified_manifest(
     entry: x0x_base.stores.StoreEntry,
     json_text: str,
+    key_prefix: str,
+    key_app_id: str,
+    key_target: str,
 ) -> Option<VerifiedListingCandidate> {
+    if entry.value_bytes.len() > MAX_RAW_MANIFEST_BYTES {
+        return .None
+    }
     if !entry.writer_verified { return .None }
     let writer_agent = match entry.writer_agent {
         .Some(a) => a
         .None => return .None
+    }
+    if writer_agent != key_prefix {
+        return .None
     }
     let manifest = match try x0x_app_store.manifest.parse(json_text) {
         .Ok(m) => m
         .Err(_) => return .None
     }
     if writer_agent != manifest.dev_agent_id {
+        return .None
+    }
+    if manifest.app_id != key_app_id || manifest.target != key_target {
         return .None
     }
     let short_dev = x0x_base.text.short_id(manifest.dev_agent_id, 12)
@@ -150,12 +307,17 @@ priv fn try_parse_writer_verified_manifest(
 priv fn try_parse_attestation(
     entry: x0x_base.stores.StoreEntry,
     json_text: str,
+    key_prefix: str,
+    key_ant_id: str,
+    key_sha256: str,
 ) -> Option<x0x_base.wot.Attestation> {
+    if entry.value_bytes.len() > MAX_ATTESTATION_BYTES { return .None }
     if !entry.writer_verified { return .None }
     let attester = match entry.writer_agent {
         .Some(a) => a.clone()
         .None => return .None
     }
+    if attester != key_prefix { return .None }
     let wire = match try std.json.decode<AttestationWire>(json_text) {
         .Ok(v) => v
         .Err(_) => return .None
@@ -169,6 +331,9 @@ priv fn try_parse_attestation(
         .Err(_) => return .None
     }
     if !x0x_app_store.manifest.is_64_lower_hex(wire.sha256) {
+        return .None
+    }
+    if norm_ant != key_ant_id || wire.sha256 != key_sha256 {
         return .None
     }
     .Some(x0x_base.wot.Attestation {
@@ -185,12 +350,15 @@ priv fn try_parse_attestation(
 priv fn try_parse_heartbeat(
     entry: x0x_base.stores.StoreEntry,
     json_text: str,
+    key_prefix: str,
 ) -> Option<(str, u64)> {
+    if entry.value_bytes.len() > MAX_HEARTBEAT_BYTES { return .None }
     if !entry.writer_verified { return .None }
     let agent = match entry.writer_agent {
         .Some(a) => a.clone()
         .None => return .None
     }
+    if agent != key_prefix { return .None }
     let wire = match try std.json.decode<HeartbeatWire>(json_text) {
         .Ok(v) => v
         .Err(_) => return .None
@@ -199,21 +367,15 @@ priv fn try_parse_heartbeat(
     .Some((move agent, wire.heartbeat_at))
 }
 
-priv fn contains_str(list: Vec<str>, needle: str) -> bool {
-    for item in list {
-        if item == needle { return true }
-    }
-    false
-}
-
 priv fn is_future_skewed(ts: u64, now_secs: u64) -> bool {
     ts > now_secs && (ts - now_secs) > x0x_base.upgrade.MAX_FUTURE_SKEW_SECS
 }
 
-/// Evaluates WoT for a listing, failing closed if `GET /identity/revocations` failed or if
-/// the store scan was incomplete/truncated: passes an empty per-reviewer heartbeat map
-/// so no `Good` votes count and listings never become `Trusted` or `auto_apply_eligible`
-/// on incomplete trust state.
+/// Evaluates WoT for a listing, failing closed if trust data is incomplete
+/// (`revocations` failed or `unsendable_records > 0`, `contacts` failed, or Tier-1 trust
+/// scan was incomplete): passes an empty per-reviewer heartbeat map so no `Good` votes count
+/// and listings never become `Trusted` or `auto_apply_eligible`, while known `Scam`/`Caution`
+/// warnings always survive.
 pub fn evaluate_listing_wot(
     ant_id: str,
     sha256: str,
@@ -226,9 +388,10 @@ pub fn evaluate_listing_wot(
     dev_agent_id: str = "",
     scan_complete: bool = true,
 ) -> x0x_base.wot.WotEvaluation {
-    if !revocations_ok || !scan_complete {
+    let trust_complete = revocations_ok && scan_complete
+    if !trust_complete {
         let empty_heartbeats = std.BTreeMap.new<str, u64>()
-        return x0x_base.wot.evaluate(
+        let ev = x0x_base.wot.evaluate(
             ant_id,
             sha256,
             trusted_ids,
@@ -238,6 +401,8 @@ pub fn evaluate_listing_wot(
             now_secs,
             dev_agent_id,
         )
+        ev.trust_data_complete = false
+        return move ev
     }
     x0x_base.wot.evaluate(
         ant_id,
@@ -251,32 +416,71 @@ pub fn evaluate_listing_wot(
     )
 }
 
+priv struct Tier1KeyTask {
+    topic: str
+    key: str
+    content_hash: Option<str>
+    agent: str
+    is_heartbeat: bool
+    ant_id: str
+    sha256: str
+}
+
+priv struct Tier2ManifestTask {
+    topic: str
+    is_self_keyed: bool
+    key: str
+    content_hash: Option<str>
+    agent: str
+    app_id: str
+    target: str
+}
+
 /// Loads, cryptographically verifies, filters to `host_target`, sanitizes, and subjectively
-/// WoT-evaluates live app-store listings from local `x0xd` stores. Never downloads or installs.
-/// Returns `live_mode: false` with empty `apps` when no verified host-matching live listings exist.
-pub fn load_live_catalog(
+/// WoT-evaluates live app-store listings from local `x0xd` stores, caching verified entries
+/// by `(topic, key, content_hash)` across poll cycles.
+pub fn load_live_catalog_cached(
     ep: x0x_base.daemon.Endpoint,
     now_secs: u64,
     host_target: str,
+    mut cache: CatalogCache,
 ) -> LiveCatalogResult needs { http.Client } {
     let stores = match try x0x_base.stores.list_stores(ep.clone()) {
         .Ok(s) => s
-        .Err(_) => return LiveCatalogResult { apps: [], stores_scanned: 0, live_mode: false }
+        .Err(_) => return LiveCatalogResult {
+            apps: []
+            stores_scanned: 0
+            live_mode: false
+            trust_complete: false
+            catalog_truncated: false
+        }
     }
-    let contacts = match try x0x_base.stores.list_contacts(ep.clone()) {
-        .Ok(c) => c
-        .Err(_) => []
-    }
-    let revocations_ok = false
-    let revocations: Vec<x0x_base.stores.RevocationRecord> = match try x0x_base.stores.list_revocations(ep.clone()) {
-        .Ok(r) => {
-            revocations_ok = true
-            r
+
+    let contacts_ok = false
+    let contacts: Vec<x0x_base.stores.Contact> = match try x0x_base.stores.list_contacts(ep.clone()) {
+        .Ok(c) => {
+            contacts_ok = true
+            c
         }
         .Err(_) => []
     }
+
+    let revocations_ok = false
+    let revocations: Vec<x0x_base.stores.RevocationRecord> = match try x0x_base.stores.list_revocations_checked(ep.clone()) {
+        .Ok(resp) => {
+            revocations_ok = resp.complete
+            resp.records
+        }
+        .Err(_) => []
+    }
+
     let trusted_ids = x0x_base.stores.trusted_contact_ids(contacts)
     let revoked_ids = x0x_base.stores.revoked_agent_ids(revocations)
+
+    let trusted_set = std.BTreeSet.new<str>()
+    for t in trusted_ids.clone() { let _ = trusted_set.insert(t.clone()) }
+    let revoked_set = std.BTreeSet.new<str>()
+    for r in revoked_ids.clone() { let _ = revoked_set.insert(r.clone()) }
 
     let app_stores: Vec<x0x_base.stores.StoreSummary> = []
     for st in stores {
@@ -289,98 +493,290 @@ pub fn load_live_catalog(
             .then(std.num.by_key(a, b, { s => s.id.clone() }))
     })
 
-    let scan_complete = true
+    let trust_complete = contacts_ok && revocations_ok
     if app_stores.len() > MAX_STORES_TO_SCAN {
-        scan_complete = false
+        trust_complete = false
     }
 
-    let candidates: Vec<VerifiedListingCandidate> = []
-    let attestations: Vec<x0x_base.wot.Attestation> = []
-    let reviewer_heartbeats = std.BTreeMap.new<str, u64>()
+    let tier1_tasks: Vec<Tier1KeyTask> = []
+    let tier2_by_pub = std.BTreeMap.new<str, Vec<Tier2ManifestTask>>()
     let scanned: u64 = 0
 
+    // Pre-filter GET /stores/:topic/keys metadata in memory BEFORE any value GET.
     for st in app_stores {
         if scanned >= MAX_STORES_TO_SCAN { break }
         scanned += 1
         let keys = match try x0x_base.stores.list_keys(ep.clone(), st.topic) {
             .Ok(k) => k
             .Err(_) => {
-                scan_complete = false
+                trust_complete = false
                 continue
             }
         }
         keys.sort_by({ a, b => std.num.by_key(a, b, { k => k.key.clone() }) })
-        if keys.len() > MAX_KEYS_PER_STORE {
-            scan_complete = false
+        if keys.len() > MAX_KEY_LIST_ROWS {
+            trust_complete = false
         }
-        let seen_keys: u64 = 0
+        let is_self_keyed = st.policy == "self_keyed"
+        let seen_rows: u64 = 0
         for km in keys {
-            if seen_keys >= MAX_KEYS_PER_STORE { break }
-            seen_keys += 1
-            let entry = match try x0x_base.stores.get_value(ep.clone(), st.topic, km.key) {
-                .Ok(v) => v
-                .Err(_) => {
-                    scan_complete = false
-                    continue
+            if seen_rows >= MAX_KEY_LIST_ROWS { break }
+            seen_rows += 1
+            match parse_store_key(km.key) {
+                .Unknown => continue
+                .Heartbeat { agent } => {
+                    if km.size > MAX_HEARTBEAT_BYTES { continue }
+                    if revoked_set.contains(agent) { continue }
+                    if !trusted_set.contains(agent) { continue }
+                    tier1_tasks.push(Tier1KeyTask {
+                        topic: st.topic.clone()
+                        key: km.key.clone()
+                        content_hash: km.content_hash.clone()
+                        agent: move agent
+                        is_heartbeat: true
+                        ant_id: ""
+                        sha256: ""
+                    })
+                }
+                .Attestation { agent, ant_id, sha256 } => {
+                    if km.size > MAX_ATTESTATION_BYTES { continue }
+                    if revoked_set.contains(agent) { continue }
+                    if !trusted_set.contains(agent) { continue }
+                    tier1_tasks.push(Tier1KeyTask {
+                        topic: st.topic.clone()
+                        key: km.key.clone()
+                        content_hash: km.content_hash.clone()
+                        agent: move agent
+                        is_heartbeat: false
+                        ant_id: move ant_id
+                        sha256: move sha256
+                    })
+                }
+                .Manifest { agent, app_id, target } => {
+                    if km.size > MAX_SIGNED_ENVELOPE_BYTES { continue }
+                    if revoked_set.contains(agent) { continue }
+                    if target != host_target { continue }
+                    let task = Tier2ManifestTask {
+                        topic: st.topic.clone()
+                        is_self_keyed
+                        key: km.key.clone()
+                        content_hash: km.content_hash.clone()
+                        agent: agent.clone()
+                        app_id: move app_id
+                        target: move target
+                    }
+                    let list = tier2_by_pub.get_cloned(agent) ?? []
+                    list.push(move task)
+                    tier2_by_pub.insert(move agent, move list)
                 }
             }
-            if !entry.writer_verified { continue }
-            let writer_agent = match entry.writer_agent {
-                .Some(a) => a.clone()
-                .None => continue
-            }
-            if contains_str(revoked_ids.clone(), writer_agent) {
-                continue
-            }
-            let json_text = match decode_utf8(entry.value_bytes.view_of()) {
-                .Some(s) => s
-                .None => continue
-            }
+        }
+    }
 
-            if km.key.starts_with("heartbeat/") {
-                if revocations_ok {
-                    if try_parse_heartbeat(entry, json_text) is .Some((agent, ts)) {
-                        if contains_str(trusted_ids.clone(), agent) && !contains_str(revoked_ids.clone(), agent) {
-                            if !is_future_skewed(ts, now_secs) {
-                                let next_ts = match reviewer_heartbeats.get_cloned(agent) {
-                                    .None => ts
-                                    .Some(prev) => if ts > prev { ts } else { prev }
-                                }
-                                reviewer_heartbeats.insert(move agent, next_ts)
+    // Tier 1 (trust): fetch heartbeats and attestations ONLY from trusted, non-revoked contacts.
+    let attestations: Vec<x0x_base.wot.Attestation> = []
+    let reviewer_heartbeats = std.BTreeMap.new<str, u64>()
+
+    for t1 in tier1_tasks {
+        let ckey = cache_key_for(t1.topic, t1.key, t1.content_hash)
+        if t1.is_heartbeat {
+            let parsed_hb: Option<(str, u64)> = match ckey.clone() {
+                .Some(ck) => match cache.heartbeats.get_cloned(ck) {
+                    .Some(hit) => .Some(hit)
+                    .None => {
+                        let entry = match try x0x_base.stores.get_value_with_limit(ep.clone(), t1.topic, t1.key, MAX_HEARTBEAT_BYTES) {
+                            .Ok(v) => v
+                            .Err(_) => {
+                                trust_complete = false
+                                continue
                             }
                         }
+                        let json_text = match decode_utf8(entry.value_bytes.view_of()) {
+                            .Some(s) => s
+                            .None => continue
+                        }
+                        let got = try_parse_heartbeat(entry, json_text, t1.agent)
+                        if got is .Some(pair) {
+                            trim_cache_if_needed(mut cache)
+                            cache.heartbeats.insert(ck, pair.clone())
+                        }
+                        move got
                     }
                 }
-                continue
-            }
-
-            if km.key.starts_with("attestation/") || km.key.starts_with("review/") || km.key.starts_with("wot/") {
-                if try_parse_attestation(entry, json_text) is .Some(att) {
-                    attestations.push(move att)
+                .None => {
+                    let entry = match try x0x_base.stores.get_value_with_limit(ep.clone(), t1.topic, t1.key, MAX_HEARTBEAT_BYTES) {
+                        .Ok(v) => v
+                        .Err(_) => {
+                            trust_complete = false
+                            continue
+                        }
+                    }
+                    let json_text = match decode_utf8(entry.value_bytes.view_of()) {
+                        .Some(s) => s
+                        .None => continue
+                    }
+                    try_parse_heartbeat(entry, json_text, t1.agent)
                 }
-                continue
             }
-
-            if try_parse_signed_manifest(ep.clone(), json_text, revoked_ids.clone()) is .Some(cand) {
-                if !contains_str(revoked_ids.clone(), cand.manifest.dev_agent_id)
-                    && cand.manifest.expiry > now_secs
-                    && x0x_app_store.manifest.decide_install(cand.manifest.clone(), host_target).allows_install()
-                {
-                    candidates.push(move cand)
+            if revocations_ok && contacts_ok {
+                if parsed_hb is .Some((agent, ts)) {
+                    if trusted_set.contains(agent) && !revoked_set.contains(agent) && !is_future_skewed(ts, now_secs) {
+                        let next_ts = match reviewer_heartbeats.get_cloned(agent) {
+                            .None => ts
+                            .Some(prev) => if ts > prev { ts } else { prev }
+                        }
+                        reviewer_heartbeats.insert(move agent, next_ts)
+                    }
                 }
-                continue
             }
-            if try_parse_writer_verified_manifest(entry.clone(), json_text) is .Some(cand) {
-                if !contains_str(revoked_ids.clone(), cand.manifest.dev_agent_id)
-                    && cand.manifest.expiry > now_secs
-                    && x0x_app_store.manifest.decide_install(cand.manifest.clone(), host_target).allows_install()
-                {
-                    candidates.push(move cand)
+        } else {
+            let parsed_att: Option<x0x_base.wot.Attestation> = match ckey.clone() {
+                .Some(ck) => match cache.attestations.get_cloned(ck) {
+                    .Some(hit) => .Some(hit)
+                    .None => {
+                        let entry = match try x0x_base.stores.get_value_with_limit(ep.clone(), t1.topic, t1.key, MAX_ATTESTATION_BYTES) {
+                            .Ok(v) => v
+                            .Err(_) => {
+                                trust_complete = false
+                                continue
+                            }
+                        }
+                        let json_text = match decode_utf8(entry.value_bytes.view_of()) {
+                            .Some(s) => s
+                            .None => continue
+                        }
+                        let got = try_parse_attestation(entry, json_text, t1.agent, t1.ant_id, t1.sha256)
+                        if got is .Some(att) {
+                            trim_cache_if_needed(mut cache)
+                            cache.attestations.insert(ck, att.clone())
+                        }
+                        move got
+                    }
                 }
-                continue
+                .None => {
+                    let entry = match try x0x_base.stores.get_value_with_limit(ep.clone(), t1.topic, t1.key, MAX_ATTESTATION_BYTES) {
+                        .Ok(v) => v
+                        .Err(_) => {
+                            trust_complete = false
+                            continue
+                        }
+                    }
+                    let json_text = match decode_utf8(entry.value_bytes.view_of()) {
+                        .Some(s) => s
+                        .None => continue
+                    }
+                    try_parse_attestation(entry, json_text, t1.agent, t1.ant_id, t1.sha256)
+                }
             }
-            if try_parse_attestation(entry, json_text) is .Some(att) {
+            if parsed_att is .Some(att) {
                 attestations.push(move att)
+            }
+        }
+    }
+
+    // Tier 2 (discovery): round-robin across publishers (trusted publishers first),
+    // bounded per publisher (<= 16) and per scan (<= 256). Truncation never poisons WoT.
+    let trusted_pubs: Vec<str> = []
+    let other_pubs: Vec<str> = []
+    for pair in tier2_by_pub.entries_cloned() {
+        let (pub_id, _) = pair
+        if trusted_set.contains(pub_id) {
+            trusted_pubs.push(pub_id.clone())
+        } else {
+            other_pubs.push(pub_id.clone())
+        }
+    }
+    let ordered_pubs: Vec<str> = []
+    for p in trusted_pubs { ordered_pubs.push(p.clone()) }
+    for p in other_pubs { ordered_pubs.push(p.clone()) }
+
+    let catalog_truncated = false
+    let selected_t2: Vec<Tier2ManifestTask> = []
+    let round: u64 = 0
+    while round < MAX_MANIFESTS_PER_PUBLISHER {
+        let any_in_round = false
+        for pub_id in ordered_pubs.clone() {
+            let queue = tier2_by_pub.get_cloned(pub_id) ?? []
+            if round < queue.len() {
+                any_in_round = true
+                if selected_t2.len() >= MAX_MANIFESTS_PER_SCAN {
+                    catalog_truncated = true
+                    break
+                }
+                selected_t2.push(queue[round].clone())
+            }
+        }
+        if !any_in_round || selected_t2.len() >= MAX_MANIFESTS_PER_SCAN {
+            break
+        }
+        round += 1
+    }
+    // Check if any publisher had keys beyond MAX_MANIFESTS_PER_PUBLISHER or remaining past scan cap.
+    let total_t2_available: u64 = 0
+    for pair in tier2_by_pub.entries_cloned() {
+        let (_, queue) = pair
+        if queue.len() > MAX_MANIFESTS_PER_PUBLISHER {
+            catalog_truncated = true
+        }
+        total_t2_available += queue.len()
+    }
+    if total_t2_available > selected_t2.len() {
+        catalog_truncated = true
+    }
+
+    let candidates: Vec<VerifiedListingCandidate> = []
+    for t2 in selected_t2 {
+        let ckey = cache_key_for(t2.topic, t2.key, t2.content_hash)
+        let cached_cand: Option<VerifiedListingCandidate> = match ckey.clone() {
+            .Some(ck) => cache.manifests.get_cloned(ck)
+            .None => .None
+        }
+        let verified_opt: Option<VerifiedListingCandidate> = match cached_cand {
+            .Some(hit) => .Some(hit)
+            .None => {
+                let entry = match try x0x_base.stores.get_value_with_limit(ep.clone(), t2.topic, t2.key, MAX_SIGNED_ENVELOPE_BYTES) {
+                    .Ok(v) => v
+                    .Err(_) => continue
+                }
+                if !entry.writer_verified { continue }
+                let writer_agent = match entry.writer_agent {
+                    .Some(a) => a.clone()
+                    .None => continue
+                }
+                if writer_agent != t2.agent || revoked_set.contains(writer_agent) {
+                    continue
+                }
+                let json_text = match decode_utf8(entry.value_bytes.view_of()) {
+                    .Some(s) => s
+                    .None => continue
+                }
+                let got: Option<VerifiedListingCandidate> = match try_parse_signed_manifest(
+                    ep.clone(),
+                    json_text.clone(),
+                    revoked_set.clone(),
+                    t2.agent,
+                    t2.app_id,
+                    t2.target,
+                    t2.is_self_keyed,
+                ) {
+                    .Some(c) => Option.Some(move c)
+                    .None => try_parse_writer_verified_manifest(entry, json_text, t2.agent, t2.app_id, t2.target)
+                }
+                if got is .Some(c) {
+                    if ckey is .Some(ck) {
+                        trim_cache_if_needed(mut cache)
+                        cache.manifests.insert(ck, c.clone())
+                    }
+                }
+                move got
+            }
+        }
+        if verified_opt is .Some(cand) {
+            if !revoked_set.contains(cand.manifest.dev_agent_id)
+                && cand.manifest.expiry > now_secs
+                && x0x_app_store.manifest.decide_install(cand.manifest.clone(), host_target).allows_install()
+            {
+                candidates.push(move cand)
             }
         }
     }
@@ -413,7 +809,7 @@ pub fn load_live_catalog(
             reviewer_heartbeats,
             now_secs,
             m.dev_agent_id,
-            scan_complete,
+            trust_complete,
         )
         let target_auto_ok = x0x_app_store.manifest.decide_auto_apply(m.clone(), host_target).allows_auto_apply()
         let badge = x0x_base.text.clean(x0x_base.wot.badge_label(eval), 48)
@@ -425,6 +821,8 @@ pub fn load_live_catalog(
             price: x0x_base.text.clean(cand.price, 24)
             ant_id: m.ant_id.clone()
             sha256: m.sha256.clone()
+            byte_size: m.byte_size
+            dev_agent_id: m.dev_agent_id.clone()
             target: x0x_base.text.clean(m.target, 32)
             wot_badge: move badge
             wot_tone: wot_tone_for(eval.verdict)
@@ -436,5 +834,21 @@ pub fn load_live_catalog(
     }
 
     let live_mode = !listings.is_empty()
-    LiveCatalogResult { apps: move listings, stores_scanned: scanned, live_mode }
+    LiveCatalogResult {
+        apps: move listings
+        stores_scanned: scanned
+        live_mode
+        trust_complete
+        catalog_truncated
+    }
+}
+
+/// Convenience wrapper performing an uncached live catalog load.
+pub fn load_live_catalog(
+    ep: x0x_base.daemon.Endpoint,
+    now_secs: u64,
+    host_target: str,
+) -> LiveCatalogResult needs { http.Client } {
+    let cache = CatalogCache.new()
+    load_live_catalog_cached(ep, now_secs, host_target, mut cache)
 }

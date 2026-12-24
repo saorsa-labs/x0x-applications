@@ -1,0 +1,272 @@
+/// Interactive user-triggered pre-alpha actions for `apps/app-store`.
+///
+/// Safety invariants:
+/// - Always runs off the UI thread via worker + channel.
+/// - `Scam` verdicts are blocked fail-closed before any download or install.
+/// - Download & Verify uses read-only `x0x_base.ant.download_verified_with_env`
+///   (`--evm-network arbitrum-one`, scrubbed env, zero payment) against the listing's
+///   `(ant_id, sha256, byte_size)`, then validates the archive in pure Blood.
+/// - Install requires explicit user confirmation AFTER verification, re-verifies SHA-256,
+///   extracts in pure Blood into sibling staging, atomically moves into the app's install dir,
+///   and NEVER auto-launches installed apps.
+/// - Check Updates / Auto-Install x0x reports `ChecksumPin.UnsetPreAlpha` honestly and NEVER
+///   bypasses the compiled-in pin.
+namespace x0x_app_store.actions
+
+@derive(Eq, Show)
+pub enum ActionRequest {
+    DownloadAndVerify(x0x_app_store.catalog.AppListing)
+    InstallVerified { app: x0x_app_store.catalog.AppListing, archive_path: str }
+    CheckUpdatesAndAutoInstallX0x
+}
+
+@derive(Eq, Show)
+pub enum ActionStatus {
+    Idle
+    Working(str)
+    VerifiedReady {
+        app_id: str
+        dev_agent_id: str
+        target: str
+        seq: u64
+        archive_path: str
+        sha256: str
+        byte_size: u64
+        summary: str
+    }
+    Installed {
+        app_id: str
+        install_dir: str
+        summary: str
+    }
+    Blocked(str)
+    Info(str)
+    Failed(str)
+}
+
+/// Returns a clean single-line status message for UI display.
+pub fn status_line(status: ActionStatus) -> str {
+    match status {
+        .Idle => "Ready (PRE-ALPHA: manual download & verify only; apps are never auto-launched)."
+        .Working(msg) => x0x_base.text.clean(msg, 120)
+        .VerifiedReady { summary, .. } => x0x_base.text.clean(summary, 140)
+        .Installed { summary, .. } => x0x_base.text.clean(summary, 140)
+        .Blocked(msg) => x0x_base.text.clean(msg, 140)
+        .Info(msg) => x0x_base.text.clean(msg, 140)
+        .Failed(msg) => x0x_base.text.clean(msg, 140)
+    }
+}
+
+/// Checks whether a listing is eligible for manual download/install.
+/// Refuses `Scam` verdicts and invalid manifest fields fail-closed.
+pub fn check_listing_installable(app: x0x_app_store.catalog.AppListing) -> Result<(), str> {
+    if app.wot_tone == .Flagged {
+        return .Err("Install blocked: trusted reviewer flagged this listing as scam.")
+    }
+    if !x0x_app_store.catalog.valid_ant_id(app.ant_id) {
+        return .Err("Download refused: listing ant_id is not canonical 64-hex.")
+    }
+    if !x0x_app_store.manifest.is_64_lower_hex(app.sha256) {
+        return .Err("Download refused: listing sha256 is missing or invalid.")
+    }
+    if app.byte_size == 0 {
+        return .Err("Download refused: listing byte_size is 0.")
+    }
+    if (try x0x_app_store.manifest.validate_app_id(app.id)).is_err() {
+        return .Err("Download refused: listing app_id is unsafe.")
+    }
+    .Ok(())
+}
+
+/// Returns true iff `status` is `VerifiedReady` for this exact listing identity and sequence.
+pub fn is_verified_for_app(status: ActionStatus, app: x0x_app_store.catalog.AppListing) -> Option<str> {
+    match status {
+        .VerifiedReady { app_id, dev_agent_id, target, seq, archive_path, .. } => {
+            if app_id == app.id && dev_agent_id == app.dev_agent_id && target == app.target && seq == app.seq {
+                .Some(archive_path.clone())
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn app_store_root(data_dir: str) -> str {
+    if data_dir.trim().is_empty() { "" } else { std.path.join(data_dir, "app-store") }
+}
+
+/// Picks the best available `ant` executable (`"ant"` on PATH if valid, else `ant_fallback`).
+pub fn resolve_ant_program(ant_fallback: str, env_vars: Vec<(str, str)>) -> str needs { std.sys.Fs, std.sys.Process } {
+    if x0x_base.ant.probe_program_with_env("ant", env_vars.clone()) is .Available(_) {
+        return "ant"
+    }
+    if !ant_fallback.is_empty() && (std.sys.Fs.exists(ant_fallback) ?? false) {
+        if x0x_base.ant.probe_program_with_env(ant_fallback, env_vars) is .Available(_) {
+            return ant_fallback.clone()
+        }
+    }
+    "ant"
+}
+
+/// Read-only Download & Verify (PRE-ALPHA):
+/// 1. Blocks Scam listings before touching the network or disk.
+/// 2. Downloads via `x0x_base.ant.download_verified_with_env` (read-only, arbitrum-one,
+///    scrubbed env, verifies exact byte_size and constant-time SHA-256).
+/// 3. Validates the downloaded archive in pure Blood (`inspect_archive_bytes`) before
+///    marking it ready for explicit user install.
+pub fn execute_download_and_verify(
+    app: x0x_app_store.catalog.AppListing,
+    data_dir: str,
+    ant_program: str,
+    env_vars: Vec<(str, str)>,
+) -> ActionStatus needs { std.sys.Fs, std.sys.Process } {
+    if check_listing_installable(app.clone()) is .Err(reason) {
+        return ActionStatus.Blocked(reason)
+    }
+    let root = app_store_root(data_dir)
+    if root.is_empty() {
+        return ActionStatus.Failed("Cannot download: x0x data directory is unset.")
+    }
+    let dl_dir = std.path.join(root, "downloads")
+    if (try std.sys.Fs.make_dir_all(dl_dir)).is_err() {
+        return ActionStatus.Failed("Failed to create download staging directory.")
+    }
+    let archive_path = std.path.join(dl_dir, "${app.id}-seq${app.seq}.archive")
+    let _ = try std.sys.Fs.remove(archive_path)
+
+    let verified = match try x0x_base.ant.download_verified_with_env(
+        ant_program,
+        app.ant_id,
+        archive_path.clone(),
+        app.sha256,
+        app.byte_size,
+        env_vars,
+        .ArbitrumOne,
+        false,
+    ) {
+        .Ok(v) => v
+        .Err(err) => return ActionStatus.Failed("Download & verify failed: ${x0x_base.text.clean(std.text.show(err), 110)}")
+    }
+
+    let bytes = match try std.sys.Fs.read(verified.path) {
+        .Ok(b) => b
+        .Err(_) => {
+            let _ = try std.sys.Fs.remove(verified.path)
+            return ActionStatus.Failed("Failed to read verified archive for inspection.")
+        }
+    }
+    let fmt = match x0x_base.archive.detect_format_bytes(bytes.view_of()) {
+        .Some(f) => f
+        .None => {
+            let _ = try std.sys.Fs.remove(verified.path)
+            return ActionStatus.Failed("Archive validation failed: unsupported archive format (expected .tar.gz or .zip).")
+        }
+    }
+    let entries = match try x0x_base.archive.inspect_archive_bytes(fmt, bytes.view_of()) {
+        .Ok(list) => list
+        .Err(err) => {
+            let _ = try std.sys.Fs.remove(verified.path)
+            return ActionStatus.Failed("Archive rejected (${std.text.show(err)}); unverified download removed.")
+        }
+    }
+
+    let short_sha = x0x_base.text.short_id(verified.sha256, 12)
+    ActionStatus.VerifiedReady {
+        app_id: app.id.clone()
+        dev_agent_id: app.dev_agent_id.clone()
+        target: app.target.clone()
+        seq: app.seq
+        archive_path: verified.path.clone()
+        sha256: verified.sha256.clone()
+        byte_size: verified.byte_size
+        summary: "Verified (PRE-ALPHA): ${entries.len()} archive entries, sha256 $short_sha... (${verified.byte_size} B). Click Install to stage."
+    }
+}
+
+/// Explicit Install (PRE-ALPHA):
+/// Re-checks Scam block, re-verifies SHA-256 + byte_size, extracts in pure Blood into
+/// sibling staging, and atomically moves into `<data_dir>/app-store/installed/<app_id>/seq-<seq>`.
+/// NEVER auto-launches the installed app.
+pub fn execute_install_verified(
+    app: x0x_app_store.catalog.AppListing,
+    archive_path: str,
+    data_dir: str,
+) -> ActionStatus needs { std.sys.Fs } {
+    if check_listing_installable(app.clone()) is .Err(reason) {
+        return ActionStatus.Blocked(reason)
+    }
+    let root = app_store_root(data_dir)
+    if root.is_empty() {
+        return ActionStatus.Failed("Cannot install: x0x data directory is unset.")
+    }
+    if (try x0x_base.ant.verify_downloaded_file(archive_path, app.sha256, app.byte_size)).is_err() {
+        return ActionStatus.Failed("Install refused: staged archive failed SHA-256 or byte-size re-verification.")
+    }
+    let bytes = match try std.sys.Fs.read(archive_path) {
+        .Ok(b) => b
+        .Err(_) => return ActionStatus.Failed("Install failed: cannot read verified archive.")
+    }
+    let fmt = match x0x_base.archive.detect_format_bytes(bytes.view_of()) {
+        .Some(f) => f
+        .None => return ActionStatus.Failed("Install refused: unsupported archive format.")
+    }
+
+    let app_root = std.path.join(std.path.join(root, "installed"), app.id)
+    if (try std.sys.Fs.make_dir_all(app_root)).is_err() {
+        return ActionStatus.Failed("Install failed: cannot create app install directory.")
+    }
+    let stage_dir = std.path.join(app_root, ".stage-seq-${app.seq}")
+    let final_dir = std.path.join(app_root, "seq-${app.seq}")
+    let _ = try std.sys.Fs.remove_tree(stage_dir)
+
+    match try x0x_base.archive.extract_archive_bytes(fmt, bytes.view_of(), stage_dir) {
+        .Ok(_) => {}
+        .Err(err) => {
+            let _ = try std.sys.Fs.remove_tree(stage_dir)
+            return ActionStatus.Failed("Install refused: archive extraction failed (${std.text.show(err)}).")
+        }
+    }
+
+    let _ = try std.sys.Fs.remove_tree(final_dir)
+    if (try std.sys.Fs.rename(stage_dir, final_dir)).is_err() {
+        let _ = try std.sys.Fs.remove_tree(stage_dir)
+        return ActionStatus.Failed("Install failed: atomic move into $final_dir failed.")
+    }
+
+    ActionStatus.Installed {
+        app_id: app.id.clone()
+        install_dir: final_dir.clone()
+        summary: "Installed (PRE-ALPHA, NOT auto-launched): $final_dir"
+    }
+}
+
+/// Reports the pre-alpha `x0x` auto-install pin state and App Store self-upgrade state honestly.
+/// Never bypasses `ChecksumPin.UnsetPreAlpha` and makes zero network requests while unset.
+pub fn execute_check_updates_and_x0x(os: std.os.Os, arch: Option<x0x_base.bootstrap.Arch>) -> ActionStatus {
+    let x0x_msg = x0x_base.bootstrap.pin_status_summary(os, arch)
+    ActionStatus.Info("$x0x_msg | App Store self-upgrade: pre-alpha (no signed release pinned)")
+}
+
+/// Dispatches an interactive UI action request off the UI thread.
+pub fn run_action(
+    req: ActionRequest,
+    data_dir: str,
+    ant_fallback: str,
+    env_vars: Vec<(str, str)>,
+    os: std.os.Os,
+    arch: Option<x0x_base.bootstrap.Arch>,
+) -> ActionStatus needs { std.sys.Fs, std.sys.Process } {
+    match req {
+        .DownloadAndVerify(app) => {
+            let prog = resolve_ant_program(ant_fallback, env_vars.clone())
+            execute_download_and_verify(app, data_dir, prog, env_vars)
+        }
+        .InstallVerified { app, archive_path } => {
+            execute_install_verified(app, archive_path, data_dir)
+        }
+        .CheckUpdatesAndAutoInstallX0x => {
+            execute_check_updates_and_x0x(os, arch)
+        }
+    }
+}
