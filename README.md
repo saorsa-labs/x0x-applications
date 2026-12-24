@@ -6,6 +6,22 @@ the `x0xd` daemon on your own machine.
 | App | What it does |
 |---|---|
 | [Constellation](apps/constellation) | A live, view-only map of your x0x network, with traffic and spaces |
+| [App Store](apps/app-store) | Pre-alpha desktop catalog for x0x apps with Web-of-Trust badges (seeded toy fixtures only) |
+
+Shared Blood packages live under `packages/` (currently `packages/x0x_base` for loopback `x0xd`
+discovery, untrusted-text sanitization, agent identity verification, fail-closed archive checks,
+bootstrap planning, and auto-upgrade policy).
+
+## Mandatory app requirements
+
+Every app in this repository must:
+
+- Implement safe, verified auto-upgrade (monotonic sequence numbers, expiry checks, and signature
+  verification before applying updates).
+- Auto-install `x0x`/`x0xd` on startup if it is missing from the user's machine.
+
+Constellation's auto-upgrade and `x0x` auto-install are a tracked follow-up; App Store currently
+shows marked pre-alpha stubs for both.
 
 ## Build an app
 
