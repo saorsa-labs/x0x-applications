@@ -1,0 +1,269 @@
+/// The map's state: which stars exist, where they sit and what they did lately. No I/O.
+namespace x0x_constellation.sky
+
+@derive(Copy, Eq, Show)
+pub enum Trust { Unknown, Known, Trusted, Blocked }
+
+/// What a star is to you. A seed stays a seed even when you own it.
+@derive(Copy, Eq, Show)
+pub enum Role { Other, Mine, Seed }
+
+/// One line of the fleet list: a seed or a machine of yours, on the map or not.
+pub struct Member { pub name: str, pub role: Role, pub star: str }
+
+/// One agent. `x` and `y` lie in the unit disc around this daemon, which sits at the origin.
+pub struct Star {
+    pub id: str
+    pub name: str
+    pub machine: str
+    pub nat: str
+    pub owner: str
+    pub trust: Trust
+    pub role: Role
+    pub linked: bool
+    pub online: bool
+    pub last_seen: u64
+    pub heard_ns: u64
+    pub gone_ns: u64
+    pub x: f32
+    pub y: f32
+}
+
+/// The whole map. `news` holds the latest arrivals and departures, oldest first.
+pub struct Sky {
+    pub me: str = ""
+    pub me_name: str = ""
+    pub me_owner: str = ""
+    pub stars: Vec<Star> = []
+    pub news: Vec<str> = []
+    /// Seeds first, then your own machines.
+    pub fleet: Vec<Member> = []
+    pub rtt_ms: Option<u64> = .None
+    pub loaded: bool = false
+}
+
+/// How long a star shines after its agent was last heard.
+pub const GLOW_NS: u64 = 12_000_000_000
+/// How long a departed star stays on the map, dimmed.
+pub const LINGER_NS: u64 = 30_000_000_000
+const NAME_MAX: u64 = 22
+const NEWS_MAX: u64 = 5
+const INNER: f32 = 0.34
+
+/// The first eight characters of an id.
+pub fn short(id: str) -> str {
+    let n = id.floor_char_boundary(std.num.min(id.len(), 8))
+    let head: view str = id[0..n]
+    "$head"
+}
+
+/// `s` made safe to draw: names come from other people's agents, so control and
+/// text-direction characters are dropped and the length is limited.
+pub fn clean(s: str) -> str { clean_to(s, NAME_MAX) }
+
+/// [[clean]] with another limit.
+pub fn clean_to(s: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        let control = c < 32 || (c >= 127 && c < 160)
+        let direction = (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+        if control || direction { continue }
+        if n == most { out.push("…"); break }
+        std.text.push_scalar(mut out, c)
+        n += 1
+    }
+    out.trim()
+}
+
+@overflow(wrap)
+priv fn mix(seed: u64) -> u64 {
+    let z = seed + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+@overflow(wrap)
+priv fn seed_of(id: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..id.len() { h = (h ^ id.byte(i).to_u64()) * 0x100000001b3 }
+    h
+}
+
+priv fn unit(bits: u64) -> f32 { (bits % 20001).to_f32() / 10000.0 - 1.0 }
+
+/// Picks a place for `id`: the roomiest of several spots its own hash suggests, so
+/// existing stars never move when a new one arrives.
+pub fn place(id: str, stars: [Star]) -> (f32, f32) {
+    let best: (f32, f32) = (INNER + 0.1, 0.0)
+    let room: f32 = -1.0
+    let r = seed_of(id)
+    let tried: u64 = 0
+    for _ in 0..400u64 {
+        if tried == 24 { break }
+        r = mix(r)
+        let x = unit(r)
+        let y = unit(r >> 32)
+        let d2 = x * x + y * y
+        if d2 > 1.0 || d2 < INNER * INNER { continue }
+        tried += 1
+        let near: f32 = 4.0
+        for s in stars {
+            let dx = s.x - x
+            let dy = s.y - y
+            near = std.num.min(near, dx * dx + dy * dy)
+        }
+        if near > room { room = near; best = (x, y) }
+    }
+    best
+}
+
+priv fn trust_of(level: str) -> Trust {
+    if level == "trusted" { .Trusted } else if level == "known" { .Known } else if level == "blocked" { .Blocked } else { .Unknown }
+}
+
+pub fn Sky.find(s: Sky, id: str) -> Option<u64> {
+    for i in 0..s.stars.len() { if s.stars[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The star of an agent on `machine`, if there is one.
+pub fn Sky.on_machine(s: Sky, machine: str) -> Option<u64> {
+    for i in 0..s.stars.len() { if s.stars[i].online && s.stars[i].machine == machine { return .Some(i) } }
+    .None
+}
+
+priv fn tell(mut s: Sky, move line: str) {
+    s.news.push(move line)
+    if s.news.len() > NEWS_MAX { let _ = s.news.remove(0) ?? "" }
+}
+
+/// Folds a new reading into the map at monotonic time `now`.
+pub fn Sky.apply(mut s: Sky, snap: x0x_constellation.daemon.Snapshot, now: u64) {
+    s.me = snap.me.agent_id.clone()
+    s.me_name = clean(snap.me.display_name ?? snap.me.human_name ?? "")
+    s.rtt_ms = snap.network.avg_rtt_ms
+    s.me_owner = snap.me.user_id.clone() ?? ""
+
+    let present = Set.new<str>()
+    let linked = Set.new<str>()
+    for l in snap.links { if l.agent_id is .Some(id) { let _ = linked.insert(id.clone()) } }
+    let trust = Map.new<str, Trust>()
+    let labels = Map.new<str, str>()
+    for c in snap.contacts {
+        trust.insert(c.agent_id.clone(), trust_of(c.trust_level))
+        if c.label is .Some(l) { labels.insert(c.agent_id.clone(), clean(l)) }
+    }
+    let nats = Map.new<str, str>()
+    for m in snap.machines { nats.insert(m.machine_id.clone(), clean(m.nat_type ?? "")) }
+
+    let mine = Set.new<str>()
+    let home = Map.new<str, str>()
+    for o in snap.owned {
+        if o.revoked { continue }
+        let _ = mine.insert(o.agent_id.clone())
+        home.insert(o.agent_id.clone(), clean(o.label.clone() ?? o.journal_label.clone() ?? ""))
+    }
+    let machines = Map.new<str, str>()
+    for m in snap.enrolled { machines.insert(m.machine_id.clone(), "") }
+    for l in snap.listed { machines.insert(l.machine.clone(), l.name.clone()) }
+
+    for a in snap.agents {
+        if a.agent_id == s.me { continue }
+        let _ = present.insert(a.agent_id.clone())
+        let label = labels.lookup(a.agent_id) ?? ""
+        let seed = x0x_constellation.fleet.seed_name(a.machine_id)
+        let given = machines.lookup(a.machine_id)
+        let owned = mine.contains(a.agent_id) || given.is_some() || (!s.me_owner.is_empty() && (a.user_id.clone() ?? "") == s.me_owner)
+        let role: Role = if seed.is_some() { .Seed } else if owned { .Mine } else { .Other }
+        let name = first([label, seed ?? "", given ?? "", clean(a.self_name ?? ""), home.lookup(a.agent_id) ?? ""])
+        let ix = match s.find(a.agent_id) {
+            .Some(i) => i
+            .None => {
+                let (x, y) = place(a.agent_id, s.stars)
+                s.stars.push(Star {
+                    id: a.agent_id.clone(), name: "", machine: "", nat: "", owner: "", trust: .Unknown, role: .Other
+                    linked: false, online: false, last_seen: a.last_seen, heard_ns: 0, gone_ns: 0, x, y
+                })
+                s.stars.len() - 1
+            }
+        }
+        let was_online = s.stars[ix].online
+        let heard = a.last_seen > s.stars[ix].last_seen || (s.loaded && !was_online)
+        if heard { s.stars[ix].heard_ns = now }
+        s.stars[ix].name = name
+        s.stars[ix].machine = a.machine_id.clone()
+        s.stars[ix].nat = nats.lookup(a.machine_id) ?? ""
+        s.stars[ix].owner = a.user_id.clone() ?? ""
+        s.stars[ix].trust = trust.lookup(a.agent_id) ?? .Unknown
+        s.stars[ix].role = role
+        s.stars[ix].linked = linked.contains(a.agent_id)
+        s.stars[ix].online = true
+        s.stars[ix].last_seen = a.last_seen
+        if s.loaded && !was_online {
+            let who = title(s.stars[ix])
+            tell(mut s, "$who appeared")
+        }
+    }
+    for i in 0..s.stars.len() {
+        if s.stars[i].online && !present.contains(s.stars[i].id) {
+            s.stars[i].online = false
+            s.stars[i].linked = false
+            s.stars[i].gone_ns = now
+            let who = title(s.stars[i])
+            tell(mut s, "$who faded away")
+        }
+    }
+    s.stars.retain({ st => st.online || now - st.gone_ns < LINGER_NS })
+    s.fleet = muster(s, snap.listed)
+    s.loaded = true
+}
+
+/// The first name that is not empty.
+priv fn first(names: [str]) -> str {
+    for n in names { if !n.is_empty() { return n.clone() } }
+    ""
+}
+
+/// Lists every seed and every machine of yours, including those nobody can see.
+priv fn muster(s: Sky, listed: [x0x_constellation.fleet.Listed]) -> Vec<Member> {
+    let out: Vec<Member> = []
+    for seed in x0x_constellation.fleet.SEEDS {
+        let star = if s.on_machine(seed.machine) is .Some(i) { s.stars[i].id.clone() } else { "" }
+        out.push(Member { name: seed.name.clone(), role: .Seed, star })
+    }
+    for st in s.stars {
+        if st.role == .Mine && st.online { out.push(Member { name: title(st), role: .Mine, star: st.id.clone() }) }
+    }
+    for l in listed {
+        if s.on_machine(l.machine).is_some() || x0x_constellation.fleet.seed_name(l.machine).is_some() { continue }
+        out.push(Member { name: if l.name.is_empty() { short(l.machine) } else { l.name.clone() }, role: .Mine, star: "" })
+    }
+    out
+}
+
+/// What to call a star: its label or announced name, else its short id.
+pub fn title(s: Star) -> str { if s.name.is_empty() { short(s.id) } else { s.name.clone() } }
+
+pub fn Star.glowing(s: Star, now: u64) -> bool { s.online && s.heard_ns > 0 && now - s.heard_ns < GLOW_NS }
+
+/// Pairs of stars to join because one verified person owns both: each star links to the
+/// nearest earlier star of the same owner.
+pub fn kin(stars: [Star]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..stars.len() {
+        if stars[i].owner.is_empty() { continue }
+        let near: f32 = 9.0
+        let mate: Option<u64> = .None
+        for j in 0..i {
+            if stars[j].owner != stars[i].owner { continue }
+            let dx = stars[j].x - stars[i].x
+            let dy = stars[j].y - stars[i].y
+            let d = dx * dx + dy * dy
+            if d < near { near = d; mate = .Some(j) }
+        }
+        if mate is .Some(j) { out.push((j, i)) }
+    }
+    out
+}

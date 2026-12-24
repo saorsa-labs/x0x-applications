@@ -1,0 +1,239 @@
+/// Turns the daemon's byte counters into rates. No I/O.
+namespace x0x_constellation.traffic
+
+/// What a gossip topic is for.
+@derive(Copy, Eq, Show)
+pub enum Purpose { Capabilities, Presence, Revocations, Directory, Spaces, Messages, Shared, Updates, Unnamed }
+
+pub const PURPOSES: [Purpose; 9] = [.Capabilities, .Presence, .Revocations, .Directory, .Spaces, .Messages, .Shared, .Updates, .Unnamed]
+
+pub fn Purpose.label(p: Purpose) -> str {
+    match p {
+        .Capabilities => "Capability adverts"
+        .Presence => "Who is online"
+        .Revocations => "Key revocations"
+        .Directory => "Space directory"
+        .Spaces => "Spaces"
+        .Messages => "Direct messages"
+        .Shared => "Shared data and apps"
+        .Updates => "x0x updates"
+        .Unnamed => "Unnamed topics"
+    }
+}
+
+/// `unknown-hex` is what x0xd calls a topic it has no name for.
+pub const UNNAMED: str = "unknown-hex"
+
+pub fn purpose(name: str) -> Purpose {
+    if name == UNNAMED || name.is_empty() { return .Unnamed }
+    if name.starts_with("x0x/caps/") { return .Capabilities }
+    if name.starts_with("x0x.revocation.") || name.starts_with("x0x.move.") { return .Revocations }
+    if name.starts_with("x0x.discovery.groups") || name.starts_with("x0x.directory.") { return .Directory }
+    if !space_of(name).is_empty() { return .Spaces }
+    if name.starts_with("x0x/dm/") { return .Messages }
+    if name.starts_with("x0x/release") { return .Updates }
+    for head in ["x0x.identity.", "x0x.machine.", "x0x.user.", "x0x.agent.", "x0x.presence.", "x0x.rendezvous.", "x0x/announce/"] {
+        if name.starts_with(head) { return .Presence }
+    }
+    .Shared
+}
+
+/// The first sixteen hex digits of the space a topic belongs to; empty for any other topic.
+pub fn space_of(name: str) -> str {
+    for head in ["x0x.group.", "x0x/group/", "x0x.groups.public."] {
+        if name.starts_with(head) && name.len() >= head.len() + 16 && name.is_char_boundary(head.len() + 16) {
+            let id: view str = name[head.len()..head.len() + 16]
+            return "$id"
+        }
+    }
+    ""
+}
+
+/// One gossip topic. `up` is bytes a second over the last minute.
+pub struct Topic { pub name: str, pub total: u64, pub up: f64, pub subscribed: bool }
+
+/// Bytes a second with one machine.
+@derive(Copy)
+pub struct Flow { pub down: f64 = 0.0, pub up: f64 = 0.0 }
+
+pub struct Peer { pub machine: str, pub flow: Flow }
+
+struct Seen { at: u64, bytes: Map<str, u64> }
+
+pub struct Traffic {
+    pub now: Flow = Flow {}
+    /// Whole-daemon rates, oldest first.
+    pub past: Vec<Flow> = []
+    /// Busiest first.
+    pub peers: Vec<Peer> = []
+    /// Busiest first.
+    pub topics: Vec<Topic> = []
+    /// Incoming gossip by x0xd's own classes, busiest first.
+    pub classes: Vec<(str, f64)> = []
+    pub uptime: u64 = 0
+    pub cap: u64 = 0
+    /// True once there are two topic readings to compare.
+    pub rated: bool = false
+    last: Map<str, x0x_constellation.daemon.Wire> = Map.new<str, x0x_constellation.daemon.Wire>()
+    last_at: u64 = 0
+    seen: Vec<Seen> = []
+}
+
+/// Readings kept for the graph: three minutes at one every two seconds.
+pub const PAST: u64 = 90
+/// Topic readings kept: a minute at one every ten seconds.
+const WINDOW: u64 = 7
+
+priv fn per_second(bytes: u64, ns: u64) -> f64 { if ns == 0 { 0.0 } else { bytes.to_f64() * 1.0e9 / ns.to_f64() } }
+
+/// Folds in per-connection counters. A connection that is new or was replaced since the last
+/// reading is skipped once, because its counters start again from zero.
+pub fn Traffic.wires(mut t: Traffic, wires: [x0x_constellation.daemon.Wire], now: u64) {
+    let gap = if t.last_at > 0 && now > t.last_at { now - t.last_at } else { 0 }
+    let sum = Flow {}
+    let peers: Vec<Peer> = []
+    let next = Map.new<str, x0x_constellation.daemon.Wire>()
+    for w in wires {
+        if t.last.lookup(w.peer_id) is .Some(old) {
+            if old.generation == w.generation && w.udp_rx_bytes >= old.udp_rx_bytes && w.udp_tx_bytes >= old.udp_tx_bytes {
+                let flow = Flow { down: per_second(w.udp_rx_bytes - old.udp_rx_bytes, gap), up: per_second(w.udp_tx_bytes - old.udp_tx_bytes, gap) }
+                sum.down += flow.down
+                sum.up += flow.up
+                peers.push(Peer { machine: w.peer_id.clone(), flow: blend(t.flow(w.peer_id), flow) })
+            }
+        }
+        next.insert(w.peer_id.clone(), w.clone())
+    }
+    peers.sort_by({ a, b => falling(a.flow.down + a.flow.up, b.flow.down + b.flow.up) })
+    t.peers = move peers
+    t.last = move next
+    t.last_at = now
+    if gap == 0 { return }
+    t.past.push(sum)
+    if t.past.len() > PAST { let _ = t.past.remove(0) ?? Flow {} }
+    t.now = recent(t.past)
+}
+
+/// Eases a peer's rate so its line does not flicker.
+priv fn blend(old: Flow, new: Flow) -> Flow {
+    if old.down + old.up <= 0.0 { return new }
+    Flow { down: old.down * 0.7 + new.down * 0.3, up: old.up * 0.7 + new.up * 0.3 }
+}
+
+/// The average of the last five readings, ten seconds.
+priv fn recent(past: [Flow]) -> Flow {
+    let n = std.num.min(past.len(), 5)
+    let out = Flow {}
+    for i in past.len() - n..past.len() { out.down += past[i].down; out.up += past[i].up }
+    if n > 0 { out.down /= n.to_f64(); out.up /= n.to_f64() }
+    out
+}
+
+/// The current rate with `machine`; zero when not connected.
+pub fn Traffic.flow(t: Traffic, machine: str) -> Flow {
+    for p in t.peers { if p.machine == machine { return p.flow } }
+    Flow {}
+}
+
+/// Folds in the per-topic counters.
+pub fn Traffic.gossip(mut t: Traffic, g: x0x_constellation.daemon.Gossip, now: u64) {
+    let bytes = Map.new<str, u64>()
+    let subs = Set.new<str>()
+    for s in g.subscribed_topics { let _ = subs.insert(s.topic_id_hex8.clone()) }
+    for r in g.outbound_by_topic_named { bytes.insert("up:${r.topic_id_hex8}", total(r.outbound)) }
+    let names = g.inbound_by_topic.keys_view()
+    let sums = g.inbound_by_topic.values_view()
+    for i in 0..names.len() { bytes.insert("in:${names[i]}", total(sums[i])) }
+    if t.seen.len() > 0 && g.uptime_secs < t.uptime { t.seen.clear() }
+    t.uptime = g.uptime_secs
+    t.cap = if g.upload_cap.enabled { g.upload_cap.cap_bytes_per_sec } else { 0 }
+
+    let shown = Set.new<str>()
+    let topics: Vec<Topic> = []
+    let classes: Vec<(str, f64)> = []
+    {
+        for r in g.outbound_by_topic_named {
+            let _ = shown.insert(r.topic_id_hex8.clone())
+            let key = "up:${r.topic_id_hex8}"
+            let sum = bytes.lookup(key) ?? 0
+            let subscribed = subs.contains(r.topic_id_hex8)
+            if sum == 0 && !subscribed { continue }
+            topics.push(Topic { name: r.name.clone(), total: sum, up: rate(t.seen, key, sum, now), subscribed })
+        }
+        for s in g.subscribed_topics {
+            if !shown.contains(s.topic_id_hex8) { topics.push(Topic { name: s.name.clone(), total: 0, up: 0.0, subscribed: true }) }
+        }
+        for class in names {
+            let key = "in:$class"
+            classes.push((class.clone(), rate(t.seen, key, bytes.lookup(key) ?? 0, now)))
+        }
+    }
+    topics.sort_by({ a, b => busier(a.up, a.total, b.up, b.total) })
+    classes.sort_by({ a, b => falling(a.1, b.1) })
+    t.topics = move topics
+    t.classes = move classes
+    t.rated = t.seen.len() > 0
+    t.seen.push(Seen { at: now, bytes: move bytes })
+    if t.seen.len() > WINDOW { let _ = t.seen.remove(0) ?? Seen { at: 0, bytes: Map.new<str, u64>() } }
+}
+
+/// Bytes a second since the oldest kept reading. A topic that reading lacks started from zero.
+priv fn rate(seen: [Seen], key: str, sum: u64, now: u64) -> f64 {
+    if seen.is_empty() || now <= seen[0].at { return 0.0 }
+    let old = seen[0].bytes.lookup(key) ?? 0
+    if sum < old { 0.0 } else { per_second(sum - old, now - seen[0].at) }
+}
+
+priv fn total(kinds: Map<str, x0x_constellation.daemon.Count>) -> u64 {
+    let out: u64 = 0
+    for c in kinds.values_view() { out += c.bytes }
+    out
+}
+
+/// Upload by purpose, busiest first: bytes a second, and bytes since x0xd started.
+pub fn Traffic.by_purpose(t: Traffic) -> Vec<(Purpose, f64, u64)> {
+    let out: Vec<(Purpose, f64, u64)> = []
+    for p in PURPOSES {
+        let up: f64 = 0.0
+        let sum: u64 = 0
+        for k in t.topics { if purpose(k.name) == p { up += k.up; sum += k.total } }
+        if sum > 0 { out.push((p, up, sum)) }
+    }
+    out.sort_by({ a, b => busier(a.1, a.2, b.1, b.2) })
+    out
+}
+
+/// Upload for one space, whose full id is `space`.
+pub fn Traffic.for_space(t: Traffic, space: str) -> f64 {
+    let up: f64 = 0.0
+    for k in t.topics {
+        let id = space_of(k.name)
+        if !id.is_empty() && space.starts_with(id) { up += k.up }
+    }
+    up
+}
+
+/// Orders the larger first, to the byte.
+priv fn falling(a: f64, b: f64) -> Ordering { b.to_u64().cmp(a.to_u64()) }
+
+priv fn busier(a: f64, a_sum: u64, b: f64, b_sum: u64) -> Ordering {
+    match falling(a, b) { .Equal => b_sum.cmp(a_sum), .Less => .Less, .Greater => .Greater }
+}
+
+/// "0 B/s", "850 B/s", "12.3 KB/s", "1.4 MB/s".
+pub fn speed(rate: f64) -> str { "${size(rate)}/s" }
+
+/// "850 B", "12.3 KB", "988 MB", in thousands.
+pub fn size(n: f64) -> str {
+    if n < 1000.0 { return "${n.to_u64()} B" }
+    let v = n / 1000.0
+    for unit in ["KB", "MB", "GB"] {
+        if v < 1000.0 || unit == "GB" {
+            if v >= 100.0 { return "${v.to_u64()} $unit" }
+            let tenths = (v * 10.0).to_u64()
+            return "${tenths / 10}.${tenths % 10} $unit"
+        }
+        v /= 1000.0
+    }
+    ""
+}

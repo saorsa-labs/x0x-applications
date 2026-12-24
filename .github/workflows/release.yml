@@ -1,0 +1,177 @@
+name: Release
+
+# Push a tag such as constellation-v0.1.0 to build, sign and draft a release of one app.
+# Run it by hand to rehearse the build and the signatures; that makes no release.
+on:
+  push:
+    tags: ['*-v[0-9]*']
+  workflow_dispatch:
+    inputs:
+      app:
+        description: App folder under apps/
+        required: true
+        default: constellation
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.app }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Check the tag
+    runs-on: ubuntu-latest
+    outputs:
+      app: ${{ steps.plan.outputs.app }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: plan
+        env:
+          INPUT_APP: ${{ inputs.app }}
+        run: |
+          APP="$INPUT_APP"
+          [[ "$GITHUB_REF_TYPE" == tag && -z "$APP" ]] && APP="${GITHUB_REF_NAME%-v*}"
+          source scripts/lib.sh "$APP"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$GITHUB_REF_NAME" == "$APP-v$VERSION" ]] || { echo "::error::tag $GITHUB_REF_NAME does not match version $VERSION in apps/$APP/package.blood"; exit 1; }
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::the tagged commit is not on main"; exit 1; }
+          fi
+          echo "app=$APP" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    uses: ./.github/workflows/build.yml
+    with:
+      app: ${{ needs.plan.outputs.app }}
+
+  sign-mac:
+    name: Sign and notarize the Mac app
+    needs: [plan, build]
+    runs-on: macos-15
+    environment: release
+    timeout-minutes: 75
+    env:
+      APP: ${{ needs.plan.outputs.app }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: package-${{ needs.plan.outputs.app }}-macos-arm64
+          path: dist
+      - run: tar -C dist -xzf "dist/$APP-unsigned-mac.tar.gz"
+      - name: Import the signing certificate
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          echo "$MACOS_CERTIFICATE" | base64 --decode -o "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychain -d user -s "$KEYCHAIN"
+      - name: Sign, notarize and staple
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_NOTARIZATION_APPLE_ID: ${{ secrets.MACOS_NOTARIZATION_APPLE_ID }}
+          MACOS_NOTARIZATION_PASSWORD: ${{ secrets.MACOS_NOTARIZATION_PASSWORD }}
+          MACOS_NOTARIZATION_TEAM_ID: ${{ secrets.MACOS_NOTARIZATION_TEAM_ID }}
+        run: scripts/sign-mac.sh "$APP"
+      - name: Remove the keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+      - uses: actions/upload-artifact@v5
+        with:
+          name: signed-mac
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  # Built without secrets or the release environment, because it compiles third-party crates.
+  keygen:
+    name: Build x0x-keygen
+    runs-on: ubuntu-24.04
+    env:
+      X0X_VERSION: 0.67.2
+    steps:
+      - uses: actions/cache@v5
+        id: cache
+        with:
+          path: bin/x0x-keygen
+          key: x0x-keygen-${{ env.X0X_VERSION }}-ubuntu-24.04
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable install x0x --version "$X0X_VERSION" --locked --bin x0x-keygen --root .
+      - uses: actions/upload-artifact@v5
+        with:
+          name: x0x-keygen
+          path: bin/x0x-keygen
+          if-no-files-found: error
+
+  release:
+    name: Sign the files and draft the release
+    needs: [plan, sign-mac, keygen]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    env:
+      APP: ${{ needs.plan.outputs.app }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          path: in
+      - name: Collect
+        run: |
+          mkdir files
+          cp in/signed-mac/*.dmg in/package-"$APP"-linux-*/*.tar.gz in/package-"$APP"-windows-x64/*.zip files/
+          chmod +x in/x0x-keygen/x0x-keygen
+          FOUND=(files/*)
+          [[ "${#FOUND[@]}" -eq 4 ]] || { ls files; echo "::error::expected four packages"; exit 1; }
+          (cd files && sha256sum -- * > SHA256SUMS.txt)
+          cat files/SHA256SUMS.txt
+      - name: Sign with ML-DSA-65
+        env:
+          ML_DSA_SECRET_KEY: ${{ secrets.ML_DSA_SECRET_KEY }}
+        run: |
+          KEY="$RUNNER_TEMP/ml-dsa.secret"
+          trap 'rm -f "$KEY"' EXIT
+          (umask 077; echo "$ML_DSA_SECRET_KEY" | base64 --decode > "$KEY")
+          for f in files/*.dmg files/*.tar.gz files/*.zip files/SHA256SUMS.txt; do
+            in/x0x-keygen/x0x-keygen sign --key "$KEY" --input "$f" --output "$f.sig" --context x0x-applications-v1
+          done
+      - name: Sign with GPG
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          echo "$GPG_PRIVATE_KEY" | gpg --import --batch --yes
+          for f in files/*.dmg files/*.tar.gz files/*.zip files/SHA256SUMS.txt; do
+            gpg --batch --pinentry-mode loopback --passphrase-fd 0 --detach-sign --armor --output "$f.asc" "$f" <<< "$GPG_PASSPHRASE"
+            gpg --verify "$f.asc" "$f"
+          done
+          gpg --armor --export david@saorsalabs.com > files/SAORSA_PUBLIC_KEY.asc
+          [[ -s files/SAORSA_PUBLIC_KEY.asc ]]
+      - uses: actions/upload-artifact@v5
+        with:
+          name: release-files
+          path: files/
+      # A draft: someone looks at it and presses Publish.
+      - name: Draft the release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" files/* --draft --verify-tag --title "$APP $VERSION" --generate-notes

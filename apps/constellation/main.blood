@@ -1,0 +1,130 @@
+/// Constellation: a live, view-only map of your x0x network.
+namespace x0x_constellation
+
+/// What the reader thread hands to the window.
+pub enum Reading {
+    Sky(x0x_constellation.daemon.Snapshot)
+    Trouble(str)
+    // Both carry the monotonic time they were read, because the window may draw them late.
+    Wires(Vec<x0x_constellation.daemon.Wire>, u64)
+    Gossip(x0x_constellation.daemon.Gossip, u64)
+    NoTraffic(str)
+    Spaces(Vec<x0x_constellation.spaces.Space>)
+    NoSpaces(str)
+}
+
+priv fn read_once(dir: str, fleet: str) -> Reading needs { std.sys.Fs, http.Client } {
+    try {
+        let e = x0x_constellation.daemon.locate(dir)?
+        let snap = x0x_constellation.daemon.read(e)?
+        snap.listed = x0x_constellation.fleet.load(fleet)
+        Reading.Sky(move snap)
+    } catch { x0x_constellation.daemon.Trouble { why } => Reading.Trouble(why) }
+}
+
+/// Reads the byte counters: per link, or per topic.
+priv fn read_traffic(dir: str, topics: bool) -> Reading needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    try {
+        let e = x0x_constellation.daemon.locate(dir)?
+        if topics {
+            let g = x0x_constellation.daemon.gossip(e)?
+            Reading.Gossip(move g, std.sys.Clock.now())
+        } else {
+            let w = x0x_constellation.daemon.wires(e)?
+            Reading.Wires(move w, std.sys.Clock.now())
+        }
+    } catch { x0x_constellation.daemon.Trouble { why } => Reading.NoTraffic(why) }
+}
+
+priv fn read_spaces(dir: str) -> Reading needs { std.sys.Fs, http.Client } {
+    try { Reading.Spaces(x0x_constellation.daemon.spaces(x0x_constellation.daemon.locate(dir)?)?) } catch {
+        x0x_constellation.daemon.Trouble { why } => Reading.NoSpaces(why)
+    }
+}
+
+/// Reads the daemon until its scope is cancelled: the map and links every two seconds, topics
+/// every ten and spaces every thirty.
+priv fn watch(dir: str, fleet: str, feed: std.sync.Channel<Reading>) needs { std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks } {
+    let turn: u64 = 0
+    loop {
+        let _ = feed.try_send(read_once(dir, fleet))
+        let _ = feed.try_send(read_traffic(dir, false))
+        if turn % 5 == 0 { let _ = feed.try_send(read_traffic(dir, true)) }
+        if turn % 15 == 0 { let _ = feed.try_send(read_spaces(dir)) }
+        turn += 1
+        let done = try { std.tasks.sleep(std.time.millis(2000))?; false } catch { std.tasks.Cancelled {} => true }
+        if done { break }
+    }
+}
+
+struct Options { dir: str, picture: str, card: bool, pane: x0x_constellation.panels.Pane, fleet: str }
+
+/// `[data-dir] [--traffic | --spaces] [--picture file.png [--card]]`; the default directory is the main daemon's.
+priv fn options() -> Options needs { std.sys.Env } {
+    let os = std.os.target()
+    let homes = x0x_constellation.places.homes()
+    let out = Options {
+        dir: x0x_constellation.places.data(os, homes), picture: "", card: false, pane: .Fleet
+        fleet: x0x_constellation.places.fleet(os, homes)
+    }
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) {
+        if a == "--picture" { out.picture = std.sys.Env.arg(i + 1) ?? ""; i += 1 } else if a == "--card" { out.card = true } else if a == "--traffic" { out.pane = .Traffic } else if a == "--spaces" { out.pane = .Spaces } else { out.dir = a.clone() }
+        i += 1
+    }
+    out
+}
+
+/// Ticks to wait before `--card` opens a card, and before `--picture` saves and quits.
+const POSE: u64 = 30
+/// Long enough for a second topic reading, so the picture has rates.
+const SNAP: u64 = 100
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { ui.WindowHost, http.DnsLookup, std.tasks.PoolTasks, http.ClientFetch(cfg) } {
+        let opts = options()
+        let feed = std.sync.Channel.new<Reading>(12)
+        defer std.sync.Channel.release(move feed)
+        scope {
+            let reader = fork { watch(opts.dir, opts.fleet, feed) }
+            let r = ui.app.Runner.open<ui.app.Main, x0x_constellation.view.Msg>()
+            defer r.close()
+            let s = x0x_constellation.view.State { pane: opts.pane }
+            while r.next(
+                mut s,
+                { _, mut sh =>
+                    sh.window(ui.app.MAIN, "Constellation", 1180.0, 780.0)
+                    sh.every("tick", std.time.millis(250), .Tick)
+                },
+                { _, s, mut v => x0x_constellation.view.draw(s, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64(), mut v) },
+                { mut s, move msg, mut cmds =>
+                    if msg is .Tick {
+                        s.now = std.sys.Clock.now()
+                        s.ticks += 1
+                        while feed.try_recv() is .Ok(got) {
+                            match move got {
+                                .Sky(snap) => { s.sky.apply(snap, s.now); s.trouble = "" }
+                                .Trouble(why) => s.trouble = why
+                                .Wires(w, at) => { s.traffic.wires(w, at); s.traffic_note = "" }
+                                .Gossip(g, at) => s.traffic.gossip(g, at)
+                                .NoTraffic(why) => s.traffic_note = "No traffic figures: $why."
+                                .Spaces(list) => { s.spaces = move list; s.spaces_loaded = true; s.spaces_note = "" }
+                                .NoSpaces(why) => s.spaces_note = "No spaces to show: $why."
+                            }
+                        }
+                    } else { x0x_constellation.view.on(mut s, msg, mut cmds) }
+                },
+            ) {
+                if opts.picture.is_empty() { continue }
+                if opts.card && s.ticks == POSE && s.chosen.is_empty() { s.pose() }
+                if s.ticks >= SNAP {
+                    let _ = r.with_window(ui.app.MAIN, { mut win => let _ = win.screenshot(opts.picture) })
+                    break
+                }
+            }
+            std.tasks.Task.cancel(move reader)
+        }
+        0
+    }
+}
