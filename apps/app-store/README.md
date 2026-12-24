@@ -21,9 +21,11 @@
   ML-DSA-65 + `agent_id` verification via `POST /agent/verify` on signed envelopes).
 - **Subjective Web-of-Trust evaluator (`packages/x0x_base/wot.blood`):** no global scores. Counts
   only verified, non-revoked, user-selected trusted contacts, binds strictly to exact
-  `(ant_id, sha256)`, deduplicates per contact, excludes `funded_by: "developer"` votes from
-  auto-apply eligibility, and fails closed to `Unranked` / not eligible when reviewer heartbeats
-  are missing or >24h stale.
+  `(ant_id, sha256)`, deduplicates per contact, excludes `funded_by: "developer"` and developer
+  self-votes from auto-apply eligibility, and binds heartbeat freshness per reviewer so a `good`
+  vote counts (and can qualify for `Trusted` / auto-apply) only when that attester's own heartbeat
+  is present and <=24h fresh (while `scam` and `caution` warnings still count regardless of
+  freshness, and incomplete scans or failed revocation reads fail closed).
 - **Read-only / verified `ant` CLI adapter (`packages/x0x_base/ant.blood`):** probes
   `ant --version` (shown live in the status bar alongside `x0xd`), enforces the `--evm-network`
   allowlist (`arbitrum-one`, or `local` only in explicit devnet mode), scrubs `EVM_*` and wallet
