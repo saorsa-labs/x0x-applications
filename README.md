@@ -11,6 +11,13 @@ the `x0xd` daemon on your own machine.
 
 You need [Blood](https://github.com/anomalyco/blood) 0.0.22, and Xcode Command Line Tools 16.3 or
 newer on a Mac. `scripts/setup-ci.sh` lists what Linux needs.
+After cloning, fetch the packages once:
+
+```bash
+blood pkg fetch
+```
+
+Then build and package:
 
 ```bash
 scripts/build.sh constellation
