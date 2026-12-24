@@ -12,7 +12,8 @@ You are the light in the middle. Each star is an agent your local `x0xd` can see
 - **Dashed gold line:** two agents that state the same owner.
 - **Faint star:** the agent went quiet; it leaves the map after 30 seconds.
 
-Click a star for its card. Press Escape to close it. The panel on the right has three views:
+Click a star for its card. Press Escape to close it. See [Let someone message you](#let-someone-message-you)
+for the card's copy buttons. The panel on the right has three views:
 press 1, 2 or 3 to pick one, and F to hide or show the panel.
 
 ## Fleet (1)
@@ -58,6 +59,27 @@ Lines on the map get thicker with traffic. The panel shows:
 
 Click a space of yours to ring its members on the map in pink. Below the spaces are the other
 pub/sub topics this daemon carries.
+
+## Let someone message you
+
+x0x refuses direct messages from people you have not allowed. Marking someone "known" is not
+enough. For two people to message each other, both do this:
+
+1. Click the other person's star and press **Copy agent ID**. Anyone can use any name, so
+   compare the ID with them another way, such as by phone. They find theirs with `x0x agent`.
+2. Press **Copy command to allow DMs** and run it in a terminal:
+
+```bash
+x0x grant dm --agent <agent id> --no-harnesses
+```
+
+The command allows messages only, for 90 days. It also tells them your owner and machine names;
+add `--no-names` to leave those out. The button shows only when your x0xd has an owner key and
+you do not trust the person already. Without an owner key, `x0x trust set <agent id> trusted`
+also allows messages, but it counts toward calls and other access too, and it unblocks someone
+you blocked.
+
+Constellation only copies. It never changes who you trust or allow.
 
 ## Run
 
