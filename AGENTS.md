@@ -8,7 +8,8 @@ Blood library packages live in `packages/` (starting with `packages/x0x_base`).
   `scripts/package.sh APP` and `scripts/smoke.sh APP`, then look at `dist/pictures/`.
 - Every app in this repository MUST implement safe, verified auto-upgrade and MUST auto-install
   `x0x`/`x0xd` on startup if missing (building on `packages/x0x_base`). Constellation's
-  auto-upgrade and `x0x` auto-install are a tracked follow-up.
+  auto-upgrade and `x0x` auto-install are a tracked follow-up; App Store currently shows marked
+  pre-alpha stubs for both.
 - The Blood version is pinned in `workspace.blood` and `scripts/toolchain.env`; change both, then
   run `blood pkg update`.
 - Pictures committed here come from `smoke.py`, never from a live network: real agent and space

@@ -20,7 +20,8 @@ Every app in this repository must:
   verification before applying updates).
 - Auto-install `x0x`/`x0xd` on startup if it is missing from the user's machine.
 
-Constellation's auto-upgrade and `x0x` auto-install are a tracked follow-up.
+Constellation's auto-upgrade and `x0x` auto-install are a tracked follow-up; App Store currently
+shows marked pre-alpha stubs for both.
 
 ## Build an app
 
