@@ -1,0 +1,372 @@
+/// Live x0xd store discovery, cryptographic verification, and subjective WoT evaluation
+/// for `apps/app-store`. Read-only: never downloads, installs, or mutates remote stores.
+namespace x0x_app_store.live
+
+pub const MAX_STORES_TO_SCAN: u64 = 8
+pub const MAX_KEYS_PER_STORE: u64 = 32
+pub const MANIFEST_SIGN_CONTEXT: str = "x0x-app-store.manifest.v1"
+
+/// Optional signed envelope stored in a publisher/directory KV store when a detached
+/// ML-DSA-65 signature accompanies an `AppManifest`.
+/// Display fields are derived exclusively from the signed manifest payload; unsigned
+/// envelope metadata is never trusted or used.
+@derive(std.Json, Eq, Show)
+pub struct SignedManifestEnvelope {
+    pub payload_b64: str
+    pub public_key_b64: str
+    pub signature_b64: str
+    pub context: str
+}
+
+/// Wire format for a subjective WoT attestation stored in an app-store KV store.
+@derive(std.Json, Eq, Show)
+pub struct AttestationWire {
+    pub ant_id: str
+    pub sha256: str
+    pub rating: str
+    pub funded_by: Option<str> = .None
+    pub created_at: Option<u64> = .None
+}
+
+/// Wire format for a reviewer heartbeat timestamp stored by a trusted reviewer.
+@derive(std.Json, Eq, Show)
+pub struct HeartbeatWire {
+    pub heartbeat_at: u64
+}
+
+@derive(Eq, Show)
+pub struct LiveCatalogResult {
+    pub apps: Vec<x0x_app_store.catalog.AppListing>
+    pub stores_scanned: u64
+    pub live_mode: bool
+}
+
+priv struct VerifiedListingCandidate {
+    manifest: x0x_app_store.manifest.AppManifest
+    name: str
+    summary: str
+    price: str
+    publisher: str
+}
+
+/// Recognizes store topics belonging to the x0x App Store directory or publisher catalogs.
+pub fn is_app_store_topic(topic: str) -> bool {
+    topic.starts_with("x0x/app-store/") || topic.starts_with("app-store/")
+}
+
+priv fn wot_tone_for(v: x0x_base.wot.WotVerdict) -> x0x_app_store.catalog.WotTone {
+    match v {
+        .Trusted => .Good
+        .Caution => .Caution
+        .Scam => .Flagged
+        .Unranked => .Unranked
+    }
+}
+
+priv fn decode_utf8(bytes: [u8]) -> Option<str> {
+    match try std.bytes.to_str(bytes) {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+priv fn try_parse_signed_manifest(
+    ep: x0x_base.daemon.Endpoint,
+    json_text: str,
+) -> Option<VerifiedListingCandidate> needs { http.Client } {
+    let env = match try std.json.decode<SignedManifestEnvelope>(json_text) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    if env.context != MANIFEST_SIGN_CONTEXT {
+        return .None
+    }
+    let payload_bytes = match try std.enc.base64_decode_vec_with(env.payload_b64, .Standard, .Strict) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let payload_text = match decode_utf8(payload_bytes.view_of()) {
+        .Some(s) => s
+        .None => return .None
+    }
+    let manifest = match try x0x_app_store.manifest.parse(payload_text) {
+        .Ok(m) => m
+        .Err(_) => return .None
+    }
+    // Verify ML-DSA-65 signature + constant-time agent_id binding against manifest.dev_agent_id
+    // using the pinned manifest signing context constant.
+    let sig_ok = (try x0x_base.identity.verify_signed_record(
+        ep,
+        manifest.dev_agent_id,
+        env.public_key_b64,
+        env.payload_b64,
+        env.signature_b64,
+        MANIFEST_SIGN_CONTEXT,
+    )).is_ok()
+    if !sig_ok { return .None }
+
+    let short_dev = x0x_base.text.short_id(manifest.dev_agent_id, 12)
+    let name = x0x_base.text.clean(manifest.app_id, 48)
+    let summary = "Signed x0x store listing for ${x0x_base.text.clean(manifest.target, 32)} (${manifest.byte_size} bytes)."
+    .Some(VerifiedListingCandidate {
+        manifest: move manifest
+        name: move name
+        summary: move summary
+        price: "Free"
+        publisher: "dev $short_dev..."
+    })
+}
+
+priv fn try_parse_writer_verified_manifest(
+    entry: x0x_base.stores.StoreEntry,
+    json_text: str,
+) -> Option<VerifiedListingCandidate> {
+    if !entry.writer_verified { return .None }
+    let writer_agent = match entry.writer_agent {
+        .Some(a) => a
+        .None => return .None
+    }
+    let manifest = match try x0x_app_store.manifest.parse(json_text) {
+        .Ok(m) => m
+        .Err(_) => return .None
+    }
+    // Fail closed unless the verified store writer matches the manifest's dev_agent_id.
+    if writer_agent != manifest.dev_agent_id {
+        return .None
+    }
+    let short_dev = x0x_base.text.short_id(manifest.dev_agent_id, 12)
+    let name = x0x_base.text.clean(manifest.app_id, 48)
+    let summary = "Verified x0x store listing for ${x0x_base.text.clean(manifest.target, 32)} (${manifest.byte_size} bytes)."
+    .Some(VerifiedListingCandidate {
+        manifest: move manifest
+        name: move name
+        summary: move summary
+        price: "Free"
+        publisher: "dev $short_dev..."
+    })
+}
+
+priv fn try_parse_attestation(
+    entry: x0x_base.stores.StoreEntry,
+    json_text: str,
+) -> Option<x0x_base.wot.Attestation> {
+    if !entry.writer_verified { return .None }
+    let attester = match entry.writer_agent {
+        .Some(a) => a.clone()
+        .None => return .None
+    }
+    let wire = match try std.json.decode<AttestationWire>(json_text) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let rating = match x0x_base.wot.parse_rating(wire.rating) {
+        .Some(r) => r
+        .None => return .None
+    }
+    let norm_ant = match try x0x_app_store.manifest.normalize_ant_id(wire.ant_id) {
+        .Ok(a) => a
+        .Err(_) => return .None
+    }
+    if !x0x_app_store.manifest.is_64_lower_hex(wire.sha256) {
+        return .None
+    }
+    .Some(x0x_base.wot.Attestation {
+        attester_agent_id: move attester
+        writer_verified: true
+        ant_id: move norm_ant
+        sha256: wire.sha256
+        rating
+        funded_by: x0x_base.wot.parse_funded_by(wire.funded_by)
+        created_at: wire.created_at ?? 0
+    })
+}
+
+priv fn try_parse_heartbeat(
+    entry: x0x_base.stores.StoreEntry,
+    json_text: str,
+) -> Option<(str, u64)> {
+    if !entry.writer_verified { return .None }
+    let agent = match entry.writer_agent {
+        .Some(a) => a.clone()
+        .None => return .None
+    }
+    let wire = match try std.json.decode<HeartbeatWire>(json_text) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    if wire.heartbeat_at == 0 { return .None }
+    .Some((move agent, wire.heartbeat_at))
+}
+
+priv fn contains_str(list: Vec<str>, needle: str) -> bool {
+    for item in list {
+        if item == needle { return true }
+    }
+    false
+}
+
+/// Evaluates WoT for a listing, failing closed if `GET /identity/revocations` failed:
+/// when `revocations_ok` is false, we cannot know whether any reviewer was revoked, so
+/// reviewer freshness is suppressed (`.None` heartbeat) and listings never become `Trusted`
+/// or `auto_apply_eligible` (good-only listings evaluate to `Unranked`).
+pub fn evaluate_listing_wot(
+    ant_id: str,
+    sha256: str,
+    trusted_ids: Vec<str>,
+    revoked_ids: Vec<str>,
+    revocations_ok: bool,
+    attestations: Vec<x0x_base.wot.Attestation>,
+    latest_heartbeat: Option<u64>,
+    now_secs: u64,
+) -> x0x_base.wot.WotEvaluation {
+    let effective_heartbeat: Option<u64> = if revocations_ok { latest_heartbeat } else { .None }
+    x0x_base.wot.evaluate(
+        ant_id,
+        sha256,
+        trusted_ids,
+        revoked_ids,
+        attestations,
+        effective_heartbeat,
+        now_secs,
+    )
+}
+
+/// Loads, cryptographically verifies, sanitizes, and subjectively WoT-evaluates live
+/// app-store listings from local `x0xd` stores. Never downloads or installs binaries.
+/// Returns `live_mode: false` with empty `apps` when no verified live listings exist.
+pub fn load_live_catalog(
+    ep: x0x_base.daemon.Endpoint,
+    now_secs: u64,
+) -> LiveCatalogResult needs { http.Client } {
+    let stores = match try x0x_base.stores.list_stores(ep.clone()) {
+        .Ok(s) => s
+        .Err(_) => return LiveCatalogResult { apps: [], stores_scanned: 0, live_mode: false }
+    }
+    let contacts = match try x0x_base.stores.list_contacts(ep.clone()) {
+        .Ok(c) => c
+        .Err(_) => []
+    }
+    let revocations_ok = false
+    let revocations: Vec<x0x_base.stores.RevocationRecord> = match try x0x_base.stores.list_revocations(ep.clone()) {
+        .Ok(r) => {
+            revocations_ok = true
+            r
+        }
+        .Err(_) => []
+    }
+    let trusted_ids = x0x_base.stores.trusted_contact_ids(contacts)
+    let revoked_ids = x0x_base.stores.revoked_agent_ids(revocations)
+
+    let candidates: Vec<VerifiedListingCandidate> = []
+    let attestations: Vec<x0x_base.wot.Attestation> = []
+    let latest_heartbeat: Option<u64> = .None
+    let scanned: u64 = 0
+
+    for st in stores {
+        if scanned >= MAX_STORES_TO_SCAN { break }
+        if !is_app_store_topic(st.topic) { continue }
+        scanned += 1
+        let keys = match try x0x_base.stores.list_keys(ep.clone(), st.topic) {
+            .Ok(k) => k
+            .Err(_) => continue
+        }
+        let seen_keys: u64 = 0
+        for km in keys {
+            if seen_keys >= MAX_KEYS_PER_STORE { break }
+            seen_keys += 1
+            let entry = match try x0x_base.stores.get_value(ep.clone(), st.topic, km.key) {
+                .Ok(v) => v
+                .Err(_) => continue
+            }
+            // Untrusted/unverified store entries are always dropped.
+            if !entry.writer_verified { continue }
+            let json_text = match decode_utf8(entry.value_bytes.view_of()) {
+                .Some(s) => s
+                .None => continue
+            }
+
+            if km.key.starts_with("heartbeat/") {
+                if revocations_ok {
+                    if try_parse_heartbeat(entry, json_text) is .Some((agent, ts)) {
+                        if contains_str(trusted_ids.clone(), agent) && !contains_str(revoked_ids.clone(), agent) {
+                            latest_heartbeat = match latest_heartbeat {
+                                .None => .Some(ts)
+                                .Some(prev) => .Some(if ts > prev { ts } else { prev })
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+
+            if km.key.starts_with("attestation/") || km.key.starts_with("review/") || km.key.starts_with("wot/") {
+                if try_parse_attestation(entry, json_text) is .Some(att) {
+                    attestations.push(move att)
+                }
+                continue
+            }
+
+            if try_parse_signed_manifest(ep.clone(), json_text) is .Some(cand) {
+                candidates.push(move cand)
+                continue
+            }
+            if try_parse_writer_verified_manifest(entry.clone(), json_text) is .Some(cand) {
+                candidates.push(move cand)
+                continue
+            }
+            if try_parse_attestation(entry, json_text) is .Some(att) {
+                attestations.push(move att)
+            }
+        }
+    }
+
+    // Deduplicate by app_id, keeping the strictly highest monotonic seq.
+    let best_by_id = std.BTreeMap.new<str, VerifiedListingCandidate>()
+    for cand in candidates {
+        let app_id = cand.manifest.app_id.clone()
+        let keep = match best_by_id.get_cloned(app_id) {
+            .None => true
+            .Some(prev) => cand.manifest.seq > prev.manifest.seq
+        }
+        if keep {
+            best_by_id.insert(move app_id, cand.clone())
+        }
+    }
+
+    let listings: Vec<x0x_app_store.catalog.AppListing> = []
+    let entries = best_by_id.entries_cloned()
+    for pair in entries {
+        let (_, cand) = pair
+        let m = cand.manifest
+        let eval = evaluate_listing_wot(
+            m.ant_id,
+            m.sha256,
+            trusted_ids.clone(),
+            revoked_ids.clone(),
+            revocations_ok,
+            attestations.clone(),
+            latest_heartbeat,
+            now_secs,
+        )
+        let badge = x0x_base.text.clean(x0x_base.wot.badge_label(eval), 48)
+        listings.push(x0x_app_store.catalog.AppListing {
+            id: x0x_base.text.clean(m.app_id, 64)
+            name: x0x_base.text.clean(cand.name, 48)
+            version: x0x_base.text.clean(m.version, 64)
+            seq: m.seq
+            price: x0x_base.text.clean(cand.price, 24)
+            ant_id: m.ant_id.clone()
+            sha256: m.sha256.clone()
+            target: x0x_base.text.clean(m.target, 32)
+            wot_badge: move badge
+            wot_tone: wot_tone_for(eval.verdict)
+            auto_apply_eligible: eval.auto_apply_eligible
+            publisher: x0x_base.text.clean(cand.publisher, 48)
+            summary: x0x_base.text.clean(cand.summary, 140)
+            source: .LiveStore
+        })
+    }
+
+    let live_mode = !listings.is_empty()
+    LiveCatalogResult { apps: move listings, stores_scanned: scanned, live_mode }
+}

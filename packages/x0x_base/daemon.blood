@@ -1,5 +1,7 @@
 /// Read-only discovery and health/identity probe for a local `x0xd` daemon.
-/// Every HTTP request here is a GET and targets loopback `127.0.0.1` only.
+/// Every HTTP request targets loopback `127.0.0.1` only.
+/// `GET /health` is sent WITHOUT the bearer token and must look like a real `x0xd`
+/// health reply before any authenticated endpoint receives `Authorization: Bearer`.
 namespace x0x_base.daemon
 
 /// Deliberately omits `Show` so the bearer token cannot leak through formatting.
@@ -43,15 +45,59 @@ pub enum DaemonStatus {
     Trouble(str)
 }
 
+/// Checks that `port_str` is strictly ASCII digits in `1..=65535`.
+priv fn parse_port(port_str: str) -> Option<u64> {
+    if port_str.is_empty() || port_str.len() > 5 { return .None }
+    for i in 0..port_str.len() {
+        let b = port_str.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let n = std.num.parse_u64(port_str) ?? 0
+    if n == 0 || n > 65535 { return .None }
+    .Some(n)
+}
+
 /// Accepts only a loopback `127.0.0.1:<port>` address, so the bearer token never leaves this machine.
 pub fn loopback_base(addr: str) -> str fails { Trouble } {
     let a = addr.trim()
     let host = "127.0.0.1:"
     if !a.starts_with(host) { fail Trouble { why: "x0xd address is not 127.0.0.1" } }
-    let port: view str = a[host.len()..a.len()]
-    let n = std.num.parse_u64(port) ?? 0
-    if n == 0 || n > 65535 { fail Trouble { why: "x0xd address has a bad port" } }
+    let rest: view str = a[host.len()..a.len()]
+    let port_str = "$rest"
+    let n = match parse_port(port_str) {
+        .Some(p) => p
+        .None => fail Trouble { why: "x0xd address has a bad port" }
+    }
     "http://127.0.0.1:$n"
+}
+
+/// Returns true iff `base` is an exact `http://127.0.0.1:<port>` origin with no trailing path.
+pub fn is_loopback_base(base: str) -> bool {
+    let prefix = "http://127.0.0.1:"
+    if !base.starts_with(prefix) { return false }
+    let rest: view str = base[prefix.len()..base.len()]
+    parse_port("$rest").is_some()
+}
+
+/// Validates that a bearer token is non-empty printable ASCII with no whitespace or control bytes.
+pub fn is_valid_token(token: str) -> bool {
+    if token.is_empty() { return false }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b <= 0x20u8 || b >= 0x7Fu8 { return false }
+    }
+    true
+}
+
+/// Confirms a decoded `/health` payload looks like a real `x0xd` health reply
+/// (`ok: true` and a recognized `status`), preventing bearer tokens from being sent
+/// to a non-x0xd listener that reused a stale `api.port`.
+pub fn looks_like_x0xd_health(h: Health) -> bool {
+    if h.ok != .Some(true) { return false }
+    match h.status {
+        .Some(st) => st == "healthy" || st == "degraded" || st == "starting" || st == "ok"
+        .None => false
+    }
 }
 
 pub fn locate(dir: str) -> Endpoint needs { std.sys.Fs } fails { Trouble } {
@@ -66,7 +112,38 @@ pub fn locate(dir: str) -> Endpoint needs { std.sys.Fs } fails { Trouble } {
     }
     let token = raw_token.trim()
     if token.is_empty() { fail Trouble { why: "the x0xd api-token file is empty" } }
+    if !is_valid_token(token) { fail Trouble { why: "the api-token file is malformed" } }
     Endpoint { base: loopback_base(addr)?, token }
+}
+
+pub fn default_limits() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 2000, headers_ms: 4000, total_ms: 5000, idle_ms: 4000 }
+}
+
+/// Builds an unauthenticated `GET /health` request with NO `Authorization` header.
+pub fn build_health_request(base: str) -> http.ClientRequest fails { Trouble } {
+    if !is_loopback_base(base) {
+        fail Trouble { why: "refusing non-loopback x0xd base URL" }
+    }
+    http.ClientRequest.get("$base/health").with_timeout(default_limits())
+}
+
+/// Builds an authenticated loopback request with `Authorization: Bearer <token>`.
+/// Never includes the token in any error message.
+pub fn build_auth_request(e: Endpoint, method: http.Method, path: str) -> http.ClientRequest fails { Trouble } {
+    if !is_loopback_base(e.base) {
+        fail Trouble { why: "refusing non-loopback x0xd base URL" }
+    }
+    if path.is_empty() || path.byte(0) != '/' {
+        fail Trouble { why: "x0xd request path must start with '/'" }
+    }
+    if !is_valid_token(e.token) {
+        fail Trouble { why: "the api-token file is malformed" }
+    }
+    let signed = try { http.ClientRequest.new(method, "${e.base}$path").with_bearer(e.token)? } catch {
+        _ => fail Trouble { why: "the api-token file is malformed" }
+    }
+    (move signed).with_timeout(default_limits())
 }
 
 priv enum GetFail {
@@ -74,12 +151,26 @@ priv enum GetFail {
     BadResponse(str)
 }
 
-priv fn get_json<T: std.Json>(e: Endpoint, path: str) -> T needs { http.Client } fails { GetFail } {
-    let signed = try { http.ClientRequest.get("${e.base}$path").with_bearer(e.token)? } catch {
-        _ => fail GetFail.BadResponse("the api-token file is malformed")
+priv fn get_health_unauth(base: str) -> Health needs { http.Client } fails { GetFail } {
+    let req = try { build_health_request(base)? } catch {
+        Trouble { why } => fail GetFail.BadResponse(why)
     }
-    let limits = http.ClientTimeout { connect_ms: 2000, headers_ms: 4000, total_ms: 5000, idle_ms: 4000 }
-    let req = (move signed).with_timeout(limits)
+    let h = try {
+        http.Client.execute(req)?.filter_status_ok()?.json<Health>()?
+    } catch {
+        http.ClientError.Request { .. } => fail GetFail.Unreachable("x0xd is not answering on $base")
+        http.ClientError.Response { status, .. } => fail GetFail.BadResponse("x0xd answered /health with an unexpected reply ($status)")
+    }
+    if !looks_like_x0xd_health(h) {
+        fail GetFail.BadResponse("listener on $base did not return a valid x0xd /health reply")
+    }
+    move h
+}
+
+priv fn get_json_auth<T: std.Json>(e: Endpoint, path: str) -> T needs { http.Client } fails { GetFail } {
+    let req = try { build_auth_request(e, .Get, path)? } catch {
+        Trouble { why } => fail GetFail.BadResponse(why)
+    }
     try {
         http.Client.execute(req)?.filter_status_ok()?.json<T>()?
     } catch {
@@ -88,47 +179,65 @@ priv fn get_json<T: std.Json>(e: Endpoint, path: str) -> T needs { http.Client }
     }
 }
 
+/// Probes `GET /health` WITHOUT sending the bearer token and validates the reply looks like `x0xd`.
 pub fn health(e: Endpoint) -> Health needs { http.Client } fails { Trouble } {
-    try { get_json<Health>(e, "/health")? } catch {
+    try { get_health_unauth(e.base)? } catch {
         GetFail.Unreachable(why) | GetFail.BadResponse(why) => fail Trouble { why }
     }
 }
 
+/// Calls authenticated `GET /agent`. Callers should confirm `health` first so a stale port
+/// owned by a non-x0xd listener never receives the bearer token.
 pub fn agent(e: Endpoint) -> AgentInfo needs { http.Client } fails { Trouble } {
-    try { get_json<AgentInfo>(e, "/agent")? } catch {
+    try { get_json_auth<AgentInfo>(e, "/agent")? } catch {
         GetFail.Unreachable(why) | GetFail.BadResponse(why) => fail Trouble { why }
     }
 }
 
-pub fn probe_with_binary(dir: str, binary_path: str) -> DaemonStatus needs { std.sys.Fs, http.Client } {
+/// Result of probing local `x0xd`. Deliberately omits `Show` because `endpoint` carries the
+/// bearer token. `endpoint` is `.Some(ep)` iff bare unauthenticated `/health` and `/agent`
+/// both succeeded on `ep`, allowing callers to reuse the exact verified endpoint in the same cycle.
+pub struct ProbeResult {
+    pub status: DaemonStatus
+    pub endpoint: Option<Endpoint>
+}
+
+pub fn probe_with_endpoint(dir: str, binary_path: str) -> ProbeResult needs { std.sys.Fs, http.Client } {
     if dir.trim().is_empty() {
-        return DaemonStatus.Trouble("cannot determine x0xd data directory")
+        return ProbeResult { status: DaemonStatus.Trouble("cannot determine x0xd data directory"), endpoint: .None }
     }
     let dir_exists = std.sys.Fs.exists(dir) ?? false
     let bin_exists = if binary_path.is_empty() { false } else { std.sys.Fs.exists(binary_path) ?? false }
     if !dir_exists && !bin_exists {
-        return DaemonStatus.NotInstalled("x0x data directory not found at $dir")
+        return ProbeResult { status: DaemonStatus.NotInstalled("x0x data directory not found at $dir"), endpoint: .None }
     }
     let port_path = std.path.join(dir, "api.port")
     let port_exists = std.sys.Fs.exists(port_path) ?? false
     if !port_exists {
-        return DaemonStatus.NotRunning("x0xd is not running (no api.port file)")
+        return ProbeResult { status: DaemonStatus.NotRunning("x0xd is not running (no api.port file)"), endpoint: .None }
     }
     let e = match try locate(dir) {
         .Ok(ep) => ep
-        .Err(Trouble { why }) => return DaemonStatus.Trouble(why)
+        .Err(Trouble { why }) => return ProbeResult { status: DaemonStatus.Trouble(why), endpoint: .None }
     }
-    let h = match try get_json<Health>(e, "/health") {
+    let h = match try get_health_unauth(e.base) {
         .Ok(val) => val
-        .Err(GetFail.Unreachable(why)) => return DaemonStatus.NotRunning(why)
-        .Err(GetFail.BadResponse(why)) => return DaemonStatus.Trouble(why)
+        .Err(GetFail.Unreachable(why)) => return ProbeResult { status: DaemonStatus.NotRunning(why), endpoint: .None }
+        .Err(GetFail.BadResponse(why)) => return ProbeResult { status: DaemonStatus.Trouble(why), endpoint: .None }
     }
-    let a = match try get_json<AgentInfo>(e, "/agent") {
+    let a = match try get_json_auth<AgentInfo>(e, "/agent") {
         .Ok(val) => val
-        .Err(GetFail.Unreachable(why)) => return DaemonStatus.NotRunning(why)
-        .Err(GetFail.BadResponse(why)) => return DaemonStatus.Trouble(why)
+        .Err(GetFail.Unreachable(why)) => return ProbeResult { status: DaemonStatus.NotRunning(why), endpoint: .None }
+        .Err(GetFail.BadResponse(why)) => return ProbeResult { status: DaemonStatus.Trouble(why), endpoint: .None }
     }
-    DaemonStatus.Running(RunningInfo { health: move h, agent: move a })
+    ProbeResult {
+        status: DaemonStatus.Running(RunningInfo { health: move h, agent: move a })
+        endpoint: .Some(move e)
+    }
+}
+
+pub fn probe_with_binary(dir: str, binary_path: str) -> DaemonStatus needs { std.sys.Fs, http.Client } {
+    probe_with_endpoint(dir, binary_path).status
 }
 
 pub fn probe(dir: str) -> DaemonStatus needs { std.sys.Fs, http.Client } {

@@ -1,0 +1,179 @@
+namespace x0x_base.stores
+
+const AGENT_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const MACHINE_A: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv fn ep() -> x0x_base.daemon.Endpoint {
+    x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: "store-tok-99" }
+}
+
+test "encode_path_segment percent-encodes slashes, spaces, and reserved bytes" {
+    assert encode_path_segment("x0x/app-store/directory") == "x0x%2Fapp-store%2Fdirectory"
+    assert encode_path_segment("manifest/toy.compass/v1") == "manifest%2Ftoy.compass%2Fv1"
+    assert encode_path_segment("a b?c#d%e") == "a%20b%3Fc%23d%25e"
+}
+
+test "store request builders enforce loopback, bearer auth, path encoding, and strict join policies" {
+    let e = ep()
+
+    let r_list = build_list_stores_request(e.clone())?
+    assert r_list.method == http.Method.Get
+    assert r_list.url == "http://127.0.0.1:12700/stores"
+    assert r_list.headers.get("Authorization") == .Some("Bearer store-tok-99")
+
+    let r_create = build_create_store_request(e.clone(), "Directory", "x0x/app-store/directory", .Some("self_keyed"))?
+    assert r_create.method == http.Method.Post
+    assert r_create.url == "http://127.0.0.1:12700/stores"
+    assert (try build_create_store_request(e.clone(), "Dir", "t", .Some("open_all"))).is_err()
+
+    // Owner-anchored join sends expected_owner and encodes topic '/'.
+    let r_join_owner = build_join_store_request(e.clone(), "x0x/app-store/pub", .OwnerAnchored(AGENT_A))?
+    assert r_join_owner.method == http.Method.Post
+    assert r_join_owner.url == "http://127.0.0.1:12700/stores/x0x%2Fapp-store%2Fpub/join"
+    match r_join_owner.body {
+        http.ClientBody.Json { data } => {
+            assert data.contains("expected_owner")
+            assert data.contains(AGENT_A)
+            assert !data.contains("self_keyed")
+        }
+        _ => assert false
+    }
+    // Invalid expected_owner is refused fail-closed.
+    assert (try build_join_store_request(e.clone(), "x0x/app-store/pub", .OwnerAnchored("not-hex"))) is .Err(.InvalidJoinPolicy(_))
+    assert (try build_join_store_request(e.clone(), "x0x/app-store/pub", .OwnerAnchored(""))) is .Err(.InvalidJoinPolicy(_))
+
+    // Owner-free self_keyed directory join sends policy:"self_keyed" without expected_owner.
+    let r_join_sk = build_join_store_request(e.clone(), "x0x/app-store/directory", .SelfKeyed)?
+    assert r_join_sk.url == "http://127.0.0.1:12700/stores/x0x%2Fapp-store%2Fdirectory/join"
+    match r_join_sk.body {
+        http.ClientBody.Json { data } => {
+            assert data.contains("self_keyed")
+            assert !data.contains("expected_owner")
+        }
+        _ => assert false
+    }
+
+    let r_keys = build_list_keys_request(e.clone(), "x0x/app-store/directory")?
+    assert r_keys.url == "http://127.0.0.1:12700/stores/x0x%2Fapp-store%2Fdirectory/keys"
+
+    let r_get = build_get_value_request(e.clone(), "x0x/app-store/directory", "manifest/toy.compass")?
+    assert r_get.url == "http://127.0.0.1:12700/stores/x0x%2Fapp-store%2Fdirectory/manifest%2Ftoy.compass"
+
+    let r_trust = build_evaluate_trust_request(e.clone(), AGENT_A, MACHINE_A)?
+    assert r_trust.method == http.Method.Post
+    assert r_trust.url == "http://127.0.0.1:12700/trust/evaluate"
+    assert (try build_evaluate_trust_request(e.clone(), "bad", MACHINE_A)) is .Err(.InvalidInput(_))
+
+    // Non-loopback endpoint is refused everywhere.
+    let remote = x0x_base.daemon.Endpoint { base: "http://10.0.0.1:12700", token: "tok" }
+    assert (try build_list_stores_request(remote)) is .Err(.NonLoopbackEndpoint)
+}
+
+test "PUT /stores/:topic/:key enforces exact 2 KiB (2048 byte) ceiling before sending" {
+    let e = ep()
+    let exact_2048 = std.bytes.Bytes.zeroed(2048)
+    let req_ok = build_put_value_request(e.clone(), "x0x/app-store/pub", "k1", exact_2048.view_of(), .Some("application/json"))?
+    assert req_ok.method == http.Method.Put
+    assert req_ok.url == "http://127.0.0.1:12700/stores/x0x%2Fapp-store%2Fpub/k1"
+
+    let over_2049 = std.bytes.Bytes.zeroed(2049)
+    let err = try build_put_value_request(e.clone(), "x0x/app-store/pub", "k1", over_2049.view_of(), .Some("application/json"))
+    assert err is .Err(.ValueTooLarge { len: 2049, limit: 2048 })
+
+    // Also prove put_value refuses 2049 bytes before issuing any HTTP request.
+    provide { http.Client.Stub(.empty()) } {
+        let r = try put_value(e, "x0x/app-store/pub", "k1", over_2049.view_of())
+        assert r is .Err(.ValueTooLarge { len: 2049, limit: 2048 })
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "parse_get_value_response distinguishes verified writers from unverified or malformed entries" {
+    let verified_json = "{\"ok\":true,\"key\":\"manifest/app\",\"value\":\"aGVsbG8=\",\"content_type\":\"application/json\",\"content_hash\":\"deadbeef\",\"writer\":{\"verified\":true,\"agent\":\"$AGENT_A\",\"rider\":null},\"created_at\":100,\"updated_at\":200}"
+    let entry = parse_get_value_response(verified_json)?
+    assert entry.key == "manifest/app"
+    assert entry.writer_verified
+    assert entry.writer_agent == .Some(AGENT_A)
+    assert std.bytes.to_str(entry.value_bytes.view_of())? == "hello"
+
+    // writer.verified == false => untrusted
+    let unverified_json = "{\"ok\":true,\"key\":\"manifest/app\",\"value\":\"aGVsbG8=\",\"writer\":{\"verified\":false}}"
+    let u = parse_get_value_response(unverified_json)?
+    assert !u.writer_verified
+    assert u.writer_agent == .None
+
+    // Missing writer object => untrusted
+    let no_writer_json = "{\"ok\":true,\"key\":\"manifest/app\",\"value\":\"aGVsbG8=\"}"
+    let nw = parse_get_value_response(no_writer_json)?
+    assert !nw.writer_verified
+    assert nw.writer_agent == .None
+
+    // writer.verified == true but malformed agent_id => untrusted
+    let bad_agent_json = "{\"ok\":true,\"key\":\"manifest/app\",\"value\":\"aGVsbG8=\",\"writer\":{\"verified\":true,\"agent\":\"short\"}}"
+    let ba = parse_get_value_response(bad_agent_json)?
+    assert !ba.writer_verified
+    assert ba.writer_agent == .None
+
+    // Bad base64 or ok:false fails closed
+    assert (try parse_get_value_response("{\"ok\":true,\"key\":\"k\",\"value\":\"!!!not-b64!!!\"}")) is .Err(.MalformedResponse(_))
+    assert (try parse_get_value_response("{\"ok\":false,\"key\":\"k\",\"value\":\"aGVsbG8=\"}")) is .Err(.MalformedResponse(_))
+    assert (try parse_get_value_response("{")) is .Err(.MalformedResponse(_))
+}
+
+test "client calls parse live-shaped /stores, /keys, /contacts, /trust/evaluate, and /identity/revocations replies" {
+    let e = ep()
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/stores",
+            200,
+            "{\"ok\":true,\"stores\":[{\"id\":\"x0x/app-store/directory\",\"topic\":\"x0x/app-store/directory\",\"owner\":null,\"policy\":\"self_keyed\",\"version\":1,\"policy_version\":1}]}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/stores/x0x%2Fapp-store%2Fdirectory/keys",
+            200,
+            "{\"ok\":true,\"keys\":[{\"key\":\"manifest/toy.compass\",\"content_type\":\"application/json\",\"content_hash\":\"abc\",\"size\":120,\"updated_at\":1700000000}]}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/stores/x0x%2Fapp-store%2Fdirectory/manifest%2Ftoy.compass",
+            200,
+            "{\"ok\":true,\"key\":\"manifest/toy.compass\",\"value\":\"e30=\",\"content_type\":\"application/json\",\"writer\":{\"verified\":true,\"agent\":\"$AGENT_A\"}}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/contacts",
+            200,
+            "{\"ok\":true,\"contacts\":[{\"agent_id\":\"$AGENT_A\",\"trust_level\":\"trusted\",\"label\":\"Alice\",\"added_at\":100},{\"agent_id\":\"$MACHINE_A\",\"trust_level\":\"known\"}]}",
+        )
+        http.ClientStubCtrl.on_post(
+            "/trust/evaluate",
+            200,
+            "{\"ok\":true,\"decision\":\"Trusted\"}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/identity/revocations",
+            200,
+            "{\"revocations\":[{\"subject\":\"$MACHINE_A\",\"subject_kind\":\"agent\",\"issuer\":\"$AGENT_A\",\"revoked_at\":500,\"reason\":\"compromised\",\"agent_id\":\"$MACHINE_A\"}],\"unsendable_records\":0}",
+        )
+
+        let stores = list_stores(e.clone())?
+        assert stores.len() == 1
+        assert stores[0].policy == "self_keyed"
+
+        let keys = list_keys(e.clone(), "x0x/app-store/directory")?
+        assert keys.len() == 1
+        assert keys[0].key == "manifest/toy.compass"
+
+        let val = get_value(e.clone(), "x0x/app-store/directory", "manifest/toy.compass")?
+        assert val.writer_verified && val.writer_agent == .Some(AGENT_A)
+
+        let contacts = list_contacts(e.clone())?
+        let trusted = trusted_contact_ids(contacts)
+        assert trusted.len() == 1 && trusted[0] == AGENT_A
+
+        let te = evaluate_trust(e.clone(), AGENT_A, MACHINE_A)?
+        assert te.decision == "Trusted"
+
+        let revs = list_revocations(e)?
+        let rev_ids = revoked_agent_ids(revs)
+        assert rev_ids.len() == 1 && rev_ids[0] == MACHINE_A
+    }
+}
