@@ -25,6 +25,12 @@
   fixtures appear during pre-alpha testing.
 - **No real uploads:** the developer publish panel is a static UI stub and never mutates state or
   uploads files.
+- **AppManifest v1 (fail-closed target rule):** parses the canonical 11-field v1 manifest with
+  unknown fields denied (`@std.Json(deny_unknown_fields)`), enforces a 64 KiB size cap, requires
+  mandatory `(ant_id, sha256, byte_size)` (normalising an optional `ant::` prefix on `ant_id` to
+  64 lowercase hex characters), and accepts only `"macos-aarch64"`, `"linux-x86_64"`, and
+  `"windows-x86_64"`. Every other target — including `"wasm-web"`, which is **reserved for
+  v1.1** — is refused for both install and auto-apply.
 - **Payments & donations later:** optional tips and developer settlement target **Arbitrum One**
   in a future release; no wallet or payment flow is wired in pre-alpha.
 
@@ -39,16 +45,19 @@ scripts/package.sh app-store
 scripts/smoke.sh app-store
 ```
 
-Options: `app-store [data-dir] [--picture file.png]`
+Options: `app-store [data-dir] [--picture file.png]` (or `app-store --help` / `-h`)
 
 - `data-dir` overrides the default `x0xd` data directory.
 - `--picture file.png` renders the window, saves a screenshot after the first draw, and exits.
+- `-h`, `--help` prints the pre-alpha usage text to stdout and exits `0` without opening a window.
 
 ## Code
 
 | File | Holds |
 |---|---|
+| `manifest.blood` | `AppManifest` v1 parser, 64 KiB cap, 64-hex validation, and fail-closed `TargetDecision` (`wasm-web` reserved for v1.1) |
+| `manifest_tests.blood` | unit tests for v1 manifest schema, hex/size/JSON validation, and fail-closed target decisions |
 | `catalog.blood` | seeded pre-alpha toy apps and `ant::` ID helpers |
 | `view.blood` | pure Blood UI layout, pre-alpha banner, status bar, catalog cards, and stub panels |
-| `main.blood` | CLI options, read-only background `x0xd` poller, and window runner |
+| `main.blood` | CLI options (`--help`/`-h`), read-only background `x0xd` poller, and window runner |
 | `smoke.py` | runs the packaged app against a fake loopback `x0xd` and verifies GET-only + PNG output |
