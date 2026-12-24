@@ -32,7 +32,7 @@ if [[ "$EXT" == zip ]]; then cygpath -w "$BIN" >> "$GITHUB_PATH"; else echo "$BI
 if [[ "$(uname -s)" == Linux ]]; then
   sudo apt-get update -q
   sudo apt-get install -qy --no-install-recommends clang-19 lld-19 libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
-    libxkbcommon-dev libxcb1-dev libxcb-randr0-dev mesa-vulkan-drivers xvfb xauth fonts-dejavu-core
+    libxkbcommon-dev libxcb1-dev libxcb-randr0-dev mesa-vulkan-drivers xvfb xauth imagemagick fonts-dejavu-core
   SUM="WGPU_SHA256_$(uname -m)"
   fetch "https://github.com/gfx-rs/wgpu-native/releases/download/v$WGPU_VERSION/wgpu-linux-$(uname -m)-release.zip" "${!SUM}" "$WORK/wgpu.zip"
   unzip -q "$WORK/wgpu.zip" -d "$WORK/wgpu"
@@ -41,11 +41,15 @@ if [[ "$(uname -s)" == Linux ]]; then
   # The package carries its own copy of libwgpu_native.so in lib/.
   cat > "$WORK/cc" <<'CC'
 #!/bin/sh
-# Blood bans inline assembly in C, but this file of its own UI package uses it to name the
-# libraries to link.
-for a in "$@"; do
-  case "$a" in */linux/shell_linux.c) set -- "$@" -fgnu-inline-asm; break ;; esac
-done
+# Blood bans inline assembly in C, but these files of its own UI package use it to name
+# the libraries to link.
+case "$*" in
+  */linux/*_linux.c*)
+    for a in "$@"; do
+      shift
+      [ "$a" = -fno-gnu-inline-asm ] || set -- "$@" "$a"
+    done ;;
+esac
 exec clang-19 -DUI_LINUX_HAS_WGPU=1 -Wno-unused-command-line-argument "-Wl,-rpath,\$ORIGIN/lib" "$@"
 CC
   chmod +x "$WORK/cc"

@@ -14,8 +14,7 @@ import tempfile
 import threading
 import time
 
-if os.name == "nt":
-    import windows_picture
+import window_picture
 
 TOKEN = "smoke-token"
 START = time.time()
@@ -114,6 +113,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def check_exit(picture, run):
+    """The app takes its own picture, then closes."""
+    try:
+        code = run.wait(timeout=120)
+    except subprocess.TimeoutExpired:
+        run.kill()
+        bad.append(f"{picture.name}: still running after two minutes")
+        return
+    if code != 0:
+        bad.append(f"{picture.name}: exit {code}")
+    if not picture.is_file() or not picture.read_bytes().startswith(b"\x89PNG"):
+        bad.append(f"{picture.name}: no picture")
+
+
+def photograph(picture, run):
+    """Takes the picture from outside, before the app closes itself at about 25 seconds."""
+    time.sleep(22)
+    if run.poll() is not None:
+        bad.append(f"{picture.name}: the app stopped early, exit {run.returncode}")
+        return
+    colours = window_picture.save(run.pid, picture)
+    if colours < 200:
+        bad.append(f"{picture.name}: the window is blank or missing ({colours} colours)")
+    run.kill()
+    run.wait()
+
+
 def main():
     program, out = str(pathlib.Path(sys.argv[1]).resolve()), pathlib.Path(sys.argv[2]).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -125,30 +151,16 @@ def main():
         (data / "api.port").write_text(f"127.0.0.1:{server.server_port}")
         (data / "api-token").write_text(TOKEN)
         env = {**os.environ, "XDG_CONFIG_HOME": tmp}
-        runs = []
-        for pane in ("traffic", "spaces"):
-            picture = out / f"{pane}.png"
+        panes = [(out / "traffic.png", ["--traffic"]), (out / "spaces.png", ["--spaces", "--card"])]
+        for picture, _ in panes:
             picture.unlink(missing_ok=True)
-            args = [program, str(data), f"--{pane}", "--picture", str(picture)] + (["--card"] if pane == "spaces" else [])
-            runs.append((picture, subprocess.Popen(args, env=env)))
-        if os.name == "nt":
-            # Before the app closes itself, which it does about 25 seconds after it starts.
-            time.sleep(18)
-            for picture, run in runs:
-                colours = windows_picture.save(run.pid, picture)
-                if colours < 50:
-                    bad.append(f"{picture.name}: the window is blank or missing ({colours} colours)")
-        for picture, run in runs:
-            try:
-                code = run.wait(timeout=120)
-            except subprocess.TimeoutExpired:
-                run.kill()
-                bad.append(f"{picture.name}: still running after two minutes")
-                continue
-            if code != 0:
-                bad.append(f"{picture.name}: exit {code}")
-            if not picture.is_file() or not picture.read_bytes().startswith(b"\x89PNG"):
-                bad.append(f"{picture.name}: no picture")
+        start = lambda picture, args: subprocess.Popen([program, str(data), *args, "--picture", str(picture)], env=env)
+        if sys.platform == "darwin":
+            for picture, run in [(picture, start(picture, args)) for picture, args in panes]:
+                check_exit(picture, run)
+        else:
+            for picture, args in panes:
+                photograph(picture, start(picture, args))
     if "/diagnostics/gossip" not in seen:
         bad.append("never read the traffic figures")
     if bad:

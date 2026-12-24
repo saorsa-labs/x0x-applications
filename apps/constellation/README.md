@@ -74,7 +74,8 @@ Options: `constellation [data-dir] [--traffic | --spaces] [--picture file.png [-
 
 - `data-dir` picks another daemon, such as `~/.local/share/x0x-alice`.
 - `--picture` opens the window for about 25 seconds, saves a picture and quits. `--card` picks
-  something to show in it. On Windows no picture is saved yet: Blood cannot read back a window it shows.
+  something to show in it. Only the Mac version saves one so far: elsewhere
+  Blood cannot read back a window it shows.
 
 ## What it does with your daemon
 

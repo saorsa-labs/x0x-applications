@@ -1,9 +1,13 @@
-"""Saves a picture of a program's window on Windows, where Blood's own screenshot of a shown window fails."""
+"""Saves a picture of a program's window on Windows and Linux, where Blood cannot read back a window it shows."""
 
 import ctypes
+import os
 import struct
+import subprocess
 import zlib
-from ctypes import wintypes
+
+if os.name == "nt":
+    from ctypes import wintypes
 
 PW_RENDERFULLCONTENT = 2
 
@@ -26,7 +30,17 @@ def window_of(pid):
 
 
 def save(pid, path):
-    """Writes the window of `pid` to `path` as a PNG. Returns how many colours it holds, 0 with no window."""
+    """Writes a PNG of the window to `path`. Returns how many colours it holds, 0 with no window."""
+    return save_windows(pid, path) if os.name == "nt" else save_x11(path)
+
+
+def save_x11(path):
+    """The whole X screen, which on a CI runner holds nothing but the app."""
+    subprocess.run(["import", "-window", "root", str(path)], check=True)
+    return int(subprocess.check_output(["identify", "-format", "%k", str(path)]))
+
+
+def save_windows(pid, path):
     user, gdi = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
     for f in (user.GetDC, gdi.CreateCompatibleDC, gdi.CreateCompatibleBitmap, gdi.SelectObject):
         f.restype = ctypes.c_void_p
