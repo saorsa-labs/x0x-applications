@@ -23,8 +23,15 @@ import window_picture
 TOKEN = "app-store-smoke-token"
 AGENT_ID = "a1" * 32
 MACHINE_ID = "b1" * 32
+REQUIRED_PATHS = ("/health", "/agent")
+state_lock = threading.Lock()
 bad = []
 seen = set()
+
+
+def required_paths_seen():
+    with state_lock:
+        return all(path in seen for path in REQUIRED_PATHS)
 
 
 def reply(path):
@@ -58,25 +65,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         auth = self.headers.get("Authorization")
-        if self.path == "/health":
-            if auth is not None:
-                bad.append("bearer token sent on unauthenticated /health")
-        else:
-            if auth != f"Bearer {TOKEN}":
-                bad.append(f"no token on {self.path}")
         body = reply(self.path)
-        if body is None:
-            bad.append(f"unexpected path {self.path}")
-        seen.add(self.path)
+        with state_lock:
+            if self.path == "/health":
+                if auth is not None:
+                    bad.append("bearer token sent on unauthenticated /health")
+            else:
+                if auth != f"Bearer {TOKEN}":
+                    bad.append(f"no token on {self.path}")
+            if body is None:
+                bad.append(f"unexpected path {self.path}")
         data = json.dumps(body or {}).encode()
         self.send_response(200 if body else 404)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+        with state_lock:
+            seen.add(self.path)
 
     def refuse(self):
-        bad.append(f"{self.command} {self.path}")
+        with state_lock:
+            bad.append(f"{self.command} {self.path}")
         self.send_error(405)
 
     do_POST = do_PUT = do_PATCH = do_DELETE = refuse
@@ -118,20 +128,24 @@ def check_exit(picture, run):
         code = run.wait(timeout=60)
     except subprocess.TimeoutExpired:
         run.kill()
-        bad.append(f"{picture.name}: still running after 60 seconds")
+        with state_lock:
+            bad.append(f"{picture.name}: still running after 60 seconds")
         return
     if code != 0:
-        bad.append(f"{picture.name}: exit {code}")
+        with state_lock:
+            bad.append(f"{picture.name}: exit {code}")
     if not picture.is_file():
-        bad.append(f"{picture.name}: no picture written")
+        with state_lock:
+            bad.append(f"{picture.name}: no picture written")
         return
     ok, detail = png_non_blank(picture)
     if not ok:
-        bad.append(f"{picture.name}: {detail}")
+        with state_lock:
+            bad.append(f"{picture.name}: {detail}")
 
 
 def photograph(picture, run):
-    """On Linux/Windows retry capturing the window for up to ~30s until non-blank and large enough."""
+    """On Linux/Windows capture a non-blank window frame and keep running until /health and /agent are probed (up to ~30s total)."""
     deadline = time.monotonic() + 30.0
     last_colours = 0
     last_detail = "no frame captured"
@@ -140,7 +154,8 @@ def photograph(picture, run):
         time.sleep(1.0)
         while time.monotonic() < deadline:
             if run.poll() is not None:
-                bad.append(f"{picture.name}: app stopped early, exit {run.returncode}")
+                with state_lock:
+                    bad.append(f"{picture.name}: app stopped early, exit {run.returncode}")
                 return
             try:
                 colours = window_picture.save(run.pid, picture)
@@ -160,10 +175,17 @@ def photograph(picture, run):
                 last_detail = f"only {colours} colour(s)"
             time.sleep(0.5)
         if not captured:
-            bad.append(
-                f"{picture.name}: window is blank, too small, or missing after 30s "
-                f"({last_colours} colours; {last_detail})"
-            )
+            with state_lock:
+                bad.append(
+                    f"{picture.name}: window is blank, too small, or missing after 30s "
+                    f"({last_colours} colours; {last_detail})"
+                )
+        while captured and not required_paths_seen() and time.monotonic() < deadline:
+            if run.poll() is not None:
+                with state_lock:
+                    bad.append(f"{picture.name}: app stopped early, exit {run.returncode}")
+                return
+            time.sleep(0.25)
     finally:
         if run.poll() is None:
             run.kill()
@@ -191,12 +213,15 @@ def main():
         else:
             photograph(picture, run)
 
-    for required in ("/health", "/agent"):
-        if required not in seen:
-            bad.append(f"never requested {required}")
-    if bad:
-        sys.exit("smoke failed:\n  " + "\n  ".join(dict.fromkeys(bad)))
-    print(f"smoke passed: {len(seen)} paths read, bare /health verified, all GET; picture at {picture}")
+    with state_lock:
+        for required in REQUIRED_PATHS:
+            if required not in seen:
+                bad.append(f"never requested {required}")
+        failures = list(dict.fromkeys(bad))
+        seen_count = len(seen)
+    if failures:
+        sys.exit("smoke failed:\n  " + "\n  ".join(failures))
+    print(f"smoke passed: {seen_count} paths read, bare /health verified, all GET; picture at {picture}")
 
 
 main()
