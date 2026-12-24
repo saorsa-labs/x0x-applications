@@ -14,6 +14,9 @@ import tempfile
 import threading
 import time
 
+if os.name == "nt":
+    import windows_picture
+
 TOKEN = "smoke-token"
 START = time.time()
 NAMES = ["Ada", "Basil", "Clio", "Dove", "Echo", "Fern", None, "Gale", "Hugo", None, "Iris", "Juno"]
@@ -128,6 +131,13 @@ def main():
             picture.unlink(missing_ok=True)
             args = [program, str(data), f"--{pane}", "--picture", str(picture)] + (["--card"] if pane == "spaces" else [])
             runs.append((picture, subprocess.Popen(args, env=env)))
+        if os.name == "nt":
+            # Before the app closes itself, which it does about 25 seconds after it starts.
+            time.sleep(18)
+            for picture, run in runs:
+                colours = windows_picture.save(run.pid, picture)
+                if colours < 50:
+                    bad.append(f"{picture.name}: the window is blank or missing ({colours} colours)")
         for picture, run in runs:
             try:
                 code = run.wait(timeout=120)

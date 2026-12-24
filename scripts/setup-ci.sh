@@ -41,6 +41,11 @@ if [[ "$(uname -s)" == Linux ]]; then
   # The package carries its own copy of libwgpu_native.so in lib/.
   cat > "$WORK/cc" <<'CC'
 #!/bin/sh
+# Blood bans inline assembly in C, but this file of its own UI package uses it to name the
+# libraries to link.
+for a in "$@"; do
+  case "$a" in */linux/shell_linux.c) set -- "$@" -fgnu-inline-asm; break ;; esac
+done
 exec clang-19 -DUI_LINUX_HAS_WGPU=1 -Wno-unused-command-line-argument "-Wl,-rpath,\$ORIGIN/lib" "$@"
 CC
   chmod +x "$WORK/cc"
