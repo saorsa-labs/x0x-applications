@@ -1,7 +1,8 @@
 """Runs the packaged App Store against a fake loopback x0xd and saves a screenshot.
 
 Usage: smoke.py PROGRAM OUT_DIR. Fails if the app does not start, sends anything but GET,
-skips the bearer token, fails to probe /health and /agent, or saves a missing/blank PNG.
+sends a bearer token on /health, skips the bearer token on authenticated endpoints, fails
+to probe /health and /agent, or saves a missing/blank PNG.
 Every name, id, and figure here is invented.
 """
 
@@ -37,6 +38,12 @@ def reply(path):
             "human_name": None,
             "user_id": "d0" * 32,
         }
+    if path == "/stores":
+        return {"ok": True, "stores": []}
+    if path == "/contacts":
+        return {"ok": True, "contacts": []}
+    if path == "/identity/revocations":
+        return {"revocations": [], "unsendable_records": 0}
     return None
 
 
@@ -50,8 +57,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
 
     def do_GET(self):
-        if self.headers.get("Authorization") != f"Bearer {TOKEN}":
-            bad.append(f"no token on {self.path}")
+        auth = self.headers.get("Authorization")
+        if self.path == "/health":
+            if auth is not None:
+                bad.append("bearer token sent on unauthenticated /health")
+        else:
+            if auth != f"Bearer {TOKEN}":
+                bad.append(f"no token on {self.path}")
         body = reply(self.path)
         if body is None:
             bad.append(f"unexpected path {self.path}")
@@ -157,7 +169,7 @@ def main():
             bad.append(f"never requested {required}")
     if bad:
         sys.exit("smoke failed:\n  " + "\n  ".join(dict.fromkeys(bad)))
-    print(f"smoke passed: {len(seen)} paths read, all GET; picture at {picture}")
+    print(f"smoke passed: {len(seen)} paths read, bare /health verified, all GET; picture at {picture}")
 
 
 main()

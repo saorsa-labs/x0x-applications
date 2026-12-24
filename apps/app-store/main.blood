@@ -1,13 +1,48 @@
-/// Pre-alpha x0x App Store desktop shell. Read-only GET probe against local x0xd.
+/// Pre-alpha x0x App Store desktop shell.
+/// Probes local `x0xd` (bare `/health` first, then authenticated loopback reads),
+/// checks `ant` CLI availability, and loads/verifies live x0x store listings through
+/// subjective Web-of-Trust with fallback to the 3 pre-alpha seeded toy apps.
 namespace x0x_app_store
 
 pub enum Reading {
     Status(x0x_base.daemon.DaemonStatus)
+    Ant(x0x_base.ant.AntStatus)
+    Catalog(x0x_app_store.live.LiveCatalogResult)
 }
 
-priv fn watch(dir: str, bin_path: str, feed: std.sync.Channel<Reading>) needs { std.sys.Fs, http.Client, std.tasks.Tasks } {
+priv fn now_unix_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
+}
+
+priv fn watch(
+    dir: str,
+    bin_path: str,
+    ant_fallback: str,
+    host_target: str,
+    env_vars: Vec<(str, str)>,
+    feed: std.sync.Channel<Reading>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks } {
+    let cycle: u64 = 0
     loop {
-        let _ = feed.try_send(Reading.Status(x0x_base.daemon.probe_with_binary(dir, bin_path)))
+        if cycle == 0 || (cycle % 15) == 0 {
+            let _ = feed.try_send(Reading.Ant(x0x_base.ant.probe_with_env(ant_fallback, env_vars.clone())))
+        }
+        let probed = x0x_base.daemon.probe_with_endpoint(dir, bin_path)
+        let _ = feed.try_send(Reading.Status(move probed.status))
+
+        if probed.endpoint is .Some(ep) {
+            let live = x0x_app_store.live.load_live_catalog(ep, now_unix_secs(), host_target)
+            let _ = feed.try_send(Reading.Catalog(move live))
+        } else {
+            let _ = feed.try_send(Reading.Catalog(x0x_app_store.live.LiveCatalogResult {
+                apps: []
+                stores_scanned: 0
+                live_mode: false
+            }))
+        }
+
+        cycle += 1
         let done = try { std.tasks.sleep(std.time.millis(2000))?; false } catch { std.tasks.Cancelled {} => true }
         if done { break }
     }
@@ -16,12 +51,13 @@ priv fn watch(dir: str, bin_path: str, feed: std.sync.Channel<Reading>) needs { 
 struct Options {
     dir: str
     bin_path: str
+    ant_fallback: str
     picture: str
     help: bool
 }
 
 pub fn help_text() -> str {
-    "PRE-ALPHA / PRE-LAUNCH TEST\n\nx0x App Store desktop client (seeded toy fixtures only; no uploads, downloads, installs, or payments).\n\nUsage:\n  app-store [data-dir] [--picture file.png]\n  app-store --help | -h\n\nOptions:\n  data-dir            Override the default x0xd data directory (read-only GET probe)\n  --picture file.png  Render the window, save a PNG screenshot after first draw, and exit\n  -h, --help          Show this usage text and exit\n"
+    "PRE-ALPHA / PRE-LAUNCH TEST\n\nx0x App Store desktop client (read-only live x0xd store discovery + subjective WoT, with seeded toy fallback; no automatic downloads, installs, uploads, or payments).\n\nUsage:\n  app-store [data-dir] [--picture file.png]\n  app-store --help | -h\n\nOptions:\n  data-dir            Override the default x0xd data directory (loopback read-only)\n  --picture file.png  Render the window, save a PNG screenshot after first draw, and exit\n  -h, --help          Show this usage text and exit\n"
 }
 
 /// `[data-dir] [--picture file.png]`; default data-dir matches `x0xd`.
@@ -31,6 +67,7 @@ priv fn options() -> Options needs { std.sys.Env } {
     let out = Options {
         dir: x0x_base.places.data_dir(os, homes)
         bin_path: x0x_base.bootstrap.install_path(os, homes)
+        ant_fallback: x0x_base.ant.default_fallback_path(os, homes)
         picture: ""
         help: false
     }
@@ -57,19 +94,21 @@ const SNAP_FALLBACK: u64 = 20
 /// Longer hold on non-macOS so external smoke capture can photograph the window.
 const SNAP_EXTERNAL: u64 = 48
 
-pub fn main() -> u8 needs { std.sys.Host } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots } {
     let opts = options()
     if opts.help {
         return try { std.sys.Stdio.write_out(help_text())?; 0 } catch {
             std.sys.IoError { .. } => 1
         }
     }
+    let env_snapshot = std.sys.Env.vars()
+    let host_target = x0x_app_store.manifest.current_host_target()
     let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { ui.WindowHost, http.DnsLookup, std.tasks.PoolTasks, http.ClientFetch(cfg) } {
-        let feed = std.sync.Channel.new<Reading>(8)
+        let feed = std.sync.Channel.new<Reading>(16)
         defer std.sync.Channel.release(move feed)
         scope {
-            let reader = fork { watch(opts.dir, opts.bin_path, feed) }
+            let reader = fork { watch(opts.dir, opts.bin_path, opts.ant_fallback, host_target, env_snapshot, feed) }
             let r = ui.app.Runner.open<ui.app.Main, x0x_app_store.view.Msg>()
             defer r.close()
             let s = x0x_app_store.view.State { data_dir: opts.dir.clone() }
@@ -87,6 +126,20 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         while feed.try_recv() is .Ok(got) {
                             match move got {
                                 .Status(st) => { s.status = .Some(move st); s.probed = true }
+                                .Ant(ast) => { s.ant_status = .Some(move ast) }
+                                .Catalog(cat) => {
+                                    s.stores_scanned = cat.stores_scanned
+                                    if cat.live_mode && !cat.apps.is_empty() {
+                                        s.apps = move cat.apps
+                                        s.live_mode = true
+                                    } else {
+                                        s.apps = x0x_app_store.catalog.seeded_apps()
+                                        s.live_mode = false
+                                    }
+                                    if s.selected >= s.apps.len() {
+                                        s.selected = 0
+                                    }
+                                }
                             }
                         }
                     } else {

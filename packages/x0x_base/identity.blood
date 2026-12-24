@@ -1,4 +1,4 @@
-/// Agent identity derivation and external signing input framing for x0x.
+/// Agent identity derivation, external signing input framing, and ML-DSA-65 + agent_id verification.
 namespace x0x_base.identity
 
 /// Length in bytes of an ML-DSA-65 public key.
@@ -16,6 +16,44 @@ pub const SIGN_ALGORITHM: str = "x0x.agent-sign.v2.ml-dsa-65"
 pub enum IdentityError {
     WrongKeyLength
     BadHex
+}
+
+/// Typed error for `verify_signed_record`; deliberately contains no bearer token material.
+@derive(Copy, Eq, Show)
+pub enum VerifyError {
+    BadBase64
+    WrongKeyLength
+    BadAgentId
+    AgentIdMismatch
+    InvalidInput
+    NonLoopbackEndpoint
+    BadToken
+    HttpError
+    InvalidSignature
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AgentVerifyRequest {
+    pub payload_b64: str
+    pub signature_b64: str
+    pub public_key_b64: str
+    pub context: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AgentVerifyResponse {
+    pub ok: Option<bool> = .None
+    pub valid: Option<bool> = .None
+    pub algorithm: Option<str> = .None
+}
+
+priv fn ct_eq_32(a: [u8; 32], b: [u8]) -> bool {
+    if b.len != 32 { return false }
+    let diff: u8 = 0
+    for i in 0..32u64 {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0
 }
 
 /// Derives the 32-byte agent ID as SHA-256("AUTONOMI_PEER_ID_V2:" || pubkey_bytes).
@@ -56,11 +94,107 @@ pub fn agent_id_matches(pubkey_hex: str, claimed_agent_id_hex: str) -> bool {
         .Ok(d) => d
         .Err(_) => return false
     }
-    let diff: u8 = 0
-    for i in 0..32u64 {
-        diff = diff | (derived[i] ^ claimed[i])
+    ct_eq_32(derived, claimed.view_of())
+}
+
+priv fn decode_expected_agent_id(expected_agent_id: str) -> Vec<u8> fails { VerifyError } {
+    if expected_agent_id.len() != 64 || !std.enc.is_lower_hex(expected_agent_id) {
+        fail VerifyError.BadAgentId
     }
-    diff == 0
+    let bytes = try { std.enc.hex_decode_vec(expected_agent_id)? } catch {
+        _ => fail VerifyError.BadAgentId
+    }
+    if bytes.len() != 32 {
+        fail VerifyError.BadAgentId
+    }
+    move bytes
+}
+
+priv fn check_agent_binding(pubkey_bytes: [u8], expected_agent_bytes: [u8]) fails { VerifyError } {
+    let derived = try { agent_id_from_public_key(pubkey_bytes)? } catch {
+        IdentityError.WrongKeyLength => fail VerifyError.WrongKeyLength
+        IdentityError.BadHex => fail VerifyError.BadAgentId
+    }
+    if !ct_eq_32(derived, expected_agent_bytes) {
+        fail VerifyError.AgentIdMismatch
+    }
+}
+
+/// Verifies that a signed record's ML-DSA-65 public key derives `expected_agent_id` locally
+/// (constant-time, BEFORE any network call) and that loopback `POST /agent/verify` returns
+/// HTTP 200 with `ok: true` and `valid: true`, then re-checks the agent_id binding.
+/// Never includes the bearer token in any error or Show output.
+pub fn verify_signed_record(
+    endpoint: x0x_base.daemon.Endpoint,
+    expected_agent_id: str,
+    pubkey_b64: str,
+    payload_b64: str,
+    sig_b64: str,
+    context: str,
+) needs { http.Client } fails { VerifyError } {
+    let expected_bytes = decode_expected_agent_id(expected_agent_id)?
+    if pubkey_b64.is_empty() || payload_b64.is_empty() || sig_b64.is_empty() {
+        fail VerifyError.BadBase64
+    }
+    if context.is_empty() || context.len() > 64 {
+        fail VerifyError.InvalidInput
+    }
+    let pubkey_bytes = try { std.enc.base64_decode_vec_with(pubkey_b64, .Standard, .Strict)? } catch {
+        _ => fail VerifyError.BadBase64
+    }
+    if pubkey_bytes.len() != ML_DSA_65_PUBKEY_LEN {
+        fail VerifyError.WrongKeyLength
+    }
+    check_agent_binding(pubkey_bytes.view_of(), expected_bytes.view_of())?
+
+    let payload_bytes = try { std.enc.base64_decode_vec_with(payload_b64, .Standard, .Strict)? } catch {
+        _ => fail VerifyError.BadBase64
+    }
+    if payload_bytes.is_empty() {
+        fail VerifyError.InvalidInput
+    }
+    let sig_bytes = try { std.enc.base64_decode_vec_with(sig_b64, .Standard, .Strict)? } catch {
+        _ => fail VerifyError.BadBase64
+    }
+    if sig_bytes.is_empty() {
+        fail VerifyError.InvalidInput
+    }
+
+    if !x0x_base.daemon.is_loopback_base(endpoint.base) {
+        fail VerifyError.NonLoopbackEndpoint
+    }
+    if !x0x_base.daemon.is_valid_token(endpoint.token) {
+        fail VerifyError.BadToken
+    }
+    let base_req = try { x0x_base.daemon.build_auth_request(endpoint, .Post, "/agent/verify")? } catch {
+        _ => fail VerifyError.BadToken
+    }
+    let body_json = std.json.encode<AgentVerifyRequest>(AgentVerifyRequest {
+        payload_b64: payload_b64.clone()
+        signature_b64: sig_b64.clone()
+        public_key_b64: pubkey_b64.clone()
+        context: context.clone()
+    })
+    let req = (move base_req).with_json_body(body_json)
+    let resp = try { http.Client.execute(req)? } catch {
+        _ => fail VerifyError.HttpError
+    }
+
+    if resp.status != 200u16 {
+        fail VerifyError.HttpError
+    }
+    let parsed = try { resp.json<AgentVerifyResponse>()? } catch {
+        _ => fail VerifyError.HttpError
+    }
+    if parsed.ok != .Some(true) || parsed.valid != .Some(true) {
+        fail VerifyError.InvalidSignature
+    }
+    if parsed.algorithm is .Some(alg) {
+        if alg != SIGN_ALGORITHM {
+            fail VerifyError.InvalidSignature
+        }
+    }
+    check_agent_binding(pubkey_bytes.view_of(), expected_bytes.view_of())?
 }
 
 /// Builds the exact domain-separated bytes signed by `POST /agent/sign`:

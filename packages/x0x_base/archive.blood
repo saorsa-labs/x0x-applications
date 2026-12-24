@@ -1,4 +1,6 @@
-/// Fail-closed archive path and entry validator (zip-slip, symlinks, special files, mode bits).
+/// Fail-closed archive path, entry, size-cap, and collision validator
+/// (zip-slip, symlinks, special files, mode bits, Windows reserved names,
+/// trailing dots/spaces, case-insensitive collisions, and checked byte caps).
 namespace x0x_base.archive
 
 pub const MODE_SETUID: u32 = 0x0800u32
@@ -8,6 +10,19 @@ pub const MODE_SPECIAL_BITS: u32 = 0x0E00u32
 pub const MODE_FILE_TYPE_MASK: u32 = 0xF000u32
 pub const MODE_TYPE_REG: u32 = 0x8000u32
 pub const MODE_TYPE_DIR: u32 = 0x4000u32
+
+pub const DEFAULT_MAX_ENTRIES: u64 = 4096
+pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 268_435_456   // 256 MiB
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 536_870_912   // 512 MiB
+
+@derive(Copy, Eq, Show)
+pub struct ArchiveLimits {
+    pub max_entries: u64 = DEFAULT_MAX_ENTRIES
+    pub max_entry_bytes: u64 = DEFAULT_MAX_ENTRY_BYTES
+    pub max_total_bytes: u64 = DEFAULT_MAX_TOTAL_BYTES
+}
+
+pub const DEFAULT_LIMITS: ArchiveLimits = ArchiveLimits {}
 
 @derive(Copy, Eq, Show)
 pub enum EntryKind {
@@ -26,6 +41,7 @@ pub struct ArchiveEntry {
     pub path: str
     pub kind: EntryKind
     pub mode: u32
+    pub size: u64 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -37,8 +53,59 @@ pub enum ArchiveError {
     ParentTraversal
     ControlCharacter
     EmptyComponent
+    TrailingDotOrSpace
+    ReservedDeviceName
     SpecialEntryKind
     UnsafeModeBits
+    TooManyEntries
+    EntryTooLarge
+    TotalSizeTooLarge
+    SizeOverflow
+    CaseInsensitiveCollision
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Checks if a path component's stem (before the first '.', ignoring trailing spaces,
+/// case-insensitive) is a Windows reserved DOS device name: CON, PRN, AUX, NUL, COM1..COM9, LPT1..LPT9.
+pub fn is_windows_reserved_name(component: str) -> bool {
+    let stem_end = component.len()
+    for i in 0..component.len() {
+        if component.byte(i) == '.' {
+            stem_end = i
+            break
+        }
+    }
+    while stem_end > 0 && component.byte(stem_end - 1) == ' ' {
+        stem_end -= 1
+    }
+    if stem_end == 3 {
+        let a = ascii_upper_byte(component.byte(0))
+        let b = ascii_upper_byte(component.byte(1))
+        let c = ascii_upper_byte(component.byte(2))
+        if a == 'C' && b == 'O' && c == 'N' { return true }
+        if a == 'P' && b == 'R' && c == 'N' { return true }
+        if a == 'A' && b == 'U' && c == 'X' { return true }
+        if a == 'N' && b == 'U' && c == 'L' { return true }
+        return false
+    }
+    if stem_end == 4 {
+        let a = ascii_upper_byte(component.byte(0))
+        let b = ascii_upper_byte(component.byte(1))
+        let c = ascii_upper_byte(component.byte(2))
+        let d = component.byte(3)
+        if d >= '1' && d <= '9' {
+            if a == 'C' && b == 'O' && c == 'M' { return true }
+            if a == 'L' && b == 'P' && c == 'T' { return true }
+        }
+    }
+    false
 }
 
 priv fn check_path(path: str, allow_trailing_slash: bool) fails { ArchiveError } {
@@ -71,6 +138,9 @@ priv fn check_path(path: str, allow_trailing_slash: bool) fails { ArchiveError }
             let seg: view str = path[start..i]
             if seg == ".." { fail ArchiveError.ParentTraversal }
             if seg == "." { fail ArchiveError.EmptyComponent }
+            let last = path.byte(i - 1)
+            if last == '.' || last == ' ' { fail ArchiveError.TrailingDotOrSpace }
+            if is_windows_reserved_name("$seg") { fail ArchiveError.ReservedDeviceName }
             count += 1
             start = i + 1
         }
@@ -101,7 +171,7 @@ priv fn validate_mode(kind: EntryKind, mode: u32) fails { ArchiveError } {
     }
 }
 
-pub fn validate_entry(entry: ArchiveEntry) fails { ArchiveError } {
+pub fn validate_entry_with_limits(entry: ArchiveEntry, limits: ArchiveLimits) fails { ArchiveError } {
     let allow_slash = entry.kind == .Directory
     check_path(entry.path, allow_slash)?
     // Symlinks are refused fail-closed to prevent chained symlink escapes; x0x archives do not need them.
@@ -110,8 +180,66 @@ pub fn validate_entry(entry: ArchiveEntry) fails { ArchiveError } {
         .Symlink | .HardLink | .CharDevice | .BlockDevice | .Fifo | .Special => fail ArchiveError.SpecialEntryKind
     }
     validate_mode(entry.kind, entry.mode)?
+    if entry.size > limits.max_entry_bytes {
+        fail ArchiveError.EntryTooLarge
+    }
+}
+
+pub fn validate_entry(entry: ArchiveEntry) fails { ArchiveError } {
+    validate_entry_with_limits(entry, DEFAULT_LIMITS)?
 }
 
 pub fn is_safe_entry(entry: ArchiveEntry) -> bool {
     (try validate_entry(entry)).is_ok()
+}
+
+/// Normalizes an already-validated archive path to ASCII lowercase with any trailing '/'
+/// stripped, for cross-platform case-insensitive collision detection.
+priv fn canonical_collision_key(path: str) -> str {
+    let end = path.len()
+    if end > 1 && path.byte(end - 1) == 47u8 {
+        end -= 1
+    }
+    let buf = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        buf.push_byte(ascii_lower_byte(path.byte(i)))
+    }
+    try { buf.into_str()? } catch { _ => path.clone() }
+}
+
+/// Validates an entire archive manifest fail-closed:
+/// - entry count cap (`limits.max_entries`)
+/// - per-entry path, kind, mode, and uncompressed size cap (`limits.max_entry_bytes`)
+/// - checked-addition total uncompressed size cap (`limits.max_total_bytes`)
+/// - case-insensitive path collision rejection across all entries
+pub fn validate_archive_with_limits(entries: Vec<ArchiveEntry>, limits: ArchiveLimits) -> u64 fails { ArchiveError } {
+    if entries.len() > limits.max_entries {
+        fail ArchiveError.TooManyEntries
+    }
+    let seen = std.BTreeSet.new<str>()
+    let total: u64 = 0
+    for e in entries {
+        validate_entry_with_limits(e, limits)?
+        let key = canonical_collision_key(e.path)
+        if seen.contains(key) {
+            fail ArchiveError.CaseInsensitiveCollision
+        }
+        let _ = seen.insert(move key)
+        let next_total = try { std.u64.checked_add(total, e.size)? } catch {
+            std.Overflow {} => fail ArchiveError.SizeOverflow
+        }
+        if next_total > limits.max_total_bytes {
+            fail ArchiveError.TotalSizeTooLarge
+        }
+        total = next_total
+    }
+    total
+}
+
+pub fn validate_archive(entries: Vec<ArchiveEntry>) -> u64 fails { ArchiveError } {
+    validate_archive_with_limits(entries, DEFAULT_LIMITS)?
+}
+
+pub fn is_safe_archive(entries: Vec<ArchiveEntry>) -> bool {
+    (try validate_archive(entries)).is_ok()
 }

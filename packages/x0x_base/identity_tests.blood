@@ -8,6 +8,16 @@ const GATE3_PAYLOAD: str = r#"{"app_id":"toy.hello","seq":1,"version":"0.1.0"}"#
 const GATE3_PAYLOAD_B64: str = "eyJhcHBfaWQiOiJ0b3kuaGVsbG8iLCJzZXEiOjEsInZlcnNpb24iOiIwLjEuMCJ9"
 const GATE3_DST_INPUT_SHA256: str = "295c42964242685c43913dd348cd466bc3ec61952aa90ae3d0238bb14518bcd6"
 
+priv fn gate3_pubkey_b64() -> str {
+    let pk = std.enc.hex_decode_vec(GATE3_PUBKEY_HEX) ?? []
+    std.enc.base64_str(pk.view_of(), .Standard)
+}
+
+priv fn dummy_sig_b64() -> str {
+    let sig: Vec<u8> = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]
+    std.enc.base64_str(sig.view_of(), .Standard)
+}
+
 test "gate3 live vector: agent_id derives from ML-DSA-65 public key with domain prefix" {
     let pk = std.enc.hex_decode_vec(GATE3_PUBKEY_HEX)?
     assert pk.len() == ML_DSA_65_PUBKEY_LEN
@@ -49,4 +59,105 @@ test "gate3 live vector: external_sign_input matches x0xd dst_input_sha256" {
     let dst2 = external_sign_input_str(GATE3_CONTEXT, GATE3_PAYLOAD)
     assert std.enc.hex_32(std.crypto.sha256(dst2.view_of())) == GATE3_DST_INPUT_SHA256
     assert SIGN_ALGORITHM == "x0x.agent-sign.v2.ml-dsa-65"
+}
+
+test "verify_signed_record accepts valid binding and HTTP 200 valid:true reply" {
+    let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: "verify-secret-tok" }
+    let pk_b64 = gate3_pubkey_b64()
+    let sig_b64 = dummy_sig_b64()
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/agent/verify",
+            200,
+            r#"{"ok":true,"valid":true,"algorithm":"x0x.agent-sign.v2.ml-dsa-65"}"#,
+        )
+        verify_signed_record(ep, GATE3_AGENT_ID, pk_b64, GATE3_PAYLOAD_B64, sig_b64, GATE3_CONTEXT)?
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].method == http.Method.Post
+        assert sent[0].url == "http://127.0.0.1:12700/agent/verify"
+        assert sent[0].headers.get("Authorization") == .Some("Bearer verify-secret-tok")
+        match sent[0].body {
+            http.ClientBody.Json { data } => {
+                let decoded = std.json.decode<AgentVerifyRequest>(data)?
+                assert decoded.payload_b64 == GATE3_PAYLOAD_B64
+                assert decoded.signature_b64 == sig_b64
+                assert decoded.public_key_b64 == pk_b64
+                assert decoded.context == GATE3_CONTEXT
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "verify_signed_record rejects forged key mismatch BEFORE any network call" {
+    let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: "tok-no-leak-111" }
+    // Construct a different valid-length 1952-byte key whose signature would verify for THAT key,
+    // while claiming GATE3_AGENT_ID.
+    let forged_pk = std.bytes.Bytes.zeroed(ML_DSA_65_PUBKEY_LEN)
+    forged_pk.set(0, 0x42u8)
+    let forged_b64 = std.enc.base64_str(forged_pk.view_of(), .Standard)
+    let sig_b64 = dummy_sig_b64()
+
+    provide { http.Client.Stub(.empty()) } {
+        // Even if the daemon stub would have said valid:true, we must refuse BEFORE calling it.
+        http.ClientStubCtrl.on_post("/agent/verify", 200, r#"{"ok":true,"valid":true}"#)
+        let r = try verify_signed_record(ep, GATE3_AGENT_ID, forged_b64, GATE3_PAYLOAD_B64, sig_b64, GATE3_CONTEXT)
+        assert r is .Err(VerifyError.AgentIdMismatch)
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/agent/verify", 200, r#"{"ok":true,"valid":true}"#)
+        let r = try verify_signed_record(ep, GATE3_FORGED_ID, gate3_pubkey_b64(), GATE3_PAYLOAD_B64, sig_b64, GATE3_CONTEXT)
+        assert r is .Err(VerifyError.AgentIdMismatch)
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "verify_signed_record rejects bad base64, wrong key length, non-loopback, valid:false, and non-200" {
+    let secret = "SECRET-VERIFY-TOKEN-NEVER-SHOW"
+    let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: secret.clone() }
+    let pk_b64 = gate3_pubkey_b64()
+    let sig_b64 = dummy_sig_b64()
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/agent/verify", 200, r#"{"ok":true,"valid":true}"#)
+
+        assert (try verify_signed_record(ep, GATE3_AGENT_ID, "!!!not-base64!!!", GATE3_PAYLOAD_B64, sig_b64, GATE3_CONTEXT)) is .Err(VerifyError.BadBase64)
+        let short_b64 = std.enc.base64_str([1u8, 2u8, 3u8], .Standard)
+        assert (try verify_signed_record(ep, GATE3_AGENT_ID, short_b64, GATE3_PAYLOAD_B64, sig_b64, GATE3_CONTEXT)) is .Err(VerifyError.WrongKeyLength)
+        assert (try verify_signed_record(ep, "not-a-hex-agent-id", pk_b64, GATE3_PAYLOAD_B64, sig_b64, GATE3_CONTEXT)) is .Err(VerifyError.BadAgentId)
+        assert (try verify_signed_record(ep, GATE3_AGENT_ID, pk_b64, "!!!bad!!!", sig_b64, GATE3_CONTEXT)) is .Err(VerifyError.BadBase64)
+        assert (try verify_signed_record(ep, GATE3_AGENT_ID, pk_b64, GATE3_PAYLOAD_B64, "!!!bad!!!", GATE3_CONTEXT)) is .Err(VerifyError.BadBase64)
+        assert (try verify_signed_record(ep, GATE3_AGENT_ID, pk_b64, GATE3_PAYLOAD_B64, sig_b64, "")) is .Err(VerifyError.InvalidInput)
+
+        let remote_ep = x0x_base.daemon.Endpoint { base: "http://10.0.0.5:12700", token: secret.clone() }
+        assert (try verify_signed_record(remote_ep, GATE3_AGENT_ID, pk_b64, GATE3_PAYLOAD_B64, sig_b64, GATE3_CONTEXT)) is .Err(VerifyError.NonLoopbackEndpoint)
+
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/agent/verify", 200, r#"{"ok":true,"valid":false,"algorithm":"x0x.agent-sign.v2.ml-dsa-65"}"#)
+        let r = try verify_signed_record(ep, GATE3_AGENT_ID, pk_b64, GATE3_PAYLOAD_B64, sig_b64, GATE3_CONTEXT)
+        assert r is .Err(VerifyError.InvalidSignature)
+        assert !std.text.show(r).contains(secret)
+    }
+
+    for bad_status in [201u16, 400u16, 401u16, 500u16] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_post("/agent/verify", bad_status, r#"{"ok":true,"valid":true}"#)
+            let r = try verify_signed_record(ep, GATE3_AGENT_ID, pk_b64, GATE3_PAYLOAD_B64, sig_b64, GATE3_CONTEXT)
+            assert r is .Err(VerifyError.HttpError)
+            assert !std.text.show(r).contains(secret)
+        }
+    }
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/agent/verify", 200, r#"{"ok":true,"valid":true,"algorithm":"ed25519"}"#)
+        assert (try verify_signed_record(ep, GATE3_AGENT_ID, pk_b64, GATE3_PAYLOAD_B64, sig_b64, GATE3_CONTEXT)) is .Err(VerifyError.InvalidSignature)
+    }
 }

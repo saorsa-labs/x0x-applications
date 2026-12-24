@@ -1,0 +1,589 @@
+/// Typed loopback HTTP client for local `x0xd` KV stores, contacts, trust evaluation,
+/// and identity revocations.
+///
+/// Every call targets loopback `127.0.0.1` only, sends `Authorization: Bearer` on
+/// authenticated routes, percent-encodes topic/key path segments, enforces the 2 KiB
+/// (2048 decoded byte) value ceiling on `PUT`, requires explicit owner-anchored or
+/// `self_keyed` join policy (never a permissive join), and treats any store entry whose
+/// `writer.verified` is not `true` as untrusted.
+namespace x0x_base.stores
+
+/// Hard ceiling for `PUT /stores/:topic/:key` decoded value bytes (2 KiB).
+pub const MAX_STORE_VALUE_BYTES: u64 = 2048
+
+@derive(Eq, Show)
+pub enum StoreError {
+    NonLoopbackEndpoint
+    BadToken
+    InvalidInput(str)
+    ValueTooLarge { len: u64, limit: u64 }
+    InvalidJoinPolicy(str)
+    HttpError { status: u16, detail: str }
+    TransportError(str)
+    MalformedResponse(str)
+}
+
+@derive(Eq, Show)
+pub enum JoinPolicy {
+    /// Join an owner-anchored store; `expected_owner` must be 64 lowercase hex.
+    OwnerAnchored(str)
+    /// Join an owner-free `self_keyed` directory store (no `expected_owner`).
+    SelfKeyed
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StoreSummary {
+    pub id: str
+    pub topic: str
+    pub owner: Option<str> = .None
+    pub policy: str
+    pub version: u64 = 0
+    pub policy_version: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StoreKeyMeta {
+    pub key: str
+    pub content_type: Option<str> = .None
+    pub content_hash: Option<str> = .None
+    pub size: u64 = 0
+    pub updated_at: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WriterWire {
+    pub verified: Option<bool> = .None
+    pub agent: Option<str> = .None
+    pub rider: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct StoreEntry {
+    pub key: str
+    pub value_b64: str
+    pub value_bytes: Vec<u8>
+    pub content_type: Option<str>
+    pub content_hash: Option<str>
+    pub writer_verified: bool
+    pub writer_agent: Option<str>
+    pub writer_rider: Option<str>
+    pub created_at: Option<u64>
+    pub updated_at: Option<u64>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Contact {
+    pub agent_id: str
+    pub trust_level: str
+    pub label: Option<str> = .None
+    pub added_at: Option<u64> = .None
+    pub last_seen: Option<u64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RevocationRecord {
+    pub subject: str
+    pub subject_kind: str
+    pub issuer: str
+    pub revoked_at: u64
+    pub reason: Option<str> = .None
+    pub agent_id: Option<str> = .None
+    pub machine_id: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct TrustEvaluation {
+    pub decision: str
+}
+
+// --- Wire request/response payloads ---
+
+@derive(std.Json, Eq, Show)
+pub struct CreateStoreRequest {
+    pub name: str
+    pub topic: str
+    pub policy: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct JoinOwnerRequest {
+    pub expected_owner: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct JoinSelfKeyedRequest {
+    pub policy: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PutValueRequest {
+    pub value: str
+    pub content_type: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EvaluateTrustRequest {
+    pub agent_id: str
+    pub machine_id: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct OkEnvelope {
+    pub ok: Option<bool> = .None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ListStoresEnvelope {
+    pub ok: Option<bool> = .None
+    pub stores: Option<Vec<StoreSummary>> = .None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ListKeysEnvelope {
+    pub ok: Option<bool> = .None
+    pub keys: Option<Vec<StoreKeyMeta>> = .None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct GetValueEnvelope {
+    pub ok: Option<bool> = .None
+    pub key: Option<str> = .None
+    pub value: Option<str> = .None
+    pub content_type: Option<str> = .None
+    pub content_hash: Option<str> = .None
+    pub writer: Option<WriterWire> = .None
+    pub created_at: Option<u64> = .None
+    pub updated_at: Option<u64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ListContactsEnvelope {
+    pub ok: Option<bool> = .None
+    pub contacts: Option<Vec<Contact>> = .None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct TrustEvaluateEnvelope {
+    pub ok: Option<bool> = .None
+    pub decision: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ListRevocationsEnvelope {
+    pub revocations: Option<Vec<RevocationRecord>> = .None
+    pub unsendable_records: Option<u64> = .None
+}
+
+priv fn is_64_lower_hex(s: str) -> bool {
+    s.len() == 64 && std.enc.is_lower_hex(s)
+}
+
+/// Percent-encodes a single URL path segment (encoding `/` as `%2F`, spaces as `%20`, etc.).
+pub fn encode_path_segment(segment: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, segment, .Component)
+    out
+}
+
+priv fn require_non_empty(label: str, value: str) fails { StoreError } {
+    if value.trim().is_empty() {
+        fail StoreError.InvalidInput("$label must not be empty")
+    }
+}
+
+priv fn require_valid_segment(label: str, value: str) fails { StoreError } {
+    require_non_empty(label, value)?
+    if value == "." || value == ".." {
+        fail StoreError.InvalidInput("$label must not be '.' or '..'")
+    }
+    let start: u64 = 0
+    for i in 0..=value.len() {
+        let at_end = i == value.len()
+        if at_end || value.byte(i) == '/' {
+            let seg: view str = value[start..i]
+            if seg == "." || seg == ".." {
+                fail StoreError.InvalidInput("$label must not contain '.' or '..' path segments")
+            }
+            start = i + 1
+        }
+    }
+}
+
+priv fn build_req(e: x0x_base.daemon.Endpoint, method: http.Method, path: str) -> http.ClientRequest fails { StoreError } {
+    if !x0x_base.daemon.is_loopback_base(e.base) {
+        fail StoreError.NonLoopbackEndpoint
+    }
+    if !x0x_base.daemon.is_valid_token(e.token) {
+        fail StoreError.BadToken
+    }
+    try { x0x_base.daemon.build_auth_request(e, method, path)? } catch {
+        _ => fail StoreError.BadToken
+    }
+}
+
+// --- Pure request builders (unit-testable offline) ---
+
+pub fn build_list_stores_request(e: x0x_base.daemon.Endpoint) -> http.ClientRequest fails { StoreError } {
+    build_req(e, .Get, "/stores")?
+}
+
+pub fn build_create_store_request(
+    e: x0x_base.daemon.Endpoint,
+    name: str,
+    topic: str,
+    policy: Option<str> = .None,
+) -> http.ClientRequest fails { StoreError } {
+    require_non_empty("name", name)?
+    require_valid_segment("topic", topic)?
+    if policy is .Some(p) {
+        if p != "signed" && p != "append_only" && p != "self_keyed" {
+            fail StoreError.InvalidInput("unsupported store policy '$p'")
+        }
+    }
+    let req = build_req(e, .Post, "/stores")?
+    let body = std.json.encode<CreateStoreRequest>(CreateStoreRequest {
+        name: name.clone()
+        topic: topic.clone()
+        policy: policy.clone()
+    })
+    (move req).with_json_body(body)
+}
+
+pub fn build_join_store_request(
+    e: x0x_base.daemon.Endpoint,
+    topic: str,
+    policy: JoinPolicy,
+) -> http.ClientRequest fails { StoreError } {
+    require_valid_segment("topic", topic)?
+    let enc_topic = encode_path_segment(topic)
+    let path = "/stores/$enc_topic/join"
+    let req = build_req(e, .Post, path)?
+    let body = match policy {
+        .OwnerAnchored(owner) => {
+            if !is_64_lower_hex(owner) {
+                fail StoreError.InvalidJoinPolicy("expected_owner must be 64 lowercase hex characters")
+            }
+            std.json.encode<JoinOwnerRequest>(JoinOwnerRequest { expected_owner: owner.clone() })
+        }
+        .SelfKeyed => {
+            std.json.encode<JoinSelfKeyedRequest>(JoinSelfKeyedRequest { policy: "self_keyed" })
+        }
+    }
+    (move req).with_json_body(body)
+}
+
+pub fn build_list_keys_request(e: x0x_base.daemon.Endpoint, topic: str) -> http.ClientRequest fails { StoreError } {
+    require_valid_segment("topic", topic)?
+    let enc_topic = encode_path_segment(topic)
+    build_req(e, .Get, "/stores/$enc_topic/keys")?
+}
+
+pub fn build_get_value_request(e: x0x_base.daemon.Endpoint, topic: str, key: str) -> http.ClientRequest fails { StoreError } {
+    require_valid_segment("topic", topic)?
+    require_valid_segment("key", key)?
+    let enc_topic = encode_path_segment(topic)
+    let enc_key = encode_path_segment(key)
+    build_req(e, .Get, "/stores/$enc_topic/$enc_key")?
+}
+
+/// Builds a `PUT /stores/:topic/:key` request. Refuses payloads larger than
+/// `MAX_STORE_VALUE_BYTES` (2048 decoded bytes) BEFORE sending.
+pub fn build_put_value_request(
+    e: x0x_base.daemon.Endpoint,
+    topic: str,
+    key: str,
+    value_bytes: [u8],
+    content_type: Option<str> = .None,
+) -> http.ClientRequest fails { StoreError } {
+    require_valid_segment("topic", topic)?
+    require_valid_segment("key", key)?
+    if value_bytes.len > MAX_STORE_VALUE_BYTES {
+        fail StoreError.ValueTooLarge { len: value_bytes.len, limit: MAX_STORE_VALUE_BYTES }
+    }
+    let enc_topic = encode_path_segment(topic)
+    let enc_key = encode_path_segment(key)
+    let req = build_req(e, .Put, "/stores/$enc_topic/$enc_key")?
+    let b64 = std.enc.base64_str(value_bytes, .Standard)
+    let body = std.json.encode<PutValueRequest>(PutValueRequest {
+        value: move b64
+        content_type: content_type.clone()
+    })
+    (move req).with_json_body(body)
+}
+
+pub fn build_list_contacts_request(e: x0x_base.daemon.Endpoint) -> http.ClientRequest fails { StoreError } {
+    build_req(e, .Get, "/contacts")?
+}
+
+pub fn build_evaluate_trust_request(
+    e: x0x_base.daemon.Endpoint,
+    agent_id: str,
+    machine_id: str,
+) -> http.ClientRequest fails { StoreError } {
+    if !is_64_lower_hex(agent_id) {
+        fail StoreError.InvalidInput("agent_id must be 64 lowercase hex characters")
+    }
+    if !is_64_lower_hex(machine_id) {
+        fail StoreError.InvalidInput("machine_id must be 64 lowercase hex characters")
+    }
+    let req = build_req(e, .Post, "/trust/evaluate")?
+    let body = std.json.encode<EvaluateTrustRequest>(EvaluateTrustRequest {
+        agent_id: agent_id.clone()
+        machine_id: machine_id.clone()
+    })
+    (move req).with_json_body(body)
+}
+
+pub fn build_list_revocations_request(e: x0x_base.daemon.Endpoint) -> http.ClientRequest fails { StoreError } {
+    build_req(e, .Get, "/identity/revocations")?
+}
+
+// --- Pure response parsers (fail closed on malformed JSON / unverified writers) ---
+
+pub fn parse_list_stores_response(json_text: str) -> Vec<StoreSummary> fails { StoreError } {
+    let env = try { std.json.decode<ListStoresEnvelope>(json_text)? } catch {
+        _ => fail StoreError.MalformedResponse("invalid /stores JSON")
+    }
+    if env.ok != .Some(true) {
+        fail StoreError.MalformedResponse("/stores reply missing ok:true")
+    }
+    match env.stores {
+        .Some(list) => move list
+        .None => fail StoreError.MalformedResponse("/stores reply missing stores array")
+    }
+}
+
+pub fn parse_list_keys_response(json_text: str) -> Vec<StoreKeyMeta> fails { StoreError } {
+    let env = try { std.json.decode<ListKeysEnvelope>(json_text)? } catch {
+        _ => fail StoreError.MalformedResponse("invalid /stores/:topic/keys JSON")
+    }
+    if env.ok != .Some(true) {
+        fail StoreError.MalformedResponse("/stores/:topic/keys reply missing ok:true")
+    }
+    match env.keys {
+        .Some(list) => move list
+        .None => fail StoreError.MalformedResponse("/stores/:topic/keys reply missing keys array")
+    }
+}
+
+/// Parses a `GET /stores/:topic/:key` reply fail-closed.
+/// Entries without `writer.verified == true` and a valid 64-hex `writer.agent`
+/// are returned with `writer_verified = false` and `writer_agent = .None` (untrusted).
+pub fn parse_get_value_response(json_text: str) -> StoreEntry fails { StoreError } {
+    let env = try { std.json.decode<GetValueEnvelope>(json_text)? } catch {
+        _ => fail StoreError.MalformedResponse("invalid /stores/:topic/:key JSON")
+    }
+    if env.ok != .Some(true) {
+        fail StoreError.MalformedResponse("/stores/:topic/:key reply missing ok:true")
+    }
+    let key = match env.key {
+        .Some(k) => if k.is_empty() { fail StoreError.MalformedResponse("empty key in store reply") } else { k }
+        .None => fail StoreError.MalformedResponse("missing key in store reply")
+    }
+    let value_b64 = match env.value {
+        .Some(v) => v
+        .None => fail StoreError.MalformedResponse("missing value in store reply")
+    }
+    let value_bytes = try { std.enc.base64_decode_vec_with(value_b64, .Standard, .Strict)? } catch {
+        _ => fail StoreError.MalformedResponse("invalid base64 value in store reply")
+    }
+
+    let writer_verified = false
+    let writer_agent: Option<str> = .None
+    let writer_rider: Option<str> = .None
+    if env.writer is .Some(w) {
+        if w.verified == .Some(true) {
+            if w.agent is .Some(a) {
+                if is_64_lower_hex(a) {
+                    writer_verified = true
+                    writer_agent = .Some(a)
+                    writer_rider = w.rider
+                }
+            }
+        }
+    }
+
+    StoreEntry {
+        key: move key
+        value_b64: move value_b64
+        value_bytes: move value_bytes
+        content_type: env.content_type
+        content_hash: env.content_hash
+        writer_verified
+        writer_agent
+        writer_rider
+        created_at: env.created_at
+        updated_at: env.updated_at
+    }
+}
+
+pub fn parse_contacts_response(json_text: str) -> Vec<Contact> fails { StoreError } {
+    let env = try { std.json.decode<ListContactsEnvelope>(json_text)? } catch {
+        _ => fail StoreError.MalformedResponse("invalid /contacts JSON")
+    }
+    if env.ok != .Some(true) {
+        fail StoreError.MalformedResponse("/contacts reply missing ok:true")
+    }
+    match env.contacts {
+        .Some(list) => move list
+        .None => fail StoreError.MalformedResponse("/contacts reply missing contacts array")
+    }
+}
+
+pub fn parse_trust_evaluate_response(json_text: str) -> TrustEvaluation fails { StoreError } {
+    let env = try { std.json.decode<TrustEvaluateEnvelope>(json_text)? } catch {
+        _ => fail StoreError.MalformedResponse("invalid /trust/evaluate JSON")
+    }
+    if env.ok != .Some(true) {
+        fail StoreError.MalformedResponse("/trust/evaluate reply missing ok:true")
+    }
+    match env.decision {
+        .Some(d) => {
+            if d.trim().is_empty() {
+                fail StoreError.MalformedResponse("/trust/evaluate returned empty decision")
+            }
+            TrustEvaluation { decision: move d }
+        }
+        .None => fail StoreError.MalformedResponse("/trust/evaluate reply missing decision")
+    }
+}
+
+pub fn parse_revocations_response(json_text: str) -> Vec<RevocationRecord> fails { StoreError } {
+    let env = try { std.json.decode<ListRevocationsEnvelope>(json_text)? } catch {
+        _ => fail StoreError.MalformedResponse("invalid /identity/revocations JSON")
+    }
+    match env.revocations {
+        .Some(list) => move list
+        .None => fail StoreError.MalformedResponse("/identity/revocations reply missing revocations array")
+    }
+}
+
+/// Extracts all valid 64-lowercase-hex agent IDs whose `trust_level` is `"trusted"`.
+pub fn trusted_contact_ids(contacts: Vec<Contact>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in contacts {
+        if c.trust_level == "trusted" && is_64_lower_hex(c.agent_id) {
+            out.push(c.agent_id.clone())
+        }
+    }
+    out
+}
+
+/// Extracts all valid 64-lowercase-hex revoked agent IDs from `GET /identity/revocations` rows.
+pub fn revoked_agent_ids(records: Vec<RevocationRecord>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in records {
+        let added = false
+        if r.agent_id is .Some(a) {
+            if is_64_lower_hex(a) {
+                out.push(a.clone())
+                added = true
+            }
+        }
+        if !added && r.subject_kind == "agent" && is_64_lower_hex(r.subject) {
+            out.push(r.subject.clone())
+        }
+    }
+    out
+}
+
+// --- Live HTTP execution helpers ---
+
+priv fn execute_and_text(req: http.ClientRequest, ok_status_a: u16, ok_status_b: u16) -> str needs { http.Client } fails { StoreError } {
+    let resp = try { http.Client.execute(req)? } catch {
+        http.ClientError.Request { .. } => fail StoreError.TransportError("x0xd loopback request failed")
+        http.ClientError.Response { status, .. } => fail StoreError.HttpError { status, detail: "unexpected HTTP status" }
+    }
+    if resp.status != ok_status_a && resp.status != ok_status_b {
+        fail StoreError.HttpError { status: resp.status, detail: "unexpected HTTP status" }
+    }
+    try { resp.text()? } catch {
+        _ => fail StoreError.MalformedResponse("non-UTF-8 response body")
+    }
+}
+
+priv fn check_ok_envelope(json_text: str, label: str) fails { StoreError } {
+    let env = try { std.json.decode<OkEnvelope>(json_text)? } catch {
+        _ => fail StoreError.MalformedResponse("invalid $label JSON")
+    }
+    if env.ok != .Some(true) {
+        fail StoreError.MalformedResponse("$label reply missing ok:true")
+    }
+}
+
+pub fn list_stores(e: x0x_base.daemon.Endpoint) -> Vec<StoreSummary> needs { http.Client } fails { StoreError } {
+    let req = build_list_stores_request(e)?
+    let text = execute_and_text(req, 200u16, 200u16)?
+    parse_list_stores_response(text)?
+}
+
+pub fn create_store(
+    e: x0x_base.daemon.Endpoint,
+    name: str,
+    topic: str,
+    policy: Option<str> = .None,
+) needs { http.Client } fails { StoreError } {
+    let req = build_create_store_request(e, name, topic, policy)?
+    let text = execute_and_text(req, 201u16, 200u16)?
+    check_ok_envelope(text, "POST /stores")?
+}
+
+pub fn join_store(
+    e: x0x_base.daemon.Endpoint,
+    topic: str,
+    policy: JoinPolicy,
+) needs { http.Client } fails { StoreError } {
+    let req = build_join_store_request(e, topic, policy)?
+    let text = execute_and_text(req, 200u16, 201u16)?
+    check_ok_envelope(text, "POST /stores/:topic/join")?
+}
+
+pub fn list_keys(e: x0x_base.daemon.Endpoint, topic: str) -> Vec<StoreKeyMeta> needs { http.Client } fails { StoreError } {
+    let req = build_list_keys_request(e, topic)?
+    let text = execute_and_text(req, 200u16, 200u16)?
+    parse_list_keys_response(text)?
+}
+
+pub fn get_value(e: x0x_base.daemon.Endpoint, topic: str, key: str) -> StoreEntry needs { http.Client } fails { StoreError } {
+    let req = build_get_value_request(e, topic, key)?
+    let text = execute_and_text(req, 200u16, 200u16)?
+    let entry = parse_get_value_response(text)?
+    if entry.key != key {
+        fail StoreError.MalformedResponse("store reply key does not match requested key")
+    }
+    move entry
+}
+
+pub fn put_value(
+    e: x0x_base.daemon.Endpoint,
+    topic: str,
+    key: str,
+    value_bytes: [u8],
+    content_type: Option<str> = .None,
+) needs { http.Client } fails { StoreError } {
+    let req = build_put_value_request(e, topic, key, value_bytes, content_type)?
+    let text = execute_and_text(req, 200u16, 202u16)?
+    check_ok_envelope(text, "PUT /stores/:topic/:key")?
+}
+
+pub fn list_contacts(e: x0x_base.daemon.Endpoint) -> Vec<Contact> needs { http.Client } fails { StoreError } {
+    let req = build_list_contacts_request(e)?
+    let text = execute_and_text(req, 200u16, 200u16)?
+    parse_contacts_response(text)?
+}
+
+pub fn evaluate_trust(
+    e: x0x_base.daemon.Endpoint,
+    agent_id: str,
+    machine_id: str,
+) -> TrustEvaluation needs { http.Client } fails { StoreError } {
+    let req = build_evaluate_trust_request(e, agent_id, machine_id)?
+    let text = execute_and_text(req, 200u16, 200u16)?
+    parse_trust_evaluate_response(text)?
+}
+
+pub fn list_revocations(e: x0x_base.daemon.Endpoint) -> Vec<RevocationRecord> needs { http.Client } fails { StoreError } {
+    let req = build_list_revocations_request(e)?
+    let text = execute_and_text(req, 200u16, 200u16)?
+    parse_revocations_response(text)?
+}

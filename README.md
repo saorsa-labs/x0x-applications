@@ -6,11 +6,12 @@ the `x0xd` daemon on your own machine.
 | App | What it does |
 |---|---|
 | [Constellation](apps/constellation) | A live, view-only map of your x0x network, with traffic and spaces |
-| [App Store](apps/app-store) | Pre-alpha desktop catalog for x0x apps with Web-of-Trust badges (seeded toy fixtures only) |
+| [App Store](apps/app-store) | Pre-alpha desktop catalog for x0x apps: read-only live `x0xd` store discovery, subjective Web-of-Trust badges, and `ant` CLI status (with seeded toy fallback) |
 
 Shared Blood packages live under `packages/` (currently `packages/x0x_base` for loopback `x0xd`
-discovery, untrusted-text sanitization, agent identity verification, fail-closed archive checks,
-bootstrap planning, and auto-upgrade policy).
+discovery, untrusted-text sanitization, agent identity verification, typed `x0xd` store/WoT
+reads, read-only `ant` CLI probing, fail-closed archive checks, bootstrap planning, and
+auto-upgrade policy).
 
 ## Mandatory app requirements
 
