@@ -366,14 +366,11 @@ def check_macos_bundle_plist(program, errs):
     if not isinstance(ats, dict):
         errs.append("Info.plist missing NSAppTransportSecurity dict")
     else:
-        for forbidden in (
-            "NSAllowsArbitraryLoads",
-            "NSAllowsLocalNetworking",
-            "NSAllowsArbitraryLoadsInWebContent",
-            "NSAllowsArbitraryLoadsForMedia",
-        ):
-            if ats.get(forbidden) is True:
-                errs.append(f"Info.plist must not enable {forbidden}")
+        if set(ats.keys()) != {"NSExceptionDomains"}:
+            errs.append(
+                f"Info.plist NSAppTransportSecurity must have exact keys {{'NSExceptionDomains'}}, "
+                f"got {sorted(ats.keys())!r}"
+            )
         domains = ats.get("NSExceptionDomains")
         if not isinstance(domains, dict) or set(domains.keys()) != {"localhost"}:
             got_keys = sorted(domains.keys()) if isinstance(domains, dict) else type(domains).__name__
@@ -382,14 +379,17 @@ def check_macos_bundle_plist(program, errs):
             )
         else:
             loc = domains.get("localhost")
+            expected_loc_keys = {"NSIncludesSubdomains", "NSExceptionAllowsInsecureHTTPLoads"}
             if not (
                 isinstance(loc, dict)
+                and set(loc.keys()) == expected_loc_keys
                 and loc.get("NSIncludesSubdomains") is True
                 and loc.get("NSExceptionAllowsInsecureHTTPLoads") is True
             ):
+                got_loc = sorted(loc.keys()) if isinstance(loc, dict) else type(loc).__name__
                 errs.append(
-                    "Info.plist missing narrow NSAppTransportSecurity.NSExceptionDomains.localhost "
-                    "(NSIncludesSubdomains=true, NSExceptionAllowsInsecureHTTPLoads=true)"
+                    "Info.plist NSAppTransportSecurity.NSExceptionDomains.localhost must have exact keys "
+                    f"{sorted(expected_loc_keys)!r} both true, got {got_loc!r}"
                 )
     for key in ("NSCameraUsageDescription", "NSMicrophoneUsageDescription"):
         val = pl.get(key)
@@ -496,12 +496,19 @@ def check_wasm_helpers(program):
                             "popup_blocked=1",
                             "camera_denied=1",
                             "camera_delegate_denied=1",
+                            "display_native_deny=1",
                             "display_denied=1",
+                            "display_denied_iframe=1",
+                            "proxy_hits=",
                         ):
                             if required not in out_a1:
                                 errs.append(
                                     f"wasm-host-helper A1 missing {required!r}: stdout={out_a1!r} stderr={err_a1!r}"
                                 )
+                        if "proxy_hits=0 " in out_a1:
+                            errs.append(
+                                f"wasm-host-helper A1 did not route via process-local loopback SOCKS5 mapper: stdout={out_a1!r}"
+                            )
                     if WASM_SMOKE_SECRET in out_a1 or WASM_SMOKE_SECRET in err_a1:
                         errs.append("wasm-host-helper A1 leaked decoy secret")
 

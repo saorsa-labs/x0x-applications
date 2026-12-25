@@ -545,7 +545,8 @@ priv fn ws_lock_is_stale(lock_path: str, my_pid: u64, now_secs: u64) -> bool nee
         .Err(_) => return false
     }
     let mtime_sec: u64 = if st.modified.ns > 0i64 { (st.modified.ns / 1_000_000_000i64).to_u64() } else { 0u64 }
-    if mtime_sec > 0u64 && now_secs >= mtime_sec + 15u64 {
+    // Stale threshold (30 s) exceeds the 24 s max build budget so a live slow build is never stolen.
+    if mtime_sec > 0u64 && now_secs >= mtime_sec + 30u64 {
         return true
     }
     if st.len == 0u64 && mtime_sec > 0u64 && now_secs >= mtime_sec + 2u64 {
@@ -567,7 +568,7 @@ priv fn ws_lock_is_stale(lock_path: str, my_pid: u64, now_secs: u64) -> bool nee
         if parts.len() >= 2u64 {
             let created_opt: Option<u64> = try std.num.parse_u64(parts[1])
             if created_opt is .Some(created_sec) {
-                if created_sec > 0u64 && now_secs >= created_sec + 15u64 {
+                if created_sec > 0u64 && now_secs >= created_sec + 30u64 {
                     return true
                 }
             }
@@ -576,27 +577,107 @@ priv fn ws_lock_is_stale(lock_path: str, my_pid: u64, now_secs: u64) -> bool nee
     false
 }
 
-priv fn ws_shared_tmp_base(os: std.os.Os) -> str needs { std.sys.Env } {
-    if os == .Windows {
-        std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMP") ?? ".")
-    } else {
-        "/tmp"
+priv fn ws_cached_bin_ready(cached_path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(cached_path) {
+        .Ok(st) => st.kind == std.sys.FileKind.File && st.len > 0u64
+        .Err(_) => false
     }
 }
 
-priv fn ws_acquire_build_lock(os: std.os.Os) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    let base = ws_shared_tmp_base(os)
-    let lock_path = std.path.join(base, "x0x-app-store-wasm-dev-build.lock")
+/// Ensures a per-user cache root directory exists and (on Unix) is a real non-symlink
+/// directory owned by the current user with exact mode `0700` (never group/world writable).
+priv fn ws_ensure_private_cache_root(os: std.os.Os) -> str needs { std.sys.Fs, std.sys.Env, std.test.Asserts } {
+    if os == .Windows {
+        let base = std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMP") ?? ".")
+        let root = std.path.join(base, "x0x-wasm-dev-cache")
+        let _ = try std.sys.Fs.make_dir_all(root.clone())
+        return root
+    }
+
+    let base = std.sys.Env.var("TMPDIR")
+        ?? (std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp")
+    let user_seed = std.bytes.Bytes.with_capacity(128u64)
+    user_seed.push_str(std.sys.Env.var("USER") ?? (std.sys.Env.var("LOGNAME") ?? "u"))
+    user_seed.push_byte('|')
+    user_seed.push_str(std.sys.Env.var("HOME") ?? "")
+    let user_hex = std.enc.hex_32(std.crypto.sha256(user_seed.view_of()))
+    let user_tag: view str = user_hex[0u64..12u64]
+    let root = std.path.join(base, "x0x-wasm-dev-cache-$user_tag")
+
+    match try std.sys.Fs.lstat(root) {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink || st.kind != std.sys.FileKind.Dir {
+                std.test.fail_msg("refusing unsafe wasm dev cache dir (not a real directory): $root")
+                return ""
+            }
+            if std.sys.allows_native_watch() {
+                if (st.mode & 0x0FFFu16) != 0x01C0u16 {
+                    std.test.fail_msg("refusing unsafe wasm dev cache dir (mode must be 0700): $root")
+                    return ""
+                }
+                let fd = match try std.sys.Fs.open(root, std.sys.OpenHow.ReadNonBlockNoFollow) {
+                    .Ok(f) => f
+                    .Err(_) => {
+                        std.test.fail_msg("cannot open wasm dev cache dir with O_NOFOLLOW: $root")
+                        return ""
+                    }
+                }
+                defer std.sys.Fs.close_quiet(move fd)
+                let fd_st = match try std.sys.Fs.stat_fd(fd) {
+                    .Ok(s) => s
+                    .Err(_) => {
+                        std.test.fail_msg("cannot stat wasm dev cache dir fd: $root")
+                        return ""
+                    }
+                }
+                if fd_st.kind != std.sys.FileKind.Dir || fd_st.dev != st.dev || fd_st.inode != st.inode
+                    || (fd_st.mode & 0x0FFFu16) != 0x01C0u16 {
+                    std.test.fail_msg("wasm dev cache dir changed or has unsafe permissions: $root")
+                    return ""
+                }
+                if (try std.sys.set_file_mode(fd, 0x01C0u32)).is_err() {
+                    std.test.fail_msg("wasm dev cache dir is not owned by current user: $root")
+                    return ""
+                }
+            }
+        }
+        .Err(_) => {
+            let _ = try std.sys.Fs.create_dir_mode(root.clone(), 0x01C0u32)
+            match try std.sys.Fs.lstat(root) {
+                .Ok(st2) => {
+                    if st2.kind != std.sys.FileKind.Dir {
+                        std.test.fail_msg("newly created wasm dev cache dir is not a directory: $root")
+                        return ""
+                    }
+                    if std.sys.allows_native_watch() && (st2.mode & 0x0FFFu16) != 0x01C0u16 {
+                        std.test.fail_msg("newly created wasm dev cache dir mode is not 0700: $root")
+                        return ""
+                    }
+                }
+                .Err(_) => {
+                    std.test.fail_msg("failed to create private wasm dev cache dir: $root")
+                    return ""
+                }
+            }
+        }
+    }
+    move root
+}
+
+pub fn ws_acquire_lock_at(lock_path: str, max_wait_ns: u64, watch_cached: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let my_pid = ws_current_pid()
-    let deadline = std.sys.Clock.now() + 6_000_000_000u64
+    let deadline = std.sys.Clock.now() + max_wait_ns
     while std.sys.Clock.now() < deadline {
+        if !watch_cached.is_empty() && ws_cached_bin_ready(watch_cached) {
+            return .None
+        }
         match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), std.sys.OpenHow.CreateNew, 0o600u32) {
             .Ok(fd) => {
                 let now_s = ws_now_unix_secs()
                 let payload = ws_str_bytes("$my_pid $now_s\n")
                 let _ = try std.sys.Fs.write_all(fd, payload.view_of())
                 let _ = try std.sys.Fs.close(move fd)
-                return .Some(move lock_path)
+                return .Some(lock_path.clone())
             }
             .Err(_) => {
                 let now_s = ws_now_unix_secs()
@@ -611,47 +692,127 @@ priv fn ws_acquire_build_lock(os: std.os.Os) -> Option<str> needs { std.sys.Fs, 
     .None
 }
 
-priv fn ws_sources_fingerprint(repo_root: str) -> str needs { std.sys.Fs } {
-    let buf = std.bytes.Bytes.with_capacity(512u64)
+priv fn ws_release_lock_if_owned(lock_path: str, my_pid: u64) needs { std.sys.Fs } {
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(lock_path)
+    if txt_opt is .Some(txt) {
+        if txt.trim().starts_with("$my_pid ") {
+            let _ = try std.sys.Fs.remove(lock_path)
+        }
+    }
+}
+
+priv fn ws_hash_rel_file(mut buf: std.bytes.Bytes, repo_root: str, rel: str) needs { std.sys.Fs } {
+    let full = std.path.join(repo_root, rel)
+    buf.push_str(rel)
+    if (try std.sys.Fs.lstat(full)) is .Ok(st) {
+        buf.push_str(":${st.len}:${st.modified.ns};")
+    } else {
+        buf.push_str(":missing;")
+    }
+}
+
+priv fn ws_sources_fingerprint(repo_root: str, is_host: bool) -> str needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
     buf.push_str(repo_root)
     buf.push_byte('|')
-    for rel in [
-        "apps/app-store/wasm_server.blood",
-        "apps/app-store/wasm_serve_entry.blood",
-        "apps/app-store/wasm_policy.blood",
-        "apps/app-store/wasm_browser.blood",
-        "apps/app-store/package.blood",
-    ] {
-        let full = std.path.join(repo_root, rel)
-        buf.push_str(rel)
-        if (try std.sys.Fs.lstat(full)) is .Ok(st) {
-            buf.push_str(":${st.len}:${st.modified.ns};")
-        } else {
-            buf.push_str(":missing;")
+    // Include workspace + toolchain pin contents so toolchain version bumps invalidate cache.
+    ws_hash_rel_file(mut buf, repo_root, "workspace.blood")
+    ws_hash_rel_file(mut buf, repo_root, "scripts/toolchain.env")
+    let tc_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(repo_root, "scripts/toolchain.env"))
+    if tc_opt is .Some(tc) {
+        buf.push_str("tc:")
+        buf.push_str(tc.trim())
+        buf.push_byte(';')
+    }
+    // Include x0x_base package files (archive/text/etc.) so base changes invalidate cache.
+    let base_dir = std.path.join(repo_root, "packages/x0x_base")
+    if (try std.sys.Fs.list(base_dir)) is .Ok(entries) {
+        let names: Vec<str> = []
+        for e in entries {
+            if e.name.ends_with(".blood") && !e.name.ends_with("_tests.blood") {
+                names.push(e.name.clone())
+            }
         }
+        // Simple insertion sort for deterministic fingerprint order.
+        let i: u64 = 1u64
+        while i < names.len() {
+            let key = names[i].clone()
+            let j = i
+            while j > 0u64 && names[j - 1u64] > key {
+                names[j] = names[j - 1u64].clone()
+                j = j - 1u64
+            }
+            names[j] = key
+            i = i + 1u64
+        }
+        for name in names {
+            ws_hash_rel_file(mut buf, repo_root, "packages/x0x_base/$name")
+        }
+    }
+
+    let files: Vec<str> = if is_host {
+        [
+            "packages/x0x_wasm_host/package.blood",
+            "packages/x0x_wasm_host/wasm_host.blood",
+            "packages/x0x_wasm_host/c/wasm_host_abi.h",
+            "packages/x0x_wasm_host/c/wasm_host_policy.c",
+            "packages/x0x_wasm_host/c/wasm_host_mac.c",
+            "packages/x0x_wasm_host/c/wasm_host_stub.c",
+            "apps/app-store/wasm_host.blood",
+            "apps/app-store/wasm_host_entry.blood",
+            "apps/app-store/wasm_policy.blood",
+            "apps/app-store/wasm_browser.blood",
+            "apps/app-store/package.blood",
+        ]
+    } else {
+        [
+            "apps/app-store/wasm_server.blood",
+            "apps/app-store/wasm_serve_entry.blood",
+            "apps/app-store/wasm_bundle.blood",
+            "apps/app-store/wasm_policy.blood",
+            "apps/app-store/wasm_browser.blood",
+            "apps/app-store/package.blood",
+        ]
+    }
+    for rel in files {
+        ws_hash_rel_file(mut buf, repo_root, rel)
     }
     let hex = std.enc.hex_32(std.crypto.sha256(buf.view_of()))
     let short_v: view str = hex[0u64..16u64]
     "$short_v"
 }
 
-priv fn ws_build_helper_binary(os: std.os.Os) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.test.Asserts } {
+/// Shared fingerprint-keyed dev helper builder used by both `wasm_server_tests` and
+/// `wasm_host_tests` so each helper binary is built at most once per test run.
+pub fn ws_build_dev_entry_cached(
+    entry_sym: str,
+    bin_name: str,
+    is_host: bool,
+    os: std.os.Os,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.test.Asserts } {
     let repo_root = ws_locate_repo_root()
     if repo_root.is_empty() {
         std.test.fail_msg("could not locate workspace root for helper build")
+        return ""
     }
 
-    let base = ws_shared_tmp_base(os)
-    let fp = ws_sources_fingerprint(repo_root)
-    let cache_dir = std.path.join(base, "x0x-wasm-serve-dev-$fp")
-    let _ = try std.sys.Fs.make_dir_all(cache_dir.clone())
+    let cache_root = ws_ensure_private_cache_root(os)
+    if cache_root.is_empty() {
+        return ""
+    }
+    let fp = ws_sources_fingerprint(repo_root, is_host)
+    let prefix = if is_host { "wasm-host-dev" } else { "wasm-serve-dev" }
+    let cache_dir = std.path.join(cache_root, "$prefix-$fp")
+    if os == .Windows {
+        let _ = try std.sys.Fs.make_dir_all(cache_dir.clone())
+    } else {
+        let _ = try std.sys.Fs.create_dir_mode(cache_dir.clone(), 0x01C0u32)
+    }
     let exe = if os == .Windows { ".exe" } else { "" }
-    let cached_path = std.path.join(cache_dir, "wasm-serve$exe")
+    let cached_path = std.path.join(cache_dir, "$bin_name$exe")
 
-    if (try std.sys.Fs.lstat(cached_path)) is .Ok(st) {
-        if st.kind == std.sys.FileKind.File && st.len > 0u64 {
-            return cached_path
-        }
+    if ws_cached_bin_ready(cached_path) {
+        return cached_path
     }
 
     let blood_prog = "blood"
@@ -667,35 +828,42 @@ priv fn ws_build_helper_binary(os: std.os.Os) -> str needs { std.sys.Fs, std.sys
         }
     }
 
-    let lock_opt = ws_acquire_build_lock(os)
+    let my_pid = ws_current_pid()
+    let lock_path = std.path.join(cache_root, "workspace-dev-build.lock")
+    // Poll cached_path while waiting up to 20 s for an active builder so waiters reuse
+    // the freshly built binary immediately without rebuilding or timing out early.
+    let lock_opt = ws_acquire_lock_at(lock_path, 20_000_000_000u64, cached_path.clone())
     defer {
         if lock_opt is .Some(lp) {
-            let _ = try std.sys.Fs.remove(lp)
+            ws_release_lock_if_owned(lp, my_pid)
         }
     }
 
-    if (try std.sys.Fs.lstat(cached_path)) is .Ok(st2) {
-        if st2.kind == std.sys.FileKind.File && st2.len > 0u64 {
-            return cached_path
-        }
+    if ws_cached_bin_ready(cached_path) {
+        return cached_path
     }
 
     let (pid_i, seed) = std.sys.Fs.temp_seed("ws-bin")
     let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
-    let stage_path = std.path.join(cache_dir, "wasm-serve-$pid_u-$seed$exe")
+    let stage_path = std.path.join(cache_dir, "$bin_name-$pid_u-$seed$exe")
     defer { let _ = try std.sys.Fs.remove(stage_path.clone()) }
 
-    let build_deadline = std.sys.Clock.now() + 16_000_000_000u64
+    // Allow at least 22 s per attempt inside a 24 s total budget so slow Windows/macOS CI
+    // runners finish cleanly while still leaving headroom under Blood's 30 s per-test cap.
+    let build_deadline = std.sys.Clock.now() + 24_000_000_000u64
     for attempt in 0u64..2u64 {
+        if ws_cached_bin_ready(cached_path) {
+            return cached_path
+        }
         let now = std.sys.Clock.now()
         if now >= build_deadline {
-            std.test.fail_msg("exhausted 16 s budget building x0x_app_store.wasm_serve_entry.main")
+            std.test.fail_msg("exhausted 24 s budget building $entry_sym")
             return ""
         }
-        let rem_ns = std.num.min(build_deadline - now, 14_000_000_000u64)
+        let rem_ns = std.num.min(build_deadline - now, 22_000_000_000u64)
         let cmd = std.sys.Command {
             program: blood_prog.clone()
-            args: ["build", "--dev", "x0x_app_store.wasm_serve_entry.main", "-o", stage_path.clone()]
+            args: ["build", "--dev", entry_sym.clone(), "-o", stage_path.clone()]
             cwd: repo_root.clone()
             stdout: .Capture
             stderr: .Capture
@@ -704,28 +872,31 @@ priv fn ws_build_helper_binary(os: std.os.Os) -> str needs { std.sys.Fs, std.sys
         let out = match try std.sys.Process.run_status(cmd) {
             .Ok(o) => o
             .Err(err) => {
-                std.test.fail_msg("failed to build x0x_app_store.wasm_serve_entry.main: ${std.text.show(err.kind)}")
+                std.test.fail_msg("failed to build $entry_sym (timeout_ns=$rem_ns): ${std.text.show(err.kind)}")
                 return ""
             }
         }
         let ok_exit = out.status == .Code { code: 0u8 }
         if ok_exit {
             let _ = try std.sys.Fs.rename(stage_path.clone(), cached_path.clone())
-            if (try std.sys.Fs.lstat(cached_path)) is .Ok(st3) {
-                if st3.kind == std.sys.FileKind.File && st3.len > 0u64 {
-                    return cached_path
-                }
+            if ws_cached_bin_ready(cached_path) {
+                return cached_path
             }
-            return stage_path.clone()
+            std.test.fail_msg("built $entry_sym but failed to publish cached binary at $cached_path (rename failed; refusing to return transient stage path)")
+            return ""
         }
         if attempt < 1u64 && out.stderr.contains("superseded") {
             std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
             continue
         }
-        std.test.fail_msg("blood build --dev x0x_app_store.wasm_serve_entry.main failed (${std.text.show(out.status)}): ${out.stderr}")
+        std.test.fail_msg("blood build --dev $entry_sym failed (${std.text.show(out.status)}): stdout=${out.stdout.trim()} stderr=${out.stderr.trim()}")
         return ""
     }
     ""
+}
+
+priv fn ws_build_helper_binary(os: std.os.Os) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.test.Asserts } {
+    ws_build_dev_entry_cached("x0x_app_store.wasm_serve_entry.main", "wasm-serve", false, os)
 }
 
 test "real built --wasm-serve-helper prints *.localhost readiness, serves toy fixture, touches no data dir/secrets, and exits cleanly on stdin EOF" {

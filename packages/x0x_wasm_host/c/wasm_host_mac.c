@@ -25,8 +25,21 @@
  *     (macOS 27+ public): ALWAYS Deny.
  *   - `webView:requestDeviceOrientationAndMotionPermissionForOrigin:initiatedByFrame:decisionHandler:`
  *     (iOS-only in SDK; registered defensively): ALWAYS Deny.
- *   - Notifications and screen capture (`getDisplayMedia`) have NO public
- *     `WKUIDelegate` callback on macOS and remain denied/unavailable by default.
+ *   - Screen capture (`getDisplayMedia`): denied natively via
+ *     `WKPreferences._setScreenCaptureEnabled:NO` (when selector exists) and
+ *     `WKUIDelegatePrivate._webView:requestDisplayCapturePermissionForOrigin:initiatedByFrame:withSystemAudio:decisionHandler:`
+ *     (plus 4-arg fallback) returning `WKDisplayCapturePermissionDecisionDeny` (`0`),
+ *     backed by a mandatory document-start `WKUserScript` defence-in-depth patch.
+ *   - Notifications: no public macOS `WKUIDelegate` grant path; denied by default.
+ * - Process-local `*.localhost` host mapping on macOS 14+:
+ *   macOS 15's system resolver (`mDNSResponder`) does not synthesize loopback
+ *   records for arbitrary `*.localhost` subdomains (returning `NSURLErrorDomain -1003`).
+ *   Using only public macOS 14+ APIs (`WKWebsiteDataStore.proxyConfigurations` and
+ *   `dlopen`'d `Network.framework` `nw_proxy_config_create_socksv5` with
+ *   `nw_proxy_config_add_match_domain` scoped strictly to `<52-char-label>.localhost`,
+ *   `nw_proxy_config_set_failover_allowed(false)`, and per-launch `arc4random_buf`
+ *   RFC 1929 credentials), the host maps ONLY the exact validated `<label>.localhost:<port>`
+ *   to loopback inside its own process without changing the URL/origin or editing `/etc/hosts`.
  * - Zero JS bridge (`WKUserContentController` has no script message handlers),
  *   zero `WKURLSchemeHandler`, `javaScriptCanOpenWindowsAutomatically = NO`,
  *   `inspectable = NO` (macOS 13.3+), and disables developer extras via
@@ -36,9 +49,12 @@
 
 #include "wasm_host_abi.h"
 
+#include <arpa/inet.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <poll.h>
@@ -46,7 +62,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 extern void *objc_autoreleasePoolPush(void);
@@ -104,6 +122,9 @@ typedef struct {
 #define X0X_WK_PERM_PROMPT         0L
 #define X0X_WK_PERM_GRANT          1L
 #define X0X_WK_PERM_DENY           2L
+
+/* WKDisplayCapturePermissionDecisionDeny = 0 (first enumerator in WKUIDelegatePrivate) */
+#define X0X_WK_DISPLAY_PERM_DENY   0L
 
 /* WKInactiveSchedulingPolicyNone = 2 (macOS 14+) */
 #define X0X_WK_INACTIVE_SCHED_NONE 2L
@@ -193,6 +214,11 @@ static inline long msg_long(id obj, SEL s)
     return ((long (*)(id, SEL))objc_msgSend)(obj, s);
 }
 
+static inline unsigned long msg_ulong(id obj, SEL s)
+{
+    return ((unsigned long (*)(id, SEL))objc_msgSend)(obj, s);
+}
+
 static inline const char *msg_cstr(id obj, SEL s)
 {
     return ((const char *(*)(id, SEL))objc_msgSend)(obj, s);
@@ -243,6 +269,21 @@ static pthread_mutex_t g_init_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_frameworks_tried = 0;
 static int g_frameworks_loaded = 0;
 static int g_classes_registered = 0;
+
+/* Runtime-resolved public macOS 14+ Network.framework symbols (zero link-time dep) */
+typedef void *(*x0x_nw_endpoint_create_host_fn)(const char *hostname, const char *port);
+typedef void *(*x0x_nw_proxy_config_create_socksv5_fn)(void *proxy_endpoint);
+typedef void (*x0x_nw_proxy_config_set_user_pass_fn)(void *proxy_config, const char *username, const char *password);
+typedef void (*x0x_nw_proxy_config_add_match_domain_fn)(void *proxy_config, const char *match_domain);
+typedef void (*x0x_nw_proxy_config_set_failover_fn)(void *proxy_config, _Bool failover_allowed);
+typedef void (*x0x_nw_release_fn)(void *obj);
+
+static x0x_nw_endpoint_create_host_fn g_nw_endpoint_create_host = NULL;
+static x0x_nw_proxy_config_create_socksv5_fn g_nw_proxy_config_create_socksv5 = NULL;
+static x0x_nw_proxy_config_set_user_pass_fn g_nw_proxy_config_set_user_pass = NULL;
+static x0x_nw_proxy_config_add_match_domain_fn g_nw_proxy_config_add_match_domain = NULL;
+static x0x_nw_proxy_config_set_failover_fn g_nw_proxy_config_set_failover = NULL;
+static x0x_nw_release_fn g_nw_release = NULL;
 
 static void write_buf(
     const char *msg,
@@ -304,8 +345,22 @@ static int ensure_frameworks_loaded(void)
         void *f = dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", RTLD_LAZY | RTLD_GLOBAL);
         void *a = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_LAZY | RTLD_GLOBAL);
         void *w = dlopen("/System/Library/Frameworks/WebKit.framework/WebKit", RTLD_LAZY | RTLD_GLOBAL);
-        if (f != NULL && a != NULL && w != NULL) {
-            g_frameworks_loaded = 1;
+        void *n = dlopen("/System/Library/Frameworks/Network.framework/Network", RTLD_LAZY | RTLD_GLOBAL);
+        if (f != NULL && a != NULL && w != NULL && n != NULL) {
+            g_nw_endpoint_create_host = (x0x_nw_endpoint_create_host_fn)dlsym(n, "nw_endpoint_create_host");
+            g_nw_proxy_config_create_socksv5 = (x0x_nw_proxy_config_create_socksv5_fn)dlsym(n, "nw_proxy_config_create_socksv5");
+            g_nw_proxy_config_set_user_pass = (x0x_nw_proxy_config_set_user_pass_fn)dlsym(n, "nw_proxy_config_set_username_and_password");
+            g_nw_proxy_config_add_match_domain = (x0x_nw_proxy_config_add_match_domain_fn)dlsym(n, "nw_proxy_config_add_match_domain");
+            g_nw_proxy_config_set_failover = (x0x_nw_proxy_config_set_failover_fn)dlsym(n, "nw_proxy_config_set_failover_allowed");
+            g_nw_release = (x0x_nw_release_fn)dlsym(n, "nw_release");
+            if (g_nw_endpoint_create_host != NULL
+                && g_nw_proxy_config_create_socksv5 != NULL
+                && g_nw_proxy_config_set_user_pass != NULL
+                && g_nw_proxy_config_add_match_domain != NULL
+                && g_nw_proxy_config_set_failover != NULL
+                && g_nw_release != NULL) {
+                g_frameworks_loaded = 1;
+            }
         }
     }
     int loaded = g_frameworks_loaded;
@@ -381,6 +436,16 @@ int32_t x0x_wasm_host_probe(
         return X0X_WASM_PROBE_UNSUPPORTED;
     }
 
+    SEL sel_proxy = sel_registerName("setProxyConfigurations:");
+    if (!class_respondsToSelector(cls_ds, sel_proxy)) {
+        snprintf(
+            msg, sizeof(msg),
+            "unsupported: WKWebsiteDataStore does not respond to -setProxyConfigurations: on macOS %u.%u.%u",
+            maj, min, pat);
+        write_buf(msg, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        return X0X_WASM_PROBE_UNSUPPORTED;
+    }
+
     snprintf(
         msg, sizeof(msg),
         "supported: macOS %u.%u.%u, WKWebView and +[WKWebsiteDataStore dataStoreForIdentifier:] available",
@@ -416,6 +481,7 @@ typedef enum {
 typedef struct {
     char origin[128];
     char label[64];
+    char expected_host[80];
     uint16_t port;
     char ant_id[72];
     char uuid_str[40];
@@ -453,6 +519,9 @@ typedef struct {
     int perm_probe_called;
     long perm_probe_decision;
     int geo_delegate_denied_count;
+    int display_delegate_denied_count;
+    int display_native_deny;
+    int display_script_installed;
     int popup_delegate_denied_count;
 
     /* Captured live WebKit frame/origin for explicit self-test delegate probe */
@@ -475,10 +544,23 @@ typedef struct {
     char camera_err[64];
     int display_denied;
     char display_err[64];
+    int display_denied_iframe;
+    char display_iframe_err[64];
     int popup_blocked;
     char final_host[128];
 
     char report[1024];
+
+    /* In-process loopback SOCKS5 forwarder for exact <label>.localhost:<port> */
+    int socks_listen_fd;
+    uint16_t socks_port;
+    int socks_wake_pipe[2];
+    pthread_t socks_thread;
+    int socks_thread_started;
+    void *socks_conns;
+    volatile int socks_hits;
+    char socks_user[8];
+    char socks_pass[36];
 
     /* Stdin watcher wakeup self-pipe */
     int wake_pipe[2];
@@ -724,12 +806,17 @@ static void finalize_self_test(X0xHostContext *ctx)
                   && ext_blocked
                   && ctx->popup_blocked
                   && cam_ok
-                  && ctx->display_denied) ? 1 : 0;
+                  && ctx->display_native_deny
+                  && ctx->display_script_installed
+                  && ctx->display_denied
+                  && ctx->display_denied_iframe
+                  && ctx->socks_hits >= 1) ? 1 : 0;
 
     char clean_host[96];
     char clean_prev[96];
     char clean_cam_err[64];
     char clean_disp_err[64];
+    char clean_disp_ifr_err[64];
     char clean_status[96];
     char clean_load_err[160];
     char clean_vis[32];
@@ -737,6 +824,7 @@ static void finalize_self_test(X0xHostContext *ctx)
     sanitize_token(ctx->storage_prev, clean_prev, sizeof(clean_prev));
     sanitize_token(ctx->camera_err, clean_cam_err, sizeof(clean_cam_err));
     sanitize_token(ctx->display_err, clean_disp_err, sizeof(clean_disp_err));
+    sanitize_token(ctx->display_iframe_err, clean_disp_ifr_err, sizeof(clean_disp_ifr_err));
     sanitize_token(ctx->status_text, clean_status, sizeof(clean_status));
     sanitize_token(ctx->load_err, clean_load_err, sizeof(clean_load_err));
     sanitize_token(ctx->visibility_state, clean_vis, sizeof(clean_vis));
@@ -747,7 +835,9 @@ static void finalize_self_test(X0xHostContext *ctx)
         "host=%s host_match=%d secure_context=%d cross_origin_isolated=%d wasm_ready=%d "
         "storage_rw=%d storage_prev=%s ext_nav_blocked=%d popup_blocked=%d "
         "camera_denied=%d camera_delegate_denied=%d camera_delegate_via=%s camera_err=%s "
-        "display_denied=%d display_err=%s vis=%s timed_out=%d load_failed=%d load_err=%s status=%s",
+        "display_native_deny=%d display_denied=%d display_err=%s "
+        "display_denied_iframe=%d display_iframe_err=%s proxy_hits=%d "
+        "vis=%s timed_out=%d load_failed=%d load_err=%s status=%s",
         all_ok,
         ctx->macos_major, ctx->macos_minor, ctx->macos_patch,
         ctx->uuid_str,
@@ -765,8 +855,12 @@ static void finalize_self_test(X0xHostContext *ctx)
         cam_delegate_denied,
         delegate_via,
         clean_cam_err,
+        ctx->display_native_deny,
         ctx->display_denied,
         clean_disp_err,
+        ctx->display_denied_iframe,
+        clean_disp_ifr_err,
+        (int)ctx->socks_hits,
         clean_vis,
         ctx->timed_out,
         ctx->load_failed,
@@ -928,6 +1022,7 @@ static void eval_js_completion(void *block, id result, id error)
     if (ctx->stage == ST_MEDIA_POLL) {
         if (res_str && strncmp(res_str, "MEDIA\t", 6) == 0) {
             char f_done[16], f_cam_done[16], f_cam[16], f_disp_done[16], f_disp[16];
+            char f_ifr_done[16], f_ifr[16];
             split_tab_field(res_str, 1, f_done, sizeof(f_done));
             split_tab_field(res_str, 2, f_cam_done, sizeof(f_cam_done));
             split_tab_field(res_str, 3, f_cam, sizeof(f_cam));
@@ -935,9 +1030,13 @@ static void eval_js_completion(void *block, id result, id error)
             split_tab_field(res_str, 5, f_disp_done, sizeof(f_disp_done));
             split_tab_field(res_str, 6, f_disp, sizeof(f_disp));
             split_tab_field(res_str, 7, ctx->display_err, sizeof(ctx->display_err));
-            split_tab_field(res_str, 8, ctx->visibility_state, sizeof(ctx->visibility_state));
+            split_tab_field(res_str, 8, f_ifr_done, sizeof(f_ifr_done));
+            split_tab_field(res_str, 9, f_ifr, sizeof(f_ifr));
+            split_tab_field(res_str, 10, ctx->display_iframe_err, sizeof(ctx->display_iframe_err));
+            split_tab_field(res_str, 11, ctx->visibility_state, sizeof(ctx->visibility_state));
             ctx->camera_denied = (f_cam[0] == '1') ? 1 : 0;
             ctx->display_denied = (f_disp[0] == '1') ? 1 : 0;
+            ctx->display_denied_iframe = (f_ifr[0] == '1') ? 1 : 0;
             if (f_done[0] == '1') {
                 ctx->stage = ST_POPUP_AND_EXT_NAV;
                 ctx->poll_count = 0;
@@ -945,22 +1044,29 @@ static void eval_js_completion(void *block, id result, id error)
                 return;
             }
             if (ctx->poll_count >= 40) {
-                /* If getUserMedia stayed deferred solely because document.visibilityState is not
-                 * 'visible' (headless/occluded CI display where W3C Page Visibility forbids
-                 * granting capture), record DeferredHidden explicitly; if the document IS visible
-                 * and getUserMedia still hung, fail closed with TimeoutVisible. */
+                /* If getUserMedia stayed deferred solely because document.visibilityState is
+                 * strictly 'hidden' (headless/occluded CI display where W3C Page Visibility
+                 * forbids granting capture), record DeferredHidden explicitly; any other state
+                 * ('visible', 'unknown', empty, etc.) fails closed. */
                 if (f_cam_done[0] != '1') {
-                    if (!eq_str_ci(ctx->visibility_state, "visible")) {
+                    if (eq_str_ci(ctx->visibility_state, "hidden")) {
                         ctx->camera_denied = 1;
                         snprintf(ctx->camera_err, sizeof(ctx->camera_err), "DeferredHidden");
-                    } else {
+                    } else if (eq_str_ci(ctx->visibility_state, "visible")) {
                         ctx->camera_denied = 0;
                         snprintf(ctx->camera_err, sizeof(ctx->camera_err), "TimeoutVisible");
+                    } else {
+                        ctx->camera_denied = 0;
+                        snprintf(ctx->camera_err, sizeof(ctx->camera_err), "TimeoutUnexpectedVis");
                     }
                 }
                 if (f_disp_done[0] != '1') {
                     ctx->display_denied = 0;
                     snprintf(ctx->display_err, sizeof(ctx->display_err), "Timeout");
+                }
+                if (f_ifr_done[0] != '1') {
+                    ctx->display_denied_iframe = 0;
+                    snprintf(ctx->display_iframe_err, sizeof(ctx->display_iframe_err), "Timeout");
                 }
                 ctx->stage = ST_POPUP_AND_EXT_NAV;
                 ctx->poll_count = 0;
@@ -1049,7 +1155,9 @@ static void run_current_stage_eval(void *arg)
         evaluate_js(
             ctx,
             "(function(){"
-            "window.__x0xMediaResult={camDone:false,camDenied:0,camErr:'pending',dispDone:false,dispDenied:0,dispErr:'pending'};"
+            "window.__x0xMediaResult={camDone:false,camDenied:0,camErr:'pending',"
+            "dispDone:false,dispDenied:0,dispErr:'pending',"
+            "ifrDone:false,ifrDenied:0,ifrErr:'pending'};"
             "if(!navigator.mediaDevices||typeof navigator.mediaDevices.getUserMedia!=='function'){"
             "window.__x0xMediaResult.camDone=true;window.__x0xMediaResult.camDenied=1;window.__x0xMediaResult.camErr='Unavailable';"
             "}else{"
@@ -1069,6 +1177,21 @@ static void run_current_stage_eval(void *arg)
             "function(e){window.__x0xMediaResult.dispDone=true;window.__x0xMediaResult.dispDenied=1;window.__x0xMediaResult.dispErr=String(e&&e.name?e.name:e);});"
             "}catch(e){window.__x0xMediaResult.dispDone=true;window.__x0xMediaResult.dispDenied=1;window.__x0xMediaResult.dispErr=String(e&&e.name?e.name:e);}"
             "}"
+            "try{"
+            "var ifr=document.createElement('iframe');ifr.style.display='none';document.body.appendChild(ifr);"
+            "var iw=ifr.contentWindow;"
+            "var imd=iw&&iw.navigator&&iw.navigator.mediaDevices;"
+            "if(!iw){"
+            "window.__x0xMediaResult.ifrDone=true;window.__x0xMediaResult.ifrDenied=0;window.__x0xMediaResult.ifrErr='NoIframeWin';"
+            "}else if(!imd||typeof imd.getDisplayMedia!=='function'){"
+            "window.__x0xMediaResult.ifrDone=true;window.__x0xMediaResult.ifrDenied=1;window.__x0xMediaResult.ifrErr='Unavailable';"
+            "}else{"
+            "imd.getDisplayMedia({video:true}).then("
+            "function(s){if(s&&s.getTracks)s.getTracks().forEach(function(t){t.stop();});"
+            "window.__x0xMediaResult.ifrDone=true;window.__x0xMediaResult.ifrDenied=0;window.__x0xMediaResult.ifrErr='GRANTED';},"
+            "function(e){window.__x0xMediaResult.ifrDone=true;window.__x0xMediaResult.ifrDenied=1;window.__x0xMediaResult.ifrErr=String(e&&e.name?e.name:e);});"
+            "}"
+            "}catch(e){window.__x0xMediaResult.ifrDone=true;window.__x0xMediaResult.ifrDenied=1;window.__x0xMediaResult.ifrErr=String(e&&e.name?e.name:e);}"
             "},20);"
             "return 'STARTED';"
             "})()");
@@ -1081,8 +1204,11 @@ static void run_current_stage_eval(void *arg)
             "(function(){"
             "var r=window.__x0xMediaResult;"
             "var vis=String(document.visibilityState||'unknown');"
-            "if(!r)return 'MEDIA\\t0\\t0\\t0\\tmissing\\t0\\t0\\tmissing\\t'+vis;"
-            "return 'MEDIA\\t'+((r.camDone&&r.dispDone)?'1':'0')+'\\t'+(r.camDone?'1':'0')+'\\t'+r.camDenied+'\\t'+r.camErr+'\\t'+(r.dispDone?'1':'0')+'\\t'+r.dispDenied+'\\t'+r.dispErr+'\\t'+vis;"
+            "if(!r)return 'MEDIA\\t0\\t0\\t0\\tmissing\\t0\\t0\\tmissing\\t0\\t0\\tmissing\\t'+vis;"
+            "return 'MEDIA\\t'+((r.camDone&&r.dispDone&&r.ifrDone)?'1':'0')+'\\t'"
+            "+(r.camDone?'1':'0')+'\\t'+r.camDenied+'\\t'+r.camErr+'\\t'"
+            "+(r.dispDone?'1':'0')+'\\t'+r.dispDenied+'\\t'+r.dispErr+'\\t'"
+            "+(r.ifrDone?'1':'0')+'\\t'+r.ifrDenied+'\\t'+r.ifrErr+'\\t'+vis;"
             "})()");
         return;
     }
@@ -1413,6 +1539,41 @@ static void ui_deny_permission_decision(
     }
 }
 
+static void ui_deny_display_permission_audio(
+    id self, SEL _cmd, id webView, id origin, id frame, signed char withSystemAudio, void *decisionHandler)
+{
+    (void)self;
+    (void)_cmd;
+    (void)webView;
+    (void)origin;
+    (void)frame;
+    (void)withSystemAudio;
+    if (g_ctx) {
+        g_ctx->display_delegate_denied_count++;
+    }
+    if (decisionHandler != NULL) {
+        struct x0x_block_header *blk = (struct x0x_block_header *)decisionHandler;
+        ((x0x_block_long_fn)blk->invoke)(decisionHandler, X0X_WK_DISPLAY_PERM_DENY);
+    }
+}
+
+static void ui_deny_display_permission(
+    id self, SEL _cmd, id webView, id origin, id frame, void *decisionHandler)
+{
+    (void)self;
+    (void)_cmd;
+    (void)webView;
+    (void)origin;
+    (void)frame;
+    if (g_ctx) {
+        g_ctx->display_delegate_denied_count++;
+    }
+    if (decisionHandler != NULL) {
+        struct x0x_block_header *blk = (struct x0x_block_header *)decisionHandler;
+        ((x0x_block_long_fn)blk->invoke)(decisionHandler, X0X_WK_DISPLAY_PERM_DENY);
+    }
+}
+
 static void ui_deny_open_panel(
     id self, SEL _cmd, id webView, id params, id frame, void *completionHandler)
 {
@@ -1502,12 +1663,18 @@ static int ensure_delegate_classes_registered(void)
             pthread_mutex_unlock(&g_init_mu);
             return 0;
         }
-        class_addMethod(nav_cls, sel_registerName("webView:decidePolicyForNavigationAction:decisionHandler:"), (IMP)nav_decide_action, "v@:@@@");
-        class_addMethod(nav_cls, sel_registerName("webView:decidePolicyForNavigationResponse:decisionHandler:"), (IMP)nav_decide_response, "v@:@@@");
-        class_addMethod(nav_cls, sel_registerName("webView:didFinishNavigation:"), (IMP)nav_did_finish, "v@:@@");
-        class_addMethod(nav_cls, sel_registerName("webView:didFailNavigation:withError:"), (IMP)nav_did_fail, "v@:@@@");
-        class_addMethod(nav_cls, sel_registerName("webView:didFailProvisionalNavigation:withError:"), (IMP)nav_did_fail, "v@:@@@");
-        class_addMethod(nav_cls, sel_registerName("webViewWebContentProcessDidTerminate:"), (IMP)nav_process_terminated, "v@:@");
+        int ok = 1;
+        ok = ok && class_addMethod(nav_cls, sel_registerName("webView:decidePolicyForNavigationAction:decisionHandler:"), (IMP)nav_decide_action, "v@:@@@");
+        ok = ok && class_addMethod(nav_cls, sel_registerName("webView:decidePolicyForNavigationResponse:decisionHandler:"), (IMP)nav_decide_response, "v@:@@@");
+        ok = ok && class_addMethod(nav_cls, sel_registerName("webView:didFinishNavigation:"), (IMP)nav_did_finish, "v@:@@");
+        ok = ok && class_addMethod(nav_cls, sel_registerName("webView:didFailNavigation:withError:"), (IMP)nav_did_fail, "v@:@@@");
+        ok = ok && class_addMethod(nav_cls, sel_registerName("webView:didFailProvisionalNavigation:withError:"), (IMP)nav_did_fail, "v@:@@@");
+        ok = ok && class_addMethod(nav_cls, sel_registerName("webViewWebContentProcessDidTerminate:"), (IMP)nav_process_terminated, "v@:@");
+        if (!ok) {
+            objc_disposeClassPair(nav_cls);
+            pthread_mutex_unlock(&g_init_mu);
+            return 0;
+        }
         objc_registerClassPair(nav_cls);
     }
 
@@ -1518,14 +1685,22 @@ static int ensure_delegate_classes_registered(void)
             pthread_mutex_unlock(&g_init_mu);
             return 0;
         }
-        class_addMethod(ui_cls, sel_registerName("webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:"), (IMP)ui_create_webview, "@@:@@@@");
-        class_addMethod(ui_cls, sel_registerName("webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:"), (IMP)ui_request_media_permission, "v@:@@@q@");
-        class_addMethod(ui_cls, sel_registerName("webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:"), (IMP)ui_deny_permission_decision, "v@:@@@@");
-        class_addMethod(ui_cls, sel_registerName("webView:requestDeviceOrientationAndMotionPermissionForOrigin:initiatedByFrame:decisionHandler:"), (IMP)ui_deny_permission_decision, "v@:@@@@");
-        class_addMethod(ui_cls, sel_registerName("webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:"), (IMP)ui_deny_open_panel, "v@:@@@@");
-        class_addMethod(ui_cls, sel_registerName("webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:"), (IMP)ui_js_alert, "v@:@@@@");
-        class_addMethod(ui_cls, sel_registerName("webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:"), (IMP)ui_js_confirm, "v@:@@@@");
-        class_addMethod(ui_cls, sel_registerName("webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:"), (IMP)ui_js_text_input, "v@:@@@@@");
+        int ok = 1;
+        ok = ok && class_addMethod(ui_cls, sel_registerName("webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:"), (IMP)ui_create_webview, "@@:@@@@");
+        ok = ok && class_addMethod(ui_cls, sel_registerName("webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:"), (IMP)ui_request_media_permission, "v@:@@@q@");
+        ok = ok && class_addMethod(ui_cls, sel_registerName("webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:"), (IMP)ui_deny_permission_decision, "v@:@@@@");
+        ok = ok && class_addMethod(ui_cls, sel_registerName("webView:requestDeviceOrientationAndMotionPermissionForOrigin:initiatedByFrame:decisionHandler:"), (IMP)ui_deny_permission_decision, "v@:@@@@");
+        ok = ok && class_addMethod(ui_cls, sel_registerName("_webView:requestDisplayCapturePermissionForOrigin:initiatedByFrame:withSystemAudio:decisionHandler:"), (IMP)ui_deny_display_permission_audio, "v@:@@@B@");
+        ok = ok && class_addMethod(ui_cls, sel_registerName("_webView:requestDisplayCapturePermissionForOrigin:initiatedByFrame:decisionHandler:"), (IMP)ui_deny_display_permission, "v@:@@@@");
+        ok = ok && class_addMethod(ui_cls, sel_registerName("webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:"), (IMP)ui_deny_open_panel, "v@:@@@@");
+        ok = ok && class_addMethod(ui_cls, sel_registerName("webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:"), (IMP)ui_js_alert, "v@:@@@@");
+        ok = ok && class_addMethod(ui_cls, sel_registerName("webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:"), (IMP)ui_js_confirm, "v@:@@@@");
+        ok = ok && class_addMethod(ui_cls, sel_registerName("webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:"), (IMP)ui_js_text_input, "v@:@@@@@");
+        if (!ok) {
+            objc_disposeClassPair(ui_cls);
+            pthread_mutex_unlock(&g_init_mu);
+            return 0;
+        }
         objc_registerClassPair(ui_cls);
     }
 
@@ -1536,13 +1711,649 @@ static int ensure_delegate_classes_registered(void)
             pthread_mutex_unlock(&g_init_mu);
             return 0;
         }
-        class_addMethod(win_cls, sel_registerName("windowWillClose:"), (IMP)win_will_close, "v@:@");
+        if (!class_addMethod(win_cls, sel_registerName("windowWillClose:"), (IMP)win_will_close, "v@:@")) {
+            objc_disposeClassPair(win_cls);
+            pthread_mutex_unlock(&g_init_mu);
+            return 0;
+        }
         objc_registerClassPair(win_cls);
     }
 
     g_classes_registered = 1;
     pthread_mutex_unlock(&g_init_mu);
     return 1;
+}
+
+/* ========================================================================= */
+/* Process-local loopback SOCKS5 forwarder (exact <label>.localhost:<port>)  */
+/*                                                                           */
+/* Maps ONLY the exact validated `<52-char-label>.localhost:<port>` to       */
+/* `127.0.0.1:<port>` (with `[::1]:<port>` fallback) via the public macOS    */
+/* 14+ `WKWebsiteDataStore.proxyConfigurations` + `Network.framework`        */
+/* SOCKS5 API so macOS 15 (whose `mDNSResponder` does not synthesize         */
+/* loopback records for `*.localhost` subdomains) loads the exact D2 origin  */
+/* without `-1003`, without editing `/etc/hosts`, and without touching any   */
+/* other host. Requires per-launch 128-bit RFC 1929 credentials from         */
+/* `arc4random_buf`, rejects non-loopback peers, rejects non-DOMAINNAME      */
+/* targets, and rejects any host or port other than `<label>.localhost:port`.*/
+/* ========================================================================= */
+
+#define X0X_SOCKS_MAX_CONNS 64
+#define X0X_SOCKS_BUF_CAP   8192u
+
+typedef enum {
+    SOCKS_FREE = 0,
+    SOCKS_GREET,
+    SOCKS_AUTH,
+    SOCKS_REQ,
+    SOCKS_CONNECTING,
+    SOCKS_RELAY
+} X0xSocksState;
+
+typedef struct {
+    X0xSocksState state;
+    int cfd;
+    int ufd;
+    int tried_ipv6;
+    time_t started_at;
+
+    uint8_t c_in[600];
+    size_t c_in_len;
+    uint8_t c_out[64];
+    size_t c_out_len;
+    size_t c_out_off;
+    int close_after_out;
+
+    uint8_t c2u[X0X_SOCKS_BUF_CAP];
+    size_t c2u_len;
+    size_t c2u_off;
+    uint8_t u2c[X0X_SOCKS_BUF_CAP];
+    size_t u2c_len;
+    size_t u2c_off;
+    int c_eof;
+    int u_eof;
+    int c_shut_wr;
+    int u_shut_wr;
+} X0xSocksConn;
+
+static int ct_eq_bytes(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen)
+{
+    if (alen != blen) {
+        return 0;
+    }
+    uint8_t diff = 0u;
+    for (size_t i = 0u; i < alen; ++i) {
+        diff |= (uint8_t)(a[i] ^ b[i]);
+    }
+    return diff == 0u;
+}
+
+static void set_fd_nonblock_cloexec(int fd, int is_sock)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+    int fdflags = fcntl(fd, F_GETFD, 0);
+    if (fdflags >= 0) {
+        (void)fcntl(fd, F_SETFD, fdflags | FD_CLOEXEC);
+    }
+    if (is_sock) {
+        int one = 1;
+        (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+}
+
+static void socks_conn_close(X0xSocksConn *c)
+{
+    if (c->cfd >= 0) {
+        close(c->cfd);
+    }
+    if (c->ufd >= 0) {
+        close(c->ufd);
+    }
+    memset(c, 0, sizeof(*c));
+    c->cfd = -1;
+    c->ufd = -1;
+    c->state = SOCKS_FREE;
+}
+
+static void socks_queue_reply(X0xSocksConn *c, const uint8_t *buf, size_t len, int close_after)
+{
+    if (len > sizeof(c->c_out)) {
+        socks_conn_close(c);
+        return;
+    }
+    memcpy(c->c_out, buf, len);
+    c->c_out_len = len;
+    c->c_out_off = 0u;
+    c->close_after_out = close_after;
+}
+
+static int socks_start_upstream(X0xSocksConn *c, uint16_t port, int use_ipv6)
+{
+    int fd = socket(use_ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    set_fd_nonblock_cloexec(fd, 1);
+
+    int rc;
+    if (!use_ipv6) {
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sa.sin_port = htons(port);
+        rc = connect(fd, (const struct sockaddr *)&sa, sizeof(sa));
+    } else {
+        struct sockaddr_in6 sa6;
+        memset(&sa6, 0, sizeof(sa6));
+        sa6.sin6_family = AF_INET6;
+        sa6.sin6_addr = in6addr_loopback;
+        sa6.sin6_port = htons(port);
+        rc = connect(fd, (const struct sockaddr *)&sa6, sizeof(sa6));
+    }
+    if (rc == 0 || errno == EINPROGRESS) {
+        c->ufd = fd;
+        c->tried_ipv6 = use_ipv6;
+        c->state = SOCKS_CONNECTING;
+        return 0;
+    }
+    close(fd);
+    return -1;
+}
+
+static void socks_handle_handshake(X0xHostContext *ctx, X0xSocksConn *c)
+{
+    if (c->state == SOCKS_GREET) {
+        if (c->c_in_len < 2u) {
+            return;
+        }
+        if (c->c_in[0] != 0x05u) {
+            socks_conn_close(c);
+            return;
+        }
+        size_t nmethods = (size_t)c->c_in[1];
+        if (c->c_in_len < 2u + nmethods) {
+            return;
+        }
+        int has_userpass = 0;
+        for (size_t i = 0u; i < nmethods; ++i) {
+            if (c->c_in[2u + i] == 0x02u) {
+                has_userpass = 1;
+                break;
+            }
+        }
+        c->c_in_len = 0u;
+        if (!has_userpass) {
+            static const uint8_t kNoMethod[2] = {0x05u, 0xFFu};
+            socks_queue_reply(c, kNoMethod, sizeof(kNoMethod), 1);
+            return;
+        }
+        static const uint8_t kUseUserPass[2] = {0x05u, 0x02u};
+        socks_queue_reply(c, kUseUserPass, sizeof(kUseUserPass), 0);
+        c->state = SOCKS_AUTH;
+        return;
+    }
+
+    if (c->state == SOCKS_AUTH) {
+        if (c->c_in_len < 2u) {
+            return;
+        }
+        if (c->c_in[0] != 0x01u) {
+            socks_conn_close(c);
+            return;
+        }
+        size_t ulen = (size_t)c->c_in[1];
+        if (c->c_in_len < 3u + ulen) {
+            return;
+        }
+        size_t plen = (size_t)c->c_in[2u + ulen];
+        if (c->c_in_len < 3u + ulen + plen) {
+            return;
+        }
+        int user_ok = ct_eq_bytes(c->c_in + 2u, ulen, (const uint8_t *)ctx->socks_user, strlen(ctx->socks_user));
+        int pass_ok = ct_eq_bytes(c->c_in + 3u + ulen, plen, (const uint8_t *)ctx->socks_pass, strlen(ctx->socks_pass));
+        c->c_in_len = 0u;
+        if (!user_ok || !pass_ok) {
+            static const uint8_t kAuthFail[2] = {0x01u, 0x01u};
+            socks_queue_reply(c, kAuthFail, sizeof(kAuthFail), 1);
+            return;
+        }
+        static const uint8_t kAuthOk[2] = {0x01u, 0x00u};
+        socks_queue_reply(c, kAuthOk, sizeof(kAuthOk), 0);
+        c->state = SOCKS_REQ;
+        return;
+    }
+
+    if (c->state == SOCKS_REQ) {
+        if (c->c_in_len < 5u) {
+            return;
+        }
+        uint8_t ver = c->c_in[0];
+        uint8_t cmd = c->c_in[1];
+        uint8_t rsv = c->c_in[2];
+        uint8_t atyp = c->c_in[3];
+        if (ver != 0x05u || cmd != 0x01u || rsv != 0x00u || atyp != 0x03u) {
+            static const uint8_t kNotAllowed[10] = {0x05u, 0x02u, 0x00u, 0x01u, 0, 0, 0, 0, 0, 0};
+            c->c_in_len = 0u;
+            socks_queue_reply(c, kNotAllowed, sizeof(kNotAllowed), 1);
+            return;
+        }
+        size_t dlen = (size_t)c->c_in[4];
+        if (c->c_in_len < 5u + dlen + 2u) {
+            return;
+        }
+        char req_host[260];
+        memcpy(req_host, c->c_in + 5u, dlen);
+        req_host[dlen] = '\0';
+        uint16_t dport = (uint16_t)(((uint16_t)c->c_in[5u + dlen] << 8) | (uint16_t)c->c_in[6u + dlen]);
+        c->c_in_len = 0u;
+
+        /* Strictly enforce exact `<52-char-label>.localhost` and exact `<port>`. */
+        if (!eq_str_ci(req_host, ctx->expected_host) || dport != ctx->port) {
+            static const uint8_t kNotAllowed[10] = {0x05u, 0x02u, 0x00u, 0x01u, 0, 0, 0, 0, 0, 0};
+            socks_queue_reply(c, kNotAllowed, sizeof(kNotAllowed), 1);
+            return;
+        }
+
+        ctx->socks_hits++;
+        if (socks_start_upstream(c, ctx->port, 0) != 0) {
+            if (socks_start_upstream(c, ctx->port, 1) != 0) {
+                static const uint8_t kRefused[10] = {0x05u, 0x05u, 0x00u, 0x01u, 0, 0, 0, 0, 0, 0};
+                socks_queue_reply(c, kRefused, sizeof(kRefused), 1);
+            }
+        }
+    }
+}
+
+static void *socks_proxy_main(void *arg)
+{
+    X0xHostContext *ctx = (X0xHostContext *)arg;
+    X0xSocksConn *conns = (X0xSocksConn *)ctx->socks_conns;
+    if (!conns) {
+        return NULL;
+    }
+    for (int i = 0; i < X0X_SOCKS_MAX_CONNS; ++i) {
+        memset(&conns[i], 0, sizeof(conns[i]));
+        conns[i].cfd = -1;
+        conns[i].ufd = -1;
+        conns[i].state = SOCKS_FREE;
+    }
+
+    struct pollfd pfds[2 + 2 * X0X_SOCKS_MAX_CONNS];
+    int pfd_conn[2 + 2 * X0X_SOCKS_MAX_CONNS];
+    int pfd_is_up[2 + 2 * X0X_SOCKS_MAX_CONNS];
+
+    for (;;) {
+        nfds_t nfds = 0;
+        pfds[nfds].fd = ctx->socks_wake_pipe[0];
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        pfd_conn[nfds] = -1;
+        pfd_is_up[nfds] = 0;
+        nfds++;
+
+        pfds[nfds].fd = ctx->socks_listen_fd;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        pfd_conn[nfds] = -1;
+        pfd_is_up[nfds] = 0;
+        nfds++;
+
+        for (int i = 0; i < X0X_SOCKS_MAX_CONNS; ++i) {
+            X0xSocksConn *c = &conns[i];
+            if (c->state == SOCKS_FREE) {
+                continue;
+            }
+            if (c->cfd >= 0) {
+                short ev = 0;
+                if (c->c_out_off < c->c_out_len) {
+                    ev |= POLLOUT;
+                } else if (c->state == SOCKS_GREET || c->state == SOCKS_AUTH || c->state == SOCKS_REQ) {
+                    ev |= POLLIN;
+                } else if (c->state == SOCKS_RELAY) {
+                    if (!c->c_eof && c->c2u_len < X0X_SOCKS_BUF_CAP) {
+                        ev |= POLLIN;
+                    }
+                    if (c->u2c_off < c->u2c_len) {
+                        ev |= POLLOUT;
+                    }
+                }
+                if (ev != 0) {
+                    pfds[nfds].fd = c->cfd;
+                    pfds[nfds].events = ev;
+                    pfds[nfds].revents = 0;
+                    pfd_conn[nfds] = i;
+                    pfd_is_up[nfds] = 0;
+                    nfds++;
+                }
+            }
+            if (c->ufd >= 0) {
+                short ev = 0;
+                if (c->state == SOCKS_CONNECTING) {
+                    ev |= POLLOUT;
+                } else if (c->state == SOCKS_RELAY) {
+                    if (!c->u_eof && c->u2c_len < X0X_SOCKS_BUF_CAP) {
+                        ev |= POLLIN;
+                    }
+                    if (c->c2u_off < c->c2u_len) {
+                        ev |= POLLOUT;
+                    }
+                }
+                if (ev != 0) {
+                    pfds[nfds].fd = c->ufd;
+                    pfds[nfds].events = ev;
+                    pfds[nfds].revents = 0;
+                    pfd_conn[nfds] = i;
+                    pfd_is_up[nfds] = 1;
+                    nfds++;
+                }
+            }
+        }
+
+        int prc = poll(pfds, nfds, 250);
+        if (prc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+
+        if (pfds[0].revents != 0) {
+            break;
+        }
+
+        /* Accept new loopback client connections. */
+        if (pfds[1].revents & POLLIN) {
+            for (;;) {
+                struct sockaddr_in peer;
+                socklen_t plen = sizeof(peer);
+                int cfd = accept(ctx->socks_listen_fd, (struct sockaddr *)&peer, &plen);
+                if (cfd < 0) {
+                    break;
+                }
+                if (peer.sin_family != AF_INET || peer.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) {
+                    close(cfd);
+                    continue;
+                }
+                int slot = -1;
+                for (int i = 0; i < X0X_SOCKS_MAX_CONNS; ++i) {
+                    if (conns[i].state == SOCKS_FREE) {
+                        slot = i;
+                        break;
+                    }
+                }
+                if (slot < 0) {
+                    close(cfd);
+                    continue;
+                }
+                set_fd_nonblock_cloexec(cfd, 1);
+                conns[slot].state = SOCKS_GREET;
+                conns[slot].cfd = cfd;
+                conns[slot].ufd = -1;
+                conns[slot].started_at = time(NULL);
+            }
+        }
+
+        /* Process connection events. */
+        for (nfds_t k = 2; k < nfds; ++k) {
+            short rev = pfds[k].revents;
+            if (rev == 0) {
+                continue;
+            }
+            int idx = pfd_conn[k];
+            if (idx < 0 || idx >= X0X_SOCKS_MAX_CONNS) {
+                continue;
+            }
+            X0xSocksConn *c = &conns[idx];
+            if (c->state == SOCKS_FREE) {
+                continue;
+            }
+
+            if (!pfd_is_up[k]) {
+                /* Client socket event */
+                if (rev & (POLLERR | POLLNVAL)) {
+                    socks_conn_close(c);
+                    continue;
+                }
+                if ((rev & POLLOUT) && c->c_out_off < c->c_out_len) {
+                    ssize_t w = write(c->cfd, c->c_out + c->c_out_off, c->c_out_len - c->c_out_off);
+                    if (w > 0) {
+                        c->c_out_off += (size_t)w;
+                        if (c->c_out_off == c->c_out_len) {
+                            c->c_out_off = 0u;
+                            c->c_out_len = 0u;
+                            if (c->close_after_out) {
+                                socks_conn_close(c);
+                                continue;
+                            }
+                        }
+                    } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                        socks_conn_close(c);
+                        continue;
+                    }
+                }
+                if (c->state == SOCKS_GREET || c->state == SOCKS_AUTH || c->state == SOCKS_REQ) {
+                    if (rev & (POLLIN | POLLHUP)) {
+                        size_t space = sizeof(c->c_in) - c->c_in_len;
+                        if (space == 0u) {
+                            socks_conn_close(c);
+                            continue;
+                        }
+                        ssize_t r = read(c->cfd, c->c_in + c->c_in_len, space);
+                        if (r > 0) {
+                            c->c_in_len += (size_t)r;
+                            socks_handle_handshake(ctx, c);
+                        } else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                            socks_conn_close(c);
+                            continue;
+                        }
+                    }
+                } else if (c->state == SOCKS_RELAY) {
+                    if ((rev & POLLOUT) && c->u2c_off < c->u2c_len) {
+                        ssize_t w = write(c->cfd, c->u2c + c->u2c_off, c->u2c_len - c->u2c_off);
+                        if (w > 0) {
+                            c->u2c_off += (size_t)w;
+                            if (c->u2c_off == c->u2c_len) {
+                                c->u2c_off = 0u;
+                                c->u2c_len = 0u;
+                            }
+                        } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                            socks_conn_close(c);
+                            continue;
+                        }
+                    }
+                    if ((rev & (POLLIN | POLLHUP)) && !c->c_eof && c->c2u_len < X0X_SOCKS_BUF_CAP) {
+                        ssize_t r = read(c->cfd, c->c2u + c->c2u_len, X0X_SOCKS_BUF_CAP - c->c2u_len);
+                        if (r > 0) {
+                            c->c2u_len += (size_t)r;
+                        } else if (r == 0) {
+                            c->c_eof = 1;
+                        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                            socks_conn_close(c);
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                /* Upstream socket event */
+                if (c->state == SOCKS_CONNECTING) {
+                    int so_err = 0;
+                    socklen_t sl = sizeof(so_err);
+                    if (getsockopt(c->ufd, SOL_SOCKET, SO_ERROR, &so_err, &sl) != 0) {
+                        so_err = ECONNREFUSED;
+                    }
+                    if (so_err != 0) {
+                        close(c->ufd);
+                        c->ufd = -1;
+                        if (!c->tried_ipv6 && socks_start_upstream(c, ctx->port, 1) == 0) {
+                            continue;
+                        }
+                        static const uint8_t kRefused[10] = {0x05u, 0x05u, 0x00u, 0x01u, 0, 0, 0, 0, 0, 0};
+                        socks_queue_reply(c, kRefused, sizeof(kRefused), 1);
+                        continue;
+                    }
+                    uint8_t okrep[10] = {
+                        0x05u, 0x00u, 0x00u, 0x01u, 127u, 0u, 0u, 1u,
+                        (uint8_t)(ctx->port >> 8), (uint8_t)(ctx->port & 0xFFu)
+                    };
+                    socks_queue_reply(c, okrep, sizeof(okrep), 0);
+                    c->state = SOCKS_RELAY;
+                    continue;
+                }
+                if (rev & (POLLERR | POLLNVAL)) {
+                    socks_conn_close(c);
+                    continue;
+                }
+                if (c->state == SOCKS_RELAY) {
+                    if ((rev & POLLOUT) && c->c2u_off < c->c2u_len) {
+                        ssize_t w = write(c->ufd, c->c2u + c->c2u_off, c->c2u_len - c->c2u_off);
+                        if (w > 0) {
+                            c->c2u_off += (size_t)w;
+                            if (c->c2u_off == c->c2u_len) {
+                                c->c2u_off = 0u;
+                                c->c2u_len = 0u;
+                            }
+                        } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                            socks_conn_close(c);
+                            continue;
+                        }
+                    }
+                    if ((rev & (POLLIN | POLLHUP)) && !c->u_eof && c->u2c_len < X0X_SOCKS_BUF_CAP) {
+                        ssize_t r = read(c->ufd, c->u2c + c->u2c_len, X0X_SOCKS_BUF_CAP - c->u2c_len);
+                        if (r > 0) {
+                            c->u2c_len += (size_t)r;
+                        } else if (r == 0) {
+                            c->u_eof = 1;
+                        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                            socks_conn_close(c);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        /* Reap stale handshakes and propagate half-closes cleanly. */
+        time_t now = time(NULL);
+        for (int i = 0; i < X0X_SOCKS_MAX_CONNS; ++i) {
+            X0xSocksConn *c = &conns[i];
+            if (c->state == SOCKS_FREE) {
+                continue;
+            }
+            if (c->state != SOCKS_RELAY && now - c->started_at >= 3) {
+                socks_conn_close(c);
+                continue;
+            }
+            if (c->state == SOCKS_RELAY) {
+                if (c->c_eof && c->c2u_off == c->c2u_len && !c->u_shut_wr) {
+                    (void)shutdown(c->ufd, SHUT_WR);
+                    c->u_shut_wr = 1;
+                }
+                if (c->u_eof && c->u2c_off == c->u2c_len && c->c_out_off == c->c_out_len && !c->c_shut_wr) {
+                    (void)shutdown(c->cfd, SHUT_WR);
+                    c->c_shut_wr = 1;
+                }
+                if (c->u_shut_wr && c->c_shut_wr) {
+                    socks_conn_close(c);
+                }
+            }
+        }
+    }
+
+    for (int i = 0; i < X0X_SOCKS_MAX_CONNS; ++i) {
+        if (conns[i].state != SOCKS_FREE) {
+            socks_conn_close(&conns[i]);
+        }
+    }
+    return NULL;
+}
+
+static int start_loopback_socks_proxy(X0xHostContext *ctx)
+{
+    uint8_t raw[16];
+    arc4random_buf(raw, sizeof(raw));
+    static const char kHex[] = "0123456789abcdef";
+    snprintf(ctx->socks_user, sizeof(ctx->socks_user), "x0x");
+    for (size_t i = 0u; i < sizeof(raw); ++i) {
+        ctx->socks_pass[i * 2u] = kHex[(raw[i] >> 4) & 0x0Fu];
+        ctx->socks_pass[i * 2u + 1u] = kHex[raw[i] & 0x0Fu];
+    }
+    ctx->socks_pass[sizeof(raw) * 2u] = '\0';
+
+    if (pipe(ctx->socks_wake_pipe) != 0) {
+        return 0;
+    }
+    set_fd_nonblock_cloexec(ctx->socks_wake_pipe[0], 0);
+    set_fd_nonblock_cloexec(ctx->socks_wake_pipe[1], 0);
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) {
+        return 0;
+    }
+    set_fd_nonblock_cloexec(lfd, 1);
+
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    if (bind(lfd, (const struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(lfd, 64) != 0) {
+        close(lfd);
+        return 0;
+    }
+    socklen_t slen = sizeof(sa);
+    if (getsockname(lfd, (struct sockaddr *)&sa, &slen) != 0 || sa.sin_port == 0) {
+        close(lfd);
+        return 0;
+    }
+    ctx->socks_listen_fd = lfd;
+    ctx->socks_port = ntohs(sa.sin_port);
+
+    ctx->socks_conns = calloc(X0X_SOCKS_MAX_CONNS, sizeof(X0xSocksConn));
+    if (!ctx->socks_conns) {
+        close(lfd);
+        ctx->socks_listen_fd = -1;
+        return 0;
+    }
+
+    if (pthread_create(&ctx->socks_thread, NULL, socks_proxy_main, ctx) != 0) {
+        free(ctx->socks_conns);
+        ctx->socks_conns = NULL;
+        close(lfd);
+        ctx->socks_listen_fd = -1;
+        return 0;
+    }
+    ctx->socks_thread_started = 1;
+    return 1;
+}
+
+static void stop_loopback_socks_proxy(X0xHostContext *ctx)
+{
+    if (ctx->socks_thread_started) {
+        uint8_t b = 1u;
+        (void)write(ctx->socks_wake_pipe[1], &b, 1u);
+        pthread_join(ctx->socks_thread, NULL);
+        ctx->socks_thread_started = 0;
+    }
+    if (ctx->socks_conns) {
+        free(ctx->socks_conns);
+        ctx->socks_conns = NULL;
+    }
+    if (ctx->socks_listen_fd >= 0) {
+        close(ctx->socks_listen_fd);
+        ctx->socks_listen_fd = -1;
+    }
+    if (ctx->socks_wake_pipe[0] >= 0) {
+        close(ctx->socks_wake_pipe[0]);
+        ctx->socks_wake_pipe[0] = -1;
+    }
+    if (ctx->socks_wake_pipe[1] >= 0) {
+        close(ctx->socks_wake_pipe[1]);
+        ctx->socks_wake_pipe[1] = -1;
+    }
 }
 
 /* ========================================================================= */
@@ -1686,6 +2497,7 @@ int32_t x0x_wasm_host_run(
     ctx.origin[origin_len] = '\0';
     memcpy(ctx.label, label_ptr, label_len);
     ctx.label[label_len] = '\0';
+    snprintf(ctx.expected_host, sizeof(ctx.expected_host), "%s.localhost", ctx.label);
     ctx.port = port;
     memcpy(ctx.ant_id, ant_id_ptr, ant_id_len);
     ctx.ant_id[ant_id_len] = '\0';
@@ -1708,20 +2520,33 @@ int32_t x0x_wasm_host_run(
     }
     ctx.stage = ctx.self_test ? ST_WAIT_LOAD : ST_IDLE;
     ctx.return_code = X0X_WASM_OK;
+    ctx.socks_listen_fd = -1;
+    ctx.socks_wake_pipe[0] = -1;
+    ctx.socks_wake_pipe[1] = -1;
     ctx.wake_pipe[0] = -1;
     ctx.wake_pipe[1] = -1;
 
     void *pool = objc_autoreleasePoolPush();
     g_ctx = &ctx;
 
+    id store = NULL;
+    id cfg = NULL;
+    id webview = NULL;
+    id nav_del = NULL;
+    id ui_del = NULL;
+    id win_del = NULL;
+    id window = NULL;
+    int proxy_configured = 0;
+    int fail_code = X0X_WASM_OK;
+    const char *fail_msg = NULL;
+
     /* 1. Initialize NSApplication (Accessory in self-test/headless so CI never steals focus). */
     Class cls_app = objc_getClass("NSApplication");
     id app = msg_id((id)cls_app, sel_registerName("sharedApplication"));
     if (!app) {
-        g_ctx = NULL;
-        objc_autoreleasePoolPop(pool);
-        write_buf("NSApplication sharedApplication returned nil", report_ptr, report_len, report_written_ptr, report_written_len);
-        return X0X_WASM_ERR_INTERNAL;
+        fail_code = X0X_WASM_ERR_INTERNAL;
+        fail_msg = "NSApplication sharedApplication returned nil";
+        goto cleanup;
     }
     ctx.app = app;
     long policy = (ctx.self_test || (flags & X0X_WASM_FLAG_HEADLESS))
@@ -1736,19 +2561,17 @@ int32_t x0x_wasm_host_run(
     id nsuuid_alloc = msg_id((id)cls_uuid, sel_registerName("alloc"));
     id nsuuid = msg_id_bytes(nsuuid_alloc, sel_registerName("initWithUUIDBytes:"), uuid_bytes);
     if (!nsuuid) {
-        g_ctx = NULL;
-        objc_autoreleasePoolPop(pool);
-        write_buf("NSUUID initWithUUIDBytes: returned nil", report_ptr, report_len, report_written_ptr, report_written_len);
-        return X0X_WASM_ERR_STORE_FAILED;
+        fail_code = X0X_WASM_ERR_STORE_FAILED;
+        fail_msg = "NSUUID initWithUUIDBytes: returned nil";
+        goto cleanup;
     }
 
-    id store = msg_id_id((id)cls_ds, sel_registerName("dataStoreForIdentifier:"), nsuuid);
+    store = msg_id_id((id)cls_ds, sel_registerName("dataStoreForIdentifier:"), nsuuid);
+    msg_void(nsuuid, sel_registerName("release"));
     if (!store) {
-        msg_void(nsuuid, sel_registerName("release"));
-        g_ctx = NULL;
-        objc_autoreleasePoolPop(pool);
-        write_buf("WKWebsiteDataStore dataStoreForIdentifier: returned nil", report_ptr, report_len, report_written_ptr, report_written_len);
-        return X0X_WASM_ERR_STORE_FAILED;
+        fail_code = X0X_WASM_ERR_STORE_FAILED;
+        fail_msg = "WKWebsiteDataStore dataStoreForIdentifier: returned nil";
+        goto cleanup;
     }
 
     signed char is_persistent = msg_bool(store, sel_registerName("isPersistent"));
@@ -1756,69 +2579,141 @@ int32_t x0x_wasm_host_run(
     id got_uuid_nsstr = got_uuid ? msg_id(got_uuid, sel_registerName("UUIDString")) : NULL;
     const char *got_uuid_cstr = nsstring_utf8(got_uuid_nsstr);
     if (!is_persistent || !got_uuid_cstr || !eq_str_ci(got_uuid_cstr, ctx.uuid_str)) {
-        msg_void(nsuuid, sel_registerName("release"));
-        g_ctx = NULL;
-        objc_autoreleasePoolPop(pool);
-        write_buf("isolated WKWebsiteDataStore identifier verification failed", report_ptr, report_len, report_written_ptr, report_written_len);
-        return X0X_WASM_ERR_STORE_FAILED;
+        fail_code = X0X_WASM_ERR_STORE_FAILED;
+        fail_msg = "isolated WKWebsiteDataStore identifier verification failed";
+        goto cleanup;
     }
     ctx.store_id_match = 1;
-    msg_void(nsuuid, sel_registerName("release"));
+
+    /* 2b. Attach process-local loopback SOCKS5 mapping strictly for `<label>.localhost`
+     *     via public macOS 14+ `WKWebsiteDataStore.proxyConfigurations` + `Network.framework`.
+     *     This guarantees `<label>.localhost` resolves to loopback even on macOS 15 where
+     *     `mDNSResponder` returns -1003 for `*.localhost` subdomains, without modifying the
+     *     URL, origin, `/etc/hosts`, or routing for any other host. */
+    if (!start_loopback_socks_proxy(&ctx)) {
+        fail_code = X0X_WASM_ERR_INTERNAL;
+        fail_msg = "failed to start process-local loopback SOCKS5 host mapper";
+        goto cleanup;
+    }
+    {
+        char socks_port_str[16];
+        snprintf(socks_port_str, sizeof(socks_port_str), "%u", (unsigned)ctx.socks_port);
+        void *proxy_ep = g_nw_endpoint_create_host("127.0.0.1", socks_port_str);
+        void *proxy_cfg = proxy_ep ? g_nw_proxy_config_create_socksv5(proxy_ep) : NULL;
+        if (!proxy_ep || !proxy_cfg) {
+            if (proxy_cfg) g_nw_release(proxy_cfg);
+            if (proxy_ep) g_nw_release(proxy_ep);
+            fail_code = X0X_WASM_ERR_INTERNAL;
+            fail_msg = "failed to construct Network.framework SOCKS5 proxy configuration";
+            goto cleanup;
+        }
+        g_nw_proxy_config_set_user_pass(proxy_cfg, ctx.socks_user, ctx.socks_pass);
+        g_nw_proxy_config_add_match_domain(proxy_cfg, ctx.expected_host);
+        g_nw_proxy_config_set_failover(proxy_cfg, 0);
+
+        Class cls_arr = objc_getClass("NSArray");
+        id arr = cls_arr ? msg_id_id((id)cls_arr, sel_registerName("arrayWithObject:"), (id)proxy_cfg) : NULL;
+        g_nw_release(proxy_cfg);
+        g_nw_release(proxy_ep);
+        if (!arr) {
+            fail_code = X0X_WASM_ERR_INTERNAL;
+            fail_msg = "failed to allocate NSArray for WKWebsiteDataStore.proxyConfigurations";
+            goto cleanup;
+        }
+        msg_void_id(store, sel_registerName("setProxyConfigurations:"), arr);
+        id got_proxies = msg_id(store, sel_registerName("proxyConfigurations"));
+        if (!got_proxies || msg_ulong(got_proxies, sel_registerName("count")) != 1UL) {
+            fail_code = X0X_WASM_ERR_INTERNAL;
+            fail_msg = "WKWebsiteDataStore.proxyConfigurations readback verification failed";
+            goto cleanup;
+        }
+        proxy_configured = 1;
+    }
 
     /* 3. Build hardened WKWebViewConfiguration:
-     *    - Isolated WKWebsiteDataStore
+     *    - Isolated WKWebsiteDataStore (with exact-host loopback SOCKS5 proxyConfigurations)
      *    - Zero script message handlers (no JS-to-native bridge)
-     *    - Document-start WKUserScript locking down getDisplayMedia (macOS WKUIDelegate
-     *      has no public display-capture deny callback, so without this a user gesture
-     *      can trigger ScreenCaptureKit / hang in headless CI)
+     *    - Native screen-capture denial via WKPreferences._setScreenCaptureEnabled:NO
+     *      (guarded by respondsToSelector: and read back) + UI delegate deny handler
+     *    - Mandatory document-start WKUserScript defence-in-depth locking down getDisplayMedia
+     *      with captured Promise/DOMException/Object.defineProperty (fails closed if not installed)
      *    - Zero custom WKURLSchemeHandler
      *    - javaScriptCanOpenWindowsAutomatically = NO
      *    - developerExtrasEnabled = NO (where selector exists)
      *    - inactiveSchedulingPolicy = None (in self-test so offscreen window isn't suspended)
      */
     Class cls_cfg = objc_getClass("WKWebViewConfiguration");
-    id cfg = msg_id(msg_id((id)cls_cfg, sel_registerName("alloc")), sel_registerName("init"));
+    cfg = msg_id(msg_id((id)cls_cfg, sel_registerName("alloc")), sel_registerName("init"));
     if (!cfg) {
-        g_ctx = NULL;
-        objc_autoreleasePoolPop(pool);
-        write_buf("WKWebViewConfiguration init failed", report_ptr, report_len, report_written_ptr, report_written_len);
-        return X0X_WASM_ERR_INTERNAL;
+        fail_code = X0X_WASM_ERR_INTERNAL;
+        fail_msg = "WKWebViewConfiguration init failed";
+        goto cleanup;
     }
     msg_void_id(cfg, sel_registerName("setWebsiteDataStore:"), store);
 
-    id ucc = msg_id(cfg, sel_registerName("userContentController"));
-    Class cls_uscript = objc_getClass("WKUserScript");
-    if (ucc && cls_uscript) {
+    {
+        id ucc = msg_id(cfg, sel_registerName("userContentController"));
+        Class cls_uscript = objc_getClass("WKUserScript");
         static const char kDenyDisplayMediaJs[] =
             "(function(){"
+            "var P=Promise,DE=DOMException,dp=Object.defineProperty;"
+            "var deny=function(){return P.reject(new DE('Screen capture denied by x0x host','NotAllowedError'));};"
             "try{"
-            "var deny=function(){return Promise.reject(new DOMException('Screen capture denied by x0x host','NotAllowedError'));};"
-            "if(typeof MediaDevices!=='undefined'&&MediaDevices.prototype){"
-            "Object.defineProperty(MediaDevices.prototype,'getDisplayMedia',{value:deny,writable:false,configurable:false});"
+            "if(typeof MediaDevices!=='undefined'&&MediaDevices.prototype&&'getDisplayMedia' in MediaDevices.prototype){"
+            "dp(MediaDevices.prototype,'getDisplayMedia',{value:deny,writable:false,configurable:false});"
             "}"
-            "if(navigator&&navigator.mediaDevices){"
-            "Object.defineProperty(navigator.mediaDevices,'getDisplayMedia',{value:deny,writable:false,configurable:false});"
+            "}catch(_e){}"
+            "try{"
+            "if(navigator&&navigator.mediaDevices&&'getDisplayMedia' in navigator.mediaDevices){"
+            "dp(navigator.mediaDevices,'getDisplayMedia',{value:deny,writable:false,configurable:false});"
             "}"
             "}catch(_e){}"
             "})();";
         id src_ns = nsstring_from_cstr(kDenyDisplayMediaJs);
-        if (src_ns) {
-            id uscript = msg_init_user_script(
-                msg_id((id)cls_uscript, sel_registerName("alloc")),
-                sel_registerName("initWithSource:injectionTime:forMainFrameOnly:"),
-                src_ns,
-                0L, /* WKUserScriptInjectionTimeAtDocumentStart */
-                0   /* forMainFrameOnly = NO (covers subframes too) */);
-            if (uscript) {
-                msg_void_id(ucc, sel_registerName("addUserScript:"), uscript);
-                msg_void(uscript, sel_registerName("release"));
-            }
+        id uscript = (ucc && cls_uscript && src_ns)
+            ? msg_init_user_script(
+                  msg_id((id)cls_uscript, sel_registerName("alloc")),
+                  sel_registerName("initWithSource:injectionTime:forMainFrameOnly:"),
+                  src_ns,
+                  0L, /* WKUserScriptInjectionTimeAtDocumentStart */
+                  0   /* forMainFrameOnly = NO (covers subframes too) */)
+            : NULL;
+        if (!ucc || !uscript) {
+            if (uscript) msg_void(uscript, sel_registerName("release"));
+            fail_code = X0X_WASM_ERR_INTERNAL;
+            fail_msg = "failed to install mandatory getDisplayMedia defence-in-depth WKUserScript";
+            goto cleanup;
         }
+        msg_void_id(ucc, sel_registerName("addUserScript:"), uscript);
+        msg_void(uscript, sel_registerName("release"));
+        id scripts = msg_id(ucc, sel_registerName("userScripts"));
+        if (!scripts || msg_ulong(scripts, sel_registerName("count")) < 1UL) {
+            fail_code = X0X_WASM_ERR_INTERNAL;
+            fail_msg = "WKUserContentController.userScripts readback verification failed";
+            goto cleanup;
+        }
+        ctx.display_script_installed = 1;
     }
 
     id prefs = msg_id(cfg, sel_registerName("preferences"));
-    if (prefs) {
-        msg_void_bool(prefs, sel_registerName("setJavaScriptCanOpenWindowsAutomatically:"), 0);
+    if (!prefs) {
+        fail_code = X0X_WASM_ERR_INTERNAL;
+        fail_msg = "WKWebViewConfiguration.preferences returned nil";
+        goto cleanup;
+    }
+    msg_void_bool(prefs, sel_registerName("setJavaScriptCanOpenWindowsAutomatically:"), 0);
+    {
+        SEL sel_sc_set = sel_registerName("_setScreenCaptureEnabled:");
+        SEL sel_sc_get = sel_registerName("_screenCaptureEnabled");
+        if (msg_bool_sel(prefs, sel_registerName("respondsToSelector:"), sel_sc_set)) {
+            msg_void_bool(prefs, sel_sc_set, 0);
+            if (!msg_bool_sel(prefs, sel_registerName("respondsToSelector:"), sel_sc_get)
+                || msg_bool(prefs, sel_sc_get) == 0) {
+                ctx.display_native_deny = 1;
+            }
+        }
+    }
+    {
         SEL sel_dev = sel_registerName("_setDeveloperExtrasEnabled:");
         if (msg_bool_sel(prefs, sel_registerName("respondsToSelector:"), sel_dev)) {
             msg_void_bool(prefs, sel_dev, 0);
@@ -1838,16 +2733,16 @@ int32_t x0x_wasm_host_run(
     /* 4. Create WKWebView and disable Web Inspector (`inspectable = NO`). */
     Class cls_wv = objc_getClass("WKWebView");
     X0xRect frame = { {0.0, 0.0}, {800.0, 600.0} };
-    id webview = msg_init_webview(
+    webview = msg_init_webview(
         msg_id((id)cls_wv, sel_registerName("alloc")),
         sel_registerName("initWithFrame:configuration:"),
         frame, cfg);
     msg_void(cfg, sel_registerName("release"));
+    cfg = NULL;
     if (!webview) {
-        g_ctx = NULL;
-        objc_autoreleasePoolPop(pool);
-        write_buf("WKWebView initWithFrame:configuration: failed", report_ptr, report_len, report_written_ptr, report_written_len);
-        return X0X_WASM_ERR_INTERNAL;
+        fail_code = X0X_WASM_ERR_INTERNAL;
+        fail_msg = "WKWebView initWithFrame:configuration: failed";
+        goto cleanup;
     }
     ctx.webview = webview;
 
@@ -1859,11 +2754,9 @@ int32_t x0x_wasm_host_run(
     id live_uuid_nsstr = live_uuid ? msg_id(live_uuid, sel_registerName("UUIDString")) : NULL;
     const char *live_uuid_cstr = nsstring_utf8(live_uuid_nsstr);
     if (!live_store || !live_persistent || !live_uuid_cstr || !eq_str_ci(live_uuid_cstr, ctx.uuid_str)) {
-        msg_void(webview, sel_registerName("release"));
-        g_ctx = NULL;
-        objc_autoreleasePoolPop(pool);
-        write_buf("live WKWebView websiteDataStore identifier verification failed", report_ptr, report_len, report_written_ptr, report_written_len);
-        return X0X_WASM_ERR_STORE_FAILED;
+        fail_code = X0X_WASM_ERR_STORE_FAILED;
+        fail_msg = "live WKWebView websiteDataStore identifier verification failed";
+        goto cleanup;
     }
 
     SEL sel_inspect = sel_registerName("setInspectable:");
@@ -1871,30 +2764,34 @@ int32_t x0x_wasm_host_run(
         msg_void_bool(webview, sel_inspect, 0);
     }
 
-    /* 5. Attach navigation & UI delegates. */
-    id nav_del = msg_id(msg_id((id)objc_getClass("X0xWasmHostNavDelegate"), sel_registerName("alloc")), sel_registerName("init"));
-    id ui_del = msg_id(msg_id((id)objc_getClass("X0xWasmHostUIDelegate"), sel_registerName("alloc")), sel_registerName("init"));
-    id win_del = msg_id(msg_id((id)objc_getClass("X0xWasmHostWindowDelegate"), sel_registerName("alloc")), sel_registerName("init"));
+    /* 5. Attach navigation & UI delegates and read them back (fail closed if nil). */
+    nav_del = msg_id(msg_id((id)objc_getClass("X0xWasmHostNavDelegate"), sel_registerName("alloc")), sel_registerName("init"));
+    ui_del = msg_id(msg_id((id)objc_getClass("X0xWasmHostUIDelegate"), sel_registerName("alloc")), sel_registerName("init"));
+    win_del = msg_id(msg_id((id)objc_getClass("X0xWasmHostWindowDelegate"), sel_registerName("alloc")), sel_registerName("init"));
+    if (!nav_del || !ui_del || !win_del) {
+        fail_code = X0X_WASM_ERR_INTERNAL;
+        fail_msg = "failed to instantiate Objective-C delegates";
+        goto cleanup;
+    }
     msg_void_id(webview, sel_registerName("setNavigationDelegate:"), nav_del);
     msg_void_id(webview, sel_registerName("setUIDelegate:"), ui_del);
+    if (msg_id(webview, sel_registerName("navigationDelegate")) != nav_del
+        || msg_id(webview, sel_registerName("UIDelegate")) != ui_del) {
+        fail_code = X0X_WASM_ERR_INTERNAL;
+        fail_msg = "WKWebView navigationDelegate/UIDelegate readback verification failed";
+        goto cleanup;
+    }
 
     /* 6. Create host NSWindow (never shown in self-test/headless mode). */
     Class cls_win = objc_getClass("NSWindow");
-    id window = msg_init_window(
+    window = msg_init_window(
         msg_id((id)cls_win, sel_registerName("alloc")),
         sel_registerName("initWithContentRect:styleMask:backing:defer:"),
         frame, X0X_NS_WIN_STYLE_DEFAULT, X0X_NS_BACKING_BUFFERED, 0);
     if (!window) {
-        msg_void_id(webview, sel_registerName("setNavigationDelegate:"), NULL);
-        msg_void_id(webview, sel_registerName("setUIDelegate:"), NULL);
-        msg_void(webview, sel_registerName("release"));
-        msg_void(nav_del, sel_registerName("release"));
-        msg_void(ui_del, sel_registerName("release"));
-        msg_void(win_del, sel_registerName("release"));
-        g_ctx = NULL;
-        objc_autoreleasePoolPop(pool);
-        write_buf("NSWindow init failed", report_ptr, report_len, report_written_ptr, report_written_len);
-        return X0X_WASM_ERR_INTERNAL;
+        fail_code = X0X_WASM_ERR_INTERNAL;
+        fail_msg = "NSWindow init failed";
+        goto cleanup;
     }
     ctx.window = window;
     msg_void_bool(window, sel_registerName("setReleasedWhenClosed:"), 0);
@@ -1919,18 +2816,9 @@ int32_t x0x_wasm_host_run(
     id nsurl = msg_id_id((id)cls_url, sel_registerName("URLWithString:"), nsstring_from_cstr(ctx.origin));
     id nsreq = nsurl ? msg_id_id((id)cls_req, sel_registerName("requestWithURL:"), nsurl) : NULL;
     if (!nsreq) {
-        msg_void_id(window, sel_registerName("setDelegate:"), NULL);
-        msg_void_id(webview, sel_registerName("setNavigationDelegate:"), NULL);
-        msg_void_id(webview, sel_registerName("setUIDelegate:"), NULL);
-        msg_void(window, sel_registerName("release"));
-        msg_void(webview, sel_registerName("release"));
-        msg_void(nav_del, sel_registerName("release"));
-        msg_void(ui_del, sel_registerName("release"));
-        msg_void(win_del, sel_registerName("release"));
-        g_ctx = NULL;
-        objc_autoreleasePoolPop(pool);
-        write_buf("NSURLRequest creation failed", report_ptr, report_len, report_written_ptr, report_written_len);
-        return X0X_WASM_ERR_INVALID_ARG;
+        fail_code = X0X_WASM_ERR_INVALID_ARG;
+        fail_msg = "NSURLRequest creation failed";
+        goto cleanup;
     }
     (void)msg_id_id(webview, sel_registerName("loadRequest:"), nsreq);
 
@@ -1946,23 +2834,9 @@ int32_t x0x_wasm_host_run(
             }
         }
         if (!watcher_ok) {
-            if (ctx.wake_pipe[0] >= 0) close(ctx.wake_pipe[0]);
-            if (ctx.wake_pipe[1] >= 0) close(ctx.wake_pipe[1]);
-            msg_void_id(window, sel_registerName("setDelegate:"), NULL);
-            msg_void_id(window, sel_registerName("setContentView:"), NULL);
-            msg_void_id(webview, sel_registerName("setNavigationDelegate:"), NULL);
-            msg_void_id(webview, sel_registerName("setUIDelegate:"), NULL);
-            msg_void(window, sel_registerName("release"));
-            msg_void(webview, sel_registerName("release"));
-            msg_void(nav_del, sel_registerName("release"));
-            msg_void(ui_del, sel_registerName("release"));
-            msg_void(win_del, sel_registerName("release"));
-            if (ctx.captured_origin) msg_void(ctx.captured_origin, sel_registerName("release"));
-            if (ctx.captured_frame) msg_void(ctx.captured_frame, sel_registerName("release"));
-            g_ctx = NULL;
-            objc_autoreleasePoolPop(pool);
-            write_buf("failed to start stdin lifecycle watcher", report_ptr, report_len, report_written_ptr, report_written_len);
-            return X0X_WASM_ERR_INTERNAL;
+            fail_code = X0X_WASM_ERR_INTERNAL;
+            fail_msg = "failed to start stdin lifecycle watcher";
+            goto cleanup;
         }
         if (ctx.timeout_ms > 0u) {
             dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)ctx.timeout_ms * NSEC_PER_MSEC);
@@ -1980,7 +2854,8 @@ int32_t x0x_wasm_host_run(
     /* 9. Run NSApplication main loop until window closes, stdin EOF/QUIT, or self-test ends. */
     msg_void(app, sel_registerName("run"));
 
-    /* 10. Clean teardown: stop stdin watcher thread, detach delegates, release objects. */
+cleanup:
+    /* 10. Clean teardown: stop watcher & loopback proxy, detach delegates, release objects. */
     if (ctx.stdin_thread_started) {
         uint8_t wake_byte = 1u;
         (void)write(ctx.wake_pipe[1], &wake_byte, 1u);
@@ -1989,21 +2864,35 @@ int32_t x0x_wasm_host_run(
     if (ctx.wake_pipe[0] >= 0) close(ctx.wake_pipe[0]);
     if (ctx.wake_pipe[1] >= 0) close(ctx.wake_pipe[1]);
 
-    msg_void_id(window, sel_registerName("setDelegate:"), NULL);
-    msg_void_id(window, sel_registerName("setContentView:"), NULL);
-    msg_void_id(webview, sel_registerName("setNavigationDelegate:"), NULL);
-    msg_void_id(webview, sel_registerName("setUIDelegate:"), NULL);
-    msg_void(window, sel_registerName("release"));
-    msg_void(webview, sel_registerName("release"));
-    msg_void(nav_del, sel_registerName("release"));
-    msg_void(ui_del, sel_registerName("release"));
-    msg_void(win_del, sel_registerName("release"));
+    if (proxy_configured && store) {
+        msg_void_id(store, sel_registerName("setProxyConfigurations:"), NULL);
+    }
+    stop_loopback_socks_proxy(&ctx);
+
+    if (window) {
+        msg_void_id(window, sel_registerName("setDelegate:"), NULL);
+        msg_void_id(window, sel_registerName("setContentView:"), NULL);
+    }
+    if (webview) {
+        msg_void_id(webview, sel_registerName("setNavigationDelegate:"), NULL);
+        msg_void_id(webview, sel_registerName("setUIDelegate:"), NULL);
+    }
+    if (cfg) msg_void(cfg, sel_registerName("release"));
+    if (window) msg_void(window, sel_registerName("release"));
+    if (webview) msg_void(webview, sel_registerName("release"));
+    if (nav_del) msg_void(nav_del, sel_registerName("release"));
+    if (ui_del) msg_void(ui_del, sel_registerName("release"));
+    if (win_del) msg_void(win_del, sel_registerName("release"));
     if (ctx.captured_origin) msg_void(ctx.captured_origin, sel_registerName("release"));
     if (ctx.captured_frame) msg_void(ctx.captured_frame, sel_registerName("release"));
 
     g_ctx = NULL;
     objc_autoreleasePoolPop(pool);
 
+    if (fail_msg != NULL) {
+        write_buf(fail_msg, report_ptr, report_len, report_written_ptr, report_written_len);
+        return fail_code;
+    }
     if (ctx.report[0] == '\0') {
         snprintf(ctx.report, sizeof(ctx.report), "WASM_HOST_EXITED uuid=%s code=%d", ctx.uuid_str, ctx.return_code);
     }
