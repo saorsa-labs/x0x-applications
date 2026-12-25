@@ -31,21 +31,53 @@ priv fn try_write_file(path: str, content: str) -> bool needs { std.sys.Fs } {
     (try std.sys.write_text(path, content)).is_ok()
 }
 
+priv fn fmt_io_error(err: std.sys.IoError) -> str {
+    let msg = std.text.show(err.kind)
+    let kind_s = match err.kind {
+        .NotFound => "NotFound(msg=$msg)"
+        .Denied => "Denied(msg=$msg)"
+        .Exists => "Exists(msg=$msg)"
+        .NotDir => "NotDir(msg=$msg)"
+        .IsDir => "IsDir(msg=$msg)"
+        .Invalid => "Invalid(msg=$msg)"
+        .NotEmpty => "NotEmpty(msg=$msg)"
+        .TimedOut => "TimedOut(msg=$msg)"
+        .BrokenPipe => "BrokenPipe(msg=$msg)"
+        .UnexpectedEof => "UnexpectedEof(msg=$msg)"
+        .WouldBlock => "WouldBlock(msg=$msg)"
+        .Other { code } => "Other(errno=$code,msg=$msg)"
+    }
+    if err.path.is_empty() {
+        kind_s
+    } else {
+        "$kind_s,path=${err.path}"
+    }
+}
+
 priv fn probe_loopback_tcp_line(port: u16) -> str needs { std.sys.Net } {
+    if std.os.target() is .Windows {
+        match try std.sys.wsa_ensure() {
+            .Ok(_) => {}
+            .Err(err) => {
+                let detail = "errno=${err.code},msg=${err.message()}"
+                return "PROBE loopback_tcp: DENIED\nPROBE loopback_tcp_detail: wsa_ensure:Err($detail)\n"
+            }
+        }
+    }
     let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
     let timeout = std.os.Timespec { sec: 2i64, nsec: 0i64 }
     match try std.sys.Net.connect(addr, .Some(timeout)) {
         .Ok(fd) => {
             std.sys.Net.close_quiet(move fd)
             if std.os.target() is .Windows {
-                "PROBE loopback_tcp: ALLOWED\nPROBE loopback_tcp_detail: connect:Ok\n"
+                "PROBE loopback_tcp: ALLOWED\nPROBE loopback_tcp_detail: wsa_ensure:Ok|connect:Ok\n"
             } else {
                 line("loopback_tcp", true)
             }
         }
         .Err(err) => {
             if std.os.target() is .Windows {
-                "PROBE loopback_tcp: DENIED\nPROBE loopback_tcp_detail: connect:Err(${std.text.show(err.kind)})\n"
+                "PROBE loopback_tcp: DENIED\nPROBE loopback_tcp_detail: wsa_ensure:Ok|connect:Err(${fmt_io_error(err)})\n"
             } else {
                 line("loopback_tcp", false)
             }
@@ -55,46 +87,60 @@ priv fn probe_loopback_tcp_line(port: u16) -> str needs { std.sys.Net } {
 
 priv fn probe_outbound_socket_line() -> str needs { std.sys.Net } {
     if std.os.target() is .Windows {
-        // On Windows, NEVER count Winsock startup failure, InProgress, timeout, or unreachable
-        // as denial proof:
-        // 1. Open an unbound TCP socket (std.sys.wsa_ensure() -> WSAStartup 2.2, then WSASocketW).
-        //    In Blood 0.0.22's std.sys.wsa_err_to_errno, WSAStartup failures map to ENOTSUP /
-        //    EINVAL / EINPROGRESS / EIO — NEVER EACCES (IoKind.Denied). Only WSAEACCES (10013)
-        //    maps to EACCES -> IoKind.Denied, which is a genuine OS kernel denial (e.g. zero-
-        //    capability LPAC denied opening \Device\Afd at socket creation time). Any non-Denied
-        //    error from Net.socket is reported as WINSOCK_ERROR(<kind>) and never counted DENIED.
+        // On Windows, NEVER count Winsock startup failure, InProgress, timeout, unreachable,
+        // or Blood's catch-all EIO (`wsa_err_to_errno`'s `_ => EIO`) as denial proof:
+        // 1. Run `std.sys.wsa_ensure()` explicitly first (`WSAStartup(0x0202)` only) so startup
+        //    failures are reported separately from socket creation failures and never counted DENIED.
+        match try std.sys.wsa_ensure() {
+            .Ok(_) => {}
+            .Err(err) => {
+                let detail = "errno=${err.code},msg=${err.message()}"
+                return "PROBE outbound_net: WSASTARTUP_ERROR($detail)\nPROBE outbound_net_detail: wsa_ensure:Err($detail)\n"
+            }
+        }
+        // 2. Open an unbound TCP socket (`WSASocketW` via `std.win_net_socket_domain`).
+        //    In Blood 0.0.22's `std.sys.wsa_err_to_errno`, ONLY `WSAEACCES` (10013) maps to
+        //    `EACCES` -> `IoKind.Denied`. All unmapped WSA codes (including LPAC's
+        //    `WSAEPROVIDERFAILEDINIT` 10106 / `WSASYSCALLFAILURE` 10107, as well as generic
+        //    unmapped errors) collapse to `std.os.EIO` (`IoKind.Other { code: 5 }`), discarding
+        //    the raw WSA integer. Never relabel `EIO` as `DENIED`; emit exact `IoError` fields.
         match try std.sys.Net.socket(.V4, .Stream) {
             .Ok(sock) => {
                 std.sys.Net.close_quiet(move sock)
             }
-            .Err(std.sys.IoError { kind: .Denied, .. }) => {
-                return "PROBE outbound_net: DENIED\nPROBE outbound_net_detail: socket:Denied(WSAEACCES)\n"
-            }
             .Err(err) => {
-                return "PROBE outbound_net: WINSOCK_ERROR(${std.text.show(err.kind)})\n"
+                let detail = fmt_io_error(err)
+                if err.kind is .Denied {
+                    return "PROBE outbound_net: DENIED\nPROBE outbound_net_detail: wsa_ensure:Ok|socket:$detail\n"
+                }
+                return "PROBE outbound_net: SOCKET_ERROR($detail)\nPROBE outbound_net_detail: wsa_ensure:Ok|socket:$detail\n"
             }
         }
-        // 2. Socket creation succeeded (unsandboxed control, or plain AppContainer where
-        //    ALL APPLICATION PACKAGES can open \Device\Afd). Attempt a timed TCP connect to
+        // 3. Socket creation succeeded (unsandboxed control, or zero-capability plain AppContainer
+        //    where `S-1-15-2-1` can read the Winsock catalog). Attempt a timed TCP connect to
         //    RFC 5737 TEST-NET-1 (192.0.2.1:80):
         //    - Unsandboxed: outbound SYN waits until timeout (or connects) -> ALLOWED.
-        //    - Zero-capability AppContainer/LPAC: WFP ALE_AUTH_CONNECT_V4 rejects with
-        //      WSAEACCES (10013 -> EACCES -> IoKind.Denied) -> DENIED.
-        //    - Unexpected error kinds are reported verbatim rather than falsely counted as DENIED.
+        //    - Zero-capability AppContainer: WFP ALE_AUTH_CONNECT_V4 rejects with WSAEACCES
+        //      (10013 -> EACCES -> IoKind.Denied) -> DENIED.
+        //    - Any other error is reported verbatim with exact `IoError` fields, never as DENIED.
         let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192u8, 0u8, 2u8, 1u8]), 80u16)
         let timeout = std.os.Timespec { sec: 1i64, nsec: 500_000_000i64 }
         return match try std.sys.Net.connect(addr, .Some(timeout)) {
             .Ok(fd) => {
                 std.sys.Net.close_quiet(move fd)
-                "PROBE outbound_net: ALLOWED\nPROBE outbound_net_detail: connect:Ok\n"
+                "PROBE outbound_net: ALLOWED\nPROBE outbound_net_detail: wsa_ensure:Ok|socket:Ok|connect:Ok\n"
             }
             .Err(std.sys.IoError { kind: .TimedOut, .. }) => {
-                "PROBE outbound_net: ALLOWED\nPROBE outbound_net_detail: connect:TimedOut\n"
+                "PROBE outbound_net: ALLOWED\nPROBE outbound_net_detail: wsa_ensure:Ok|socket:Ok|connect:TimedOut\n"
             }
-            .Err(std.sys.IoError { kind: .Denied, .. }) => {
-                "PROBE outbound_net: DENIED\nPROBE outbound_net_detail: connect:Denied(WSAEACCES)\n"
+            .Err(err) => {
+                let detail = fmt_io_error(err)
+                if err.kind is .Denied {
+                    "PROBE outbound_net: DENIED\nPROBE outbound_net_detail: wsa_ensure:Ok|socket:Ok|connect:$detail\n"
+                } else {
+                    "PROBE outbound_net: CONNECT_ERROR($detail)\nPROBE outbound_net_detail: wsa_ensure:Ok|socket:Ok|connect:$detail\n"
+                }
             }
-            .Err(err) => "PROBE outbound_net: ERROR(${std.text.show(err.kind)})\n"
         }
     }
     // POSIX (macOS Seatbelt / Linux bwrap):
