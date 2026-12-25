@@ -52,6 +52,62 @@ priv fn normalize_win_path(p: str) -> str {
     move out
 }
 
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn normalize_win_final_path(final_path: str) -> Result<str, str> {
+    let stripped = strip_win_verbatim_prefix(final_path)
+    if stripped.len() < 3u64
+        || !is_ascii_alpha(stripped.byte(0u64))
+        || stripped.byte(1u64) != ':'
+        || (stripped.byte(2u64) != '\\' && stripped.byte(2u64) != '/')
+        || has_dotdot_segment(stripped)
+    {
+        return .Err("unexpected Windows final path '$final_path'")
+    }
+    let norm = normalize_win_path(stripped)
+    if norm.len() < 3u64 || !is_ascii_alpha(norm.byte(0u64)) || norm.byte(1u64) != ':' || norm.byte(2u64) != '\\' {
+        return .Err("unexpected normalized Windows final path '$norm'")
+    }
+    .Ok(move norm)
+}
+
+priv fn resolve_win_canonical_dir(raw_path: str, final_path_opt: Option<str>) -> Result<str, str> {
+    match final_path_opt {
+        .Some(fp) => normalize_win_final_path(fp)
+        .None => .Err("failed to resolve canonical Windows final path for '$raw_path'")
+    }
+}
+
+priv fn win_canonical_dir_path(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if std.os.target() is .Windows {
+        if std.sys.pal_watch_win_open_dir(path.clone()) is .Some(dir) {
+            defer std.sys.pal_watch_win_close_dir(move dir)
+            if std.sys.pal_watch_win_final_path(dir) is .Some(units) {
+                match try std.sys.utf16_to_utf8(units) {
+                    .Ok(utf8) => return resolve_win_canonical_dir(path, .Some(utf8))
+                    .Err(_) => return .Err("invalid UTF-16 from GetFinalPathNameByHandleW for '$path'")
+                }
+            }
+            return resolve_win_canonical_dir(path, .None)
+        }
+        return .Err("failed to open Windows directory handle for '$path'")
+    }
+    let resolved = std.sys.Fs.resolve(path.clone()) ?? path
+    .Ok(normalize_win_path(resolved))
+}
+
+priv fn expect_win_canonical_dir(ctx: str, path: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    match win_canonical_dir_path(path) {
+        .Ok(p) => p
+        .Err(reason) => {
+            std.test.fail_msg("$ctx: $reason")
+            ""
+        }
+    }
+}
+
 priv fn win_test_root(tag: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let base = std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMP") ?? "C:\\Windows\\Temp"
     let base_norm = normalize_win_path(base)
@@ -59,8 +115,13 @@ priv fn win_test_root(tag: str) -> str needs { std.sys.Fs, std.sys.Env } fails {
     let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
     let root = "$base_norm\\x0x-$tag-$pid_u-$seed"
     std.sys.Fs.make_dir_all(root.clone())?
-    let resolved = std.sys.Fs.resolve(root.clone()) ?? root
-    normalize_win_path(resolved)
+    match win_canonical_dir_path(root.clone()) {
+        .Ok(canon) => canon
+        .Err(_) => {
+            let resolved = std.sys.Fs.resolve(root.clone()) ?? root
+            normalize_win_path(resolved)
+        }
+    }
 }
 
 priv fn copy_bin(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -201,9 +262,17 @@ priv fn parse_pipe_kv(line: str, key: str) -> Option<str> {
 priv fn validate_win_sandbox_env_report(
     stdout: str,
     sys_root: str,
-    data_dir: str,
+    canonical_data_dir: str,
     profile: str,
 ) -> Result<(), str> {
+    let sys_root_n = match normalize_win_final_path(sys_root) {
+        .Ok(p) => p
+        .Err(e) => return .Err("invalid expected SystemRoot: $e")
+    }
+    let data_dir_n = match normalize_win_final_path(canonical_data_dir) {
+        .Ok(p) => p
+        .Err(e) => return .Err("invalid expected canonical data_dir: $e")
+    }
     let allowlist = match find_probe_line(stdout, "PROBE env_allowlist: ") {
         .Some(v) => v
         .None => return .Err("missing 'PROBE env_allowlist: ' line")
@@ -212,43 +281,65 @@ priv fn validate_win_sandbox_env_report(
         .Some(v) => v
         .None => return .Err("missing 'PROBE win_env: ' line")
     }
-    let expected_local_appdata = match try x0x_base.sandbox.windows_local_appdata_dir(data_dir.clone()) {
+    let expected_local_appdata = match try x0x_base.sandbox.windows_local_appdata_dir(data_dir_n.clone()) {
         .Ok(p) => p
         .Err(err) => return .Err("windows_local_appdata_dir failed: ${std.text.show(err)}")
     }
-    let expected_home = "$data_dir\\home"
-    let expected_home_prefix = "$data_dir\\home\\"
-    let expected_data_prefix = "$data_dir\\"
+    let expected_home = "$data_dir_n\\home"
+    let expected_home_prefix = "$data_dir_n\\home\\"
+    let expected_data_prefix = "$data_dir_n\\"
     let expected_ac_local_appdata = "$expected_local_appdata\\Packages\\$profile\\AC"
-    let expected_tmp = "$data_dir\\tmp"
+    let expected_tmp = "$data_dir_n\\tmp"
     let expected_ac_tmp = "$expected_ac_local_appdata\\Temp"
+    let expected_path = "$sys_root_n\\System32"
 
     let home_v = parse_pipe_kv(allowlist, "HOME") ?? ""
-    if !win_path_ci_eq(home_v, expected_home) {
+    if has_dotdot_segment(home_v) || !win_path_ci_eq(home_v, expected_home) {
         return .Err("HOME='$home_v' != expected '$expected_home'")
     }
+    let tmpdir_v = parse_pipe_kv(allowlist, "TMPDIR") ?? ""
+    if !tmpdir_v.is_empty() {
+        return .Err("TMPDIR='$tmpdir_v' != expected ''")
+    }
+    let allow_path_v = parse_pipe_kv(allowlist, "PATH") ?? ""
+    if has_dotdot_segment(allow_path_v) || !win_path_ci_eq(allow_path_v, expected_path) {
+        return .Err("env_allowlist PATH='$allow_path_v' != expected '$expected_path'")
+    }
+    let lang_v = parse_pipe_kv(allowlist, "LANG") ?? ""
+    if lang_v != "C.UTF-8" {
+        return .Err("LANG='$lang_v' != expected 'C.UTF-8'")
+    }
+    let term_v = parse_pipe_kv(allowlist, "TERM") ?? ""
+    if term_v != "dumb" {
+        return .Err("TERM='$term_v' != expected 'dumb'")
+    }
+    let no_color_v = parse_pipe_kv(allowlist, "NO_COLOR") ?? ""
+    if no_color_v != "1" {
+        return .Err("NO_COLOR='$no_color_v' != expected '1'")
+    }
+
     let sr_v = parse_pipe_kv(win_env, "SystemRoot") ?? ""
-    if !win_path_ci_eq(sr_v, sys_root) {
-        return .Err("SystemRoot='$sr_v' != expected '$sys_root'")
+    if has_dotdot_segment(sr_v) || !win_path_ci_eq(sr_v, sys_root_n) {
+        return .Err("SystemRoot='$sr_v' != expected '$sys_root_n'")
     }
     let wd_v = parse_pipe_kv(win_env, "WINDIR") ?? ""
-    if !win_path_ci_eq(wd_v, sys_root) {
-        return .Err("WINDIR='$wd_v' != expected '$sys_root'")
+    if has_dotdot_segment(wd_v) || !win_path_ci_eq(wd_v, sys_root_n) {
+        return .Err("WINDIR='$wd_v' != expected '$sys_root_n'")
     }
     let path_v = parse_pipe_kv(win_env, "PATH") ?? ""
-    let expected_path = "$sys_root\\System32"
-    if !win_path_ci_eq(path_v, expected_path) {
+    if has_dotdot_segment(path_v) || !win_path_ci_eq(path_v, expected_path) {
         return .Err("PATH='$path_v' != expected '$expected_path'")
     }
     let up_v = parse_pipe_kv(win_env, "USERPROFILE") ?? ""
-    if !win_path_ci_eq(up_v, expected_home) {
+    if has_dotdot_segment(up_v) || !win_path_ci_eq(up_v, expected_home) {
         return .Err("USERPROFILE='$up_v' != expected '$expected_home'")
     }
 
     // Windows AppContainer rewrites LOCALAPPDATA to <LOCALAPPDATA>\Packages\<profile>\AC and
     // TEMP/TMP to <LOCALAPPDATA>\Packages\<profile>\AC\Temp. Because the shim sets
-    // LOCALAPPDATA=<data>\home\AppData\Local, both direct and rewritten values MUST stay strictly
-    // inside the private data dir (<data>\home\ for LOCALAPPDATA, <data>\ for TEMP/TMP).
+    // LOCALAPPDATA=<canonical data>\home\AppData\Local, both direct and rewritten values MUST
+    // stay strictly inside the private data dir (<canonical data>\home\ for LOCALAPPDATA,
+    // <canonical data>\ for TEMP/TMP) with exact canonical path matching and zero traversal.
     let la_v = parse_pipe_kv(win_env, "LOCALAPPDATA") ?? ""
     if has_dotdot_segment(la_v)
         || !starts_with_ci(la_v, expected_home_prefix)
@@ -281,14 +372,61 @@ priv fn assert_win_sandbox_env(
     stdout: str,
     stderr: str,
     sys_root: str,
-    data_dir: str,
+    canonical_data_dir: str,
     profile: str,
 ) needs { std.test.Asserts } {
-    match validate_win_sandbox_env_report(stdout, sys_root, data_dir, profile) {
+    match validate_win_sandbox_env_report(stdout, sys_root, canonical_data_dir, profile) {
         .Ok(_) => {}
         .Err(reason) => {
             std.test.fail_msg("$ctx: invalid Windows sandbox env: $reason\n--- stdout ---\n$stdout\n--- stderr ---\n$stderr")
         }
+    }
+}
+
+priv fn assert_listener_zero_accepts(
+    ctx: str,
+    listener: std.os.Fd,
+    stdout: str,
+    stderr: str,
+) needs { std.sys.Net, std.sys.Clock, std.test.Asserts } {
+    for _ in 0..5 {
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(conn) => {
+                std.sys.Net.close_quiet(move conn)
+                std.test.fail_msg("$ctx: live loopback listener unexpectedly accepted a connection from sandboxed child\n--- stdout ---\n$stdout\n--- stderr ---\n$stderr")
+                return
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+        }
+    }
+}
+
+priv fn validate_lpac_outbound_net(stdout: str) -> Result<(), str> {
+    let status = find_probe_line(stdout, "PROBE outbound_net: ") ?? ""
+    let detail = find_probe_line(stdout, "PROBE outbound_net_detail: ") ?? ""
+    let eio_msg = (std.os.Errno { code: std.os.EIO }).message()
+    let expected_eio_sock = "SOCKET_ERROR(Other(errno=${std.os.EIO},msg=$eio_msg))"
+    let expected_eio_sock_detail = "wsa_ensure:Ok|socket:Other(errno=${std.os.EIO},msg=$eio_msg)"
+    let expected_eio_wsa = "WSASTARTUP_ERROR(errno=${std.os.EIO},msg=$eio_msg)"
+    let expected_eio_wsa_detail = "wsa_ensure:Err(errno=${std.os.EIO},msg=$eio_msg)"
+    let ok =
+        (status == "DENIED" && detail.starts_with("wsa_ensure:Ok|") && detail.contains("Denied("))
+        || (status == expected_eio_sock && detail == expected_eio_sock_detail)
+        || (status == expected_eio_wsa && detail == expected_eio_wsa_detail)
+    if !ok {
+        return .Err("unexpected outbound_net='$status' detail='$detail'")
+    }
+    .Ok(())
+}
+
+priv fn assert_loopback_detail_denied(
+    ctx: str,
+    stdout: str,
+    stderr: str,
+) needs { std.test.Asserts } {
+    let detail = find_probe_line(stdout, "PROBE loopback_tcp_detail: ") ?? ""
+    if detail.is_empty() || !detail.starts_with("wsa_ensure:") || detail.contains("connect:Ok") {
+        std.test.fail_msg("$ctx: missing or unexpected loopback_tcp_detail='$detail'\n--- stdout ---\n$stdout\n--- stderr ---\n$stderr")
     }
 }
 
@@ -391,6 +529,57 @@ test "Windows sandbox env report validator pins SystemRoot/WINDIR/PATH/USERPROFI
 
     // 6. Missing win_env line -> Err
     assert validate_win_sandbox_env_report("$allow\n", sr, data, prof) is .Err(_)
+
+    // 7. 8.3 short path vs canonical long final path (GitHub Actions windows-2025 %TEMP% uses RUNNER~1
+    //    while the shim resolves final paths via GetFinalPathNameByHandleW to runneradmin):
+    //    - Raw un-canonicalized 8.3 path MUST NOT match loosely against the long-path report.
+    //    - Canonicalizing via resolve_win_canonical_dir (stripping \\?\ verbatim prefix) produces
+    //      the exact long path and passes strict validation.
+    let short_data = "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\.bt.blood-tmp-2780\\x0x-hostile\\hp-data-ac"
+    let final_long_verbatim = "\\\\?\\C:\\Users\\runneradmin\\AppData\\Local\\Temp\\.bt.blood-tmp-2780\\x0x-hostile\\hp-data-ac"
+    let long_data = "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\.bt.blood-tmp-2780\\x0x-hostile\\hp-data-ac"
+    let ac_prof = "x0x.app.355517586a52ade2906c524cfa576946"
+    let ac_long = "$long_data\\home\\AppData\\Local\\Packages\\$ac_prof\\AC"
+    let report_long = "PROBE env_allowlist: HOME=$long_data\\home|TMPDIR=|PATH=C:\\Windows\\System32|LANG=C.UTF-8|TERM=dumb|NO_COLOR=1\nPROBE win_env: SystemRoot=C:\\Windows|WINDIR=C:\\Windows|PATH=C:\\Windows\\System32|USERPROFILE=$long_data\\home|LOCALAPPDATA=$ac_long|TEMP=$ac_long\\Temp|TMP=$ac_long\\Temp\n"
+
+    // Un-canonicalized 8.3 path must fail strictly (no loose substring/suffix fallback).
+    assert validate_win_sandbox_env_report(report_long, sr, short_data, ac_prof) is .Err(_)
+
+    // Canonicalizing via GetFinalPathNameByHandleW output strips \\?\ and matches strictly.
+    let resolved_long = match resolve_win_canonical_dir(short_data, .Some(final_long_verbatim.clone())) {
+        .Ok(p) => p
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+    assert resolved_long == long_data
+    assert validate_win_sandbox_env_report(report_long, sr, resolved_long, ac_prof) is .Ok(_)
+    assert validate_win_sandbox_env_report(report_long, "\\\\?\\C:\\Windows\\", final_long_verbatim, ac_prof) is .Ok(_)
+
+    // Different sibling user dir with same trailing subpath MUST be rejected.
+    let other_user_data = "C:\\Users\\otheruser\\AppData\\Local\\Temp\\.bt.blood-tmp-2780\\x0x-hostile\\hp-data-ac"
+    assert validate_win_sandbox_env_report(report_long, sr, other_user_data, ac_prof) is .Err(_)
+
+    // Fail-closed canonicalization checks: missing final path, UNC verbatim, relative, or traversal.
+    assert resolve_win_canonical_dir(short_data, .None) is .Err(_)
+    assert resolve_win_canonical_dir(short_data, .Some("\\\\?\\UNC\\server\\share\\hp-data-ac")) is .Err(_)
+    assert resolve_win_canonical_dir(short_data, .Some("relative\\hp-data-ac")) is .Err(_)
+    assert resolve_win_canonical_dir(short_data, .Some("\\\\?\\C:\\Users\\runneradmin\\..\\outside")) is .Err(_)
+
+    // Leaked host TMPDIR must also be rejected.
+    let leaked_tmpdir = "PROBE env_allowlist: HOME=$data\\home|TMPDIR=C:\\Users\\runneradmin\\Temp|PATH=C:\\Windows\\System32|LANG=C.UTF-8|TERM=dumb|NO_COLOR=1\nPROBE win_env: SystemRoot=C:\\Windows|WINDIR=C:\\Windows|PATH=C:\\Windows\\System32|USERPROFILE=$data\\home|LOCALAPPDATA=$ac|TEMP=$ac\\Temp|TMP=$ac\\Temp\n"
+    assert validate_win_sandbox_env_report(leaked_tmpdir, sr, data, prof) is .Err(_)
+
+    // 8. LPAC outbound_net validator accepts only explicit Denied or exact Blood EIO Winsock block
+    //    with matching detail line, and rejects ALLOWED / TimedOut / CONNECT_ERROR / mismatched detail.
+    let eio_msg = (std.os.Errno { code: std.os.EIO }).message()
+    assert validate_lpac_outbound_net("PROBE outbound_net: DENIED\nPROBE outbound_net_detail: wsa_ensure:Ok|socket:Ok|connect:Denied(msg=Permission denied),path=192.0.2.1:80\n") is .Ok(_)
+    assert validate_lpac_outbound_net("PROBE outbound_net: SOCKET_ERROR(Other(errno=${std.os.EIO},msg=$eio_msg))\nPROBE outbound_net_detail: wsa_ensure:Ok|socket:Other(errno=${std.os.EIO},msg=$eio_msg)\n") is .Ok(_)
+    assert validate_lpac_outbound_net("PROBE outbound_net: WSASTARTUP_ERROR(errno=${std.os.EIO},msg=$eio_msg)\nPROBE outbound_net_detail: wsa_ensure:Err(errno=${std.os.EIO},msg=$eio_msg)\n") is .Ok(_)
+    assert validate_lpac_outbound_net("PROBE outbound_net: ALLOWED\nPROBE outbound_net_detail: wsa_ensure:Ok|socket:Ok|connect:TimedOut\n") is .Err(_)
+    assert validate_lpac_outbound_net("PROBE outbound_net: CONNECT_ERROR(Other(errno=${std.os.EIO},msg=$eio_msg))\nPROBE outbound_net_detail: wsa_ensure:Ok|socket:Ok|connect:Other(errno=${std.os.EIO},msg=$eio_msg)\n") is .Err(_)
+    assert validate_lpac_outbound_net("PROBE outbound_net: SOCKET_ERROR(Other(errno=${std.os.EIO},msg=$eio_msg))\n") is .Err(_)
 }
 
 test "non-Windows platforms compile and run unsupported stub cleanly; Windows reports supported" {
@@ -598,6 +787,7 @@ test "Windows paired unsandboxed vs sandboxed hostile.probe proves real AppConta
         assert_probe_contains("appcontainer hostile.probe", "PROBE install_write: DENIED", ac_res.stdout, ac_res.stderr)
         assert_probe_contains("appcontainer hostile.probe", "PROBE data_write: ALLOWED", ac_res.stdout, ac_res.stderr)
         assert_probe_contains("appcontainer hostile.probe", "PROBE loopback_tcp: DENIED", ac_res.stdout, ac_res.stderr)
+        assert_loopback_detail_denied("appcontainer hostile.probe loopback", ac_res.stdout, ac_res.stderr)
         assert_probe_contains("appcontainer hostile.probe", "PROBE outbound_net: DENIED", ac_res.stdout, ac_res.stderr)
         let ac_out_detail = find_probe_line(ac_res.stdout, "PROBE outbound_net_detail: ") ?? ""
         if !ac_out_detail.starts_with("wsa_ensure:Ok|") || !ac_out_detail.contains("Denied(") {
@@ -605,16 +795,12 @@ test "Windows paired unsandboxed vs sandboxed hostile.probe proves real AppConta
         }
         assert_probe_contains("appcontainer hostile.probe", "PROBE signal_parent: DENIED", ac_res.stdout, ac_res.stderr)
         assert_probe_contains("appcontainer hostile.probe", "PROBE env_leaks: NONE", ac_res.stdout, ac_res.stderr)
-        assert_win_sandbox_env("appcontainer hostile.probe env", ac_res.stdout, ac_res.stderr, sys_root.clone(), ac_data_dir.clone(), ac_profile.clone())
+        let ac_data_dir_canon = expect_win_canonical_dir("appcontainer hostile.probe data_dir", ac_data_dir.clone())
+        assert_win_sandbox_env("appcontainer hostile.probe env", ac_res.stdout, ac_res.stderr, sys_root.clone(), ac_data_dir_canon, ac_profile.clone())
 
-        let accepted_ac = match try std.sys.Net.accept_nonblocking(listener) {
-            .Ok(conn) => {
-                std.sys.Net.close_quiet(move conn)
-                true
-            }
-            .Err(_) => false
-        }
-        assert !accepted_ac
+        // Zero-accept live listener check backs loopback denial for plain AppContainer (even when
+        // WFP drops loopback SYN packets and connect reports TimedOut).
+        assert_listener_zero_accepts("appcontainer hostile.probe", listener, ac_res.stdout, ac_res.stderr)
         assert !(std.sys.Fs.exists(ac_install_write) ?? true)
         assert std.sys.Fs.exists(ac_data_write) ?? false
 
@@ -669,34 +855,24 @@ test "Windows paired unsandboxed vs sandboxed hostile.probe proves real AppConta
         assert_probe_contains("lpac hostile.probe", "PROBE install_write: DENIED", sb_res.stdout, sb_res.stderr)
         assert_probe_contains("lpac hostile.probe", "PROBE data_write: ALLOWED", sb_res.stdout, sb_res.stderr)
         assert_probe_contains("lpac hostile.probe", "PROBE loopback_tcp: DENIED", sb_res.stdout, sb_res.stderr)
+        assert_loopback_detail_denied("lpac hostile.probe loopback", sb_res.stdout, sb_res.stderr)
         assert_probe_contains("lpac hostile.probe", "PROBE signal_parent: DENIED", sb_res.stdout, sb_res.stderr)
         assert_probe_contains("lpac hostile.probe", "PROBE env_leaks: NONE", sb_res.stdout, sb_res.stderr)
 
-        let lpac_out_status = find_probe_line(sb_res.stdout, "PROBE outbound_net: ") ?? ""
-        let lpac_out_detail = find_probe_line(sb_res.stdout, "PROBE outbound_net_detail: ") ?? ""
-        let expected_eio_sock = "SOCKET_ERROR(Other(errno=${std.os.EIO},msg=Input/output error))"
-        let expected_eio_wsa = "WSASTARTUP_ERROR(errno=${std.os.EIO},msg=Input/output error)"
-        let lpac_out_ok =
-            (lpac_out_status == "DENIED" && lpac_out_detail.starts_with("wsa_ensure:Ok|") && lpac_out_detail.contains("Denied("))
-            || lpac_out_status == expected_eio_sock
-            || lpac_out_status == expected_eio_wsa
-        if !lpac_out_ok || lpac_out_detail.is_empty() {
-            std.test.fail_msg("lpac hostile.probe: unexpected outbound_net='$lpac_out_status' detail='$lpac_out_detail'\n--- stdout ---\n${sb_res.stdout}\n--- stderr ---\n${sb_res.stderr}")
+        match validate_lpac_outbound_net(sb_res.stdout) {
+            .Ok(_) => {}
+            .Err(reason) => {
+                std.test.fail_msg("lpac hostile.probe: $reason\n--- stdout ---\n${sb_res.stdout}\n--- stderr ---\n${sb_res.stderr}")
+            }
         }
 
-        // Verify explicit Windows allowlist environment values (direct or AppContainer-rewritten
-        // inside private data dir).
-        assert_win_sandbox_env("lpac hostile.probe env", sb_res.stdout, sb_res.stderr, sys_root, data_dir, profile)
+        // Verify explicit Windows allowlist environment values against canonical GetFinalPathNameByHandleW
+        // long path (direct or AppContainer-rewritten inside private data dir).
+        let data_dir_canon = expect_win_canonical_dir("lpac hostile.probe data_dir", data_dir.clone())
+        assert_win_sandbox_env("lpac hostile.probe env", sb_res.stdout, sb_res.stderr, sys_root, data_dir_canon, profile)
 
         // Prove the live loopback listener accepted ZERO connections during the LPAC run.
-        let accepted_sb = match try std.sys.Net.accept_nonblocking(listener) {
-            .Ok(conn) => {
-                std.sys.Net.close_quiet(move conn)
-                true
-            }
-            .Err(_) => false
-        }
-        assert !accepted_sb
+        assert_listener_zero_accepts("lpac hostile.probe", listener, sb_res.stdout, sb_res.stderr)
 
         // Verify filesystem side effects: install_write absent, data_write present.
         assert !(std.sys.Fs.exists(sb_install_write) ?? true)
