@@ -1,0 +1,1420 @@
+/// v1.1 In-App WebAssembly core policy (Slice 11a).
+///
+/// Pure policy code only: zero network, zero process launch, zero I/O, zero Autonomi spend.
+/// Implements:
+/// 1. Strict `wasm-app.json` parser and validator (16 KiB cap, unknown/duplicate fields denied).
+/// 2. Declared-endpoint canonicaliser and loopback/private/local host hygiene filter.
+/// 3. Amended v1.1 Content-Security-Policy (CSP) builder.
+/// 4. RFC 4648 lowercase unpadded base32 `*.localhost` origin formatter.
+/// 5. Pure launch planner (`InAppWebView`, `SystemBrowser`, or `Refuse`).
+/// 6. Slice 11a install/auto-apply refusal guards (`wasm-web` remains refused in 11a).
+namespace x0x_app_store.wasm_policy
+
+pub const MAX_WASM_APP_JSON_BYTES: u64 = 16_384
+pub const SUPPORTED_FORMAT_VERSION: u64 = 1
+pub const BASE32_ANT_ID_LEN: u64 = 52
+pub const MAX_ENDPOINT_LEN: u64 = 2048
+pub const MAX_DNS_HOST_LEN: u64 = 253
+pub const MAX_DNS_LABEL_LEN: u64 = 63
+
+pub const TARGET_WASM_WEB: str = "wasm-web"
+pub const TARGET_WASM_WASI: str = "wasm-wasi"
+
+const BASE32_LOWER_ALPHABET: str = "abcdefghijklmnopqrstuvwxyz234567"
+
+// ============================================================================
+// Core data types
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum Connectivity {
+    None
+    Manual
+    External
+    X0x
+}
+
+pub fn Connectivity.as_str(c: Connectivity) -> str {
+    match c {
+        .None => "none"
+        .Manual => "manual"
+        .External => "external"
+        .X0x => "x0x"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MediaPermission {
+    Camera
+    Microphone
+}
+
+pub fn MediaPermission.as_str(m: MediaPermission) -> str {
+    match m {
+        .Camera => "camera"
+        .Microphone => "microphone"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EndpointKind {
+    /// Network endpoint (`https`, `wss`), eligible for CSP `connect-src`.
+    Network
+    /// WebRTC disclosure endpoint (`stun`, `turn`, `turns`), NEVER emitted in CSP.
+    Disclosure
+}
+
+@derive(Copy, Eq, Show)
+pub enum EndpointScheme {
+    Https
+    Wss
+    Stun
+    Turn
+    Turns
+}
+
+pub fn EndpointScheme.as_str(s: EndpointScheme) -> str {
+    match s {
+        .Https => "https"
+        .Wss => "wss"
+        .Stun => "stun"
+        .Turn => "turn"
+        .Turns => "turns"
+    }
+}
+
+pub fn EndpointScheme.kind(s: EndpointScheme) -> EndpointKind {
+    match s {
+        .Https | .Wss => .Network
+        .Stun | .Turn | .Turns => .Disclosure
+    }
+}
+
+@derive(Eq, Show)
+pub struct CanonicalEndpoint {
+    pub scheme: EndpointScheme
+    pub kind: EndpointKind
+    /// Lowercased canonical host (IPv6 literals remain bracketed, e.g. `[2001:4860:4860::8888]`).
+    pub host: str
+    /// Optional explicit port; default port 443 is omitted for `https`/`wss`.
+    pub port: Option<u16>
+    /// Canonically re-serialised endpoint: `scheme://host[:port]` for `https`/`wss`,
+    /// or `scheme:host[:port]` (RFC 7064/7065, no `//`) for `stun`/`turn`/`turns`.
+    pub canonical: str
+}
+
+@derive(Eq, Show)
+pub struct WasmAppPolicy {
+    pub format_version: u64
+    /// Safe relative archive path. Path safety is validated in Slice 11a via
+    /// `x0x_base.archive.validate_path`; verifying that `entry` exists in the
+    /// bundle archive belongs to Slice 11b.
+    pub entry: str
+    pub connectivity: Connectivity
+    pub declared_endpoints: Vec<CanonicalEndpoint>
+    pub cross_origin_isolated: bool
+    pub media: Vec<MediaPermission>
+}
+
+@derive(Eq, Show)
+pub enum WasmPolicyError {
+    TooLarge { len: u64, limit: u64 }
+    MalformedJson(str)
+    UnknownField(str)
+    DuplicateField(str)
+    MissingField(str)
+    InvalidType { field: str, expected: str }
+    UnsupportedFormatVersion(u64)
+    InvalidEntry { path: str, reason: str }
+    InvalidConnectivity(str)
+    InvalidEndpointCardinality { connectivity: Connectivity, count: u64, reason: str }
+    InvalidEndpoint { raw: str, reason: str }
+    DuplicateEndpoint(str)
+    InvalidMedia(str)
+    DuplicateMedia(MediaPermission)
+    InvalidAntId(str)
+    InvalidPort(u16)
+}
+
+// ============================================================================
+// Slice 11a install and auto-apply refusal guards
+// ============================================================================
+
+/// `wasm-web` install remains refused in Slice 11a until later slices enable it.
+pub fn wasm_web_install_allowed() -> bool {
+    false
+}
+
+/// `wasm-web` auto-apply remains refused in Slice 11a (and stays off in v1.1 per spec §5.2).
+pub fn wasm_web_auto_apply_allowed() -> bool {
+    false
+}
+
+// ============================================================================
+// Low-level ASCII / numeric helpers
+// ============================================================================
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ascii_to_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        buf.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    try { buf.to_str()? } catch { _ => s.clone() }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_lower_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_lower_hex(b) || (b >= 'A' && b <= 'F')
+}
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'a' && b <= 'f' {
+        10u8 + (b - 'a')
+    } else {
+        10u8 + (b - 'A')
+    }
+}
+
+priv fn hex_char_lower(nibble: u8) -> u8 {
+    if nibble < 10u8 { '0' + nibble } else { 'a' + (nibble - 10u8) }
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    let v: view str = s[start..end]
+    "$v"
+}
+
+// ============================================================================
+// Strict endpoint parsing, canonicalisation, and host hygiene
+// ============================================================================
+
+/// Checks whether a byte is forbidden anywhere in a declared endpoint string.
+priv fn is_forbidden_endpoint_byte(b: u8) -> bool {
+    // Non-ASCII and ASCII control characters
+    if b >= 0x80u8 || b < 0x20u8 || b == 0x7Fu8 {
+        return true
+    }
+    // Whitespace
+    if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+        return true
+    }
+    // Wildcards, userinfo, CSP delimiters, query, fragment, backslash, quotes, percent, etc.
+    b == '*'
+        || b == '@'
+        || b == ';'
+        || b == ','
+        || b == '?'
+        || b == '#'
+        || b == '\\'
+        || b == '\''
+        || b == '"'
+        || b == '%'
+        || b == '<'
+        || b == '>'
+        || b == '`'
+        || b == '{'
+        || b == '}'
+        || b == '|'
+        || b == '^'
+}
+
+/// Parses a strict non-zero port (`1..=65535`) with no leading zeros or non-digits.
+priv fn parse_strict_port(raw_endpoint: str, port_str: str) -> u16 fails { WasmPolicyError } {
+    if port_str.is_empty() || port_str.len() > 5 {
+        fail WasmPolicyError.InvalidEndpoint {
+            raw: raw_endpoint.clone()
+            reason: "port must be 1..=5 ASCII digits in range 1..=65535"
+        }
+    }
+    if port_str.byte(0) == '0' {
+        fail WasmPolicyError.InvalidEndpoint {
+            raw: raw_endpoint.clone()
+            reason: "port must not be 0 or have leading zeros"
+        }
+    }
+    let acc: u64 = 0
+    for i in 0..port_str.len() {
+        let b = port_str.byte(i)
+        if !is_ascii_digit(b) {
+            fail WasmPolicyError.InvalidEndpoint {
+                raw: raw_endpoint.clone()
+                reason: "port contains non-numeric characters"
+            }
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    if acc == 0u64 || acc > 65_535u64 {
+        fail WasmPolicyError.InvalidEndpoint {
+            raw: raw_endpoint.clone()
+            reason: "port out of range 1..=65535"
+        }
+    }
+    acc.to_u16()
+}
+
+/// Attempts to parse a strict canonical dotted-quad IPv4 address (`a.b.c.d`),
+/// requiring 4 decimal octets `0..=255` with no leading zeros (except `"0"`).
+priv fn parse_canonical_ipv4(host: str) -> Option<(u8, u8, u8, u8)> {
+    let octets: Vec<u8> = []
+    let start: u64 = 0
+    for i in 0..=host.len() {
+        let at_end = i == host.len()
+        if at_end || host.byte(i) == '.' {
+            let seg_len = i - start
+            if seg_len == 0 || seg_len > 3 {
+                return .None
+            }
+            if seg_len > 1 && host.byte(start) == '0' {
+                return .None
+            }
+            let val: u64 = 0
+            for j in start..i {
+                let b = host.byte(j)
+                if !is_ascii_digit(b) {
+                    return .None
+                }
+                val = val * 10u64 + (b - '0').to_u64()
+            }
+            if val > 255u64 {
+                return .None
+            }
+            octets.push(val.to_u8())
+            start = i + 1
+        }
+    }
+    if octets.len() != 4 {
+        return .None
+    }
+    .Some((octets[0], octets[1], octets[2], octets[3]))
+}
+
+/// Returns `true` if the IPv4 address is loopback, private, link-local, CGNAT,
+/// unspecified, multicast, or otherwise non-public.
+priv fn is_disallowed_ipv4(a: u8, b: u8, c: u8, _d: u8) -> bool {
+    // 0.0.0.0/8 ("this network", including 0.0.0.0)
+    if a == 0u8 { return true }
+    // 10.0.0.0/8 (RFC 1918)
+    if a == 10u8 { return true }
+    // 100.64.0.0/10 (CGNAT, RFC 6598)
+    if a == 100u8 && b >= 64u8 && b <= 127u8 { return true }
+    // 127.0.0.0/8 (loopback)
+    if a == 127u8 { return true }
+    // 169.254.0.0/16 (link-local, RFC 3927)
+    if a == 169u8 && b == 254u8 { return true }
+    // 172.16.0.0/12 (RFC 1918)
+    if a == 172u8 && b >= 16u8 && b <= 31u8 { return true }
+    // 192.0.0.0/24 (IETF protocol assignments)
+    if a == 192u8 && b == 0u8 && c == 0u8 { return true }
+    // 192.168.0.0/16 (RFC 1918)
+    if a == 192u8 && b == 168u8 { return true }
+    // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved & broadcast 255.255.255.255)
+    if a >= 224u8 { return true }
+    false
+}
+
+/// Parses colon-separated IPv6 hextets (and optional trailing canonical IPv4 when `allow_ipv4_tail`).
+priv fn parse_ipv6_side(side: str, allow_ipv4_tail: bool) -> Option<Vec<u16>> {
+    let groups: Vec<u16> = []
+    if side.is_empty() {
+        return .Some(move groups)
+    }
+    // Reject leading or trailing single colon.
+    if side.byte(0) == ':' || side.byte(side.len() - 1) == ':' {
+        return .None
+    }
+    let start: u64 = 0
+    for i in 0..=side.len() {
+        let at_end = i == side.len()
+        if at_end || side.byte(i) == ':' {
+            let seg_len = i - start
+            if seg_len == 0 {
+                return .None
+            }
+            let seg = slice_str(side, start, i)
+            if seg.contains(".") {
+                if !allow_ipv4_tail || !at_end {
+                    return .None
+                }
+                let (a, b, c, d) = match parse_canonical_ipv4(seg) {
+                    .Some(quad) => quad
+                    .None => return .None
+                }
+                let hi: u16 = (a.to_u16() << 8u16) | b.to_u16()
+                let lo: u16 = (c.to_u16() << 8u16) | d.to_u16()
+                groups.push(hi)
+                groups.push(lo)
+            } else {
+                if seg_len > 4 {
+                    return .None
+                }
+                let acc: u16 = 0u16
+                for j in start..i {
+                    let ch = side.byte(j)
+                    if !is_ascii_hex(ch) {
+                        return .None
+                    }
+                    acc = (acc << 4u16) | hex_val(ch).to_u16()
+                }
+                groups.push(acc)
+            }
+            start = i + 1
+        }
+    }
+    .Some(move groups)
+}
+
+/// Parses an unbracketed IPv6 literal string into 8 `u16` hextets.
+priv fn parse_ipv6_groups(inner: str) -> Option<Vec<u16>> {
+    if inner.is_empty() {
+        return .None
+    }
+    // Locate first "::", if any, and ensure there is no second "::".
+    let dcolon_idx: Option<u64> = .None
+    if inner.len() >= 2 {
+        for i in 0..(inner.len() - 1) {
+            if inner.byte(i) == ':' && inner.byte(i + 1) == ':' {
+                if dcolon_idx.is_some() {
+                    return .None
+                }
+                dcolon_idx = .Some(i)
+            }
+        }
+    }
+    match dcolon_idx {
+        .Some(idx) => {
+            // Reject ":::" (a third colon immediately before or after "::").
+            if idx > 0 && inner.byte(idx - 1) == ':' {
+                return .None
+            }
+            if idx + 2 < inner.len() && inner.byte(idx + 2) == ':' {
+                return .None
+            }
+            let left_str = slice_str(inner, 0, idx)
+            let right_str = slice_str(inner, idx + 2, inner.len())
+            let left = match parse_ipv6_side(left_str, false) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let right = match parse_ipv6_side(right_str, true) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let total = left.len() + right.len()
+            // "::" must elide at least one 16-bit zero group.
+            if total >= 8 {
+                return .None
+            }
+            let zeros = 8 - total
+            let out: Vec<u16> = []
+            for g in left {
+                out.push(g)
+            }
+            for _ in 0..zeros {
+                out.push(0u16)
+            }
+            for g in right {
+                out.push(g)
+            }
+            .Some(move out)
+        }
+        .None => {
+            let groups = match parse_ipv6_side(inner, true) {
+                .Some(v) => v
+                .None => return .None
+            }
+            if groups.len() != 8 {
+                return .None
+            }
+            .Some(move groups)
+        }
+    }
+}
+
+/// Returns `true` if the IPv6 address is loopback, unspecified, link-local, ULA,
+/// multicast, deprecated site-local/IPv4-compatible, or carries a disallowed embedded IPv4.
+priv fn is_disallowed_ipv6(g: Vec<u16>) -> bool {
+    if g.len() != 8 { return true }
+    // 0000::/96: unspecified [::], loopback [::1], and deprecated IPv4-compatible [::a.b.c.d]
+    if g[0] == 0u16 && g[1] == 0u16 && g[2] == 0u16 && g[3] == 0u16 && g[4] == 0u16 && g[5] == 0u16 {
+        return true
+    }
+    // IPv4-mapped IPv6 ::ffff:0:0/96
+    if g[0] == 0u16 && g[1] == 0u16 && g[2] == 0u16 && g[3] == 0u16 && g[4] == 0u16 && g[5] == 0xFFFFu16 {
+        let a = (g[6] >> 8u16).to_u8()
+        let b = (g[6] & 0xFFu16).to_u8()
+        let c = (g[7] >> 8u16).to_u8()
+        let d = (g[7] & 0xFFu16).to_u8()
+        if is_disallowed_ipv4(a, b, c, d) {
+            return true
+        }
+    }
+    // IPv4-translated ::ffff:0:0:0/96
+    if g[0] == 0u16 && g[1] == 0u16 && g[2] == 0u16 && g[3] == 0u16 && g[4] == 0xFFFFu16 && g[5] == 0u16 {
+        let a = (g[6] >> 8u16).to_u8()
+        let b = (g[6] & 0xFFu16).to_u8()
+        let c = (g[7] >> 8u16).to_u8()
+        let d = (g[7] & 0xFFu16).to_u8()
+        if is_disallowed_ipv4(a, b, c, d) {
+            return true
+        }
+    }
+    // NAT64 well-known prefix 64:ff9b::/96
+    if g[0] == 0x0064u16 && g[1] == 0xFF9Bu16 && g[2] == 0u16 && g[3] == 0u16 && g[4] == 0u16 && g[5] == 0u16 {
+        let a = (g[6] >> 8u16).to_u8()
+        let b = (g[6] & 0xFFu16).to_u8()
+        let c = (g[7] >> 8u16).to_u8()
+        let d = (g[7] & 0xFFu16).to_u8()
+        if is_disallowed_ipv4(a, b, c, d) {
+            return true
+        }
+    }
+    // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215)
+    if g[0] == 0x0064u16 && g[1] == 0xFF9Bu16 && g[2] == 0x0001u16 {
+        return true
+    }
+    // Link-local fe80::/10
+    if (g[0] & 0xFFC0u16) == 0xFE80u16 {
+        return true
+    }
+    // Deprecated site-local fec0::/10
+    if (g[0] & 0xFFC0u16) == 0xFEC0u16 {
+        return true
+    }
+    // Unique local address (ULA) fc00::/7
+    if (g[0] & 0xFE00u16) == 0xFC00u16 {
+        return true
+    }
+    // Multicast ff00::/8
+    if (g[0] & 0xFF00u16) == 0xFF00u16 {
+        return true
+    }
+    false
+}
+
+priv fn push_hex_u16_minimal(mut buf: std.bytes.Bytes, v: u16) {
+    if v == 0u16 {
+        buf.push_byte('0')
+        return
+    }
+    let started = false
+    let n3 = ((v >> 12u16) & 0xFu16).to_u8()
+    let n2 = ((v >> 8u16) & 0xFu16).to_u8()
+    let n1 = ((v >> 4u16) & 0xFu16).to_u8()
+    let n0 = (v & 0xFu16).to_u8()
+    if n3 != 0u8 {
+        buf.push_byte(hex_char_lower(n3))
+        started = true
+    }
+    if started || n2 != 0u8 {
+        buf.push_byte(hex_char_lower(n2))
+        started = true
+    }
+    if started || n1 != 0u8 {
+        buf.push_byte(hex_char_lower(n1))
+    }
+    buf.push_byte(hex_char_lower(n0))
+}
+
+/// Formats 8 IPv6 hextets in RFC 5952 lowercase compressed form, wrapped in `[...]`.
+priv fn format_canonical_ipv6_bracketed(g: Vec<u16>) -> str {
+    let best_start: u64 = 8
+    let best_len: u64 = 0
+    let cur_start: u64 = 0
+    let cur_len: u64 = 0
+    for i in 0..8u64 {
+        if g[i] == 0u16 {
+            if cur_len == 0 {
+                cur_start = i
+            }
+            cur_len += 1
+            if cur_len > best_len {
+                best_len = cur_len
+                best_start = cur_start
+            }
+        } else {
+            cur_len = 0
+        }
+    }
+    if best_len < 2 {
+        best_start = 8
+        best_len = 0
+    }
+    let buf = std.bytes.Bytes.with_capacity(48)
+    buf.push_byte('[')
+    let i: u64 = 0
+    while i < 8u64 {
+        if best_len >= 2 && i == best_start {
+            buf.push_str("::")
+            i += best_len
+            continue
+        }
+        if i > 0u64 && !(best_len >= 2 && i == best_start + best_len) {
+            buf.push_byte(':')
+        }
+        push_hex_u16_minimal(mut buf, g[i])
+        i += 1
+    }
+    buf.push_byte(']')
+    try { buf.to_str()? } catch { _ => "[::]" }
+}
+
+/// Returns `true` if a lowercased label is a WHATWG numeric / hex / octal IPv4 token:
+/// all ASCII digits, or `0x` followed by zero or more hex digits.
+priv fn is_numeric_or_0x_label(label: str) -> bool {
+    if label.is_empty() { return false }
+    if label.len() >= 2 && label.byte(0) == '0' && label.byte(1) == 'x' {
+        for i in 2..label.len() {
+            if !is_ascii_lower_hex(label.byte(i)) {
+                return false
+            }
+        }
+        return true
+    }
+    for i in 0..label.len() {
+        if !is_ascii_digit(label.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates and canonicalises a non-bracketed host (canonical public IPv4 or public DNS name).
+/// Refuses localhost, `*.localhost`, `.local`, trailing-dot forms, single-label local names,
+/// non-canonical numeric IPv4 (decimal/octal/hex/shortened), and loopback/private/link-local/
+/// CGNAT/unspecified/multicast IPs.
+priv fn canonicalize_non_ipv6_host(raw_endpoint: str, host_raw: str) -> str fails { WasmPolicyError } {
+    if host_raw.is_empty() || host_raw.len() > MAX_DNS_HOST_LEN {
+        fail WasmPolicyError.InvalidEndpoint {
+            raw: raw_endpoint.clone()
+            reason: "host is empty or exceeds 253 bytes"
+        }
+    }
+    let host = ascii_to_lower(host_raw)
+
+    // Reject leading dot, trailing dot (localhost., 127.0.0.1., example.localhost.), or empty labels.
+    if host.byte(0) == '.' || host.byte(host.len() - 1) == '.' {
+        fail WasmPolicyError.InvalidEndpoint {
+            raw: raw_endpoint.clone()
+            reason: "host must not start or end with '.'"
+        }
+    }
+
+    // 1. Canonical dotted-quad IPv4 check first.
+    if parse_canonical_ipv4(host) is .Some((a, b, c, d)) {
+        if is_disallowed_ipv4(a, b, c, d) {
+            fail WasmPolicyError.InvalidEndpoint {
+                raw: raw_endpoint.clone()
+                reason: "IPv4 host is loopback, private, link-local, CGNAT, unspecified, or reserved"
+            }
+        }
+        return "$a.$b.$c.$d"
+    }
+
+    // 2. Split into DNS labels and validate strict LDH syntax + numeric/local hygiene.
+    let labels: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=host.len() {
+        let at_end = i == host.len()
+        if at_end || host.byte(i) == '.' {
+            let seg_len = i - start
+            if seg_len == 0 || seg_len > MAX_DNS_LABEL_LEN {
+                fail WasmPolicyError.InvalidEndpoint {
+                    raw: raw_endpoint.clone()
+                    reason: "host contains an empty or oversized DNS label"
+                }
+            }
+            if host.byte(start) == '-' || host.byte(i - 1) == '-' {
+                fail WasmPolicyError.InvalidEndpoint {
+                    raw: raw_endpoint.clone()
+                    reason: "DNS label must not start or end with '-'"
+                }
+            }
+            for j in start..i {
+                let b = host.byte(j)
+                let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+                if !ok {
+                    fail WasmPolicyError.InvalidEndpoint {
+                        raw: raw_endpoint.clone()
+                        reason: "host contains illegal characters"
+                    }
+                }
+            }
+            labels.push(slice_str(host, start, i))
+            start = i + 1
+        }
+    }
+
+    // Reject single-label hostnames (localhost, intranet, decimal/hex integers).
+    if labels.len() < 2 {
+        fail WasmPolicyError.InvalidEndpoint {
+            raw: raw_endpoint.clone()
+            reason: "host must be a public DNS name (at least two labels) or public literal IP"
+        }
+    }
+
+    let tld = labels[labels.len() - 1].clone()
+    // Reject localhost, *.localhost, and .local (mDNS).
+    if tld == "localhost" || tld == "local" {
+        fail WasmPolicyError.InvalidEndpoint {
+            raw: raw_endpoint.clone()
+            reason: "localhost and local domain hosts are forbidden"
+        }
+    }
+    // Reject hosts whose final label is numeric or 0x-hex (triggers WHATWG IPv4 parser).
+    if is_numeric_or_0x_label(tld) {
+        fail WasmPolicyError.InvalidEndpoint {
+            raw: raw_endpoint.clone()
+            reason: "host with numeric or hex TLD is forbidden"
+        }
+    }
+
+    move host
+}
+
+/// Parses, validates, and canonically re-serialises a single declared endpoint.
+///
+/// Accepted syntaxes:
+/// - Network endpoints (eligible for CSP `connect-src`): `https://host[:port][/]` and
+///   `wss://host[:port][/]`. Canonical form is `scheme://host[:port]` with default port
+///   `443` omitted, trailing `/` stripped, and host lowercased (IPv6 bracketed RFC 5952).
+/// - Disclosure endpoints (NEVER emitted in CSP): RFC 7064/7065 `stun:host[:port]`,
+///   `turn:host[:port]`, and `turns:host[:port]` (no `//`, no path). `stuns:` and `//`
+///   forms are rejected.
+pub fn parse_canonical_endpoint(raw: str) -> CanonicalEndpoint fails { WasmPolicyError } {
+    if raw.is_empty() || raw.len() > MAX_ENDPOINT_LEN {
+        fail WasmPolicyError.InvalidEndpoint {
+            raw: raw.clone()
+            reason: "endpoint is empty or exceeds maximum length"
+        }
+    }
+    for i in 0..raw.len() {
+        if is_forbidden_endpoint_byte(raw.byte(i)) {
+            fail WasmPolicyError.InvalidEndpoint {
+                raw: raw.clone()
+                reason: "endpoint contains forbidden character (whitespace, control, wildcard, userinfo, delimiter, query, or fragment)"
+            }
+        }
+    }
+
+    // Locate first ':' to extract scheme.
+    let colon_idx = try { raw.find(":")? } catch {
+        _ => fail WasmPolicyError.InvalidEndpoint {
+            raw: raw.clone()
+            reason: "endpoint is missing scheme separator ':'"
+        }
+    }
+    if colon_idx == 0 {
+        fail WasmPolicyError.InvalidEndpoint {
+            raw: raw.clone()
+            reason: "endpoint scheme is empty"
+        }
+    }
+    let scheme_lower = ascii_to_lower(slice_str(raw, 0, colon_idx))
+    let scheme = if scheme_lower == "https" {
+        EndpointScheme.Https
+    } else if scheme_lower == "wss" {
+        EndpointScheme.Wss
+    } else if scheme_lower == "stun" {
+        EndpointScheme.Stun
+    } else if scheme_lower == "turn" {
+        EndpointScheme.Turn
+    } else if scheme_lower == "turns" {
+        EndpointScheme.Turns
+    } else {
+        fail WasmPolicyError.InvalidEndpoint {
+            raw: raw.clone()
+            reason: "unsupported endpoint scheme (allowed: https, wss, stun, turn, turns)"
+        }
+    }
+
+    let kind = scheme.kind()
+    let after_colon = slice_str(raw, colon_idx + 1, raw.len())
+
+    let authority = match kind {
+        .Network => {
+            if !after_colon.starts_with("//") {
+                fail WasmPolicyError.InvalidEndpoint {
+                    raw: raw.clone()
+                    reason: "https and wss endpoints must use 'scheme://host[:port]' syntax"
+                }
+            }
+            let rest = slice_str(after_colon, 2, after_colon.len())
+            // Allow empty path or single trailing '/'; reject any non-root path or extra '/'.
+            match try rest.find("/") {
+                .Ok(slash_idx) => {
+                    if slash_idx != rest.len() - 1 {
+                        fail WasmPolicyError.InvalidEndpoint {
+                            raw: raw.clone()
+                            reason: "network endpoint must not include a path other than empty or '/'"
+                        }
+                    }
+                    slice_str(rest, 0, slash_idx)
+                }
+                .Err(_) => move rest
+            }
+        }
+        .Disclosure => {
+            if after_colon.starts_with("//") {
+                fail WasmPolicyError.InvalidEndpoint {
+                    raw: raw.clone()
+                    reason: "stun/turn/turns endpoints must use 'scheme:host[:port]' syntax without '//'"
+                }
+            }
+            if after_colon.contains("/") {
+                fail WasmPolicyError.InvalidEndpoint {
+                    raw: raw.clone()
+                    reason: "stun/turn/turns endpoints must not contain '/'"
+                }
+            }
+            move after_colon
+        }
+    }
+
+    if authority.is_empty() {
+        fail WasmPolicyError.InvalidEndpoint {
+            raw: raw.clone()
+            reason: "endpoint host is empty"
+        }
+    }
+
+    // Split authority into (canonical_host, port_opt).
+    let (canonical_host, parsed_port) = if authority.byte(0) == '[' {
+        let close_idx = try { authority.find("]")? } catch {
+            _ => fail WasmPolicyError.InvalidEndpoint {
+                raw: raw.clone()
+                reason: "IPv6 literal is missing closing ']'"
+            }
+        }
+        let ipv6_inner = slice_str(authority, 1, close_idx)
+        if ipv6_inner.contains("[") || ipv6_inner.contains("]") {
+            fail WasmPolicyError.InvalidEndpoint {
+                raw: raw.clone()
+                reason: "malformed brackets in IPv6 literal"
+            }
+        }
+        let groups = match parse_ipv6_groups(ipv6_inner) {
+            .Some(g) => g
+            .None => fail WasmPolicyError.InvalidEndpoint {
+                raw: raw.clone()
+                reason: "malformed IPv6 address literal"
+            }
+        }
+        if is_disallowed_ipv6(groups) {
+            fail WasmPolicyError.InvalidEndpoint {
+                raw: raw.clone()
+                reason: "IPv6 host is loopback, private, link-local, ULA, unspecified, multicast, or mapped non-public IPv4"
+            }
+        }
+        let canon_v6 = format_canonical_ipv6_bracketed(groups)
+        let p_opt: Option<u16> = if close_idx + 1 == authority.len() {
+            .None
+        } else if authority.byte(close_idx + 1) == ':' {
+            let p_str = slice_str(authority, close_idx + 2, authority.len())
+            .Some(parse_strict_port(raw, p_str)?)
+        } else {
+            fail WasmPolicyError.InvalidEndpoint {
+                raw: raw.clone()
+                reason: "unexpected characters after IPv6 ']'"
+            }
+        }
+        (move canon_v6, p_opt)
+    } else {
+        if authority.contains("[") || authority.contains("]") {
+            fail WasmPolicyError.InvalidEndpoint {
+                raw: raw.clone()
+                reason: "unexpected bracket in non-IPv6 host"
+            }
+        }
+        let colon_count: u64 = 0
+        let first_colon: u64 = 0
+        for i in 0..authority.len() {
+            if authority.byte(i) == ':' {
+                if colon_count == 0 {
+                    first_colon = i
+                }
+                colon_count += 1
+            }
+        }
+        if colon_count > 1 {
+            fail WasmPolicyError.InvalidEndpoint {
+                raw: raw.clone()
+                reason: "multiple ':' in host; IPv6 literals must be bracketed"
+            }
+        }
+        let (host_raw, p_opt): (str, Option<u16>) = if colon_count == 1 {
+            let h = slice_str(authority, 0, first_colon)
+            let p_str = slice_str(authority, first_colon + 1, authority.len())
+            let p = parse_strict_port(raw, p_str)?
+            (move h, .Some(p))
+        } else {
+            (authority.clone(), .None)
+        }
+        let canon_h = canonicalize_non_ipv6_host(raw, host_raw)?
+        (move canon_h, p_opt)
+    }
+
+    // Omit default port 443 for https and wss.
+    let canonical_port: Option<u16> = match (scheme, parsed_port) {
+        (.Https, .Some(443u16)) => .None
+        (.Wss, .Some(443u16)) => .None
+        (_, p) => p
+    }
+
+    let scheme_str = scheme.as_str()
+    let canonical = match (kind, canonical_port) {
+        (.Network, .None) => "$scheme_str://$canonical_host"
+        (.Network, .Some(p)) => "$scheme_str://$canonical_host:$p"
+        (.Disclosure, .None) => "$scheme_str:$canonical_host"
+        (.Disclosure, .Some(p)) => "$scheme_str:$canonical_host:$p"
+    }
+
+    CanonicalEndpoint {
+        scheme
+        kind
+        host: move canonical_host
+        port: canonical_port
+        canonical: move canonical
+    }
+}
+
+// ============================================================================
+// Strict wasm-app.json parser and validator
+// ============================================================================
+
+priv fn parse_strict_u64_token(raw: [u8], field: str) -> u64 fails { WasmPolicyError } {
+    if raw.len == 0 {
+        fail WasmPolicyError.InvalidType { field: field.clone(), expected: "unsigned integer" }
+    }
+    // Reject strings, booleans, null, negatives, floats ('.'), exponents ('e'/'E'), objects, arrays.
+    for i in 0..raw.len {
+        if !is_ascii_digit(raw[i]) {
+            fail WasmPolicyError.InvalidType { field: field.clone(), expected: "unsigned integer" }
+        }
+    }
+    if raw.len > 1 && raw[0] == '0' {
+        fail WasmPolicyError.MalformedJson("leading zero in JSON integer")
+    }
+    let s = try { std.bytes.to_str(raw)? } catch {
+        _ => fail WasmPolicyError.InvalidType { field: field.clone(), expected: "unsigned integer" }
+    }
+    try { std.num.parse_u64(s)? } catch {
+        _ => fail WasmPolicyError.InvalidType { field: field.clone(), expected: "u64 integer" }
+    }
+}
+
+priv fn parse_string_array(mut p: std.json.Pull, field: str) -> Vec<str> fails { WasmPolicyError } {
+    let k = try { p.peek_kind()? } catch {
+        b => fail WasmPolicyError.MalformedJson(b.format())
+    }
+    if !(k is std.json.Kind.Array) {
+        fail WasmPolicyError.InvalidType { field: field.clone(), expected: "array of strings" }
+    }
+    try { p.enter_array()? } catch {
+        b => fail WasmPolicyError.MalformedJson(b.format())
+    }
+    let out: Vec<str> = []
+    loop {
+        let next = try { p.next_elem_kind()? } catch {
+            b => fail WasmPolicyError.MalformedJson(b.format())
+        }
+        match next {
+            .None => break
+            .Some(ek) => {
+                if !(ek is std.json.Kind.Str) {
+                    fail WasmPolicyError.InvalidType { field: field.clone(), expected: "string element" }
+                }
+                let elem = try { p.read_str()? } catch {
+                    b => fail WasmPolicyError.MalformedJson(b.format())
+                }
+                out.push(move elem)
+            }
+        }
+    }
+    move out
+}
+
+/// Parses and validates `wasm-app.json` fail-closed.
+///
+/// Enforces:
+/// - `MAX_WASM_APP_JSON_BYTES` (16,384 bytes) BEFORE parsing.
+/// - Strict JSON object with no unknown fields, no duplicate keys (including JSON escape
+///   aliases), no trailing tokens, and strict field types.
+/// - `format_version == 1` (integer only; strings, floats, other numbers, or missing fail).
+/// - `entry` validated via `x0x_base.archive.validate_path` (path safety only; verifying that
+///   `entry` exists inside the bundle archive belongs to Slice 11b).
+/// - `connectivity` in `{"none", "manual", "external", "x0x"}` with endpoint cardinality rules:
+///   - `"none"`, `"manual"`, and `"x0x"` MUST have empty `declared_endpoints`.
+///   - A manual-signalling app using public STUN/TURN MUST declare `"external"` so the
+///     Third-Party Servers badge and WebRTC warning apply.
+///   - `"external"` MUST have at least one valid declared endpoint.
+/// - Each endpoint is parsed, checked against loopback/private/local hygiene, canonically
+///   re-serialised, and deduplicated after canonicalisation.
+/// - `cross_origin_isolated` defaults to `false` when omitted.
+/// - `media` defaults to `[]` when omitted; subset of `["camera", "microphone"]`, no duplicates.
+pub fn parse_wasm_app_json(text: str) -> WasmAppPolicy fails { WasmPolicyError } {
+    if text.len() > MAX_WASM_APP_JSON_BYTES {
+        fail WasmPolicyError.TooLarge { len: text.len(), limit: MAX_WASM_APP_JSON_BYTES }
+    }
+
+    let raw_bytes = std.bytes.of_str(text)
+    let p = std.json.Pull.new(raw_bytes.view_of())
+
+    try { p.enter_object()? } catch {
+        b => fail WasmPolicyError.MalformedJson(b.format())
+    }
+
+    let seen_format_version = false
+    let seen_entry = false
+    let seen_connectivity = false
+    let seen_declared_endpoints = false
+    let seen_cross_origin_isolated = false
+    let seen_media = false
+
+    let format_version: u64 = 0
+    let entry: str = ""
+    let connectivity_raw: str = ""
+    let endpoints_raw: Vec<str> = []
+    let cross_origin_isolated: bool = false
+    let media_raw: Vec<str> = []
+
+    loop {
+        let key_opt = try { p.next_field_key()? } catch {
+            b => fail WasmPolicyError.MalformedJson(b.format())
+        }
+        let raw_key = match key_opt {
+            .Some(k) => k
+            .None => break
+        }
+        let key = try { std.json.key_str(raw_key)? } catch {
+            b => fail WasmPolicyError.MalformedJson(b.format())
+        }
+
+        if key == "format_version" {
+            if seen_format_version { fail WasmPolicyError.DuplicateField("format_version") }
+            seen_format_version = true
+            let tok = try { p.read_raw()? } catch {
+                b => fail WasmPolicyError.MalformedJson(b.format())
+            }
+            format_version = parse_strict_u64_token(tok, "format_version")?
+        } else if key == "entry" {
+            if seen_entry { fail WasmPolicyError.DuplicateField("entry") }
+            seen_entry = true
+            let k = try { p.peek_kind()? } catch {
+                b => fail WasmPolicyError.MalformedJson(b.format())
+            }
+            if !(k is std.json.Kind.Str) {
+                fail WasmPolicyError.InvalidType { field: "entry", expected: "string" }
+            }
+            entry = try { p.read_str()? } catch {
+                b => fail WasmPolicyError.MalformedJson(b.format())
+            }
+        } else if key == "connectivity" {
+            if seen_connectivity { fail WasmPolicyError.DuplicateField("connectivity") }
+            seen_connectivity = true
+            let k = try { p.peek_kind()? } catch {
+                b => fail WasmPolicyError.MalformedJson(b.format())
+            }
+            if !(k is std.json.Kind.Str) {
+                fail WasmPolicyError.InvalidType { field: "connectivity", expected: "string" }
+            }
+            connectivity_raw = try { p.read_str()? } catch {
+                b => fail WasmPolicyError.MalformedJson(b.format())
+            }
+        } else if key == "declared_endpoints" {
+            if seen_declared_endpoints { fail WasmPolicyError.DuplicateField("declared_endpoints") }
+            seen_declared_endpoints = true
+            endpoints_raw = parse_string_array(mut p, "declared_endpoints")?
+        } else if key == "cross_origin_isolated" {
+            if seen_cross_origin_isolated { fail WasmPolicyError.DuplicateField("cross_origin_isolated") }
+            seen_cross_origin_isolated = true
+            let k = try { p.peek_kind()? } catch {
+                b => fail WasmPolicyError.MalformedJson(b.format())
+            }
+            if !(k is std.json.Kind.Bool) {
+                fail WasmPolicyError.InvalidType { field: "cross_origin_isolated", expected: "boolean" }
+            }
+            cross_origin_isolated = try { p.read_bool()? } catch {
+                b => fail WasmPolicyError.MalformedJson(b.format())
+            }
+        } else if key == "media" {
+            if seen_media { fail WasmPolicyError.DuplicateField("media") }
+            seen_media = true
+            media_raw = parse_string_array(mut p, "media")?
+        } else {
+            fail WasmPolicyError.UnknownField(move key)
+        }
+    }
+
+    // Reject any trailing tokens or garbage after the top-level JSON object.
+    let trailing = try { p.next_doc()? } catch {
+        b => fail WasmPolicyError.MalformedJson(b.format())
+    }
+    if trailing.is_some() || !p.at_end() {
+        fail WasmPolicyError.MalformedJson("trailing content after JSON object")
+    }
+
+    // Mandatory fields.
+    if !seen_format_version { fail WasmPolicyError.MissingField("format_version") }
+    if format_version != SUPPORTED_FORMAT_VERSION {
+        fail WasmPolicyError.UnsupportedFormatVersion(format_version)
+    }
+    if !seen_entry { fail WasmPolicyError.MissingField("entry") }
+    if !seen_connectivity { fail WasmPolicyError.MissingField("connectivity") }
+    if !seen_declared_endpoints { fail WasmPolicyError.MissingField("declared_endpoints") }
+
+    // Validate `entry` path safety using existing x0x_base.archive.validate_path.
+    // Path safety only; verifying that `entry` exists in the archive belongs to Slice 11b.
+    try { x0x_base.archive.validate_path(entry)? } catch {
+        err => fail WasmPolicyError.InvalidEntry {
+            path: entry.clone()
+            reason: std.text.show(err)
+        }
+    }
+
+    // Validate `connectivity`.
+    let connectivity = if connectivity_raw == "none" {
+        Connectivity.None
+    } else if connectivity_raw == "manual" {
+        Connectivity.Manual
+    } else if connectivity_raw == "external" {
+        Connectivity.External
+    } else if connectivity_raw == "x0x" {
+        Connectivity.X0x
+    } else {
+        fail WasmPolicyError.InvalidConnectivity(move connectivity_raw)
+    }
+
+    // Parse, canonicalise, and deduplicate `declared_endpoints`.
+    let canonical_endpoints: Vec<CanonicalEndpoint> = []
+    let seen_ep = std.BTreeSet.new<str>()
+    for raw_ep in endpoints_raw {
+        let ep = parse_canonical_endpoint(raw_ep)?
+        if seen_ep.contains(ep.canonical) {
+            fail WasmPolicyError.DuplicateEndpoint(ep.canonical.clone())
+        }
+        let _ = seen_ep.insert(ep.canonical.clone())
+        canonical_endpoints.push(move ep)
+    }
+
+    // Enforce endpoint cardinality per connectivity mode.
+    match connectivity {
+        .None => {
+            if !canonical_endpoints.is_empty() {
+                fail WasmPolicyError.InvalidEndpointCardinality {
+                    connectivity: .None
+                    count: canonical_endpoints.len()
+                    reason: "connectivity 'none' must have empty declared_endpoints"
+                }
+            }
+        }
+        .Manual => {
+            if !canonical_endpoints.is_empty() {
+                fail WasmPolicyError.InvalidEndpointCardinality {
+                    connectivity: .Manual
+                    count: canonical_endpoints.len()
+                    reason: "connectivity 'manual' must have empty declared_endpoints; apps using public STUN/TURN must declare 'external'"
+                }
+            }
+        }
+        .External => {
+            if canonical_endpoints.is_empty() {
+                fail WasmPolicyError.InvalidEndpointCardinality {
+                    connectivity: .External
+                    count: 0
+                    reason: "connectivity 'external' requires at least one declared endpoint"
+                }
+            }
+        }
+        .X0x => {
+            if !canonical_endpoints.is_empty() {
+                fail WasmPolicyError.InvalidEndpointCardinality {
+                    connectivity: .X0x
+                    count: canonical_endpoints.len()
+                    reason: "connectivity 'x0x' must have empty declared_endpoints (and is refused at launch in v1.1)"
+                }
+            }
+        }
+    }
+
+    // Validate `media` (subset of ["camera", "microphone"], no duplicates, deny by default).
+    let media: Vec<MediaPermission> = []
+    let seen_camera = false
+    let seen_mic = false
+    for m_raw in media_raw {
+        if m_raw == "camera" {
+            if seen_camera { fail WasmPolicyError.DuplicateMedia(.Camera) }
+            seen_camera = true
+            media.push(.Camera)
+        } else if m_raw == "microphone" {
+            if seen_mic { fail WasmPolicyError.DuplicateMedia(.Microphone) }
+            seen_mic = true
+            media.push(.Microphone)
+        } else {
+            fail WasmPolicyError.InvalidMedia(m_raw.clone())
+        }
+    }
+
+    WasmAppPolicy {
+        format_version
+        entry: move entry
+        connectivity
+        declared_endpoints: move canonical_endpoints
+        cross_origin_isolated
+        media: move media
+    }
+}
+
+// ============================================================================
+// Amended v1.1 CSP builder
+// ============================================================================
+
+/// Builds the amended v1.1 Content-Security-Policy header from a validated `WasmAppPolicy`.
+///
+/// Emits only canonically re-serialised `https`/`wss` endpoints in `connect-src`.
+/// Never emits `stun`/`turn`/`turns` disclosure endpoints. Never emits `'unsafe-eval'`.
+/// Keeps `'wasm-unsafe-eval'`.
+pub fn build_csp(policy: WasmAppPolicy) -> str {
+    let buf = std.bytes.Bytes.with_capacity(320)
+    buf.push_str("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; media-src 'self' blob:; worker-src 'self'; connect-src 'self'")
+    for ep in policy.declared_endpoints {
+        if ep.kind == .Network {
+            buf.push_byte(' ')
+            buf.push_str(ep.canonical)
+        }
+    }
+    buf.push_str("; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+    try { buf.to_str()? } catch {
+        _ => "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; media-src 'self' blob:; worker-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    }
+}
+
+// ============================================================================
+// RFC 4648 lowercase unpadded base32 *.localhost origin formatter
+// ============================================================================
+
+/// Encodes a canonical bare 64-lowercase-hex `ant_id` (32 bytes) to a 52-character
+/// RFC 4648 lowercase unpadded base32 label (`a-z2-7`).
+///
+/// Rejects wrong length, uppercase hex, non-hex characters, and `"ant::"` prefixes.
+pub fn encode_ant_id_base32(ant_id: str) -> str fails { WasmPolicyError } {
+    if ant_id.len() != 64 {
+        fail WasmPolicyError.InvalidAntId("ant_id must be exactly 64 lowercase hex characters (no 'ant::' prefix)")
+    }
+    let raw = std.bytes.Bytes.with_capacity(32)
+    for i in 0..32u64 {
+        let hi = ant_id.byte(i * 2)
+        let lo = ant_id.byte(i * 2 + 1)
+        if !is_ascii_lower_hex(hi) || !is_ascii_lower_hex(lo) {
+            fail WasmPolicyError.InvalidAntId("ant_id must contain only lowercase hex digits [0-9a-f]")
+        }
+        let byte_val: u8 = (hex_val(hi) << 4u8) | hex_val(lo)
+        raw.push_byte(byte_val)
+    }
+    let bytes = raw.view_of()
+
+    // RFC 4648 base32 encoding without padding: 256 bits -> ceil(256 / 5) = 52 chars.
+    let out = std.bytes.Bytes.with_capacity(BASE32_ANT_ID_LEN)
+    let bit_buf: u32 = 0u32
+    let bits: u32 = 0u32
+    for i in 0..32u64 {
+        bit_buf = ((bit_buf & 0xFu32) << 8u32) | bytes[i].to_u32()
+        bits += 8u32
+        while bits >= 5u32 {
+            bits -= 5u32
+            let idx = ((bit_buf >> bits) & 0x1Fu32).to_u64()
+            out.push_byte(BASE32_LOWER_ALPHABET.byte(idx))
+        }
+    }
+    if bits > 0u32 {
+        let idx = ((bit_buf << (5u32 - bits)) & 0x1Fu32).to_u64()
+        out.push_byte(BASE32_LOWER_ALPHABET.byte(idx))
+    }
+    try { out.to_str()? } catch {
+        _ => fail WasmPolicyError.InvalidAntId("internal base32 encoding error")
+    }
+}
+
+/// Formats the `*.localhost` hostname `<52-char-base32>.localhost` from canonical 64-hex `ant_id`.
+pub fn format_origin_host(ant_id: str) -> str fails { WasmPolicyError } {
+    let label = encode_ant_id_base32(ant_id)?
+    "$label.localhost"
+}
+
+/// Formats the canonical HTTP `Origin` value `http://<52-char-base32>.localhost:<port>`
+/// (no trailing slash). Rejects port 0. Never emits `127.0.0.1`.
+pub fn format_origin(ant_id: str, port: u16) -> str fails { WasmPolicyError } {
+    if port == 0u16 {
+        fail WasmPolicyError.InvalidPort(0u16)
+    }
+    let host = format_origin_host(ant_id)?
+    "http://$host:$port"
+}
+
+/// Formats the root origin URL `http://<52-char-base32>.localhost:<port>/` (with trailing slash).
+/// Rejects port 0. Never emits `127.0.0.1`.
+pub fn format_origin_url(ant_id: str, port: u16) -> str fails { WasmPolicyError } {
+    let origin = format_origin(ant_id, port)?
+    "$origin/"
+}
+
+// ============================================================================
+// Pure launch planner (zero I/O)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum HostOs {
+    MacOs
+    Windows
+    Linux
+}
+
+@derive(Copy, Eq, Show)
+pub enum MacOsOriginProbe {
+    Works
+    LocalhostFallback
+    Failed
+    NotProbed
+}
+
+@derive(Copy, Eq, Show)
+pub enum BrowserIsolationResult {
+    Pass
+    Fail
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct LaunchPlanInput {
+    pub bundle_target: str
+    pub policy: WasmAppPolicy
+    pub os: HostOs
+    pub macos_major_version: u32
+    pub webview_runtime_present: bool
+    pub windows_host_landed: bool
+    pub macos_origin_probe: MacOsOriginProbe
+    pub browser_isolation: BrowserIsolationResult
+    pub user_prefers_browser: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum RefuseReason {
+    WasiNotSupportedInV1_1
+    UnsupportedTarget
+    X0xConnectivityNotSupportedInV1_1
+    BrowserDisabledUnderLocalhostFallback
+    BrowserIsolationFailed
+    BrowserIsolationUnknown
+}
+
+/// Returns `true` when the refusal should prompt the user to use Chrome or Firefox.
+pub fn RefuseReason.prompts_chrome_or_firefox(r: RefuseReason) -> bool {
+    match r {
+        .BrowserIsolationFailed | .BrowserIsolationUnknown => true
+        _ => false
+    }
+}
+
+@derive(Eq, Show)
+pub enum LaunchPlan {
+    InAppWebView { use_localhost_fallback: bool }
+    SystemBrowser
+    Refuse { reason: RefuseReason, message: str }
+}
+
+priv fn plan_system_browser(isolation: BrowserIsolationResult) -> LaunchPlan {
+    match isolation {
+        .Pass => .SystemBrowser
+        .Fail => .Refuse {
+            reason: .BrowserIsolationFailed
+            message: "system browser failed *.localhost isolation; please use Chrome or Firefox"
+        }
+        .Unknown => .Refuse {
+            reason: .BrowserIsolationUnknown
+            message: "system browser *.localhost isolation is unknown; please use Chrome or Firefox"
+        }
+    }
+}
+
+/// Pure v1.1 WebAssembly launch planner.
+///
+/// Rules:
+/// - `wasm-wasi` and any target other than `wasm-web` always refuse.
+/// - `connectivity: "x0x"` always refuses on every OS.
+/// - Linux always plans `SystemBrowser` (when isolation passes) or `Refuse`; never in-app.
+/// - Windows plans `SystemBrowser` until Slice 11e lands (`windows_host_landed`), when the
+///   runtime is absent, or when the user prefers the browser; otherwise `InAppWebView`.
+/// - macOS plans `InAppWebView` only on macOS 14+ with runtime present, origin probe `Works`
+///   or `LocalhostFallback`, and the user not preferring the browser.
+///   Under `LocalhostFallback`, "Open in Browser" is disabled so `user_prefers_browser` refuses
+///   rather than sending the browser to the shared `localhost` origin.
+/// - Every browser path requires `browser_isolation == .Pass`, otherwise refuses with a reason
+///   prompting the user to use Chrome or Firefox.
+pub fn plan_launch(input: LaunchPlanInput) -> LaunchPlan {
+    if input.bundle_target == TARGET_WASM_WASI {
+        return .Refuse {
+            reason: .WasiNotSupportedInV1_1
+            message: "target 'wasm-wasi' is refused in v1.1; WASI support is deferred to v1.2"
+        }
+    }
+    if input.bundle_target != TARGET_WASM_WEB {
+        return .Refuse {
+            reason: .UnsupportedTarget
+            message: "unsupported bundle target for WebAssembly launcher; only 'wasm-web' is accepted"
+        }
+    }
+    if input.policy.connectivity == .X0x {
+        return .Refuse {
+            reason: .X0xConnectivityNotSupportedInV1_1
+            message: "connectivity 'x0x' is refused in v1.1; signalling bridge is planned for v2"
+        }
+    }
+
+    match input.os {
+        .Linux => plan_system_browser(input.browser_isolation)
+        .Windows => {
+            if !input.windows_host_landed || !input.webview_runtime_present || input.user_prefers_browser {
+                plan_system_browser(input.browser_isolation)
+            } else {
+                .InAppWebView { use_localhost_fallback: false }
+            }
+        }
+        .MacOs => {
+            if input.macos_major_version < 14u32 || !input.webview_runtime_present {
+                return plan_system_browser(input.browser_isolation)
+            }
+            match input.macos_origin_probe {
+                .Works => {
+                    if input.user_prefers_browser {
+                        plan_system_browser(input.browser_isolation)
+                    } else {
+                        .InAppWebView { use_localhost_fallback: false }
+                    }
+                }
+                .LocalhostFallback => {
+                    if input.user_prefers_browser {
+                        .Refuse {
+                            reason: .BrowserDisabledUnderLocalhostFallback
+                            message: "Open in Browser is disabled on macOS under localhost fallback to avoid shared localhost browser origins"
+                        }
+                    } else {
+                        .InAppWebView { use_localhost_fallback: true }
+                    }
+                }
+                .Failed | .NotProbed => plan_system_browser(input.browser_isolation)
+            }
+        }
+    }
+}
