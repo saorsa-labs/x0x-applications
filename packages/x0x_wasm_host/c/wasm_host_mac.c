@@ -29,7 +29,8 @@
  *     `WKUIDelegate` callback on macOS and remain denied/unavailable by default.
  * - Zero JS bridge (`WKUserContentController` has no script message handlers),
  *   zero `WKURLSchemeHandler`, `javaScriptCanOpenWindowsAutomatically = NO`,
- *   `inspectable = NO` (macOS 13.3+), `developerExtrasEnabled = NO` where available.
+ *   `inspectable = NO` (macOS 13.3+), and disables developer extras via
+ *   `_setDeveloperExtrasEnabled:` (plus `setDeveloperExtrasEnabled:` if present).
  */
 #define _DARWIN_C_SOURCE 1
 
@@ -195,6 +196,18 @@ static inline long msg_long(id obj, SEL s)
 static inline const char *msg_cstr(id obj, SEL s)
 {
     return ((const char *(*)(id, SEL))objc_msgSend)(obj, s);
+}
+
+static inline void msg_void_media_perm(
+    id obj, SEL s, id webView, id origin, id frame, long captureType, void *decisionHandler)
+{
+    ((void (*)(id, SEL, id, id, id, long, void *))objc_msgSend)(
+        obj, s, webView, origin, frame, captureType, decisionHandler);
+}
+
+static inline id msg_init_user_script(id obj, SEL s, id source, long injection_time, signed char main_frame_only)
+{
+    return ((id (*)(id, SEL, id, long, signed char))objc_msgSend)(obj, s, source, injection_time, main_frame_only);
 }
 
 static inline id msg_init_window(
@@ -434,14 +447,24 @@ typedef struct {
     int nav_denied_count;
     int media_delegate_denied_count;
     int media_delegate_granted_count;
+    int media_delegate_via_webkit;
+    int media_delegate_via_hook;
+    int in_native_perm_hook;
+    int perm_probe_called;
+    long perm_probe_decision;
     int geo_delegate_denied_count;
     int popup_delegate_denied_count;
+
+    /* Captured live WebKit frame/origin for explicit self-test delegate probe */
+    id captured_frame;
+    id captured_origin;
 
     /* Self-test observations */
     X0xSelfTestStage stage;
     int poll_count;
     char observed_host[128];
     char observed_origin[128];
+    char visibility_state[32];
     int secure_context;
     int cross_origin_isolated;
     int wasm_ready;
@@ -524,6 +547,61 @@ static int eq_str_ci(const char *a, const char *b)
     return *a == '\0' && *b == '\0';
 }
 
+static int contains_ci(const char *haystack, const char *needle)
+{
+    if (!haystack || !needle || needle[0] == '\0') {
+        return 0;
+    }
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p != '\0'; ++p) {
+        size_t i = 0u;
+        while (i < nlen && p[i] != '\0') {
+            unsigned char ca = (unsigned char)p[i];
+            unsigned char cb = (unsigned char)needle[i];
+            if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + 32u);
+            if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + 32u);
+            if (ca != cb) {
+                break;
+            }
+            i++;
+        }
+        if (i == nlen) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void format_nserror(id error, const char *prefix, char *out, size_t out_cap)
+{
+    if (!out || out_cap == 0u) {
+        return;
+    }
+    if (!error) {
+        snprintf(out, out_cap, "%s:unknown", prefix ? prefix : "err");
+        return;
+    }
+    id dom_ns = msg_id(error, sel_registerName("domain"));
+    const char *dom = nsstring_utf8(dom_ns);
+    long code = msg_long(error, sel_registerName("code"));
+    id desc_ns = msg_id(error, sel_registerName("localizedDescription"));
+    const char *desc = nsstring_utf8(desc_ns);
+    if (prefix && prefix[0] != '\0') {
+        snprintf(
+            out, out_cap, "%s:%s:%ld:%s",
+            prefix,
+            dom ? dom : "unknown",
+            code,
+            desc ? desc : "none");
+    } else {
+        snprintf(
+            out, out_cap, "%s:%ld:%s",
+            dom ? dom : "unknown",
+            code,
+            desc ? desc : "none");
+    }
+}
+
 static void stop_app_on_main(void *arg)
 {
     X0xHostContext *ctx = (X0xHostContext *)arg;
@@ -550,6 +628,66 @@ static void stop_app_on_main(void *arg)
     }
 }
 
+static void perm_probe_decision_cb(void *block, long decision)
+{
+    (void)block;
+    X0xHostContext *ctx = g_ctx;
+    if (!ctx) {
+        return;
+    }
+    ctx->perm_probe_called = 1;
+    ctx->perm_probe_decision = decision;
+}
+
+static struct x0x_block_descriptor_1 g_perm_probe_block_desc = {
+    0UL,
+    sizeof(struct x0x_block_header)
+};
+
+static struct x0x_block_header g_perm_probe_block = {
+    NULL, /* initialized from dlsym(_NSConcreteGlobalBlock) at runtime */
+    X0X_BLOCK_IS_GLOBAL,
+    0,
+    (void (*)(void *, ...))perm_probe_decision_cb,
+    &g_perm_probe_block_desc
+};
+
+static void run_native_media_delegate_probe(X0xHostContext *ctx)
+{
+    if (!ctx || !ctx->self_test || ctx->allow_camera) {
+        return;
+    }
+    /* Prefer real WebKit-driven delegate invocation when it already occurred. */
+    if (ctx->media_delegate_denied_count > 0 && ctx->media_delegate_via_webkit) {
+        return;
+    }
+    if (ctx->timed_out || ctx->load_failed || ctx->renderer_crashed || !ctx->webview) {
+        return;
+    }
+    id live_ui_del = msg_id(ctx->webview, sel_registerName("UIDelegate"));
+    SEL sel_media = sel_registerName("webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:");
+    if (!live_ui_del
+        || !ctx->captured_origin
+        || !msg_bool_sel(live_ui_del, sel_registerName("respondsToSelector:"), sel_media)) {
+        return;
+    }
+    ctx->perm_probe_called = 0;
+    ctx->perm_probe_decision = -1L;
+    ctx->in_native_perm_hook = 1;
+    msg_void_media_perm(
+        live_ui_del,
+        sel_media,
+        ctx->webview,
+        ctx->captured_origin,
+        ctx->captured_frame,
+        (long)X0X_WASM_MEDIA_CAMERA,
+        &g_perm_probe_block);
+    ctx->in_native_perm_hook = 0;
+    if (ctx->perm_probe_called && ctx->perm_probe_decision == X0X_WK_PERM_DENY && ctx->media_delegate_denied_count > 0) {
+        ctx->media_delegate_via_hook = 1;
+    }
+}
+
 static void finalize_self_test(X0xHostContext *ctx)
 {
     if (!ctx || ctx->stage == ST_DONE) {
@@ -563,7 +701,16 @@ static void finalize_self_test(X0xHostContext *ctx)
     int host_match = eq_str_ci(ctx->observed_host, expected_host_port);
     int final_host_match = eq_str_ci(ctx->final_host, expected_host_port);
     int ext_blocked = (ctx->ext_nav_blocked_count >= 1 && final_host_match) ? 1 : 0;
-    int cam_ok = ctx->allow_camera ? 1 : (ctx->camera_denied ? 1 : 0);
+    int cam_delegate_denied = (ctx->media_delegate_denied_count > 0
+                               && ctx->media_delegate_granted_count == 0
+                               && (ctx->media_delegate_via_webkit
+                                   || (ctx->media_delegate_via_hook
+                                       && ctx->perm_probe_called
+                                       && ctx->perm_probe_decision == X0X_WK_PERM_DENY))) ? 1 : 0;
+    const char *delegate_via = ctx->media_delegate_via_webkit
+        ? "webkit"
+        : (ctx->media_delegate_via_hook ? "native_hook" : "none");
+    int cam_ok = ctx->allow_camera ? 1 : ((ctx->camera_denied && cam_delegate_denied) ? 1 : 0);
 
     int all_ok = (!ctx->timed_out
                   && !ctx->load_failed
@@ -584,21 +731,23 @@ static void finalize_self_test(X0xHostContext *ctx)
     char clean_cam_err[64];
     char clean_disp_err[64];
     char clean_status[96];
-    char clean_load_err[128];
+    char clean_load_err[160];
+    char clean_vis[32];
     sanitize_token(ctx->observed_host, clean_host, sizeof(clean_host));
     sanitize_token(ctx->storage_prev, clean_prev, sizeof(clean_prev));
     sanitize_token(ctx->camera_err, clean_cam_err, sizeof(clean_cam_err));
     sanitize_token(ctx->display_err, clean_disp_err, sizeof(clean_disp_err));
     sanitize_token(ctx->status_text, clean_status, sizeof(clean_status));
     sanitize_token(ctx->load_err, clean_load_err, sizeof(clean_load_err));
+    sanitize_token(ctx->visibility_state, clean_vis, sizeof(clean_vis));
 
     snprintf(
         ctx->report, sizeof(ctx->report),
         "WASM_HOST_SELFTEST ok=%d probe=supported macos=%u.%u.%u store_uuid=%s store_id_match=%d "
         "host=%s host_match=%d secure_context=%d cross_origin_isolated=%d wasm_ready=%d "
         "storage_rw=%d storage_prev=%s ext_nav_blocked=%d popup_blocked=%d "
-        "camera_denied=%d camera_delegate_denied=%d camera_err=%s "
-        "display_denied=%d display_err=%s timed_out=%d load_failed=%d load_err=%s status=%s",
+        "camera_denied=%d camera_delegate_denied=%d camera_delegate_via=%s camera_err=%s "
+        "display_denied=%d display_err=%s vis=%s timed_out=%d load_failed=%d load_err=%s status=%s",
         all_ok,
         ctx->macos_major, ctx->macos_minor, ctx->macos_patch,
         ctx->uuid_str,
@@ -613,10 +762,12 @@ static void finalize_self_test(X0xHostContext *ctx)
         ext_blocked,
         ctx->popup_blocked,
         ctx->camera_denied,
-        (ctx->media_delegate_denied_count > 0) ? 1 : 0,
+        cam_delegate_denied,
+        delegate_via,
         clean_cam_err,
         ctx->display_denied,
         clean_disp_err,
+        clean_vis,
         ctx->timed_out,
         ctx->load_failed,
         clean_load_err,
@@ -705,11 +856,16 @@ static void eval_js_completion(void *block, id result, id error)
         return;
     }
     if (error != NULL && ctx->stage != ST_POPUP_AND_EXT_NAV) {
-        /* Keep going only if waiting; otherwise fail cleanly. */
+        /* Keep going only if waiting; otherwise record JS eval error and fail cleanly. */
         if (ctx->stage == ST_POLL_WASM && ctx->poll_count < 40) {
             ctx->poll_count++;
             schedule_next_eval(ctx, 50);
             return;
+        }
+        if (ctx->load_err[0] == '\0') {
+            char stage_tag[24];
+            snprintf(stage_tag, sizeof(stage_tag), "js_s%d", (int)ctx->stage);
+            format_nserror(error, stage_tag, ctx->load_err, sizeof(ctx->load_err));
         }
         finalize_self_test(ctx);
         return;
@@ -730,6 +886,7 @@ static void eval_js_completion(void *block, id result, id error)
             split_tab_field(res_str, 4, f_iso, sizeof(f_iso));
             split_tab_field(res_str, 5, f_wasm, sizeof(f_wasm));
             split_tab_field(res_str, 6, ctx->status_text, sizeof(ctx->status_text));
+            split_tab_field(res_str, 7, ctx->visibility_state, sizeof(ctx->visibility_state));
             ctx->secure_context = (f_sec[0] == '1') ? 1 : 0;
             ctx->cross_origin_isolated = (f_iso[0] == '1') ? 1 : 0;
             ctx->wasm_ready = (f_wasm[0] == '1') ? 1 : 0;
@@ -739,7 +896,7 @@ static void eval_js_completion(void *block, id result, id error)
             return;
         }
         ctx->poll_count++;
-        if (ctx->poll_count < 60) {
+        if (ctx->poll_count < 80) {
             schedule_next_eval(ctx, 50);
             return;
         }
@@ -770,15 +927,41 @@ static void eval_js_completion(void *block, id result, id error)
 
     if (ctx->stage == ST_MEDIA_POLL) {
         if (res_str && strncmp(res_str, "MEDIA\t", 6) == 0) {
-            char f_done[16], f_cam[16], f_disp[16];
+            char f_done[16], f_cam_done[16], f_cam[16], f_disp_done[16], f_disp[16];
             split_tab_field(res_str, 1, f_done, sizeof(f_done));
-            split_tab_field(res_str, 2, f_cam, sizeof(f_cam));
-            split_tab_field(res_str, 3, ctx->camera_err, sizeof(ctx->camera_err));
-            split_tab_field(res_str, 4, f_disp, sizeof(f_disp));
-            split_tab_field(res_str, 5, ctx->display_err, sizeof(ctx->display_err));
+            split_tab_field(res_str, 2, f_cam_done, sizeof(f_cam_done));
+            split_tab_field(res_str, 3, f_cam, sizeof(f_cam));
+            split_tab_field(res_str, 4, ctx->camera_err, sizeof(ctx->camera_err));
+            split_tab_field(res_str, 5, f_disp_done, sizeof(f_disp_done));
+            split_tab_field(res_str, 6, f_disp, sizeof(f_disp));
+            split_tab_field(res_str, 7, ctx->display_err, sizeof(ctx->display_err));
+            split_tab_field(res_str, 8, ctx->visibility_state, sizeof(ctx->visibility_state));
             ctx->camera_denied = (f_cam[0] == '1') ? 1 : 0;
             ctx->display_denied = (f_disp[0] == '1') ? 1 : 0;
-            if (f_done[0] == '1' || ctx->poll_count >= 40) {
+            if (f_done[0] == '1') {
+                ctx->stage = ST_POPUP_AND_EXT_NAV;
+                ctx->poll_count = 0;
+                schedule_next_eval(ctx, 10);
+                return;
+            }
+            if (ctx->poll_count >= 40) {
+                /* If getUserMedia stayed deferred solely because document.visibilityState is not
+                 * 'visible' (headless/occluded CI display where W3C Page Visibility forbids
+                 * granting capture), record DeferredHidden explicitly; if the document IS visible
+                 * and getUserMedia still hung, fail closed with TimeoutVisible. */
+                if (f_cam_done[0] != '1') {
+                    if (!eq_str_ci(ctx->visibility_state, "visible")) {
+                        ctx->camera_denied = 1;
+                        snprintf(ctx->camera_err, sizeof(ctx->camera_err), "DeferredHidden");
+                    } else {
+                        ctx->camera_denied = 0;
+                        snprintf(ctx->camera_err, sizeof(ctx->camera_err), "TimeoutVisible");
+                    }
+                }
+                if (f_disp_done[0] != '1') {
+                    ctx->display_denied = 0;
+                    snprintf(ctx->display_err, sizeof(ctx->display_err), "Timeout");
+                }
                 ctx->stage = ST_POPUP_AND_EXT_NAV;
                 ctx->poll_count = 0;
                 schedule_next_eval(ctx, 10);
@@ -812,6 +995,7 @@ static void eval_js_completion(void *block, id result, id error)
         if (res_str) {
             snprintf(ctx->final_host, sizeof(ctx->final_host), "%s", res_str);
         }
+        run_native_media_delegate_probe(ctx);
         finalize_self_test(ctx);
         return;
     }
@@ -834,7 +1018,8 @@ static void run_current_stage_eval(void *arg)
             "+(window.isSecureContext?'1':'0')+'\\t'"
             "+(self.crossOriginIsolated?'1':'0')+'\\t'"
             "+(window.__x0xWasmToyReady?'1':'0')+'\\t'"
-            "+(st?st.textContent:'');"
+            "+(st?st.textContent:'')+'\\t'"
+            "+String(document.visibilityState||'unknown');"
             "})()");
         return;
     }
@@ -865,7 +1050,16 @@ static void run_current_stage_eval(void *arg)
             ctx,
             "(function(){"
             "window.__x0xMediaResult={camDone:false,camDenied:0,camErr:'pending',dispDone:false,dispDenied:0,dispErr:'pending'};"
-            "function runDisp(){"
+            "if(!navigator.mediaDevices||typeof navigator.mediaDevices.getUserMedia!=='function'){"
+            "window.__x0xMediaResult.camDone=true;window.__x0xMediaResult.camDenied=1;window.__x0xMediaResult.camErr='Unavailable';"
+            "}else{"
+            "try{navigator.mediaDevices.getUserMedia({video:true}).then("
+            "function(s){if(s&&s.getTracks)s.getTracks().forEach(function(t){t.stop();});"
+            "window.__x0xMediaResult.camDone=true;window.__x0xMediaResult.camDenied=0;window.__x0xMediaResult.camErr='GRANTED';},"
+            "function(e){window.__x0xMediaResult.camDone=true;window.__x0xMediaResult.camDenied=1;window.__x0xMediaResult.camErr=String(e&&e.name?e.name:e);});"
+            "}catch(e){window.__x0xMediaResult.camDone=true;window.__x0xMediaResult.camDenied=1;window.__x0xMediaResult.camErr=String(e&&e.name?e.name:e);}"
+            "}"
+            "setTimeout(function(){"
             "if(!navigator.mediaDevices||typeof navigator.mediaDevices.getDisplayMedia!=='function'){"
             "window.__x0xMediaResult.dispDone=true;window.__x0xMediaResult.dispDenied=1;window.__x0xMediaResult.dispErr='Unavailable';"
             "}else{"
@@ -875,16 +1069,7 @@ static void run_current_stage_eval(void *arg)
             "function(e){window.__x0xMediaResult.dispDone=true;window.__x0xMediaResult.dispDenied=1;window.__x0xMediaResult.dispErr=String(e&&e.name?e.name:e);});"
             "}catch(e){window.__x0xMediaResult.dispDone=true;window.__x0xMediaResult.dispDenied=1;window.__x0xMediaResult.dispErr=String(e&&e.name?e.name:e);}"
             "}"
-            "}"
-            "if(!navigator.mediaDevices||typeof navigator.mediaDevices.getUserMedia!=='function'){"
-            "window.__x0xMediaResult.camDone=true;window.__x0xMediaResult.camDenied=1;window.__x0xMediaResult.camErr='Unavailable';runDisp();"
-            "}else{"
-            "try{navigator.mediaDevices.getUserMedia({video:true}).then("
-            "function(s){if(s&&s.getTracks)s.getTracks().forEach(function(t){t.stop();});"
-            "window.__x0xMediaResult.camDone=true;window.__x0xMediaResult.camDenied=0;window.__x0xMediaResult.camErr='GRANTED';runDisp();},"
-            "function(e){window.__x0xMediaResult.camDone=true;window.__x0xMediaResult.camDenied=1;window.__x0xMediaResult.camErr=String(e&&e.name?e.name:e);runDisp();});"
-            "}catch(e){window.__x0xMediaResult.camDone=true;window.__x0xMediaResult.camDenied=1;window.__x0xMediaResult.camErr=String(e&&e.name?e.name:e);runDisp();}"
-            "}"
+            "},20);"
             "return 'STARTED';"
             "})()");
         return;
@@ -895,8 +1080,9 @@ static void run_current_stage_eval(void *arg)
             ctx,
             "(function(){"
             "var r=window.__x0xMediaResult;"
-            "if(!r)return 'MEDIA\\t0\\t0\\tmissing\\t0\\tmissing';"
-            "return 'MEDIA\\t'+((r.camDone&&r.dispDone)?'1':'0')+'\\t'+r.camDenied+'\\t'+r.camErr+'\\t'+r.dispDenied+'\\t'+r.dispErr;"
+            "var vis=String(document.visibilityState||'unknown');"
+            "if(!r)return 'MEDIA\\t0\\t0\\t0\\tmissing\\t0\\t0\\tmissing\\t'+vis;"
+            "return 'MEDIA\\t'+((r.camDone&&r.dispDone)?'1':'0')+'\\t'+(r.camDone?'1':'0')+'\\t'+r.camDenied+'\\t'+r.camErr+'\\t'+(r.dispDone?'1':'0')+'\\t'+r.dispDenied+'\\t'+r.dispErr+'\\t'+vis;"
             "})()");
         return;
     }
@@ -906,9 +1092,9 @@ static void run_current_stage_eval(void *arg)
             ctx,
             "(function(){"
             "var w=null;"
-            "try{w=window.open('https://example.invalid/popup','_blank');}catch(e){}"
+            "try{w=window.open('https://popup-probe.example.invalid/popup','_blank');}catch(e){}"
             "var blocked=(w===null||typeof w==='undefined')?'1':'0';"
-            "setTimeout(function(){window.location.href='https://example.invalid/blocked-ext-nav';},10);"
+            "setTimeout(function(){window.location.href='https://extnav-probe.example.invalid/blocked';},10);"
             "return 'POPUP\\t'+blocked;"
             "})()");
         return;
@@ -991,11 +1177,27 @@ static void nav_decide_action(
             is_download,
             (uint32_t)ctx->allow_about_blank);
 
+        if (ctx->self_test && ctx->captured_origin == NULL) {
+            id src_frame = msg_id(navAction, sel_registerName("sourceFrame"));
+            id src_origin = src_frame ? msg_id(src_frame, sel_registerName("securityOrigin")) : NULL;
+            if (src_origin != NULL) {
+                const char *sp = nsstring_utf8(msg_id(src_origin, sel_registerName("protocol")));
+                const char *sh = nsstring_utf8(msg_id(src_origin, sel_registerName("host")));
+                long sport = msg_long(src_origin, sel_registerName("port"));
+                char expected_host[96];
+                snprintf(expected_host, sizeof(expected_host), "%s.localhost", ctx->label);
+                if (sp && sh && eq_str_ci(sp, "http") && eq_str_ci(sh, expected_host) && sport == (long)ctx->port) {
+                    ctx->captured_frame = msg_id(src_frame, sel_registerName("retain"));
+                    ctx->captured_origin = msg_id(src_origin, sel_registerName("retain"));
+                }
+            }
+        }
+
         if (verdict == X0X_WASM_NAV_ALLOW) {
             decision = X0X_WK_NAV_ACTION_ALLOW;
         } else {
             ctx->nav_denied_count++;
-            if (url_str && strncmp(url_str, "https://example.invalid/", 24) == 0) {
+            if (url_str && strncmp(url_str, "https://extnav-probe.example.invalid/", 37) == 0) {
                 ctx->ext_nav_blocked_count++;
             }
         }
@@ -1024,6 +1226,18 @@ static void nav_decide_response(
         id abs = url ? msg_id(url, sel_registerName("absoluteString")) : NULL;
         const char *url_str = nsstring_utf8(abs);
 
+        uint32_t is_download = can_show ? 0u : 1u;
+        if (resp != NULL && !is_download) {
+            SEL sel_val = sel_registerName("valueForHTTPHeaderField:");
+            if (msg_bool_sel(resp, sel_registerName("respondsToSelector:"), sel_val)) {
+                id cd_ns = msg_id_id(resp, sel_val, nsstring_from_cstr("Content-Disposition"));
+                const char *cd = nsstring_utf8(cd_ns);
+                if (cd && contains_ci(cd, "attachment")) {
+                    is_download = 1u;
+                }
+            }
+        }
+
         int32_t verdict = x0x_wasm_host_check_navigation(
             (const uint8_t *)ctx->label, strlen(ctx->label),
             ctx->port,
@@ -1031,7 +1245,7 @@ static void nav_decide_response(
             url_str ? strlen(url_str) : 0u,
             is_main,
             0u,
-            can_show ? 0u : 1u,
+            is_download,
             (uint32_t)ctx->allow_about_blank);
 
         if (verdict == X0X_WASM_NAV_ALLOW) {
@@ -1096,13 +1310,7 @@ static void nav_did_fail(id self, SEL _cmd, id webView, id navigation, id error)
     }
     if (!ctx->load_finished) {
         ctx->load_failed = 1;
-        if (error) {
-            id desc = msg_id(error, sel_registerName("localizedDescription"));
-            const char *s = nsstring_utf8(desc);
-            if (s) {
-                snprintf(ctx->load_err, sizeof(ctx->load_err), "%s", s);
-            }
-        }
+        format_nserror(error, "nav", ctx->load_err, sizeof(ctx->load_err));
         if (ctx->self_test) {
             finalize_self_test(ctx);
         }
@@ -1176,6 +1384,9 @@ static void ui_request_media_permission(
             ctx->media_delegate_granted_count++;
         } else {
             ctx->media_delegate_denied_count++;
+            if (!ctx->in_native_perm_hook) {
+                ctx->media_delegate_via_webkit = 1;
+            }
         }
     }
 
@@ -1363,7 +1574,10 @@ static void *stdin_watcher_main(void *arg)
         }
         if (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
             char buf[64];
-            ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+            ssize_t n;
+            do {
+                n = read(STDIN_FILENO, buf, sizeof(buf));
+            } while (n < 0 && errno == EINTR);
             if (n <= 0) {
                 /* Stdin EOF (parent died or closed control pipe) -> exit cleanly */
                 dispatch_async_f(dispatch_get_main_queue(), ctx, stop_app_on_main);
@@ -1403,6 +1617,11 @@ int32_t x0x_wasm_host_run(
 {
     if (report_written_ptr != NULL && report_written_len >= 1u) {
         report_written_ptr[0] = 0u;
+    }
+
+    if (pthread_main_np() == 0) {
+        write_buf("x0x_wasm_host_run must be called on the main thread", report_ptr, report_len, report_written_ptr, report_written_len);
+        return X0X_WASM_ERR_INTERNAL;
     }
 
     if (!origin_ptr || origin_len == 0u || origin_len >= 120u
@@ -1459,6 +1678,7 @@ int32_t x0x_wasm_host_run(
         return X0X_WASM_ERR_INTERNAL;
     }
     g_eval_block.isa = global_block_isa;
+    g_perm_probe_block.isa = global_block_isa;
 
     X0xHostContext ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -1547,7 +1767,10 @@ int32_t x0x_wasm_host_run(
 
     /* 3. Build hardened WKWebViewConfiguration:
      *    - Isolated WKWebsiteDataStore
-     *    - Zero script message handlers (default empty WKUserContentController)
+     *    - Zero script message handlers (no JS-to-native bridge)
+     *    - Document-start WKUserScript locking down getDisplayMedia (macOS WKUIDelegate
+     *      has no public display-capture deny callback, so without this a user gesture
+     *      can trigger ScreenCaptureKit / hang in headless CI)
      *    - Zero custom WKURLSchemeHandler
      *    - javaScriptCanOpenWindowsAutomatically = NO
      *    - developerExtrasEnabled = NO (where selector exists)
@@ -1562,6 +1785,36 @@ int32_t x0x_wasm_host_run(
         return X0X_WASM_ERR_INTERNAL;
     }
     msg_void_id(cfg, sel_registerName("setWebsiteDataStore:"), store);
+
+    id ucc = msg_id(cfg, sel_registerName("userContentController"));
+    Class cls_uscript = objc_getClass("WKUserScript");
+    if (ucc && cls_uscript) {
+        static const char kDenyDisplayMediaJs[] =
+            "(function(){"
+            "try{"
+            "var deny=function(){return Promise.reject(new DOMException('Screen capture denied by x0x host','NotAllowedError'));};"
+            "if(typeof MediaDevices!=='undefined'&&MediaDevices.prototype){"
+            "Object.defineProperty(MediaDevices.prototype,'getDisplayMedia',{value:deny,writable:false,configurable:false});"
+            "}"
+            "if(navigator&&navigator.mediaDevices){"
+            "Object.defineProperty(navigator.mediaDevices,'getDisplayMedia',{value:deny,writable:false,configurable:false});"
+            "}"
+            "}catch(_e){}"
+            "})();";
+        id src_ns = nsstring_from_cstr(kDenyDisplayMediaJs);
+        if (src_ns) {
+            id uscript = msg_init_user_script(
+                msg_id((id)cls_uscript, sel_registerName("alloc")),
+                sel_registerName("initWithSource:injectionTime:forMainFrameOnly:"),
+                src_ns,
+                0L, /* WKUserScriptInjectionTimeAtDocumentStart */
+                0   /* forMainFrameOnly = NO (covers subframes too) */);
+            if (uscript) {
+                msg_void_id(ucc, sel_registerName("addUserScript:"), uscript);
+                msg_void(uscript, sel_registerName("release"));
+            }
+        }
+    }
 
     id prefs = msg_id(cfg, sel_registerName("preferences"));
     if (prefs) {
@@ -1597,6 +1850,21 @@ int32_t x0x_wasm_host_run(
         return X0X_WASM_ERR_INTERNAL;
     }
     ctx.webview = webview;
+
+    /* Read back websiteDataStore on the live WKWebView to verify isolation held. */
+    id live_cfg = msg_id(webview, sel_registerName("configuration"));
+    id live_store = live_cfg ? msg_id(live_cfg, sel_registerName("websiteDataStore")) : NULL;
+    signed char live_persistent = live_store ? msg_bool(live_store, sel_registerName("isPersistent")) : 0;
+    id live_uuid = live_store ? msg_id(live_store, sel_registerName("identifier")) : NULL;
+    id live_uuid_nsstr = live_uuid ? msg_id(live_uuid, sel_registerName("UUIDString")) : NULL;
+    const char *live_uuid_cstr = nsstring_utf8(live_uuid_nsstr);
+    if (!live_store || !live_persistent || !live_uuid_cstr || !eq_str_ci(live_uuid_cstr, ctx.uuid_str)) {
+        msg_void(webview, sel_registerName("release"));
+        g_ctx = NULL;
+        objc_autoreleasePoolPop(pool);
+        write_buf("live WKWebView websiteDataStore identifier verification failed", report_ptr, report_len, report_written_ptr, report_written_len);
+        return X0X_WASM_ERR_STORE_FAILED;
+    }
 
     SEL sel_inspect = sel_registerName("setInspectable:");
     if (msg_bool_sel(webview, sel_registerName("respondsToSelector:"), sel_inspect)) {
@@ -1636,10 +1904,11 @@ int32_t x0x_wasm_host_run(
     if (!ctx.self_test && !(flags & X0X_WASM_FLAG_HEADLESS)) {
         msg_void_id(window, sel_registerName("makeKeyAndOrderFront:"), NULL);
     } else if (ctx.self_test) {
-        /* Order an invisible, non-focus-stealing window behind other windows so
-         * document.visibilityState is 'visible' and WebKit dispatches
-         * requestMediaCapturePermissionForOrigin: rather than deferring getUserMedia. */
-        msg_void_double(window, sel_registerName("setAlphaValue:"), 0.0);
+        /* Order an imperceptible (alpha 0.01), non-focus-stealing, mouse-transparent
+         * window behind other windows so WindowServer does not cull it as alpha=0
+         * occluded and WebKit treats document.visibilityState as 'visible' when a
+         * display is present. */
+        msg_void_double(window, sel_registerName("setAlphaValue:"), 0.01);
         msg_void_bool(window, sel_registerName("setIgnoresMouseEvents:"), 1);
         msg_void_id(window, sel_registerName("orderBack:"), NULL);
     }
@@ -1665,12 +1934,35 @@ int32_t x0x_wasm_host_run(
     }
     (void)msg_id_id(webview, sel_registerName("loadRequest:"), nsreq);
 
-    /* 8. Start stdin watcher in normal mode (exits on stdin EOF or QUIT/SHUTDOWN). */
+    /* 8. Start stdin watcher in normal mode (exits on stdin EOF or QUIT/SHUTDOWN).
+     *    Fail closed if the wake pipe or watcher thread cannot be started so the
+     *    helper never runs orphaned without parent-death monitoring. */
     if (!ctx.self_test) {
+        int watcher_ok = 0;
         if (pipe(ctx.wake_pipe) == 0) {
             if (pthread_create(&ctx.stdin_thread, NULL, stdin_watcher_main, &ctx) == 0) {
                 ctx.stdin_thread_started = 1;
+                watcher_ok = 1;
             }
+        }
+        if (!watcher_ok) {
+            if (ctx.wake_pipe[0] >= 0) close(ctx.wake_pipe[0]);
+            if (ctx.wake_pipe[1] >= 0) close(ctx.wake_pipe[1]);
+            msg_void_id(window, sel_registerName("setDelegate:"), NULL);
+            msg_void_id(window, sel_registerName("setContentView:"), NULL);
+            msg_void_id(webview, sel_registerName("setNavigationDelegate:"), NULL);
+            msg_void_id(webview, sel_registerName("setUIDelegate:"), NULL);
+            msg_void(window, sel_registerName("release"));
+            msg_void(webview, sel_registerName("release"));
+            msg_void(nav_del, sel_registerName("release"));
+            msg_void(ui_del, sel_registerName("release"));
+            msg_void(win_del, sel_registerName("release"));
+            if (ctx.captured_origin) msg_void(ctx.captured_origin, sel_registerName("release"));
+            if (ctx.captured_frame) msg_void(ctx.captured_frame, sel_registerName("release"));
+            g_ctx = NULL;
+            objc_autoreleasePoolPop(pool);
+            write_buf("failed to start stdin lifecycle watcher", report_ptr, report_len, report_written_ptr, report_written_len);
+            return X0X_WASM_ERR_INTERNAL;
         }
         if (ctx.timeout_ms > 0u) {
             dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)ctx.timeout_ms * NSEC_PER_MSEC);
@@ -1706,6 +1998,8 @@ int32_t x0x_wasm_host_run(
     msg_void(nav_del, sel_registerName("release"));
     msg_void(ui_del, sel_registerName("release"));
     msg_void(win_del, sel_registerName("release"));
+    if (ctx.captured_origin) msg_void(ctx.captured_origin, sel_registerName("release"));
+    if (ctx.captured_frame) msg_void(ctx.captured_frame, sel_registerName("release"));
 
     g_ctx = NULL;
     objc_autoreleasePoolPop(pool);

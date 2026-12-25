@@ -345,11 +345,12 @@ def find_app_bundle(program):
 
 
 def check_macos_bundle_plist(program, errs):
-    """On macOS, when program is inside a .app bundle, asserts its Info.plist
-    carries the narrow localhost ATS exception (without NSAllowsArbitraryLoads
-    or NSAllowsLocalNetworking) and the camera/microphone usage strings."""
+    """On macOS, asserts program lives inside a .app bundle whose Info.plist
+    carries ONLY the narrow localhost ATS exception (without broad ATS
+    overrides) and the camera/microphone usage strings."""
     app_bundle = find_app_bundle(program)
     if app_bundle is None:
+        errs.append(f"macOS smoke expected a .app bundle binary, got {program}")
         return
     plist_path = app_bundle / "Contents" / "Info.plist"
     if not plist_path.is_file():
@@ -365,21 +366,31 @@ def check_macos_bundle_plist(program, errs):
     if not isinstance(ats, dict):
         errs.append("Info.plist missing NSAppTransportSecurity dict")
     else:
-        if ats.get("NSAllowsArbitraryLoads") is True:
-            errs.append("Info.plist must not enable NSAllowsArbitraryLoads")
-        if ats.get("NSAllowsLocalNetworking") is True:
-            errs.append("Info.plist must not enable NSAllowsLocalNetworking")
-        domains = ats.get("NSExceptionDomains")
-        loc = domains.get("localhost") if isinstance(domains, dict) else None
-        if not (
-            isinstance(loc, dict)
-            and loc.get("NSIncludesSubdomains") is True
-            and loc.get("NSExceptionAllowsInsecureHTTPLoads") is True
+        for forbidden in (
+            "NSAllowsArbitraryLoads",
+            "NSAllowsLocalNetworking",
+            "NSAllowsArbitraryLoadsInWebContent",
+            "NSAllowsArbitraryLoadsForMedia",
         ):
+            if ats.get(forbidden) is True:
+                errs.append(f"Info.plist must not enable {forbidden}")
+        domains = ats.get("NSExceptionDomains")
+        if not isinstance(domains, dict) or set(domains.keys()) != {"localhost"}:
+            got_keys = sorted(domains.keys()) if isinstance(domains, dict) else type(domains).__name__
             errs.append(
-                "Info.plist missing narrow NSAppTransportSecurity.NSExceptionDomains.localhost "
-                "(NSIncludesSubdomains=true, NSExceptionAllowsInsecureHTTPLoads=true)"
+                f"Info.plist NSAppTransportSecurity.NSExceptionDomains must have exact key {{'localhost'}}, got {got_keys!r}"
             )
+        else:
+            loc = domains.get("localhost")
+            if not (
+                isinstance(loc, dict)
+                and loc.get("NSIncludesSubdomains") is True
+                and loc.get("NSExceptionAllowsInsecureHTTPLoads") is True
+            ):
+                errs.append(
+                    "Info.plist missing narrow NSAppTransportSecurity.NSExceptionDomains.localhost "
+                    "(NSIncludesSubdomains=true, NSExceptionAllowsInsecureHTTPLoads=true)"
+                )
     for key in ("NSCameraUsageDescription", "NSMicrophoneUsageDescription"):
         val = pl.get(key)
         if not isinstance(val, str) or not val.strip():
@@ -465,8 +476,11 @@ def check_wasm_helpers(program):
                     )
                     out_a1 = res_a1.stdout.strip()
                     err_a1 = res_a1.stderr.strip()
+                    print(f"smoke wasm-host A1 (rc={res_a1.returncode}): {out_a1 or err_a1}", flush=True)
                     if res_a1.returncode != 0:
-                        errs.append(f"wasm-host-helper A1 failed (rc={res_a1.returncode}): {out_a1} {err_a1}")
+                        errs.append(
+                            f"wasm-host-helper A1 failed (rc={res_a1.returncode}): stdout={out_a1!r} stderr={err_a1!r}"
+                        )
                     else:
                         for required in (
                             "WASM_HOST_SELFTEST ok=1",
@@ -485,7 +499,9 @@ def check_wasm_helpers(program):
                             "display_denied=1",
                         ):
                             if required not in out_a1:
-                                errs.append(f"wasm-host-helper A1 missing {required!r}: {out_a1}")
+                                errs.append(
+                                    f"wasm-host-helper A1 missing {required!r}: stdout={out_a1!r} stderr={err_a1!r}"
+                                )
                     if WASM_SMOKE_SECRET in out_a1 or WASM_SMOKE_SECRET in err_a1:
                         errs.append("wasm-host-helper A1 leaked decoy secret")
 
@@ -499,8 +515,14 @@ def check_wasm_helpers(program):
                         cwd=tmp,
                         env=env,
                     )
-                    if res_a2.returncode != 0 or f"storage_prev=store:{WASM_SMOKE_UUID}" not in res_a2.stdout:
-                        errs.append(f"wasm-host-helper A2 persistence check failed: {res_a2.stdout.strip()} {res_a2.stderr.strip()}")
+                    out_a2 = res_a2.stdout.strip()
+                    err_a2 = res_a2.stderr.strip()
+                    print(f"smoke wasm-host A2 (rc={res_a2.returncode}): {out_a2 or err_a2}", flush=True)
+                    if res_a2.returncode != 0 or f"storage_prev=store:{WASM_SMOKE_UUID}" not in out_a2:
+                        errs.append(
+                            f"wasm-host-helper A2 persistence check failed (rc={res_a2.returncode}): "
+                            f"stdout={out_a2!r} stderr={err_a2!r}"
+                        )
 
                     # Normal-mode lifecycle check directly on the packaged binary: WASM_HOST_READY + clean QUIT exit
                     hproc = subprocess.Popen(
@@ -560,10 +582,17 @@ def check_wasm_helpers(program):
                         env=env,
                     )
                     out_b = res_b.stdout.strip()
+                    err_b = res_b.stderr.strip()
+                    print(f"smoke wasm-host B (rc={res_b.returncode}): {out_b or err_b}", flush=True)
                     if res_b.returncode != 0 or "WASM_HOST_SELFTEST ok=1" not in out_b:
-                        errs.append(f"wasm-host-helper(B) failed: rc={res_b.returncode} {out_b} {res_b.stderr.strip()}")
+                        errs.append(
+                            f"wasm-host-helper(B) failed (rc={res_b.returncode}): stdout={out_b!r} stderr={err_b!r}"
+                        )
                     elif f"store_uuid={WASM_SMOKE_UUID_B}" not in out_b or WASM_SMOKE_UUID in out_b:
-                        errs.append(f"wasm-host-helper(B) store isolation failed: {out_b}")
+                        errs.append(
+                            f"wasm-host-helper(B) store isolation failed (rc={res_b.returncode}): "
+                            f"stdout={out_b!r} stderr={err_b!r}"
+                        )
             finally:
                 stop_helper_cleanly(proc_b, "wasm-serve-helper(B)", errs)
 
