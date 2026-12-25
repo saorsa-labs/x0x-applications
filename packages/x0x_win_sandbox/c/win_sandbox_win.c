@@ -132,6 +132,9 @@ _Static_assert((X0X_DATA_PKG_ACCESS & (WRITE_DAC | WRITE_OWNER)) == 0u,
                "Data dir package SID must never receive WRITE_DAC or WRITE_OWNER");
 
 #define X0X_MAX_PATH_CHARS      259u
+/* Win32 CreateDirectoryW without \\?\ enforces a 248-character limit (MAX_PATH - 12 including
+ * NUL -> 247 WCHARs), leaving a dead band at 248-259 WCHARs if \\?\ is only added above 259. */
+#define X0X_MAX_PLAIN_DIR_CHARS 247u
 #define X0X_MAX_EXT_PATH_CHARS  512u
 #define X0X_MAX_ROOT_DIR_CHARS  220u
 #define X0X_MAX_PROBE_PARENT    150u
@@ -621,10 +624,12 @@ static bool join_win_paths_w(const WCHAR *base, const WCHAR *child, WCHAR *out, 
     return join_win_paths_limit_w(base, child, X0X_MAX_PATH_CHARS, out, out_cap);
 }
 
-/* Returns `dos_path` directly when within MAX_PATH (`<= X0X_MAX_PATH_CHARS`), or formats
- * an extended-length Win32 path (`\\?\X:\...`) into `ext_buf` when in
- * `(X0X_MAX_PATH_CHARS, X0X_MAX_EXT_PATH_CHARS]`. Input MUST already be a validated
- * drive-rooted DOS path (`X:\...`, no `/`, `.`, or `..`). */
+/* Returns `dos_path` directly when shorter than Win32's 248-char directory limit
+ * (`<= X0X_MAX_PLAIN_DIR_CHARS`, i.e. `< 248` WCHARs), or formats an extended-length Win32
+ * path (`\\?\X:\...`) into `ext_buf` when in `[248, X0X_MAX_EXT_PATH_CHARS]`. This avoids
+ * `CreateDirectoryW`'s 248-259 WCHAR dead band (`ERROR_FILENAME_EXCED_RANGE`) while keeping
+ * shorter paths on the plain Win32 form. Input MUST already be a validated drive-rooted DOS
+ * path (`X:\...`, no `/`, `.`, or `..`). */
 static const WCHAR *select_win_api_path_w(
     const WCHAR *dos_path,
     WCHAR *ext_buf,
@@ -637,7 +642,7 @@ static const WCHAR *select_win_api_path_w(
     if (len < 4u || len > X0X_MAX_EXT_PATH_CHARS) {
         return NULL;
     }
-    if (len <= X0X_MAX_PATH_CHARS) {
+    if (len <= X0X_MAX_PLAIN_DIR_CHARS) {
         return dos_path;
     }
     if (!is_ascii_alpha_w(dos_path[0]) || dos_path[1] != L':' || dos_path[2] != L'\\') {
