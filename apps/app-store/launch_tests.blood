@@ -364,14 +364,200 @@ priv fn locate_toy_fixture(build_out: str) -> str needs { std.sys.Fs, std.sys.Pr
     std.sys.Fs.resolve(build_out) ?? build_out.clone()
 }
 
+priv layer LaunchCountingProcess(move calls: std.sync.Shared<std.sync.Mutex<u64>>, probe_succeeds: bool): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        calls.with_mutex({ mut c => c += 1 })
+        if !probe_succeeds {
+            fail std.sys.io(.Denied, cmd.program)
+        }
+        let is_cat = false
+        for a in cmd.args {
+            if a == "/bin/cat" || a == "/usr/bin/cat" { is_cat = true }
+        }
+        if is_cat {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 1u8 }
+                stdout: ""
+                stderr: "Operation not permitted"
+            }
+        }
+        std.sys.Output {
+            status: std.sys.Exit.Code { code: 0u8 }
+            stdout: ""
+            stderr: ""
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/test" }
+    fn pid() -> u32 { 1u32 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+test "stale ConfirmCard is refused when listing degrades Good -> Caution or Unranked before confirm" {
+    let (tgz, sha) = build_toy_archive_bytes(l_str_bytes("toy-binary-payload"))
+    let good_app = make_live_listing("toy.hello", L_DEV_A, "macos-aarch64", 2, sha.clone(), tgz.len(), .Good)
+    let caution_app = make_live_listing("toy.hello", L_DEV_A, "macos-aarch64", 2, sha.clone(), tgz.len(), .Caution)
+    let unranked_app = make_live_listing("toy.hello", L_DEV_A, "macos-aarch64", 2, sha.clone(), tgz.len(), .Unranked)
+    let policy = LaunchPolicy { first_party_dev_agents: [L_DEV_A] }
+    let data_dir = "/x0x-stale-card"
+    let calls = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex(move calls)
+    let pcalls = calls.share()
+
+    provide { std.sys.MemFs, LaunchCountingProcess(move pcalls, false), std.sys.Clock.Live } {
+        stage_installed_app(data_dir, good_app.clone(), tgz.view_of())?
+
+        // 1. User opened card while listing was Good (no caution warning shown).
+        let good_ack = LaunchAcknowledgement { confirmed_tone: .Good, caution_acknowledged: false }
+
+        // 2. Listing changed to Caution before Confirm -> worker MUST refuse with GateBlocked and ZERO spawns!
+        match try execute_sandboxed_launch(
+            good_app.clone(),
+            true,
+            true,
+            [caution_app.clone()],
+            [],
+            data_dir,
+            "macos-aarch64",
+            .MacOs,
+            policy.clone(),
+            good_ack,
+            [],
+            || -> bool { false },
+        ) {
+            .Err(.GateBlocked(msg)) => assert msg.contains("Reopen") || msg.contains("reopen")
+            other => std.test.fail_msg("expected GateBlocked for Good->Caution stale card, got: ${std.text.show(other)}")
+        }
+
+        // 3. Listing changed to Unranked before Confirm -> worker MUST refuse with GateBlocked and ZERO spawns!
+        match try execute_sandboxed_launch(
+            good_app.clone(),
+            true,
+            true,
+            [unranked_app.clone()],
+            [],
+            data_dir,
+            "macos-aarch64",
+            .MacOs,
+            policy.clone(),
+            good_ack,
+            [],
+            || -> bool { false },
+        ) {
+            .Err(.GateBlocked(msg)) => assert msg.contains("Reopen") || msg.contains("reopen")
+            other => std.test.fail_msg("expected GateBlocked for Good->Unranked stale card, got: ${std.text.show(other)}")
+        }
+
+        // 4. Listing changed Caution -> Unranked (tone mismatch) -> MUST also refuse with GateBlocked!
+        let caution_ack = LaunchAcknowledgement { confirmed_tone: .Caution, caution_acknowledged: true }
+        match try execute_sandboxed_launch(
+            caution_app.clone(),
+            true,
+            true,
+            [unranked_app],
+            [],
+            data_dir,
+            "macos-aarch64",
+            .MacOs,
+            policy.clone(),
+            caution_ack,
+            [],
+            || -> bool { false },
+        ) {
+            .Err(.GateBlocked(msg)) => assert msg.contains("changed")
+            other => std.test.fail_msg("expected GateBlocked for Caution->Unranked tone change, got: ${std.text.show(other)}")
+        }
+
+        // 5. Verify zero process calls occurred across all three stale-card refusals.
+        assert calls.with_mutex({ mut c => c }) == 0u64
+
+        // 6. Matching Caution-at-card + Caution-at-confirm passes verify_launch_acknowledgement.
+        match check_launch_gate(caution_app.clone(), true, true, [caution_app], [], data_dir, "macos-aarch64", .MacOs, policy) {
+            .Allowed(plan) => verify_launch_acknowledgement(plan, caution_ack)?
+            .Blocked(why) => std.test.fail_msg("expected Caution plan allowed, got Blocked: $why")
+        }
+    }
+}
+
+test "should_stop cancels execute_sandboxed_launch before probe_backend and before spawn_io without spawning" {
+    let (tgz, sha) = build_toy_archive_bytes(l_str_bytes("toy-binary-payload"))
+    let app = make_live_listing("toy.hello", L_DEV_A, "macos-aarch64", 1, sha, tgz.len(), .Good)
+    let policy = LaunchPolicy { first_party_dev_agents: [L_DEV_A] }
+    let good_ack = LaunchAcknowledgement { confirmed_tone: .Good, caution_acknowledged: false }
+    let data_dir = "/x0x-stop-cancel"
+
+    // 1. Stop already asserted before probe_backend -> zero probe calls, zero spawns, aborted == true.
+    let calls1 = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex(move calls1)
+    let pcalls1 = calls1.share()
+    provide { std.sys.MemFs, LaunchCountingProcess(move pcalls1, true), std.sys.Clock.Live } {
+        stage_installed_app(data_dir, app.clone(), tgz.view_of())?
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/sandbox-exec", "bin")?
+
+        let res = execute_sandboxed_launch(
+            app.clone(),
+            true,
+            true,
+            [app.clone()],
+            [],
+            data_dir,
+            "macos-aarch64",
+            .MacOs,
+            policy.clone(),
+            good_ack,
+            [],
+            || -> bool { true },
+        )?
+        assert res.aborted
+        assert res.summary == "Launch cancelled before start."
+        assert res.output.is_empty()
+        assert calls1.with_mutex({ mut c => c }) == 0u64
+        assert read_launch_records(data_dir).is_empty()
+    }
+
+    // 2. Stop asserted right after probe_backend (2 probe run_status calls) -> cancels BEFORE tamper/spawn!
+    let calls2 = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex(move calls2)
+    let pcalls2 = calls2.share()
+    let check_calls2 = calls2.share()
+    defer std.sync.Shared.release_mutex(move check_calls2)
+    provide { std.sys.MemFs, LaunchCountingProcess(move pcalls2, true), std.sys.Clock.Live } {
+        stage_installed_app(data_dir, app.clone(), tgz.view_of())?
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/sandbox-exec", "bin")?
+
+        let res = execute_sandboxed_launch(
+            app.clone(),
+            true,
+            true,
+            [app],
+            [],
+            data_dir,
+            "macos-aarch64",
+            .MacOs,
+            policy,
+            good_ack,
+            [],
+            || -> bool { check_calls2.with_mutex({ mut c => c }) >= 2u64 },
+        )?
+        assert res.aborted
+        assert res.summary == "Launch cancelled before start."
+        assert calls2.with_mutex({ mut c => c }) == 2u64
+        assert read_launch_records(data_dir).is_empty()
+    }
+}
+
 test "execute_sandboxed_launch runs installed bin/toy.hello sandboxed, records bounded JSONL, and refuses post-install tampering" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
         let os = std.os.target()
+        let good_ack = LaunchAcknowledgement { confirmed_tone: .Good, caution_acknowledged: false }
         if os is .Windows {
             let (tgz, sha) = build_toy_archive_bytes(l_str_bytes("MZ"), "bin/toy.hello.exe", 0x01EDu32)
             let app = make_live_listing("toy.hello", L_DEV_A, "windows-x86_64", 1, sha, tgz.len(), .Good)
             let policy = LaunchPolicy { first_party_dev_agents: [L_DEV_A] }
-            let r = try execute_sandboxed_launch(app.clone(), true, true, [app], [], "C:\\tmp", "windows-x86_64", .Windows, policy, [], || -> bool { false })
+            let r = try execute_sandboxed_launch(app.clone(), true, true, [app], [], "C:\\tmp", "windows-x86_64", .Windows, policy, good_ack, [], || -> bool { false })
             assert r is .Err(.GateBlocked(_))
             return
         }
@@ -395,7 +581,7 @@ test "execute_sandboxed_launch runs installed bin/toy.hello sandboxed, records b
         stage_installed_app(data_dir, app.clone(), tgz.view_of())?
 
         let policy = LaunchPolicy { first_party_dev_agents: [L_DEV_A] }
-        let res = execute_sandboxed_launch(
+        let res = match try execute_sandboxed_launch(
             app.clone(),
             true,
             true,
@@ -405,9 +591,16 @@ test "execute_sandboxed_launch runs installed bin/toy.hello sandboxed, records b
             host_target.clone(),
             os,
             policy.clone(),
+            good_ack,
             [],
             || -> bool { false },
-        )?
+        ) {
+            .Ok(r) => r
+            .Err(err) => {
+                std.test.fail_msg("execute_sandboxed_launch failed on ${std.text.show(os)}: ${std.text.show(err)}")
+                return
+            }
+        }
         assert !res.aborted
         assert res.record.exit_kind == "code"
         assert res.record.exit_value == 0i32
@@ -436,6 +629,7 @@ test "execute_sandboxed_launch runs installed bin/toy.hello sandboxed, records b
             host_target,
             os,
             policy,
+            good_ack,
             [],
             || -> bool { false },
         )

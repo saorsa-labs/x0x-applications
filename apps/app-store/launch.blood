@@ -2,9 +2,9 @@
 /// strict launch gate, and local bounded JSONL launch records for `apps/app-store`.
 ///
 /// Safety invariants:
-/// - First-party only via compiled-in `FIRST_PARTY_DEV_AGENTS` allowlist that ships EMPTY
-///   (fail closed, like `ChecksumPin.UnsetPreAlpha`) until first-party developer agent IDs
-///   are pinned; tests pass an explicit `LaunchPolicy`.
+/// - First-party only via compiled-in empty allowlist (`FIRST_PARTY_DEV_AGENTS_COUNT = 0`,
+///   `default_launch_policy()`) that ships EMPTY (fail closed, like `ChecksumPin.UnsetPreAlpha`)
+///   until first-party developer agent IDs are pinned; tests pass an explicit `LaunchPolicy`.
 /// - Fixed entrypoint `bin/<app_id>` (`bin/<app_id>.exe` on Windows); zero manifest schema
 ///   change. Every path component is `lstat`-checked (rejecting symlinks, non-dirs, non-files,
 ///   setuid/setgid, hardlinks, missing exec bit on POSIX), and the resolved real path MUST lie
@@ -91,6 +91,29 @@ pub struct LaunchPlan {
     pub backend: x0x_base.sandbox.SandboxBackend
     pub needs_caution_warning: bool
     pub caution_warning: str
+}
+
+/// Captures the Web-of-Trust tone and Caution/Unranked warning state the user actually saw
+/// and confirmed on the Launch confirmation card so the worker refuses stale confirmations.
+@derive(Copy, Eq, Show)
+pub struct LaunchAcknowledgement {
+    pub confirmed_tone: x0x_app_store.catalog.WotTone
+    pub caution_acknowledged: bool
+}
+
+/// Verifies that the fresh worker-side `plan` still matches the WoT tone and caution warning
+/// that the user acknowledged on the confirmation card. Fails closed (`GateBlocked`) if a
+/// caution/unranked warning is now required without acknowledgement or if the tone changed.
+pub fn verify_launch_acknowledgement(
+    plan: LaunchPlan,
+    ack: LaunchAcknowledgement,
+) fails { LaunchError } {
+    if plan.needs_caution_warning && !ack.caution_acknowledged {
+        fail LaunchError.GateBlocked("Launch blocked: listing now requires a Caution/Unranked warning that was not shown on the confirmation card. Reopen the launch card to review the updated warning.")
+    }
+    if plan.app.wot_tone != ack.confirmed_tone {
+        fail LaunchError.GateBlocked("Launch blocked: listing Web-of-Trust status changed (${std.text.show(ack.confirmed_tone)} -> ${std.text.show(plan.app.wot_tone)}) since the confirmation card was opened. Reopen the launch card.")
+    }
 }
 
 @derive(Eq, Show)
@@ -377,7 +400,7 @@ pub fn check_launch_gate(
         return .Blocked("Launch blocked: $reason")
     }
     if !is_first_party_developer(policy, app.dev_agent_id) {
-        return .Blocked("Launch held (pre-alpha): first-party apps only; compiled-in FIRST_PARTY_DEV_AGENTS allowlist is currently empty (public/third-party launching is held).")
+        return .Blocked("Launch held (pre-alpha): first-party apps only; compiled-in first-party allowlist (FIRST_PARTY_DEV_AGENTS_COUNT = 0) is currently empty (public/third-party launching is held).")
     }
 
     // Confirm the exact installed seq & digest are present in the current clean live scan.
@@ -582,14 +605,43 @@ priv fn append_bounded_bytes(mut dst: std.bytes.Bytes, chunk: [u8], cap: u64, mu
     }
 }
 
+priv fn cancelled_before_start_result(
+    app: x0x_app_store.catalog.AppListing,
+    backend: x0x_base.sandbox.SandboxBackend,
+    now_ms: u64,
+) -> LaunchExecutionResult {
+    LaunchExecutionResult {
+        record: LaunchRecord {
+            app_id: app.id.clone()
+            dev_agent_id: app.dev_agent_id.clone()
+            seq: app.seq
+            target: app.target.clone()
+            ant_id: app.ant_id.clone()
+            sha256: app.sha256.clone()
+            backend: x0x_base.sandbox.backend_id(backend)
+            started_at_ms: now_ms
+            finished_at_ms: now_ms
+            duration_ms: 0u64
+            exit_kind: "aborted"
+            exit_value: -1i32
+        }
+        output: ""
+        output_truncated: false
+        aborted: true
+        summary: "Launch cancelled before start."
+    }
+}
+
 /// Executes a sandboxed CLI app launch end-to-end on the launch worker:
-/// 1. Re-checks the full launch gate at confirm time.
-/// 2. Runs pre-launch archive + installed-tree tamper verification in place.
-/// 3. Runs the live OS sandbox self-test probe (fails closed if missing or blocked).
-/// 4. Builds the OS sandbox invocation with canonical paths + exact 6-var env allowlist.
+/// 1. Re-checks the full launch gate and card acknowledgement at confirm time.
+/// 2. Runs the live OS sandbox self-test probe first (narrows the check-to-exec window).
+/// 3. Runs pre-launch archive + installed-tree tamper verification in place and re-validates
+///    the fixed entrypoint right before building the invocation.
+/// 4. Honors `should_stop()` before the probe, before integrity verification, and immediately
+///    before `spawn_io` so Stop cancels without spawning.
 /// 5. Spawns directly via `std.sys.spawn_io` with `own_group: true` (never a shell).
-/// 6. Streams stdout/stderr into a bounded in-memory buffer, supporting responsive Stop abort
-///    via `should_stop()` -> `IoChild.abort()` (terminating the child's process group).
+/// 6. Streams stdout/stderr into a bounded in-memory buffer without busy-spinning if the
+///    child closes stdout/stderr while still running, supporting Stop abort via `IoChild.abort()`.
 /// 7. Writes a local-only bounded JSONL `LaunchRecord` (never containing output, env, host
 ///    paths, or tokens).
 pub fn execute_sandboxed_launch(
@@ -602,10 +654,11 @@ pub fn execute_sandboxed_launch(
     host_target: str,
     os: std.os.Os,
     policy: LaunchPolicy,
+    ack: LaunchAcknowledgement,
     app_args: Vec<str>,
     should_stop: () -> bool,
 ) -> LaunchExecutionResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { LaunchError } {
-    // 1. Re-check strict launch gate at confirm time inside the worker.
+    // 1. Re-check strict launch gate + user card acknowledgement at confirm time inside the worker.
     let plan = match check_launch_gate(
         app,
         live_mode,
@@ -620,19 +673,28 @@ pub fn execute_sandboxed_launch(
         .Allowed(p) => p
         .Blocked(why) => fail LaunchError.GateBlocked(why)
     }
+    verify_launch_acknowledgement(plan.clone(), ack)?
 
-    // 2. Pre-launch tamper check: kept archive sha256+size AND installed tree match.
-    let _ = verify_pre_launch_integrity(plan.app.clone(), plan.archive_path.clone(), plan.install_dir.clone())?
-
-    // 3. Re-validate entrypoint right after tree verification.
-    let entry_rel = try { validate_entrypoint(plan.install_dir, plan.app.id, os)? } catch {
-        err => fail LaunchError.EntrypointInvalid(err)
+    if should_stop() {
+        return cancelled_before_start_result(plan.app, plan.backend, now_unix_ms())
     }
 
-    // 4. Live OS sandbox self-test probe (fails closed if missing or blocked).
+    // 2. Live OS sandbox self-test probe BEFORE tamper verification to narrow the check-to-exec window.
     let probe_parent = std.path.join(std.path.join(data_dir, "app-store"), "sandbox-probe")
     let verified_backend = try { x0x_base.sandbox.probe_backend(os, probe_parent)? } catch {
         err => fail LaunchError.SandboxUnavailable(err)
+    }
+
+    if should_stop() {
+        return cancelled_before_start_result(plan.app, verified_backend, now_unix_ms())
+    }
+
+    // 3. Pre-launch tamper check: kept archive sha256+size AND installed tree match.
+    let _ = verify_pre_launch_integrity(plan.app.clone(), plan.archive_path.clone(), plan.install_dir.clone())?
+
+    // 4. Re-validate entrypoint right after tree verification.
+    let entry_rel = try { validate_entrypoint(plan.install_dir, plan.app.id, os)? } catch {
+        err => fail LaunchError.EntrypointInvalid(err)
     }
 
     // 5. Build sandbox wrapper argv + exact env allowlist.
@@ -646,6 +708,10 @@ pub fn execute_sandboxed_launch(
         )?
     } catch {
         err => fail LaunchError.SandboxUnavailable(err)
+    }
+
+    if should_stop() {
+        return cancelled_before_start_result(plan.app, verified_backend, now_unix_ms())
     }
 
     let cmd = x0x_base.sandbox.build_command(inv, 0u64)
@@ -687,6 +753,7 @@ pub fn execute_sandboxed_launch(
             child.abort()
             break
         }
+        let slice_timer = std.time.Timer.start()
         tmp_buf.clear()
         let n_out = try { child.read_stdout_within(mut tmp_buf, LAUNCH_POLL_SLICE_NS)? } catch { _ => 0u64 }
         if n_out > 0 {
@@ -702,7 +769,27 @@ pub fn execute_sandboxed_launch(
             child.abort()
             break
         }
-        match try child.try_wait() {
+        // If stdout and stderr both returned 0 immediately (e.g. child closed stdio pipes while
+        // continuing to run), wait_within/sleep for the remaining poll slice to prevent busy-spinning.
+        let wait_res = if n_out == 0 && n_err == 0 {
+            let elapsed = slice_timer.elapsed_ns()
+            if elapsed < LAUNCH_POLL_SLICE_NS {
+                let rem = LAUNCH_POLL_SLICE_NS - elapsed
+                let r = try child.wait_within(rem)
+                if r is .Ok(.None) {
+                    let elapsed2 = slice_timer.elapsed_ns()
+                    if elapsed2 < LAUNCH_POLL_SLICE_NS {
+                        std.time.sleep(std.time.nanos(LAUNCH_POLL_SLICE_NS - elapsed2))
+                    }
+                }
+                r
+            } else {
+                try child.try_wait()
+            }
+        } else {
+            try child.try_wait()
+        }
+        match wait_res {
             .Ok(.Some(ex)) => {
                 exit_opt = .Some(ex)
                 // Drain remaining buffered stdout/stderr briefly before closing.

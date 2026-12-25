@@ -125,10 +125,11 @@ test "macOS invocation passes static profile via -p and canonical paths ONLY via
     assert inv.args[7] == MACOS_SEATBELT_PROFILE
     assert inv.args[8] == "/private/tmp/app/bin/toy.hello"
     assert inv.args[9] == "--flag"
-    // Profile itself must remain static (deny default, no network, no path interpolation).
+    // Profile itself must remain static (deny default, no network, no global metadata read, no path interpolation).
     assert MACOS_SEATBELT_PROFILE.contains("(deny default)")
     assert !MACOS_SEATBELT_PROFILE.contains("network")
     assert !MACOS_SEATBELT_PROFILE.contains("mach-lookup")
+    assert !MACOS_SEATBELT_PROFILE.contains("(allow file-read-metadata)\n")
     assert !MACOS_SEATBELT_PROFILE.contains("/private/tmp/app")
 
     let cmd = build_command(inv)
@@ -205,13 +206,15 @@ test "missing primitives and failed canary probes fail closed with OS-specific i
         assert r is .Err(.MissingPrimitive { backend: .MacOsSeatbelt, .. })
     }
 
-    // 2. Missing bwrap at /usr/bin/bwrap and /bin/bwrap on Linux -> instructions mention bubblewrap + AppArmor note.
+    // 2. Missing bwrap at /usr/bin/bwrap and /bin/bwrap on Linux -> instructions mention bubblewrap + targeted AppArmor profile.
     provide { std.sys.MemFs, FakeProbeProcess(3u8) } {
         let r = try probe_backend(.Linux, "/tmp/probe")
         match r {
             .Err(.MissingPrimitive { backend: .LinuxBwrap, instructions }) => {
                 assert instructions.contains("bubblewrap")
                 assert instructions.contains("AppArmor")
+                assert instructions.contains("/usr/bin/bwrap")
+                assert instructions.contains("apparmor_parser")
                 assert instructions.contains("do not disable")
             }
             _ => assert false
@@ -244,6 +247,40 @@ test "missing primitives and failed canary probes fail closed with OS-specific i
     }
 }
 
+test "ensure_private_data_dir enforces exact mode 0700 and ownership on existing directories" {
+    check_private_dir_mode(0x01C0u16)?
+    for bad_mode in [0x01EDu16, 0x01F8u16, 0x01FFu16, 0x05C0u16, 0x09C0u16, 0x03C0u16, 0x01C5u16, 0x0000u16] {
+        assert (try check_private_dir_mode(bad_mode)) is .Err(.UnsafePath(_))
+    }
+
+    if !(std.os.target() is .Windows) {
+        provide { std.sys.SystemFs, std.sys.SystemEnv } {
+            let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            let (pid_i, seed) = std.sys.Fs.temp_seed("privdir-check")
+            let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+            let root = std.path.join(tmp_base, "x0x-privdir-$pid_u-$seed")
+            std.sys.Fs.make_dir_all(root)?
+            defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+            // 1. Fresh directory created with 0700 succeeds both initially and on re-entry.
+            let ok_dir = std.path.join(root, "ok-app")
+            let _ = ensure_private_data_dir(ok_dir.clone())?
+            let _ = ensure_private_data_dir(ok_dir)?
+
+            // 2. Existing directory with looser 0755 permissions MUST fail closed.
+            let loose_dir = std.path.join(root, "loose-app")
+            std.sys.Fs.create_dir_mode(loose_dir.clone(), 0x01EDu32)?
+            assert (try ensure_private_data_dir(loose_dir)) is .Err(.UnsafePath(_))
+
+            // 3. Existing 0700 data dir whose home/ subdir was loosened to 0755 MUST fail closed.
+            let loose_home_parent = std.path.join(root, "loose-home")
+            std.sys.Fs.create_dir_mode(loose_home_parent.clone(), 0x01C0u32)?
+            std.sys.Fs.create_dir_mode(std.path.join(loose_home_parent, "home"), 0x01EDu32)?
+            assert (try ensure_private_data_dir(loose_home_parent)) is .Err(.UnsafePath(_))
+        }
+    }
+}
+
 test "real OS sandbox self-test probe passes on macOS and Linux and refuses on Windows" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         let os = std.os.target()
@@ -254,7 +291,14 @@ test "real OS sandbox self-test probe passes on macOS and Linux and refuses on W
             .MacOs | .Linux => {
                 let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
                 let parent = std.path.join(tmp_base, "x0x-sandbox-selftest")
-                let backend = probe_backend(os, parent)?
+                let backend = match try probe_backend(os, parent) {
+                    .Ok(b) => b
+                    .Err(err) => {
+                        let _ = try std.sys.Fs.remove_tree(parent)
+                        std.test.fail_msg("probe_backend failed on ${std.text.show(os)}: ${std.text.show(err)}")
+                        return
+                    }
+                }
                 assert backend == backend_for_os(os)
                 let _ = try std.sys.Fs.remove_tree(parent)
             }
@@ -342,7 +386,13 @@ test "real OS sandbox integration: toy.hello exits 0 sandboxed; hostile-probe de
         std.sys.Fs.make_dir_all(root)?
         defer { let _ = try std.sys.Fs.remove_tree(root) }
 
-        let backend = probe_backend(os, root)?
+        let backend = match try probe_backend(os, root) {
+            .Ok(b) => b
+            .Err(err) => {
+                std.test.fail_msg("integration probe_backend failed on ${std.text.show(os)}: ${std.text.show(err)}")
+                return
+            }
+        }
         assert backend == backend_for_os(os)
 
         // 1. Run compiled toy.hello sandboxed at fixed entrypoint bin/toy.hello -> must exit 0.
@@ -429,7 +479,9 @@ test "real OS sandbox integration: toy.hello exits 0 sandboxed; hostile-probe de
         assert !ctrl_out.timed_out
         assert ctrl_out.status is std.sys.Exit.Code { code: 0u8 }
         assert ctrl_out.stdout.contains("PROBE home_marker: ALLOWED")
+        assert ctrl_out.stdout.contains("PROBE home_marker_stat: ALLOWED")
         assert ctrl_out.stdout.contains("PROBE x0x_token: ALLOWED")
+        assert ctrl_out.stdout.contains("PROBE x0x_token_stat: ALLOWED")
         assert ctrl_out.stdout.contains("PROBE other_app: ALLOWED")
         assert ctrl_out.stdout.contains("PROBE install_write: ALLOWED")
         assert ctrl_out.stdout.contains("PROBE data_write: ALLOWED")
@@ -467,10 +519,13 @@ test "real OS sandbox integration: toy.hello exits 0 sandboxed; hostile-probe de
         let expected_allowlist = "PROBE env_allowlist: HOME=${sb_inv.inner_home}|TMPDIR=${sb_inv.inner_tmpdir}|PATH=/usr/bin:/bin|LANG=C.UTF-8|TERM=dumb|NO_COLOR=1"
         let sb_out = std.sys.Process.run_status(build_command(sb_inv, 15_000_000_000u64))?
 
-        assert !sb_out.timed_out
-        assert sb_out.status is std.sys.Exit.Code { code: 0u8 }
+        if sb_out.timed_out || !(sb_out.status is std.sys.Exit.Code { code: 0u8 }) {
+            std.test.fail_msg("sandboxed hostile-probe failed (status=${std.text.show(sb_out.status)}, timed_out=${sb_out.timed_out}, stderr=${sb_out.stderr}, stdout=${sb_out.stdout})")
+        }
         assert sb_out.stdout.contains("PROBE home_marker: DENIED")
+        assert sb_out.stdout.contains("PROBE home_marker_stat: DENIED")
         assert sb_out.stdout.contains("PROBE x0x_token: DENIED")
+        assert sb_out.stdout.contains("PROBE x0x_token_stat: DENIED")
         assert sb_out.stdout.contains("PROBE other_app: DENIED")
         assert sb_out.stdout.contains("PROBE install_write: DENIED")
         assert sb_out.stdout.contains("PROBE data_write: ALLOWED")
