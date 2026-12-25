@@ -1,0 +1,176 @@
+/// Shared startup lifecycle helper for every x0x desktop app.
+///
+/// Wires together:
+/// 1. Safe, verified self-upgrade journal recovery (`x0x_base.upgrade.recover_startup_journal`)
+///    and post-render health confirmation (`x0x_base.upgrade.confirm_startup_health`).
+/// 2. `x0x` / `x0xd` installation check and fail-closed auto-install (`x0x_base.bootstrap.auto_install`).
+///
+/// Both stay strictly passive and offline when `passive` is `true` (e.g. `--picture`, `--help`,
+/// or `X0X_DEMO_MODE=1`), and `auto_install` fails closed before opening any network socket while
+/// `x0x_base.bootstrap.pinned_release()` remains `ChecksumPin.UnsetPreAlpha`.
+namespace x0x_base.app_lifecycle
+
+@derive(Eq, Show)
+pub enum UpgradeCheck {
+    Clean
+    Recovered(str)
+    Confirmed(str)
+    PassiveSkipped
+    Disabled(str)
+}
+
+@derive(Eq, Show)
+pub enum DaemonCheck {
+    Present(str)
+    PinUnsetPreAlpha
+    PassiveSkipped
+    Failed(str)
+}
+
+@derive(Eq, Show)
+pub struct LifecycleReport {
+    pub upgrade: UpgradeCheck
+    pub daemon: DaemonCheck
+    pub journal_path: str
+    pub x0x_install_path: str
+}
+
+/// Returns true if CLI flags or `X0X_DEMO_MODE=1` request a strictly passive/offline launch.
+pub fn is_passive_launch(args: Vec<str>, demo_env: str) -> bool {
+    if demo_env == "1" {
+        return true
+    }
+    for a in args {
+        if a == "--help" || a == "-h" || a == "--picture" {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `<data_dir>/<app_slug>/self-upgrade.journal.json`, or `""` when either input is empty.
+pub fn app_journal_path(data_dir: str, app_slug: str) -> str {
+    let d = data_dir.trim()
+    let s = app_slug.trim()
+    if d.is_empty() || s.is_empty() {
+        return ""
+    }
+    std.path.join(std.path.join(d, s), "self-upgrade.journal.json")
+}
+
+/// Resolves the app's swap-unit `live_path` for `os`, returning `""` on refusal/error.
+pub fn resolve_live_path(self_path: str, os: std.os.Os) -> str needs { std.sys.Fs } {
+    try {
+        x0x_base.upgrade.resolve_swap_unit_for_os(self_path, os)?.live_path
+    } catch { _ => "" }
+}
+
+/// Returns true if the `x0x` binary exists at `install_path` (pure path check via `std.sys.Fs`).
+pub fn x0x_binary_present(install_path: str) -> bool needs { std.sys.Fs } {
+    let p = install_path.trim()
+    if p.is_empty() { return false }
+    try { std.sys.Fs.exists(p)? } catch { _ => false }
+}
+
+/// Pure status summary suitable for logs or UI pills.
+pub fn summary_line(r: LifecycleReport) -> str {
+    let up = match r.upgrade {
+        .Clean => "upgrade:clean"
+        .Recovered(_) => "upgrade:recovered"
+        .Confirmed(_) => "upgrade:confirmed"
+        .PassiveSkipped => "upgrade:passive"
+        .Disabled(_) => "upgrade:disabled"
+    }
+    let dm = match r.daemon {
+        .Present(_) => "x0x:present"
+        .PinUnsetPreAlpha => "x0x:auto-install-pin-unset"
+        .PassiveSkipped => "x0x:passive"
+        .Failed(_) => "x0x:check-failed"
+    }
+    "$up · $dm"
+}
+
+/// Returns a passive/offline report with zero side effects.
+pub fn passive_report() -> LifecycleReport {
+    LifecycleReport {
+        upgrade: .PassiveSkipped
+        daemon: .PassiveSkipped
+        journal_path: ""
+        x0x_install_path: ""
+    }
+}
+
+/// Runs pre-window self-upgrade recovery and checks (and if missing, attempts pin-gated
+/// auto-install of) `x0x` / `x0xd`.
+///
+/// Safe to call unconditionally from every app's `main()`:
+/// - Pure no-op when `passive == true`.
+/// - No-op on disk when no self-upgrade journal exists.
+/// - Zero network calls while `x0x_base.bootstrap.pinned_release()` is `UnsetPreAlpha`.
+pub fn startup(
+    app_slug: str,
+    running_seq: u64,
+    passive: bool,
+) -> LifecycleReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if passive {
+        return passive_report()
+    }
+
+    let os = std.os.target()
+    let homes = x0x_base.places.homes()
+    let data_dir = x0x_base.places.data_dir(os, homes.clone())
+    let journal = app_journal_path(data_dir.clone(), app_slug)
+    let x0x_path = x0x_base.bootstrap.install_path(os, homes.clone())
+
+    let self_path = try { std.sys.Process.self_path()? } catch { _ => "" }
+    let live_path = if self_path.is_empty() { "" } else { resolve_live_path(self_path, os) }
+
+    let up_check = if journal.is_empty() || live_path.is_empty() {
+        UpgradeCheck.Clean
+    } else {
+        let now_secs = std.sys.Clock.now() / 1_000_000_000u64
+        try {
+            match x0x_base.upgrade.recover_startup_journal(journal.clone(), live_path.clone(), now_secs)? {
+                .Some(st) => match st {
+                    .RolledBack { reason, .. } => UpgradeCheck.Recovered(reason)
+                    _ => UpgradeCheck.Clean
+                }
+                .None => {
+                    match x0x_base.upgrade.confirm_startup_health(journal.clone(), live_path, running_seq, now_secs)? {
+                        .Some(_) => UpgradeCheck.Confirmed("applied")
+                        .None => UpgradeCheck.Clean
+                    }
+                }
+            }
+        } catch {
+            x0x_base.upgrade.UpgradeError.IoError(msg) => UpgradeCheck.Disabled(msg)
+            x0x_base.upgrade.UpgradeError.GateRefused(msg) => UpgradeCheck.Disabled(msg)
+            _ => UpgradeCheck.Disabled("self-upgrade journal check failed")
+        }
+    }
+
+    let dm_check = if x0x_binary_present(x0x_path.clone()) {
+        DaemonCheck.Present(x0x_path.clone())
+    } else {
+        match x0x_base.bootstrap.current_arch() {
+            .None => DaemonCheck.Failed("unsupported architecture")
+            .Some(arch) => {
+                try {
+                    let res = x0x_base.bootstrap.auto_install(os, arch, homes, data_dir, [])?
+                    DaemonCheck.Present(res.x0x_path)
+                } catch {
+                    x0x_base.bootstrap.BootstrapError.PinUnsetPreAlpha => DaemonCheck.PinUnsetPreAlpha
+                    x0x_base.bootstrap.BootstrapError.AlreadyInstalled(p) => DaemonCheck.Present(p)
+                    _ => DaemonCheck.Failed("x0x auto-install failed")
+                }
+            }
+        }
+    }
+
+    LifecycleReport {
+        upgrade: up_check
+        daemon: dm_check
+        journal_path: journal
+        x0x_install_path: x0x_path
+    }
+}
