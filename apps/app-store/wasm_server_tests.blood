@@ -46,11 +46,9 @@ priv fn ws_locate_repo_root() -> str needs { std.sys.Fs } {
 priv fn ws_send_raw_http(addr: std.sys.SocketAddr, raw_req: str) -> (str, Vec<u8>) needs { std.sys.Net } fails { std.sys.IoError } {
     let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 3i64, nsec: 0i64 }))?
     let req_bytes = ws_str_bytes(raw_req)
+    // On early-reject responses (e.g. 431), the peer may reply and close before a huge write
+    // finishes; still attempt to read any complete HTTP response before failing.
     let send_res = try std.sys.Net.send(fd, req_bytes.view_of())
-    if send_res is .Err(e) {
-        std.sys.Net.close_quiet(move fd)
-        fail e
-    }
     let _ = try std.sys.Net.shutdown_write(fd)
     let out = std.bytes.Bytes.with_capacity(4096u64)
     loop {
@@ -62,6 +60,11 @@ priv fn ws_send_raw_http(addr: std.sys.SocketAddr, raw_req: str) -> (str, Vec<u8
     }
     std.sys.Net.close_quiet(move fd)
     let all = out.into_vec()
+    if all.is_empty() {
+        if send_res is .Err(e) {
+            fail e
+        }
+    }
     let split_at: u64 = all.len()
     let i: u64 = 0u64
     while i + 3u64 < all.len() {
@@ -113,10 +116,22 @@ priv fn ws_wait_ready_line(mut child: std.sys.IoChild, max_ms: u64) -> Option<st
                     return .Some(move s)
                 }
             }
+        } else if (try child.try_wait()) is .Ok(.Some(_)) {
+            return .None
         }
         waited += 100u64
     }
     .None
+}
+
+priv fn ws_signal_stop_and_release(
+    move stop_cli: std.sync.Shared<std.sync.Atomic<bool>>,
+    move waker_cli: std.sys.Waker,
+) {
+    stop_cli.with({ a => a.store(true, .Release) })
+    waker_cli.wake()
+    waker_cli.release()
+    std.sync.Shared.release_atomic(move stop_cli)
 }
 
 priv fn ws_expect_bind_err(cfg: HelperCliArgs, os: std.os.Os) -> WasmServerError needs { std.sys.Fs, std.sys.Net } {
@@ -237,6 +252,8 @@ test "real loopback HTTP server enforces Host, methods, CSP, COOP/COEP, traversa
         assert srv.origin_url == "http://$valid_host/"
         assert !srv.origin_url.contains("127.0.0.1")
 
+        // Blood 0.0.22's `win_net_bind_listen_sa` sets `SO_EXCLUSIVEADDRUSE` on Windows listeners,
+        // so `reuse_addr: true` still rejects conflicting active binds on Windows.
         match try std.sys.Net.listen(
             std.sys.SocketAddr.localhost_v6(0u16),
             std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 },
@@ -274,9 +291,10 @@ test "real loopback HTTP server enforces Host, methods, CSP, COOP/COEP, traversa
         let cli1_res = scope {
             let client_task = fork {
                 let stop_cli = stop_flag.share()
-                defer std.sync.Shared.release_atomic(move stop_cli)
                 let waker_cli = waker.share()
-                defer waker_cli.release()
+                // Always signal stop + wake on any early `?` or assertion exit so
+                // `serve_until_stopped` cannot hang until the job timeout.
+                defer ws_signal_stop_and_release(move stop_cli, move waker_cli)
                 let addr4 = std.sys.SocketAddr.localhost(port)
 
                 // 1. GET / -> 200 index.html, text/html; charset=utf-8, CSP + COOP/COEP + security headers
@@ -285,6 +303,12 @@ test "real loopback HTTP server enforces Host, methods, CSP, COOP/COEP, traversa
                 assert h_idx.contains("Content-Type: text/html; charset=utf-8\r\n")
                 ws_assert_security_headers(h_idx, true)
                 assert (std.bytes.to_str(b_idx.view_of()) ?? "") == "<!doctype html><script src=\"./app.js\"></script>"
+
+                // Uppercase Host header is accepted (RFC 9110 case-insensitive host comparison)
+                let upper_host = "XJ4BNP4PAHH6UQKBIDPF3LRCEOYAGYNDSYLXVHFUCD7WD4QACWWQ.LOCALHOST:$port"
+                let (h_up, _) = ws_send_raw_http(addr4, "GET / HTTP/1.1\r\nHost: $upper_host\r\n\r\n")?
+                assert h_up.starts_with("HTTP/1.1 200 OK\r\n")
+                ws_assert_security_headers(h_up, true)
 
                 // Also verify ::1 serves the exact same app when IPv6 loopback is bound
                 if ipv6_bound {
@@ -379,7 +403,7 @@ test "real loopback HTTP server enforces Host, methods, CSP, COOP/COEP, traversa
                     ws_assert_security_headers(h_m, true)
                 }
 
-                // 6. Service-Worker: script refused (403); Sec-Fetch-Site: cross-site / same-site refused (403)
+                // 6. Service-Worker: script refused (403); Sec-Fetch-Site: cross-site / same-site / duplicate refused (403)
                 let (h_sw, _) = ws_send_raw_http(addr4, "GET /app.js HTTP/1.1\r\nHost: $valid_host\r\nService-Worker: script\r\n\r\n")?
                 assert h_sw.starts_with("HTTP/1.1 403 Forbidden\r\n")
                 ws_assert_security_headers(h_sw, true)
@@ -389,6 +413,25 @@ test "real loopback HTTP server enforces Host, methods, CSP, COOP/COEP, traversa
                     assert h_sfs.starts_with("HTTP/1.1 403 Forbidden\r\n")
                     ws_assert_security_headers(h_sfs, true)
                 }
+
+                let (h_dup_sfs, _) = ws_send_raw_http(addr4, "GET / HTTP/1.1\r\nHost: $valid_host\r\nSec-Fetch-Site: none\r\nSec-Fetch-Site: same-origin\r\n\r\n")?
+                assert h_dup_sfs.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                ws_assert_security_headers(h_dup_sfs, true)
+
+                // 6b. Transfer-Encoding, non-zero Content-Length, duplicate Content-Length -> 400; unsupported HTTP version -> 505
+                for bad_framing in [
+                    "GET / HTTP/1.1\r\nHost: $valid_host\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    "GET / HTTP/1.1\r\nHost: $valid_host\r\nContent-Length: 5\r\n\r\n",
+                    "GET / HTTP/1.1\r\nHost: $valid_host\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+                ] {
+                    let (h_fr, _) = ws_send_raw_http(addr4, bad_framing)?
+                    assert h_fr.starts_with("HTTP/1.1 400 Bad Request\r\n")
+                    ws_assert_security_headers(h_fr, true)
+                }
+
+                let (h_ver, _) = ws_send_raw_http(addr4, "GET / HTTP/2.0\r\nHost: $valid_host\r\n\r\n")?
+                assert h_ver.starts_with("HTTP/1.1 505 HTTP Version Not Supported\r\n")
+                ws_assert_security_headers(h_ver, true)
 
                 // 7. Traversal, backslash, NUL, encoded separators, mixed case, double-encoding -> 400
                 let bad_targets: Vec<str> = [
@@ -428,9 +471,6 @@ test "real loopback HTTP server enforces Host, methods, CSP, COOP/COEP, traversa
                 assert h_swap.starts_with("HTTP/1.1 403 Forbidden\r\n")
                 assert !(std.bytes.to_str(b_swap.view_of()) ?? "").contains("TOP-SECRET")
                 ws_assert_security_headers(h_swap, true)
-
-                stop_cli.with({ a => a.store(true, .Release) })
-                waker_cli.wake()
             }
 
             serve_until_stopped(move srv, os, stop_flag, mut poller)
@@ -467,14 +507,11 @@ test "real loopback HTTP server enforces Host, methods, CSP, COOP/COEP, traversa
         let cli2_res = scope {
             let cli2 = fork {
                 let stop2_cli = stop2.share()
-                defer std.sync.Shared.release_atomic(move stop2_cli)
                 let waker2_cli = waker2.share()
-                defer waker2_cli.release()
+                defer ws_signal_stop_and_release(move stop2_cli, move waker2_cli)
                 let (h2, _) = ws_send_raw_http(std.sys.SocketAddr.localhost(port2), "GET / HTTP/1.1\r\nHost: $host2\r\n\r\n")?
                 assert h2.starts_with("HTTP/1.1 200 OK\r\n")
                 ws_assert_security_headers(h2, false)
-                stop2_cli.with({ a => a.store(true, .Release) })
-                waker2_cli.wake()
             }
             serve_until_stopped(move srv2, os, stop2, mut poller2)
             std.tasks.Task.join(move cli2)
@@ -485,12 +522,17 @@ test "real loopback HTTP server enforces Host, methods, CSP, COOP/COEP, traversa
 }
 
 // ============================================================================
-// 3. Real-process test of the built `app-store` binary in `--wasm-serve-helper` mode
+// 3. Real-process test of `--wasm-serve-helper` (uses lightweight `--dev` helper
+//    entrypoint reusing `blood test`'s compiled objects so every CI leg finishes
+//    comfortably under the 30 s per-test timeout; `apps/app-store/smoke.py` also
+//    tests the full packaged `app-store` binary in `--wasm-serve-helper` mode)
 // ============================================================================
 
-priv fn ws_build_app_store_binary(out_path: str, os: std.os.Os) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn ws_build_helper_binary(out_path: str, os: std.os.Os) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.test.Asserts } {
     let repo_root = ws_locate_repo_root()
-    assert !repo_root.is_empty()
+    if repo_root.is_empty() {
+        std.test.fail_msg("could not locate workspace root for helper build")
+    }
 
     let blood_prog = "blood"
     let home = if os == .Windows {
@@ -508,18 +550,28 @@ priv fn ws_build_app_store_binary(out_path: str, os: std.os.Os) -> str needs { s
 
     let cmd = std.sys.Command {
         program: blood_prog
-        args: ["build", "x0x_app_store.main", "-o", out_path.clone()]
+        args: ["build", "--dev", "x0x_app_store.wasm_serve_entry.main", "-o", out_path.clone()]
         cwd: repo_root
         stdout: .Capture
         stderr: .Capture
-        timeout_ns: 120_000_000_000u64
+        timeout_ns: 22_000_000_000u64
     }
-    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => { assert false; return "" } }
-    assert out.status == .Code { code: 0u8 }
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o
+        .Err(err) => {
+            std.test.fail_msg("failed to build x0x_app_store.wasm_serve_entry.main within 22 s: ${std.text.show(err.kind)}")
+            return ""
+        }
+    }
+    let ok_exit = out.status == .Code { code: 0u8 }
+    if !ok_exit {
+        std.test.fail_msg("blood build --dev x0x_app_store.wasm_serve_entry.main failed (${std.text.show(out.status)}): ${out.stderr}")
+        return ""
+    }
     out_path.clone()
 }
 
-test "real built app-store --wasm-serve-helper prints *.localhost readiness, serves toy fixture, touches no data dir/secrets, and exits cleanly on stdin EOF" {
+test "real built --wasm-serve-helper prints *.localhost readiness, serves toy fixture, touches no data dir/secrets, and exits cleanly on stdin EOF" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Clock.Live } {
         let os = std.os.target()
         let toy = ws_locate_toy_fixture()
@@ -529,7 +581,7 @@ test "real built app-store --wasm-serve-helper prints *.localhost readiness, ser
         defer { let _ = try std.sys.Fs.remove_tree(tmp.clone()) }
 
         let exe = if os == .Windows { ".exe" } else { "" }
-        let bin_path = ws_build_app_store_binary(std.path.join(tmp, "app-store-helper$exe"), os)
+        let bin_path = ws_build_helper_binary(std.path.join(tmp, "app-store-helper$exe"), os)
         assert !bin_path.is_empty()
 
         // Isolated empty HOME / APPDATA / XDG_DATA_HOME + decoy secret env var.
@@ -572,13 +624,16 @@ test "real built app-store --wasm-serve-helper prints *.localhost readiness, ser
         let spawn_opts = std.sys.SpawnOptions.piped()
         let child = std.sys.spawn_io(cmd, spawn_opts)?
 
-        let ready_opt = ws_wait_ready_line(mut child, 8_000u64)
+        let ready_opt = ws_wait_ready_line(mut child, 4_000u64)
         let ready_raw = match ready_opt {
             .Some(line) => line
             .None => {
+                let err_buf = std.bytes.Bytes.new()
+                let _ = try child.read_stderr_within(mut err_buf, 200_000_000u64)
+                let err_txt = std.bytes.to_str(err_buf.view_of()) ?? ""
                 child.abort()
-                assert false
-                ""
+                std.test.fail_msg("helper did not emit WASM_SERVE_READY within 4 s; stderr: $err_txt")
+                return
             }
         }
         let first_line = ready_raw.trim()
@@ -592,8 +647,8 @@ test "real built app-store --wasm-serve-helper prints *.localhost readiness, ser
             .Ok(p) => p
             .Err(_) => {
                 child.abort()
-                assert false
-                0u16
+                std.test.fail_msg("helper emitted invalid canonical origin URL: $origin_url")
+                return
             }
         }
         assert origin_url == "http://$SRV_ANT_HOST_A:$bound_port/"
@@ -606,9 +661,9 @@ test "real built app-store --wasm-serve-helper prints *.localhost readiness, ser
         let r_wasm = try ws_send_raw_http(addr, "GET /app.wasm HTTP/1.1\r\nHost: $host_hdr\r\n\r\n")
         let r_bad = try ws_send_raw_http(addr, "GET / HTTP/1.1\r\nHost: 127.0.0.1:$bound_port\r\n\r\n")
 
-        // Close stdin (simulating parent death / control pipe close) -> clean exit 0 within a few seconds
+        // Close stdin (simulating parent death / control pipe close) -> clean exit 0 within 3 s
         child.close_stdin()
-        let exit_opt: Option<std.sys.Exit> = match try child.wait_within(5_000_000_000u64) {
+        let exit_opt: Option<std.sys.Exit> = match try child.wait_within(3_000_000_000u64) {
             .Ok(v) => v
             .Err(_) => .None
         }

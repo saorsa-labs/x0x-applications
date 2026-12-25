@@ -206,6 +206,7 @@ priv fn read_regular_file_nofollow(
 
 priv struct WalkState {
     files: std.BTreeMap<str, VerifiedFileMeta>
+    dirs: std.BTreeMap<str, bool>
     archive_entries: Vec<x0x_base.archive.ArchiveEntry>
     file_count: u64
     total_bytes: u64
@@ -264,6 +265,7 @@ priv fn walk_bundle_dir(
                 if !path_is_strictly_inside(resolved_dir, resolved_root, os) {
                     fail WasmBundleError.EscapedBundleRoot(rel.clone())
                 }
+                st.dirs.insert(rel.clone(), true)
                 st.archive_entries.push(x0x_base.archive.ArchiveEntry {
                     path: rel.clone()
                     kind: .Directory
@@ -354,12 +356,12 @@ priv fn compute_tree_sha256(files: std.BTreeMap<str, VerifiedFileMeta>) -> str {
 ///   through `wasm_policy.parse_wasm_app_json`.
 /// - Policy `entry` exists as a verified regular file inside the bundle.
 /// - CSP is built ONLY via `wasm_policy.build_csp` on the parsed policy.
-pub fn verify_bundle_dir(
+priv fn verify_bundle_dir_with_dirs(
     bundle_dir: str,
     ant_id: str,
     os: std.os.Os,
-    limits: WasmBundleLimits = DEFAULT_BUNDLE_LIMITS,
-) -> VerifiedBundle needs { std.sys.Fs } fails { WasmBundleError } {
+    limits: WasmBundleLimits,
+) -> (VerifiedBundle, std.BTreeMap<str, bool>) needs { std.sys.Fs } fails { WasmBundleError } {
     let origin_host = try { x0x_app_store.wasm_policy.format_origin_host(ant_id)? } catch {
         err => fail WasmBundleError.InvalidAntId(std.text.show(err))
     }
@@ -387,6 +389,7 @@ pub fn verify_bundle_dir(
 
     let st = WalkState {
         files: std.BTreeMap.new<str, VerifiedFileMeta>()
+        dirs: std.BTreeMap.new<str, bool>()
         archive_entries: []
         file_count: 0u64
         total_bytes: 0u64
@@ -395,8 +398,12 @@ pub fn verify_bundle_dir(
     walk_bundle_dir(resolved_root, "", resolved_root, os, limits, 0u64, mut st)?
 
     // Cross-platform case-insensitive collision and prefix-conflict validation.
+    let max_arch_entries = match try std.u64.checked_add(limits.max_files, 1024u64) {
+        .Ok(v) => v
+        .Err(_) => limits.max_files
+    }
     let arch_limits = x0x_base.archive.ArchiveLimits {
-        max_entries: limits.max_files + 1024u64
+        max_entries: max_arch_entries
         max_entry_bytes: limits.max_file_bytes
         max_total_bytes: limits.max_total_bytes
     }
@@ -425,7 +432,7 @@ pub fn verify_bundle_dir(
     let csp = x0x_app_store.wasm_policy.build_csp(policy)
     let tree_sha256 = compute_tree_sha256(st.files)
 
-    VerifiedBundle {
+    let bundle = VerifiedBundle {
         bundle_root: move resolved_root
         ant_id: ant_id.clone()
         origin_host: move origin_host
@@ -436,10 +443,154 @@ pub fn verify_bundle_dir(
         tree_sha256: move tree_sha256
         archive_sha256: .None
     }
+    (move bundle, move st.dirs)
+}
+
+pub fn verify_bundle_dir(
+    bundle_dir: str,
+    ant_id: str,
+    os: std.os.Os,
+    limits: WasmBundleLimits = DEFAULT_BUNDLE_LIMITS,
+) -> VerifiedBundle needs { std.sys.Fs } fails { WasmBundleError } {
+    let (bundle, _) = verify_bundle_dir_with_dirs(bundle_dir, ant_id, os, limits)?
+    move bundle
+}
+
+priv fn strip_archive_trailing_slash(p: str) -> str {
+    if p.len() > 1u64 && p.byte(p.len() - 1u64) == '/' {
+        let v: view str = p[0..(p.len() - 1u64)]
+        "$v"
+    } else {
+        p.clone()
+    }
+}
+
+priv fn add_ancestor_dirs(rel_path: str, mut dirs: std.BTreeMap<str, bool>) {
+    for i in 0..rel_path.len() {
+        if rel_path.byte(i) == '/' {
+            let prefix_v: view str = rel_path[0..i]
+            dirs.insert("$prefix_v", true)
+        }
+    }
+}
+
+priv fn extract_archive_expected_table(
+    fmt: x0x_base.archive.ArchiveFormat,
+    archive_bytes: [u8],
+    arch_limits: x0x_base.archive.ArchiveLimits,
+) -> (std.BTreeMap<str, VerifiedFileMeta>, std.BTreeMap<str, bool>) fails { WasmBundleError } {
+    // Extract archive strictly in memory via an isolated ephemeral MemFs using x0x_base.archive's
+    // own validated parser so there is zero parser differential and zero disk I/O.
+    provide { std.sys.MemFs } {
+        let entries = try {
+            x0x_base.archive.extract_archive_bytes(fmt, archive_bytes, "/archive-ref", arch_limits)?
+        } catch {
+            err => fail WasmBundleError.ArchiveTreeMismatch(.ArchiveInvalid(err))
+        }
+        let expected_files = std.BTreeMap.new<str, VerifiedFileMeta>()
+        let expected_dirs = std.BTreeMap.new<str, bool>()
+        for e in entries {
+            match e.kind {
+                .Directory => {
+                    let norm = strip_archive_trailing_slash(e.path)
+                    add_ancestor_dirs(norm, mut expected_dirs)
+                    expected_dirs.insert(move norm, true)
+                }
+                .RegularFile => {
+                    let norm = e.path.clone()
+                    add_ancestor_dirs(norm, mut expected_dirs)
+                    let mem_full = std.path.join("/archive-ref", norm)
+                    let data = try { std.sys.Fs.read(mem_full)? } catch {
+                        _ => fail WasmBundleError.ArchiveTreeMismatch(.IoError("failed to read in-memory archive entry $norm"))
+                    }
+                    let sha = std.enc.hex_32(std.crypto.sha256(data.view_of()))
+                    expected_files.insert(norm.clone(), VerifiedFileMeta {
+                        rel_path: move norm
+                        size: data.len()
+                        sha256: move sha
+                    })
+                }
+                _ => fail WasmBundleError.ArchiveTreeMismatch(.ArchiveInvalid(.SpecialEntryKind))
+            }
+        }
+        (move expected_files, move expected_dirs)
+    }
+}
+
+priv fn const_time_eq_hex(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0u8
+}
+
+/// Cross-checks every file (path, size, SHA-256 — including `wasm-app.json`) and directory
+/// recorded in a `VerifiedBundle` against the authoritative per-file contents of `archive_bytes`.
+/// Eliminates any TOCTOU window between archive verification and `VerifiedBundle` population.
+priv fn cross_check_verified_bundle_against_archive(
+    verified: VerifiedBundle,
+    observed_dirs: std.BTreeMap<str, bool>,
+    fmt: x0x_base.archive.ArchiveFormat,
+    archive_bytes: [u8],
+    limits: WasmBundleLimits,
+) fails { WasmBundleError } {
+    let max_arch_entries = match try std.u64.checked_add(limits.max_files, 1024u64) {
+        .Ok(v) => v
+        .Err(_) => limits.max_files
+    }
+    let arch_limits = x0x_base.archive.ArchiveLimits {
+        max_entries: max_arch_entries
+        max_entry_bytes: limits.max_file_bytes
+        max_total_bytes: limits.max_total_bytes
+    }
+    let (expected_files, expected_dirs) = extract_archive_expected_table(fmt, archive_bytes, arch_limits)?
+
+    for pair in verified.files.entries_cloned() {
+        let (rel, meta) = pair
+        let exp = match expected_files.get_cloned(rel) {
+            .Some(e) => e
+            .None => fail WasmBundleError.ArchiveTreeMismatch(.ExtraEntry(rel.clone()))
+        }
+        if meta.size != exp.size {
+            fail WasmBundleError.ArchiveTreeMismatch(.SizeMismatch {
+                path: rel.clone()
+                actual: meta.size
+                expected: exp.size
+            })
+        }
+        if !const_time_eq_hex(meta.sha256, exp.sha256) {
+            fail WasmBundleError.ArchiveTreeMismatch(.HashMismatch(rel.clone()))
+        }
+    }
+    for pair in expected_files.entries_cloned() {
+        let (exp_rel, _) = pair
+        if verified.files.get_cloned(exp_rel).is_none() {
+            fail WasmBundleError.ArchiveTreeMismatch(.MissingFile(exp_rel.clone()))
+        }
+    }
+    for pair in observed_dirs.entries_cloned() {
+        let (d, _) = pair
+        if expected_dirs.get_cloned(d).is_none() {
+            fail WasmBundleError.ArchiveTreeMismatch(.ExtraEntry(d.clone()))
+        }
+    }
+    for pair in expected_dirs.entries_cloned() {
+        let (d, _) = pair
+        if observed_dirs.get_cloned(d).is_none() {
+            fail WasmBundleError.ArchiveTreeMismatch(.MissingDirectory(d.clone()))
+        }
+    }
 }
 
 /// Verifies a `wasm-web` bundle directory against supplied archive bytes and the listing's
-/// `expected_sha256` (binding `(ant_id, sha256)` to the verified on-disk tree).
+/// `expected_sha256` (binding `(ant_id, sha256)` to the verified on-disk tree with zero TOCTOU).
+///
+/// Performs a single no-follow on-disk walk (`verify_bundle_dir_with_dirs`) that records
+/// `(size, sha256)` for every regular file and parses `wasm-app.json` from those exact bytes,
+/// then cross-checks every file (including `wasm-app.json`) and directory against the verified
+/// `archive_bytes` before stamping `archive_sha256`.
 pub fn verify_bundle_dir_with_archive_bytes(
     bundle_dir: str,
     ant_id: str,
@@ -462,17 +613,8 @@ pub fn verify_bundle_dir_with_archive_bytes(
         .Some(f) => f
         .None => fail WasmBundleError.InvalidArchive("unrecognized archive format (expected .tar.gz or .zip)")
     }
-    let arch_limits = x0x_base.archive.ArchiveLimits {
-        max_entries: limits.max_files + 1024u64
-        max_entry_bytes: limits.max_file_bytes
-        max_total_bytes: limits.max_total_bytes
-    }
-    try {
-        let _ = x0x_base.archive.verify_tree_matches_archive_bytes(fmt, archive_bytes, bundle_dir, arch_limits)?
-    } catch {
-        err => fail WasmBundleError.ArchiveTreeMismatch(err)
-    }
-    let verified = verify_bundle_dir(bundle_dir, ant_id, os, limits)?
+    let (verified, observed_dirs) = verify_bundle_dir_with_dirs(bundle_dir, ant_id, os, limits)?
+    cross_check_verified_bundle_against_archive(verified, observed_dirs, fmt, archive_bytes, limits)?
     verified.archive_sha256 = .Some(expected_sha256.clone())
     move verified
 }

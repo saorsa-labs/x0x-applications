@@ -210,6 +210,9 @@ priv fn is_ipv6_unavailable_kind(k: std.sys.IoKind) -> bool {
 priv fn bind_dual_stack_loopback(
     requested_port: u16,
 ) -> (std.os.Fd, Option<std.os.Fd>, u16, bool, str) needs { std.sys.Net } fails { WasmServerError } {
+    // Note on Windows: Blood 0.0.22's `win_net_bind_listen_sa` always sets `SO_EXCLUSIVEADDRUSE`
+    // and never Winsock `SO_REUSEADDR` on Windows listeners, so `reuse_addr: true` preserves
+    // POSIX TIME_WAIT reuse while refusing port hijacking / active-listener conflicts on Windows.
     let opts = std.sys.ListenOptions {
         reuse_addr: true
         reuse_port: false
@@ -698,6 +701,7 @@ pub fn evaluate_http_request(
     let sfs_val = ""
     let saw_service_worker = false
     let saw_transfer_encoding = false
+    let cl_count: u64 = 0u64
     let has_nonzero_cl = false
 
     let pos = req_line_end + 2u64
@@ -770,6 +774,7 @@ pub fn evaluate_http_request(
         } else if name == "transfer-encoding" {
             saw_transfer_encoding = true
         } else if name == "content-length" {
+            cl_count += 1u64
             if val != "0" {
                 has_nonzero_cl = true
             }
@@ -791,8 +796,8 @@ pub fn evaluate_http_request(
         return make_error_response(405u16, "Method Not Allowed", "method not allowed\n", false, .Some("GET, HEAD"))
     }
 
-    // 3. Reject unexpected body framing on GET/HEAD.
-    if saw_transfer_encoding || has_nonzero_cl {
+    // 3. Reject unexpected body framing or duplicate Content-Length on GET/HEAD.
+    if saw_transfer_encoding || has_nonzero_cl || cl_count > 1u64 {
         return make_error_response(400u16, "Bad Request", "bad request\n", is_head)
     }
 
@@ -919,6 +924,41 @@ priv fn send_all_nonblocking(
     let _ = try std.sys.Poll.close(mut poller)
 }
 
+priv fn drain_client_unread_briefly(
+    fd: std.os.Fd,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // Briefly drain unread client bytes (bounded at 64 KiB and 150 ms) after shutdown_write so
+    // closing after an early error reply (e.g. 431) emits a clean FIN rather than a TCP RST that
+    // could discard the unread response on Windows.
+    let deadline = now_mono_u64() + 150_000_000u64
+    let drained: u64 = 0u64
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p
+        .Err(_) => return
+    }
+    let reg_ok = (try std.sys.Poll.register_fd(mut poller, fd.borrow(), TOKEN_CLIENT, std.sys.Interest.of(.Readable))).is_ok()
+    let events: Vec<std.sys.PollEvent> = []
+    let scratch = std.bytes.Bytes.with_capacity(4096u64)
+    while drained < 65_536u64 && !stop_flag.with({ a => a.load(.Acquire) }) {
+        scratch.clear()
+        match try std.sys.Net.recv_upto(fd, mut scratch, 4096u64) {
+            .Ok(0u64) => break
+            .Ok(n) => {
+                drained += n
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now = now_mono_u64()
+                if now >= deadline || !reg_ok { break }
+                let rem = std.num.min(deadline - now, 25_000_000u64)
+                let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(rem))
+            }
+            .Err(_) => break
+        }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
 priv fn handle_client_socket(
     move cfd: std.os.Fd,
     expected_host_port: str,
@@ -1000,9 +1040,13 @@ priv fn handle_client_socket(
         } else {
             make_error_response(400u16, "Bad Request", "bad request\n", false)
         }
+        let is_err_resp = resp.status >= 400u16
         let wire = serialize_http_response(resp, bundle.policy, bundle.csp)
         send_all_nonblocking(cfd, wire, CLIENT_WRITE_TIMEOUT_NS, stop_flag)
         let _ = try std.sys.Net.shutdown_write(cfd)
+        if too_large || is_err_resp {
+            drain_client_unread_briefly(cfd, stop_flag)
+        }
     }
     std.sys.Net.close_quiet(move cfd)
 }
@@ -1084,6 +1128,9 @@ pub fn run_helper_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std
             std.sys.Stdio.eprintln("wasm-serve-helper: ${std.text.show(err)}")
             return 1u8
         }
+    }
+    if !srv.ipv6_bound {
+        std.sys.Stdio.eprintln("wasm-serve-helper: IPv4-only fallback (${srv.ipv6_unavailable_reason})")
     }
 
     let poller = match try std.sys.Poll.open() {
