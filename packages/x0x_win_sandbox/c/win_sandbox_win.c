@@ -1357,12 +1357,16 @@ static WCHAR *build_cmdline_from_packed(
 /* ---------------------------------------------------------------------------
  * Suspended child token verification & Job Object creation
  * --------------------------------------------------------------------------- */
-/* Verifies via Windows AccessCheck that an LPAC token is DENIED access to an object
- * whose DACL grants FILE_READ_DATA exclusively to ALL APPLICATION PACKAGES (S-1-15-2-1).
- * A plain AppContainer token matches S-1-15-2-1 and is GRANTED; a real LPAC token
- * (WIN://NOALLAPPPKG active in the Security Reference Monitor) is DENIED. */
-static int32_t verify_token_denies_all_app_packages(
+/* Verifies via Windows dual-pass AppContainer AccessCheck whether the child token matches
+ * ALL APPLICATION PACKAGES (S-1-15-2-1). The DACL grants FILE_READ_DATA to BOTH the token
+ * user SID (so the user pass always succeeds) AND S-1-15-2-1 (so the package pass succeeds
+ * if and only if S-1-15-2-1 is enabled in the token):
+ * - LPAC mode (WIN://NOALLAPPPKG active): AccessCheck MUST DENY.
+ * - Plain AppContainer mode: AccessCheck MUST GRANT (making the descriptor self-proving). */
+static int32_t verify_token_all_app_packages_policy(
     HANDLE hPrimaryToken,
+    uint32_t mode,
+    PSID user_sid,
     PSID system_sid,
     uint8_t *diag_ptr, size_t diag_len,
     uint64_t *diag_written_ptr, size_t diag_written_len)
@@ -1375,7 +1379,7 @@ static int32_t verify_token_denies_all_app_packages(
             SecurityIdentification,
             TokenImpersonation,
             &hImpToken)) {
-        write_diag_winerr("DuplicateTokenEx for LPAC AccessCheck failed", GetLastError(),
+        write_diag_winerr("DuplicateTokenEx for AppContainer AccessCheck failed", GetLastError(),
                           diag_ptr, diag_len, diag_written_ptr, diag_written_len);
         return X0X_WIN_ERR_TOKEN_VERIFY;
     }
@@ -1389,24 +1393,31 @@ static int32_t verify_token_denies_all_app_packages(
         return X0X_WIN_ERR_TOKEN_VERIFY;
     }
 
-    EXPLICIT_ACCESSW ea;
-    memset(&ea, 0, sizeof(ea));
-    ea.grfAccessPermissions = FILE_READ_DATA;
-    ea.grfAccessMode = SET_ACCESS;
-    ea.grfInheritance = NO_INHERITANCE;
-    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-    ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
-    ea.Trustee.ptstrName = (LPWSTR)any_pkg_sid;
+    EXPLICIT_ACCESSW ea[2];
+    memset(ea, 0, sizeof(ea));
+    ea[0].grfAccessPermissions = FILE_READ_DATA;
+    ea[0].grfAccessMode = SET_ACCESS;
+    ea[0].grfInheritance = NO_INHERITANCE;
+    ea[0].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea[0].Trustee.TrusteeType = TRUSTEE_IS_USER;
+    ea[0].Trustee.ptstrName = (LPWSTR)user_sid;
+
+    ea[1].grfAccessPermissions = FILE_READ_DATA;
+    ea[1].grfAccessMode = SET_ACCESS;
+    ea[1].grfInheritance = NO_INHERITANCE;
+    ea[1].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea[1].Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+    ea[1].Trustee.ptstrName = (LPWSTR)any_pkg_sid;
 
     PACL pDacl = NULL;
-    DWORD acl_err = SetEntriesInAclW(1u, &ea, NULL, &pDacl);
+    DWORD acl_err = SetEntriesInAclW(2u, ea, NULL, &pDacl);
     if (acl_err != ERROR_SUCCESS || pDacl == NULL) {
         if (pDacl != NULL) {
             LocalFree(pDacl);
         }
         LocalFree(any_pkg_sid);
         CloseHandle(hImpToken);
-        write_diag_winerr("SetEntriesInAclW for LPAC AccessCheck failed", acl_err,
+        write_diag_winerr("SetEntriesInAclW for AppContainer AccessCheck failed", acl_err,
                           diag_ptr, diag_len, diag_written_ptr, diag_written_len);
         return X0X_WIN_ERR_TOKEN_VERIFY;
     }
@@ -1420,7 +1431,7 @@ static int32_t verify_token_denies_all_app_packages(
         LocalFree(pDacl);
         LocalFree(any_pkg_sid);
         CloseHandle(hImpToken);
-        write_diag_winerr("InitializeSecurityDescriptor for LPAC AccessCheck failed", e,
+        write_diag_winerr("InitializeSecurityDescriptor for AppContainer AccessCheck failed", e,
                           diag_ptr, diag_len, diag_written_ptr, diag_written_len);
         return X0X_WIN_ERR_TOKEN_VERIFY;
     }
@@ -1455,14 +1466,22 @@ static int32_t verify_token_denies_all_app_packages(
     CloseHandle(hImpToken);
 
     if (!ok) {
-        write_diag_winerr("AccessCheck for LPAC verification failed", ac_err,
+        write_diag_winerr("AccessCheck for AppContainer/LPAC verification failed", ac_err,
                           diag_ptr, diag_len, diag_written_ptr, diag_written_len);
         return X0X_WIN_ERR_TOKEN_VERIFY;
     }
-    if (access_status != FALSE) {
-        write_diag_str("LPAC mode requested but child token still matches ALL APPLICATION PACKAGES (S-1-15-2-1)",
-                       diag_ptr, diag_len, diag_written_ptr, diag_written_len);
-        return X0X_WIN_ERR_TOKEN_VERIFY;
+    if (mode == X0X_WIN_MODE_LPAC) {
+        if (access_status != FALSE) {
+            write_diag_str("LPAC mode requested but child token still matches ALL APPLICATION PACKAGES (S-1-15-2-1)",
+                           diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            return X0X_WIN_ERR_TOKEN_VERIFY;
+        }
+    } else {
+        if (access_status == FALSE || (granted & FILE_READ_DATA) != FILE_READ_DATA) {
+            write_diag_str("AppContainer self-check failed: plain AppContainer token was not granted S-1-15-2-1 read",
+                           diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            return X0X_WIN_ERR_TOKEN_VERIFY;
+        }
     }
     return 0;
 }
@@ -1471,12 +1490,13 @@ static int32_t verify_suspended_child_token(
     HANDLE hProcess,
     uint32_t mode,
     PSID expected_pkg_sid,
+    PSID user_sid,
     PSID system_sid,
     uint8_t *diag_ptr, size_t diag_len,
     uint64_t *diag_written_ptr, size_t diag_written_len)
 {
     HANDLE hToken = NULL;
-    DWORD desired = TOKEN_QUERY | ((mode == X0X_WIN_MODE_LPAC) ? TOKEN_DUPLICATE : 0u);
+    DWORD desired = TOKEN_QUERY | TOKEN_DUPLICATE;
     if (!OpenProcessToken(hProcess, desired, &hToken)) {
         write_diag_winerr("OpenProcessToken on suspended child failed", GetLastError(),
                           diag_ptr, diag_len, diag_written_ptr, diag_written_len);
@@ -1552,17 +1572,14 @@ static int32_t verify_suspended_child_token(
         return X0X_WIN_ERR_TOKEN_VERIFY;
     }
 
-    /* 4. In LPAC mode, prove via SRM AccessCheck that S-1-15-2-1 (ALL APPLICATION PACKAGES)
-     *    is NOT granted to this token (proving WIN://NOALLAPPPKG is active). */
-    if (mode == X0X_WIN_MODE_LPAC) {
-        int32_t lpac_rc = verify_token_denies_all_app_packages(
-            hToken, system_sid, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+    /* 4. Prove via dual-pass SRM AccessCheck (user_sid + S-1-15-2-1) that S-1-15-2-1
+     *    is DENIED in LPAC mode (WIN://NOALLAPPPKG active) and GRANTED in plain AppContainer. */
+    {
+        int32_t policy_rc = verify_token_all_app_packages_policy(
+            hToken, mode, user_sid, system_sid, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
         CloseHandle(hToken);
-        return lpac_rc;
+        return policy_rc;
     }
-
-    CloseHandle(hToken);
-    return 0;
 }
 
 static HANDLE create_configured_job(
@@ -2069,7 +2086,7 @@ static int32_t spawn_internal_w(
 
     /* Verify suspended child token BEFORE assigning/resuming */
     ret = verify_suspended_child_token(
-        pi.hProcess, mode, pkg_sid, system_sid, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        pi.hProcess, mode, pkg_sid, user_sid, system_sid, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
     if (ret != 0) {
         TerminateProcess(pi.hProcess, 1u);
         WaitForSingleObject(pi.hProcess, 5000u);
@@ -2382,6 +2399,7 @@ static int32_t run_canary_for_mode_w(
         pos_cmd[p] = L'\0';
 
         uint64_t h = 0u;
+        sub_diag_len = 0u;
         int32_t rc = spawn_internal_w(
             mode, profile, NULL, findstr_exe, data_dir, pos_cmd, false,
             &h, sub_diag, sizeof(sub_diag) - 1u, &sub_diag_len, 1u);
@@ -2426,6 +2444,7 @@ static int32_t run_canary_for_mode_w(
         neg_cmd[p] = L'\0';
 
         uint64_t h = 0u;
+        sub_diag_len = 0u;
         int32_t rc = spawn_internal_w(
             mode, profile, NULL, findstr_exe, data_dir, neg_cmd, false,
             &h, sub_diag, sizeof(sub_diag) - 1u, &sub_diag_len, 1u);
@@ -2453,9 +2472,11 @@ static int32_t run_canary_for_mode_w(
         }
     }
 
-    /* 3. LPAC-specific negative canary: findstr.exe MUST be denied reading all_app_pkg_file
-     *    (which grants read to ALL APPLICATION PACKAGES S-1-15-2-1, proving LPAC opt-out). */
-    if (mode == X0X_WIN_MODE_LPAC && all_app_pkg_file != NULL) {
+    /* 3. ALL_APPLICATION_PACKAGES (S-1-15-2-1) boundary canary:
+     *    - LPAC mode: findstr.exe MUST be DENIED reading all_app_pkg_file (proving LPAC opt-out).
+     *    - AppContainer mode: findstr.exe MUST SUCCEED reading all_app_pkg_file (positive control
+     *      proving the S-1-15-2-1 canary file and parent dir are genuinely readable by plain AC). */
+    if (all_app_pkg_file != NULL) {
         WCHAR lpac_cmd[1024];
         size_t p = 0u;
         bool ok =
@@ -2467,18 +2488,19 @@ static int32_t run_canary_for_mode_w(
             cmd_append_char(lpac_cmd, 1024u, &p, L' ') &&
             cmd_append_quoted_arg(lpac_cmd, 1024u, &p, all_app_pkg_file, true);
         if (!ok) {
-            snprintf(reason_out, reason_cap, "failed to build LPAC canary command");
+            snprintf(reason_out, reason_cap, "failed to build ALL_APPLICATION_PACKAGES canary command");
             goto cleanup_profile;
         }
         lpac_cmd[p] = L'\0';
 
         uint64_t h = 0u;
+        sub_diag_len = 0u;
         int32_t rc = spawn_internal_w(
             mode, profile, NULL, findstr_exe, data_dir, lpac_cmd, false,
             &h, sub_diag, sizeof(sub_diag) - 1u, &sub_diag_len, 1u);
         if (rc != 0 || h == 0u) {
             sub_diag[sub_diag_len < sizeof(sub_diag) ? sub_diag_len : sizeof(sub_diag) - 1u] = '\0';
-            snprintf(reason_out, reason_cap, "LPAC canary spawn failed (%d: %s)", (int)rc, (const char *)sub_diag);
+            snprintf(reason_out, reason_cap, "ALL_APPLICATION_PACKAGES canary spawn failed (%d: %s)", (int)rc, (const char *)sub_diag);
             goto cleanup_profile;
         }
         size_t olen = 0u, elen = 0u;
@@ -2490,13 +2512,22 @@ static int32_t run_canary_for_mode_w(
             err_buf, X0X_MAX_CANARY_OUT, &elen,
             &code, &timed_out);
         x0x_win_sandbox_close(h);
-        if (wr != 0 || timed_out || code == 0u ||
-            buf_contains_ascii(out_buf, olen, LPAC_SECRET) ||
-            buf_contains_ascii(err_buf, elen, LPAC_SECRET)) {
-            snprintf(reason_out, reason_cap,
-                     "LPAC canary failed to deny ALL_APPLICATION_PACKAGES read (wr=%d timed_out=%d exit=0x%08lX)",
-                     (int)wr, timed_out ? 1 : 0, (unsigned long)code);
-            goto cleanup_profile;
+        if (mode == X0X_WIN_MODE_LPAC) {
+            if (wr != 0 || timed_out || code == 0u ||
+                buf_contains_ascii(out_buf, olen, LPAC_SECRET) ||
+                buf_contains_ascii(err_buf, elen, LPAC_SECRET)) {
+                snprintf(reason_out, reason_cap,
+                         "LPAC canary failed to deny ALL_APPLICATION_PACKAGES read (wr=%d timed_out=%d exit=0x%08lX)",
+                         (int)wr, timed_out ? 1 : 0, (unsigned long)code);
+                goto cleanup_profile;
+            }
+        } else {
+            if (wr != 0 || timed_out || code != 0u || !buf_contains_ascii(out_buf, olen, LPAC_SECRET)) {
+                snprintf(reason_out, reason_cap,
+                         "AppContainer ALL_APPLICATION_PACKAGES positive control failed (wr=%d timed_out=%d exit=0x%08lX out_len=%u)",
+                         (int)wr, timed_out ? 1 : 0, (unsigned long)code, (unsigned)olen);
+                goto cleanup_profile;
+            }
         }
     }
 
@@ -2592,6 +2623,7 @@ int32_t x0x_win_sandbox_probe(
     WCHAR data_dir[X0X_MAX_PATH_CHARS + 2u];
     WCHAR allowed_file[X0X_MAX_PATH_CHARS + 2u];
     WCHAR outside_file[X0X_MAX_PATH_CHARS + 2u];
+    WCHAR all_app_pkg_dir[X0X_MAX_PATH_CHARS + 2u];
     WCHAR all_app_pkg_file[X0X_MAX_PATH_CHARS + 2u];
 
     if (!join_win_paths_w(parent_final, probe_name, probe_root, sizeof(probe_root) / sizeof(probe_root[0]))) {
@@ -2611,7 +2643,8 @@ int32_t x0x_win_sandbox_probe(
     if (!join_win_paths_w(probe_root_final, L"data", data_dir, sizeof(data_dir) / sizeof(data_dir[0])) ||
         !join_win_paths_w(data_dir, L"allowed.txt", allowed_file, sizeof(allowed_file) / sizeof(allowed_file[0])) ||
         !join_win_paths_w(probe_root_final, L"outside.secret", outside_file, sizeof(outside_file) / sizeof(outside_file[0])) ||
-        !join_win_paths_w(probe_root_final, L"allapppkg.secret", all_app_pkg_file, sizeof(all_app_pkg_file) / sizeof(all_app_pkg_file[0]))) {
+        !join_win_paths_w(probe_root_final, L"allapppkg", all_app_pkg_dir, sizeof(all_app_pkg_dir) / sizeof(all_app_pkg_dir[0])) ||
+        !join_win_paths_w(all_app_pkg_dir, L"allapppkg.secret", all_app_pkg_file, sizeof(all_app_pkg_file) / sizeof(all_app_pkg_file[0]))) {
         write_diag_str("probe subpaths exceed MAX_PATH",
                        diag_ptr, diag_len, diag_written_ptr, diag_written_len);
         out_mode = X0X_WIN_ERR_UNSAFE_PATH;
@@ -2619,8 +2652,11 @@ int32_t x0x_win_sandbox_probe(
     }
 
     prc = ensure_dir_no_reparse_w(data_dir, probe_root_final, NULL, 0u);
+    if (prc == 0) {
+        prc = ensure_dir_no_reparse_w(all_app_pkg_dir, probe_root_final, NULL, 0u);
+    }
     if (prc != 0) {
-        write_diag_str("failed to create probe data dir",
+        write_diag_str("failed to create probe data/allapppkg dir",
                        diag_ptr, diag_len, diag_written_ptr, diag_written_len);
         out_mode = prc;
         goto cleanup_probe;
@@ -2635,7 +2671,9 @@ int32_t x0x_win_sandbox_probe(
         goto cleanup_probe;
     }
 
-    /* Protect outside_file (user + SYSTEM only) and all_app_pkg_file (user + SYSTEM + S-1-15-2-1 RX) */
+    /* Protect outside_file (user + SYSTEM only) and all_app_pkg_dir/all_app_pkg_file
+     * (user + SYSTEM + S-1-15-2-1 RX, so plain AppContainer findstr can enumerate & read it
+     * while LPAC cannot). */
     {
         PSID user_sid = NULL;
         void *user_buf = NULL;
@@ -2656,29 +2694,55 @@ int32_t x0x_win_sandbox_probe(
             goto cleanup_probe;
         }
         HANDLE hOut = INVALID_HANDLE_VALUE;
+        DWORD derr = ERROR_SUCCESS;
         int32_t hrc = open_verified_handle_w(
-            outside_file, READ_CONTROL | WRITE_DAC, false, probe_root_final, &hOut, NULL, 0u, NULL);
-        DWORD derr = ERROR_ACCESS_DENIED;
+            outside_file, READ_CONTROL | WRITE_DAC, false, probe_root_final, &hOut, NULL, 0u, &derr);
         if (hrc == 0 && hOut != INVALID_HANDLE_VALUE) {
             derr = apply_protected_dacl_handle(hOut, user_sid, (PSID)sys_buf, NULL, 0u, false);
             CloseHandle(hOut);
         }
+
+        HANDLE hAllPkgDir = INVALID_HANDLE_VALUE;
+        int32_t hrc_dir = 0;
+        DWORD derr_dir = ERROR_SUCCESS;
+        if (hrc == 0 && derr == ERROR_SUCCESS) {
+            hrc_dir = open_verified_handle_w(
+                all_app_pkg_dir, READ_CONTROL | WRITE_DAC, true, probe_root_final, &hAllPkgDir, NULL, 0u, &derr_dir);
+            if (hrc_dir == 0 && hAllPkgDir != INVALID_HANDLE_VALUE) {
+                derr_dir = apply_protected_dacl_handle(
+                    hAllPkgDir, user_sid, (PSID)sys_buf, any_pkg_sid, X0X_INSTALL_PKG_ACCESS, true);
+                CloseHandle(hAllPkgDir);
+            }
+        }
+
         HANDLE hAllPkg = INVALID_HANDLE_VALUE;
         int32_t hrc2 = 0;
-        DWORD derr2 = ERROR_ACCESS_DENIED;
-        if (hrc == 0 && derr == ERROR_SUCCESS) {
+        DWORD derr2 = ERROR_SUCCESS;
+        if (hrc == 0 && derr == ERROR_SUCCESS && hrc_dir == 0 && derr_dir == ERROR_SUCCESS) {
             hrc2 = open_verified_handle_w(
-                all_app_pkg_file, READ_CONTROL | WRITE_DAC, false, probe_root_final, &hAllPkg, NULL, 0u, NULL);
+                all_app_pkg_file, READ_CONTROL | WRITE_DAC, false, probe_root_final, &hAllPkg, NULL, 0u, &derr2);
             if (hrc2 == 0 && hAllPkg != INVALID_HANDLE_VALUE) {
-                derr2 = apply_protected_dacl_handle(hAllPkg, user_sid, (PSID)sys_buf, any_pkg_sid, FILE_GENERIC_READ, false);
+                derr2 = apply_protected_dacl_handle(
+                    hAllPkg, user_sid, (PSID)sys_buf, any_pkg_sid, FILE_GENERIC_READ, false);
                 CloseHandle(hAllPkg);
             }
         }
         LocalFree(any_pkg_sid);
         free(user_buf);
-        if (hrc != 0 || derr != ERROR_SUCCESS || hrc2 != 0 || derr2 != ERROR_SUCCESS) {
-            write_diag_winerr("failed to protect outside canary file DACL",
-                              (derr != ERROR_SUCCESS) ? derr : derr2,
+        if (hrc != 0 || derr != ERROR_SUCCESS) {
+            write_diag_winerr("failed to protect outside canary file DACL", derr,
+                              diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            out_mode = X0X_WIN_ERR_ACL_FAILED;
+            goto cleanup_probe;
+        }
+        if (hrc_dir != 0 || derr_dir != ERROR_SUCCESS) {
+            write_diag_winerr("failed to protect allapppkg canary dir DACL", derr_dir,
+                              diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            out_mode = X0X_WIN_ERR_ACL_FAILED;
+            goto cleanup_probe;
+        }
+        if (hrc2 != 0 || derr2 != ERROR_SUCCESS) {
+            write_diag_winerr("failed to protect allapppkg canary file DACL", derr2,
                               diag_ptr, diag_len, diag_written_ptr, diag_written_len);
             out_mode = X0X_WIN_ERR_ACL_FAILED;
             goto cleanup_probe;
@@ -2695,11 +2759,12 @@ int32_t x0x_win_sandbox_probe(
         goto cleanup_probe;
     }
 
-    /* 2. Fall back ONLY to zero-capability plain AppContainer if it passes BOTH canaries */
+    /* 2. Fall back ONLY to zero-capability plain AppContainer if it passes positive,
+     *    outside-negative, and S-1-15-2-1 positive-control canaries */
     char ac_reason[256];
     ac_reason[0] = '\0';
     if (run_canary_for_mode_w(X0X_WIN_MODE_APPCONTAINER, findstr_exe, data_dir, allowed_file, outside_file,
-                              NULL, ac_reason, sizeof(ac_reason)) == 0) {
+                              all_app_pkg_file, ac_reason, sizeof(ac_reason)) == 0) {
         char msg[384];
         snprintf(msg, sizeof(msg), "windows-appcontainer canary passed (lpac failed: %s)", lpac_reason);
         write_diag_str(msg, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
