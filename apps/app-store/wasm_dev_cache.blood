@@ -1,0 +1,470 @@
+/// Shared fingerprint-keyed dev helper binary cache for `--wasm-serve-helper` and
+/// `--wasm-host-helper` (Slice 11c).
+///
+/// Single source of truth used by BOTH:
+/// - `apps/app-store/wasm_prebuild_entry.blood` (invoked by `scripts/prebuild-wasm-helpers.sh`
+///   and CI before `blood test` to warm the cache outside Blood's 30 s per-test cap), and
+/// - `apps/app-store/wasm_server_tests.blood` + `apps/app-store/wasm_host_tests.blood`
+///   (which require the warmed cache and fail fast with an actionable message if cold, so no
+///   real-process test can ever exceed Blood's 30 s per-test limit).
+namespace x0x_app_store.wasm_dev_cache
+
+pub const SERVE_ENTRY_SYM: str = "x0x_app_store.wasm_serve_entry.main"
+pub const SERVE_BIN_NAME: str = "wasm-serve"
+pub const HOST_ENTRY_SYM: str = "x0x_app_store.wasm_host_entry.main"
+pub const HOST_BIN_NAME: str = "wasm-host"
+
+@derive(Eq, Show)
+pub enum CacheOutcome {
+    Ready(str)
+    Err(str)
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.into_vec()
+}
+
+pub fn now_unix_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
+}
+
+pub fn current_pid() -> u64 needs { std.sys.Fs } {
+    let (pid_i, _seed) = std.sys.Fs.temp_seed("ws-lock")
+    if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+}
+
+pub fn locate_repo_root() -> str needs { std.sys.Fs } {
+    for cand in [".", "../.."] {
+        let ws = std.path.join(cand, "workspace.blood")
+        if (std.sys.Fs.exists(ws) ?? false) {
+            return std.sys.Fs.resolve(cand) ?? cand.clone()
+        }
+    }
+    ""
+}
+
+pub fn cached_bin_ready(cached_path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(cached_path) {
+        .Ok(st) => st.kind == std.sys.FileKind.File && st.len > 0u64
+        .Err(_) => false
+    }
+}
+
+priv fn verify_private_unix_cache_dir(move root: str) -> CacheOutcome needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.lstat(root) {
+        .Ok(s) => s
+        .Err(_) => return .Err("wasm dev cache dir missing after creation: $root")
+    }
+    if st.kind == std.sys.FileKind.Symlink || st.kind != std.sys.FileKind.Dir {
+        return .Err("refusing unsafe wasm dev cache dir (not a real directory): $root")
+    }
+    if std.sys.allows_native_watch() {
+        if (st.mode & 0x0FFFu16) != 0x01C0u16 {
+            return .Err("refusing unsafe wasm dev cache dir (mode must be 0700): $root")
+        }
+        let fd = match try std.sys.Fs.open(root, std.sys.OpenHow.ReadNonBlockNoFollow) {
+            .Ok(f) => f
+            .Err(_) => return .Err("cannot open wasm dev cache dir with O_NOFOLLOW: $root")
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let fd_st = match try std.sys.Fs.stat_fd(fd) {
+            .Ok(s) => s
+            .Err(_) => return .Err("cannot stat wasm dev cache dir fd: $root")
+        }
+        if fd_st.kind != std.sys.FileKind.Dir || fd_st.dev != st.dev || fd_st.inode != st.inode
+            || (fd_st.mode & 0x0FFFu16) != 0x01C0u16 {
+            return .Err("wasm dev cache dir changed or has unsafe permissions: $root")
+        }
+        if (try std.sys.set_file_mode(fd, 0x01C0u32)).is_err() {
+            return .Err("wasm dev cache dir is not owned by current user: $root")
+        }
+    }
+    .Ready(root)
+}
+
+/// Computes the deterministic per-user cache root path without creating it.
+///
+/// NOTE: `blood test` overrides `TMPDIR` / `TEMP` / `TMP` with a per-invocation ephemeral
+/// `.bt.blood-tmp-*` directory, so the prebuild cache MUST live under the user's persistent
+/// cache home (`XDG_CACHE_HOME` / `$HOME/.cache` on Unix, `LOCALAPPDATA` / `USERPROFILE` on
+/// Windows) so binaries warmed by `scripts/prebuild-wasm-helpers.sh` are found by `blood test`.
+pub fn cache_root_path(os: std.os.Os) -> str needs { std.sys.Env } {
+    if os == .Windows {
+        let base = match std.sys.Env.var("LOCALAPPDATA") {
+            .Some(v) => if !v.is_empty() { v } else { std.sys.Env.var("USERPROFILE") ?? (std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMP") ?? ".")) }
+            .None => std.sys.Env.var("USERPROFILE") ?? (std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMP") ?? "."))
+        }
+        return std.path.join(base, "x0x-wasm-dev-cache")
+    }
+    let base = match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(v) => if !v.is_empty() { v } else {
+            match std.sys.Env.var("HOME") {
+                .Some(h) => if !h.is_empty() { std.path.join(h, ".cache") } else { std.sys.Env.var("TMPDIR") ?? "/tmp" }
+                .None => std.sys.Env.var("TMPDIR") ?? "/tmp"
+            }
+        }
+        .None => match std.sys.Env.var("HOME") {
+            .Some(h) => if !h.is_empty() { std.path.join(h, ".cache") } else { std.sys.Env.var("TMPDIR") ?? "/tmp" }
+            .None => std.sys.Env.var("TMPDIR") ?? "/tmp"
+        }
+    }
+    let user_seed = std.bytes.Bytes.with_capacity(128u64)
+    user_seed.push_str(std.sys.Env.var("USER") ?? (std.sys.Env.var("LOGNAME") ?? "u"))
+    user_seed.push_byte('|')
+    user_seed.push_str(std.sys.Env.var("HOME") ?? "")
+    let user_hex = std.enc.hex_32(std.crypto.sha256(user_seed.view_of()))
+    let user_tag: view str = user_hex[0u64..12u64]
+    std.path.join(base, "x0x-wasm-dev-cache-$user_tag")
+}
+
+/// Ensures the per-user cache root directory exists and (on Unix) is a real non-symlink
+/// directory owned by the current user with exact mode `0700` (never group/world writable).
+pub fn ensure_private_cache_root(os: std.os.Os) -> CacheOutcome needs { std.sys.Fs, std.sys.Env } {
+    let root = cache_root_path(os)
+    if os == .Windows {
+        let _ = try std.sys.Fs.make_dir_all(root.clone())
+        return .Ready(move root)
+    }
+
+    if (try std.sys.Fs.lstat(root)).is_err() {
+        let parent = std.path.parent(root) ?? ""
+        if !parent.is_empty() && (try std.sys.Fs.lstat(parent)).is_err() {
+            let _ = try std.sys.Fs.create_dir_mode(parent.clone(), 0x01C0u32)
+        }
+        let _ = try std.sys.Fs.create_dir_mode(root.clone(), 0x01C0u32)
+    }
+    verify_private_unix_cache_dir(move root)
+}
+
+priv fn hash_rel_file(mut buf: std.bytes.Bytes, repo_root: str, rel: str) needs { std.sys.Fs } {
+    let full = std.path.join(repo_root, rel)
+    buf.push_str(rel)
+    if (try std.sys.Fs.lstat(full)) is .Ok(st) {
+        buf.push_str(":${st.len}:${st.modified.ns};")
+    } else {
+        buf.push_str(":missing;")
+    }
+}
+
+pub fn sources_fingerprint(repo_root: str, is_host: bool) -> str needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    buf.push_str(repo_root)
+    buf.push_byte('|')
+    // Include workspace + toolchain pin contents so toolchain version bumps invalidate cache.
+    hash_rel_file(mut buf, repo_root, "workspace.blood")
+    hash_rel_file(mut buf, repo_root, "scripts/toolchain.env")
+    let tc_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(repo_root, "scripts/toolchain.env"))
+    if tc_opt is .Some(tc) {
+        buf.push_str("tc:")
+        buf.push_str(tc.trim())
+        buf.push_byte(';')
+    }
+    // Explicitly include packages/x0x_base/package.blood plus all sorted non-test x0x_base sources.
+    hash_rel_file(mut buf, repo_root, "packages/x0x_base/package.blood")
+    let base_dir = std.path.join(repo_root, "packages/x0x_base")
+    if (try std.sys.Fs.list(base_dir)) is .Ok(entries) {
+        let names: Vec<str> = []
+        for e in entries {
+            if e.name != "package.blood" && e.name.ends_with(".blood") && !e.name.ends_with("_tests.blood") {
+                names.push(e.name.clone())
+            }
+        }
+        // Simple insertion sort for deterministic fingerprint order.
+        let i: u64 = 1u64
+        while i < names.len() {
+            let key = names[i].clone()
+            let j = i
+            while j > 0u64 && names[j - 1u64] > key {
+                names[j] = names[j - 1u64].clone()
+                j = j - 1u64
+            }
+            names[j] = key
+            i = i + 1u64
+        }
+        for name in names {
+            hash_rel_file(mut buf, repo_root, "packages/x0x_base/$name")
+        }
+    }
+
+    let files: Vec<str> = if is_host {
+        [
+            "packages/x0x_wasm_host/package.blood",
+            "packages/x0x_wasm_host/wasm_host.blood",
+            "packages/x0x_wasm_host/c/wasm_host_abi.h",
+            "packages/x0x_wasm_host/c/wasm_host_policy.c",
+            "packages/x0x_wasm_host/c/wasm_host_mac.c",
+            "packages/x0x_wasm_host/c/wasm_host_stub.c",
+            "apps/app-store/wasm_host.blood",
+            "apps/app-store/wasm_host_entry.blood",
+            "apps/app-store/wasm_policy.blood",
+            "apps/app-store/wasm_browser.blood",
+            "apps/app-store/package.blood",
+        ]
+    } else {
+        [
+            "apps/app-store/wasm_server.blood",
+            "apps/app-store/wasm_serve_entry.blood",
+            "apps/app-store/wasm_bundle.blood",
+            "apps/app-store/wasm_policy.blood",
+            "apps/app-store/wasm_browser.blood",
+            "apps/app-store/package.blood",
+        ]
+    }
+    for rel in files {
+        hash_rel_file(mut buf, repo_root, rel)
+    }
+    let hex = std.enc.hex_32(std.crypto.sha256(buf.view_of()))
+    let short_v: view str = hex[0u64..16u64]
+    "$short_v"
+}
+
+pub fn cached_binary_path(
+    repo_root: str,
+    cache_root: str,
+    bin_name: str,
+    is_host: bool,
+    os: std.os.Os,
+) -> (str, str) needs { std.sys.Fs } {
+    let fp = sources_fingerprint(repo_root, is_host)
+    let prefix = if is_host { "wasm-host-dev" } else { "wasm-serve-dev" }
+    let cache_dir = std.path.join(cache_root, "$prefix-$fp")
+    let exe = if os == .Windows { ".exe" } else { "" }
+    let cached_path = std.path.join(cache_dir, "$bin_name$exe")
+    (move cache_dir, move cached_path)
+}
+
+pub fn lock_is_stale(lock_path: str, my_pid: u64, now_secs: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let st = match try std.sys.Fs.lstat(lock_path) {
+        .Ok(s) => s
+        .Err(_) => return false
+    }
+    let mtime_sec: u64 = if st.modified.ns > 0i64 { (st.modified.ns / 1_000_000_000i64).to_u64() } else { 0u64 }
+    // Stale threshold (150 s) exceeds the 120 s prebuild budget while dead-PID recovery is immediate.
+    if mtime_sec > 0u64 && now_secs >= mtime_sec + 150u64 {
+        return true
+    }
+    if st.len == 0u64 && mtime_sec > 0u64 && now_secs >= mtime_sec + 2u64 {
+        return true
+    }
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(lock_path)
+    if txt_opt is .Some(txt) {
+        let parts = txt.trim().split(" ")
+        if !parts.is_empty() {
+            let pid_opt: Option<u64> = try std.num.parse_u64(parts[0])
+            if pid_opt is .Some(owner_pid) {
+                if owner_pid > 0u64 && owner_pid != my_pid {
+                    if (try std.sys.Process.kill(owner_pid, 0i32)).is_err() {
+                        return true
+                    }
+                }
+            }
+        }
+        if parts.len() >= 2u64 {
+            let created_opt: Option<u64> = try std.num.parse_u64(parts[1])
+            if created_opt is .Some(created_sec) {
+                if created_sec > 0u64 && now_secs >= created_sec + 150u64 {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Acquires `lock_path` before `deadline_ns` (monotonic `Clock.now()`), polling `watch_cached`
+/// so waiters reuse a freshly built binary immediately. Returns `.None` if `watch_cached`
+/// became ready OR if `deadline_ns` expired without acquiring the lock.
+pub fn acquire_lock_until(
+    lock_path: str,
+    deadline_ns: u64,
+    watch_cached: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let my_pid = current_pid()
+    while std.sys.Clock.now() < deadline_ns {
+        if !watch_cached.is_empty() && cached_bin_ready(watch_cached) {
+            return .None
+        }
+        match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), std.sys.OpenHow.CreateNew, 0o600u32) {
+            .Ok(fd) => {
+                let now_s = now_unix_secs()
+                let payload = str_bytes("$my_pid $now_s\n")
+                let _ = try std.sys.Fs.write_all(fd, payload.view_of())
+                let _ = try std.sys.Fs.close(move fd)
+                return .Some(lock_path.clone())
+            }
+            .Err(_) => {
+                let now_s = now_unix_secs()
+                if lock_is_stale(lock_path, my_pid, now_s) {
+                    let _ = try std.sys.Fs.remove(lock_path)
+                    continue
+                }
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns {
+                    break
+                }
+                let step = std.num.min(deadline_ns - now, 50_000_000u64)
+                std.sys.Clock.sleep(std.time.Duration { ns: step.to_i64() })
+            }
+        }
+    }
+    .None
+}
+
+pub fn acquire_lock_at(
+    lock_path: str,
+    max_wait_ns: u64,
+    watch_cached: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    acquire_lock_until(lock_path, std.sys.Clock.now() + max_wait_ns, watch_cached)
+}
+
+pub fn release_lock_if_owned(lock_path: str, my_pid: u64) needs { std.sys.Fs } {
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(lock_path)
+    if txt_opt is .Some(txt) {
+        if txt.trim().starts_with("$my_pid ") {
+            let _ = try std.sys.Fs.remove(lock_path)
+        }
+    }
+}
+
+/// Fast-path cache lookup for timed real-process tests: never invokes `blood build` inside a
+/// timed test. Fails fast with a clear message instructing to run `scripts/prebuild-wasm-helpers.sh`.
+pub fn require_cached_dev_entry(
+    bin_name: str,
+    is_host: bool,
+    os: std.os.Os,
+) -> CacheOutcome needs { std.sys.Fs, std.sys.Env } {
+    let repo_root = locate_repo_root()
+    if repo_root.is_empty() {
+        return .Err("could not locate workspace root for helper cache lookup")
+    }
+    let cache_root = match ensure_private_cache_root(os) {
+        .Ready(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let (_cache_dir, cached_path) = cached_binary_path(repo_root, cache_root, bin_name, is_host, os)
+    if cached_bin_ready(cached_path) {
+        return .Ready(move cached_path)
+    }
+    .Err("helper cache not warmed for $bin_name ($cached_path); run scripts/prebuild-wasm-helpers.sh before blood test")
+}
+
+/// Builds a fingerprint-keyed dev helper binary under ONE shared monotonic deadline covering
+/// both lock acquisition and `blood build --dev`. Fails closed (never builds unlocked) if lock
+/// acquisition times out without `cached_path` appearing.
+pub fn build_dev_entry_with_budget(
+    entry_sym: str,
+    bin_name: str,
+    is_host: bool,
+    os: std.os.Os,
+    total_budget_ns: u64,
+    lock_override: str = "",
+) -> CacheOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let repo_root = locate_repo_root()
+    if repo_root.is_empty() {
+        return .Err("could not locate workspace root for helper build")
+    }
+    let cache_root = match ensure_private_cache_root(os) {
+        .Ready(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let (cache_dir, cached_path) = cached_binary_path(repo_root, cache_root, bin_name, is_host, os)
+    if os == .Windows {
+        let _ = try std.sys.Fs.make_dir_all(cache_dir.clone())
+    } else {
+        let _ = try std.sys.Fs.create_dir_mode(cache_dir.clone(), 0x01C0u32)
+    }
+
+    if cached_bin_ready(cached_path) {
+        return .Ready(move cached_path)
+    }
+    if total_budget_ns == 0u64 {
+        return .Err("helper cache not warmed for $bin_name ($cached_path); run scripts/prebuild-wasm-helpers.sh before blood test")
+    }
+
+    let blood_prog = "blood"
+    let home = if os == .Windows {
+        std.sys.Env.var("USERPROFILE") ?? (std.sys.Env.var("HOME") ?? "")
+    } else {
+        std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    }
+    let exe = if os == .Windows { ".exe" } else { "" }
+    if !home.is_empty() {
+        let pinned = std.path.join(std.path.join(std.path.join(std.path.join(home, ".blood"), "toolchains"), "v0.0.22"), "blood$exe")
+        if (std.sys.Fs.exists(pinned) ?? false) {
+            blood_prog = pinned
+        }
+    }
+
+    let shared_deadline = std.sys.Clock.now() + total_budget_ns
+    let my_pid = current_pid()
+    let lock_path = if lock_override.is_empty() {
+        std.path.join(cache_root, "workspace-dev-build.lock")
+    } else {
+        lock_override
+    }
+    let lock_opt = acquire_lock_until(lock_path, shared_deadline, cached_path.clone())
+    defer {
+        if lock_opt is .Some(lp) {
+            release_lock_if_owned(lp, my_pid)
+        }
+    }
+
+    if cached_bin_ready(cached_path) {
+        return .Ready(move cached_path)
+    }
+    // Fail closed: NEVER fall through to an unlocked build when lock acquisition timed out.
+    if lock_opt is .None {
+        return .Err("timed out waiting for dev-helper build lock ($lock_path) without cached binary $cached_path appearing; run scripts/prebuild-wasm-helpers.sh before blood test")
+    }
+
+    let (pid_i, seed) = std.sys.Fs.temp_seed("ws-bin")
+    let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+    let stage_path = std.path.join(cache_dir, "$bin_name-$pid_u-$seed$exe")
+    defer { let _ = try std.sys.Fs.remove(stage_path.clone()) }
+
+    for attempt in 0u64..2u64 {
+        if cached_bin_ready(cached_path) {
+            return .Ready(move cached_path)
+        }
+        let now = std.sys.Clock.now()
+        if now >= shared_deadline {
+            return .Err("exhausted shared deadline building $entry_sym; run scripts/prebuild-wasm-helpers.sh before blood test")
+        }
+        let rem_ns = shared_deadline - now
+        let cmd = std.sys.Command {
+            program: blood_prog.clone()
+            args: ["build", "--dev", entry_sym.clone(), "-o", stage_path.clone()]
+            cwd: repo_root.clone()
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: rem_ns
+        }
+        let out = match try std.sys.Process.run_status(cmd) {
+            .Ok(o) => o
+            .Err(err) => {
+                return .Err("failed to build $entry_sym (rem_ns=$rem_ns): ${std.text.show(err.kind)}")
+            }
+        }
+        let ok_exit = out.status == .Code { code: 0u8 }
+        if ok_exit {
+            let _ = try std.sys.Fs.rename(stage_path.clone(), cached_path.clone())
+            if cached_bin_ready(cached_path) {
+                return .Ready(move cached_path)
+            }
+            return .Err("built $entry_sym but failed to publish cached binary at $cached_path (rename failed; refusing to return transient stage path)")
+        }
+        if attempt < 1u64 && out.stderr.contains("superseded") {
+            let now2 = std.sys.Clock.now()
+            if now2 + 100_000_000u64 < shared_deadline {
+                std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+                continue
+            }
+        }
+        return .Err("blood build --dev $entry_sym failed (${std.text.show(out.status)}): stdout=${out.stdout.trim()} stderr=${out.stderr.trim()}")
+    }
+    .Err("failed to build $entry_sym within shared deadline")
+}

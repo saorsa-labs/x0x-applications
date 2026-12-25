@@ -1,0 +1,323 @@
+/// Runtime-probed native WebView host shim (`packages/x0x_wasm_host`).
+///
+/// Slice 11c scope:
+/// - macOS 14+: plain C11 shim (`c/wasm_host_mac.c`) linking only `libobjc` (zero link-time
+///   dependency on `WebKit.framework` or `AppKit.framework`), dynamically loading WebKit/AppKit
+///   via `dlopen`, probing `WKWebView` + `+[WKWebsiteDataStore dataStoreForIdentifier:]`, and
+///   running an isolated per-`ant_id` WKWebView with fail-closed navigation, popup, download,
+///   and media permission gates.
+/// - Linux & Windows: clean fail-closed stub (`c/wasm_host_stub.c`) reporting unsupported without
+///   crashing.
+/// - All OSes: pure C11 policy functions (`c/wasm_host_policy.c`) for deterministic RFC 4122
+///   version-5-style UUID derivation, navigation origin checks, and media permission gating.
+namespace x0x_wasm_host
+
+pub const PROBE_UNSUPPORTED: i32 = 0i32
+pub const PROBE_SUPPORTED: i32 = 1i32
+
+pub const NAV_DENY_INVALID: i32 = 0i32
+pub const NAV_ALLOW: i32 = 1i32
+pub const NAV_DENY_SCHEME: i32 = 2i32
+pub const NAV_DENY_ORIGIN: i32 = 3i32
+pub const NAV_DENY_DOWNLOAD: i32 = 4i32
+pub const NAV_DENY_POPUP: i32 = 5i32
+
+pub const MEDIA_CAMERA: u32 = 0u32
+pub const MEDIA_MICROPHONE: u32 = 1u32
+pub const MEDIA_CAMERA_AND_MICROPHONE: u32 = 2u32
+
+pub const PERM_DENY: i32 = 0i32
+pub const PERM_GRANT: i32 = 1i32
+
+pub const FLAG_ALLOW_CAMERA: u32 = 1u32
+pub const FLAG_ALLOW_MICROPHONE: u32 = 2u32
+pub const FLAG_SELF_TEST: u32 = 4u32
+pub const FLAG_HEADLESS: u32 = 8u32
+
+pub shareable extern service WasmHostFfi {
+    fn is_supported() -> u32 = "x0x_wasm_host_is_supported"
+    fn probe(
+        mut out_major: [u32],
+        mut out_minor: [u32],
+        mut out_patch: [u32],
+        mut diag: [u8],
+        mut diag_len: [u64],
+    ) -> i32 = "x0x_wasm_host_probe"
+    fn derive_store_uuid(
+        ant_id: [u8],
+        mut uuid_bytes: [u8],
+        mut uuid_str: [u8],
+        mut str_len: [u64],
+    ) -> i32 = "x0x_wasm_host_derive_store_uuid"
+    fn check_navigation(
+        expected_label: [u8],
+        expected_port: u16,
+        url: [u8],
+        is_main_frame: u32,
+        is_target_nil: u32,
+        is_download: u32,
+        allow_about_blank: u32,
+    ) -> i32 = "x0x_wasm_host_check_navigation"
+    fn check_media_permission(
+        expected_label: [u8],
+        expected_port: u16,
+        origin_proto: [u8],
+        origin_host: [u8],
+        origin_port: i64,
+        capture_type: u32,
+        allow_camera: u32,
+        allow_microphone: u32,
+    ) -> i32 = "x0x_wasm_host_check_media_permission"
+    fn run(
+        origin: [u8],
+        label: [u8],
+        port: u16,
+        ant_id: [u8],
+        flags: u32,
+        timeout_ms: u32,
+        mut report: [u8],
+        mut report_len: [u64],
+    ) -> i32 = "x0x_wasm_host_run"
+}
+
+@derive(Eq, Show)
+pub struct ProbeResult {
+    pub supported: bool
+    pub macos_major: u32
+    pub macos_minor: u32
+    pub macos_patch: u32
+    pub reason: str
+}
+
+@derive(Eq, Show)
+pub struct StoreUuid {
+    pub bytes: Vec<u8>
+    pub text: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum NavDecision {
+    Allow
+    DenyInvalid
+    DenyScheme
+    DenyOrigin
+    DenyDownload
+    DenyPopup
+}
+
+@derive(Copy, Eq, Show)
+pub enum MediaCaptureKind {
+    Camera
+    Microphone
+    CameraAndMicrophone
+}
+
+pub fn MediaCaptureKind.raw(k: MediaCaptureKind) -> u32 {
+    match k {
+        .Camera => MEDIA_CAMERA
+        .Microphone => MEDIA_MICROPHONE
+        .CameraAndMicrophone => MEDIA_CAMERA_AND_MICROPHONE
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MediaDecision {
+    Deny
+    Grant
+}
+
+@derive(Eq, Show)
+pub struct HostRunConfig {
+    pub origin: str
+    pub label: str
+    pub port: u16
+    pub ant_id: str
+    pub allow_camera: bool = false
+    pub allow_microphone: bool = false
+    pub self_test: bool = false
+    pub headless: bool = false
+    pub timeout_ms: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub enum WasmHostError {
+    Unsupported(str)
+    InvalidArg(str)
+    ProbeFailed(str)
+    StoreFailed(str)
+    LoadFailed(str)
+    Timeout(str)
+    SelfTestFailed(str)
+    RendererCrashed(str)
+    Internal(str)
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.into_vec()
+}
+
+priv fn bytes_to_clean_str(buf: Vec<u8>, n: u64, max_len: u64 = 1024u64) -> str {
+    let count = std.num.min(n, buf.len())
+    if count == 0u64 {
+        return ""
+    }
+    let slice: [u8] = buf[0..count]
+    match try std.bytes.to_str(slice) {
+        .Ok(s) => x0x_base.text.clean(s, max_len)
+        .Err(_) => ""
+    }
+}
+
+priv fn map_ffi_error(code: i32, report: str) -> WasmHostError {
+    let msg = if report.is_empty() { "wasm host error ($code)" } else { report.clone() }
+    if code == -1i32 { return .Unsupported(move msg) }
+    if code == -2i32 { return .InvalidArg(move msg) }
+    if code == -3i32 { return .ProbeFailed(move msg) }
+    if code == -4i32 { return .StoreFailed(move msg) }
+    if code == -5i32 { return .LoadFailed(move msg) }
+    if code == -6i32 { return .Timeout(move msg) }
+    if code == -7i32 { return .SelfTestFailed(move msg) }
+    if code == -8i32 { return .RendererCrashed(move msg) }
+    .Internal(move msg)
+}
+
+/// Returns `true` iff the runtime native WebView host probe succeeds on this machine.
+pub fn is_supported() -> bool needs { WasmHostFfi } {
+    WasmHostFfi.is_supported() != 0u32
+}
+
+/// Probes OS version and runtime WebView capabilities (zero link-time WebView dependency).
+pub fn probe() -> ProbeResult needs { WasmHostFfi } {
+    let maj: Vec<u32> = [0u32]
+    let min: Vec<u32> = [0u32]
+    let pat: Vec<u32> = [0u32]
+    let diag_buf: Vec<u8> = std.bytes.Bytes.zeroed(512).into_vec()
+    let diag_len: Vec<u64> = [0u64]
+    let rc = WasmHostFfi.probe(
+        mut maj[0..1],
+        mut min[0..1],
+        mut pat[0..1],
+        mut diag_buf[0..512],
+        mut diag_len[0..1],
+    )
+    let reason = bytes_to_clean_str(diag_buf, diag_len[0], 512u64)
+    ProbeResult {
+        supported: rc == PROBE_SUPPORTED
+        macos_major: maj[0]
+        macos_minor: min[0]
+        macos_patch: pat[0]
+        reason: move reason
+    }
+}
+
+/// Derives the deterministic RFC 4122 version-5-style store UUID from a canonical
+/// 64-lowercase-hex `ant_id` using SHA-1 over `"x0x-app-store:wkwebview-store:v1:" || ant_id`.
+pub fn derive_store_uuid(ant_id: str) -> StoreUuid needs { WasmHostFfi } fails { WasmHostError } {
+    let id_b = str_bytes(ant_id)
+    let uuid_b: Vec<u8> = std.bytes.Bytes.zeroed(16).into_vec()
+    let uuid_s: Vec<u8> = std.bytes.Bytes.zeroed(40).into_vec()
+    let written: Vec<u64> = [0u64]
+    let rc = WasmHostFfi.derive_store_uuid(
+        id_b.view_of(),
+        mut uuid_b[0..16],
+        mut uuid_s[0..40],
+        mut written[0..1],
+    )
+    if rc != 0i32 || written[0] != 36u64 {
+        fail WasmHostError.InvalidArg("ant_id must be exactly 64 lowercase hex characters")
+    }
+    let text = bytes_to_clean_str(uuid_s, written[0], 64u64)
+    StoreUuid {
+        bytes: move uuid_b
+        text: move text
+    }
+}
+
+/// Evaluates the shared C11 fail-closed navigation policy for a candidate URL.
+pub fn check_navigation(
+    expected_label: str,
+    expected_port: u16,
+    url: str,
+    is_main_frame: bool,
+    is_target_nil: bool = false,
+    is_download: bool = false,
+    allow_about_blank: bool = false,
+) -> NavDecision needs { WasmHostFfi } {
+    let lbl_b = str_bytes(expected_label)
+    let url_b = str_bytes(url)
+    let rc = WasmHostFfi.check_navigation(
+        lbl_b.view_of(),
+        expected_port,
+        url_b.view_of(),
+        if is_main_frame { 1u32 } else { 0u32 },
+        if is_target_nil { 1u32 } else { 0u32 },
+        if is_download { 1u32 } else { 0u32 },
+        if allow_about_blank { 1u32 } else { 0u32 },
+    )
+    if rc == NAV_ALLOW { return .Allow }
+    if rc == NAV_DENY_SCHEME { return .DenyScheme }
+    if rc == NAV_DENY_ORIGIN { return .DenyOrigin }
+    if rc == NAV_DENY_DOWNLOAD { return .DenyDownload }
+    if rc == NAV_DENY_POPUP { return .DenyPopup }
+    .DenyInvalid
+}
+
+/// Evaluates the shared C11 fail-closed media capture permission policy.
+pub fn check_media_permission(
+    expected_label: str,
+    expected_port: u16,
+    origin_proto: str,
+    origin_host: str,
+    origin_port: i64,
+    capture: MediaCaptureKind,
+    allow_camera: bool,
+    allow_microphone: bool,
+) -> MediaDecision needs { WasmHostFfi } {
+    let lbl_b = str_bytes(expected_label)
+    let proto_b = str_bytes(origin_proto)
+    let host_b = str_bytes(origin_host)
+    let rc = WasmHostFfi.check_media_permission(
+        lbl_b.view_of(),
+        expected_port,
+        proto_b.view_of(),
+        host_b.view_of(),
+        origin_port,
+        capture.raw(),
+        if allow_camera { 1u32 } else { 0u32 },
+        if allow_microphone { 1u32 } else { 0u32 },
+    )
+    if rc == PERM_GRANT { .Grant } else { .Deny }
+}
+
+/// Runs the native WebView host (or returns `WasmHostError.Unsupported` on unsupported OSes).
+/// Returns the sanitized diagnostic/self-test report line on success (`rc == 0`).
+pub fn run(cfg: HostRunConfig) -> str needs { WasmHostFfi } fails { WasmHostError } {
+    let origin_b = str_bytes(cfg.origin)
+    let label_b = str_bytes(cfg.label)
+    let ant_b = str_bytes(cfg.ant_id)
+    let flags: u32 = 0u32
+    if cfg.allow_camera { flags = flags | FLAG_ALLOW_CAMERA }
+    if cfg.allow_microphone { flags = flags | FLAG_ALLOW_MICROPHONE }
+    if cfg.self_test { flags = flags | FLAG_SELF_TEST }
+    if cfg.headless { flags = flags | FLAG_HEADLESS }
+
+    let report_buf: Vec<u8> = std.bytes.Bytes.zeroed(1024).into_vec()
+    let report_len: Vec<u64> = [0u64]
+    let rc = WasmHostFfi.run(
+        origin_b.view_of(),
+        label_b.view_of(),
+        cfg.port,
+        ant_b.view_of(),
+        flags,
+        cfg.timeout_ms,
+        mut report_buf[0..1024],
+        mut report_len[0..1],
+    )
+    let report = bytes_to_clean_str(report_buf, report_len[0], 1024u64)
+    if rc != 0i32 {
+        fail map_ffi_error(rc, report)
+    }
+    move report
+}

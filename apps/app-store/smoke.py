@@ -2,18 +2,23 @@
 
 Usage: smoke.py PROGRAM OUT_DIR. Fails if the app does not start, sends anything but GET,
 sends a bearer token on /health, skips the bearer token on authenticated endpoints, fails
-to probe /health and /agent, or saves a missing/blank PNG.
+to probe /health and /agent, saves a missing/blank PNG, or fails the packaged
+--wasm-serve-helper / --wasm-host-helper / unwritable-HOME early-dispatch checks.
 Every name, id, and figure here is invented.
 """
 
+import hashlib
 import http.server
 import json
 import os
 import pathlib
+import plistlib
+import re
 import socket
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -26,6 +31,10 @@ AGENT_ID = "a1" * 32
 MACHINE_ID = "b1" * 32
 WASM_SMOKE_ANT_ID = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 WASM_SMOKE_HOST = "xj4bnp4pahh6uqkbidpf3lrceoyagyndsylxvhfucd7wd4qacwwq.localhost"
+WASM_SMOKE_UUID = "ed2c3645-6278-5443-a6b1-05f45a9820a3"
+WASM_SMOKE_ANT_ID_B = "0202020202020202020202020202020202020202020202020202020202020202"
+WASM_SMOKE_HOST_B = "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba.localhost"
+WASM_SMOKE_UUID_B = "69009000-4ad1-5954-b258-b06433e3a72d"
 WASM_SMOKE_SECRET = "X0X_SMOKE_DECOY_SECRET_8a7b6c5d"
 REQUIRED_PATHS = ("/health", "/agent")
 state_lock = threading.Lock()
@@ -220,117 +229,438 @@ def send_raw_http(port, raw_req):
     return raw[: sep + 4].decode("latin-1"), raw[sep + 4 :]
 
 
-def check_wasm_serve_helper(program):
-    """Proves the real packaged app-store binary runs --wasm-serve-helper cleanly."""
+def make_isolated_helper_env(home_path):
+    env = {
+        "HOME": str(home_path),
+        "USERPROFILE": str(home_path),
+        "XDG_DATA_HOME": str(home_path),
+        "APPDATA": str(home_path),
+        "LOCALAPPDATA": str(home_path),
+        "X0X_API_TOKEN": WASM_SMOKE_SECRET,
+        "X0X_WALLET_SECRET": WASM_SMOKE_SECRET,
+    }
+    for key in ("PATH", "SystemRoot", "SYSTEMROOT", "WINDIR", "windir", "LD_LIBRARY_PATH"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return env
+
+
+def read_line_with_timeout(stream, timeout_s=5.0):
+    line_box = []
+
+    def _read():
+        if stream is not None:
+            line_box.append(stream.readline().decode("utf-8", errors="replace"))
+
+    t = threading.Thread(target=_read, daemon=True)
+    t.start()
+    t.join(timeout=timeout_s)
+    return line_box[0] if line_box else ""
+
+
+def build_toy_ustar_gz(toy_dir, archive_path):
+    """Builds a deterministic plain-ustar .tar.gz matching x0x_base.archive rules."""
+    with tarfile.open(archive_path, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
+        for entry in sorted(toy_dir.iterdir(), key=lambda p: p.name):
+            if not entry.is_file():
+                continue
+            info = tarfile.TarInfo(name=entry.name)
+            data = entry.read_bytes()
+            info.size = len(data)
+            info.mode = 0o644
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            info.mtime = 0
+            with entry.open("rb") as fh:
+                tf.addfile(info, fh)
+    return hashlib.sha256(archive_path.read_bytes()).hexdigest()
+
+
+def start_serve_helper(program, toy_dir, ant_id, cwd, env, extra_args=None):
+    args = [
+        program,
+        "--wasm-serve-helper",
+        "--bundle-dir",
+        str(toy_dir),
+        "--ant-id",
+        ant_id,
+        "--port",
+        "0",
+    ]
+    if extra_args:
+        args.extend(extra_args)
+    return subprocess.Popen(
+        args,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=cwd,
+        env=env,
+    )
+
+
+def stop_helper_cleanly(proc, name, errs, send_quit=False):
+    stderr_txt = ""
+    try:
+        if proc.stdin is not None:
+            if send_quit:
+                try:
+                    proc.stdin.write(b"QUIT\n")
+                    proc.stdin.flush()
+                except OSError:
+                    pass
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        try:
+            code = proc.wait(timeout=5.0)
+            if code != 0:
+                errs.append(f"{name} exited with code {code}")
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3.0)
+            errs.append(f"{name} did not exit within 5s")
+        if proc.stderr is not None:
+            stderr_txt = proc.stderr.read().decode("utf-8", errors="replace")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3.0)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+    return stderr_txt
+
+
+def find_app_bundle(program):
+    """If program lives inside a macOS .app bundle, returns the .app directory path."""
+    p = pathlib.Path(program).resolve()
+    for parent in p.parents:
+        if parent.suffix == ".app":
+            return parent
+    return None
+
+
+def check_macos_bundle_plist(program, errs):
+    """On macOS, asserts program lives inside a .app bundle whose Info.plist
+    carries ONLY the narrow localhost ATS exception (without broad ATS
+    overrides) and the camera/microphone usage strings."""
+    app_bundle = find_app_bundle(program)
+    if app_bundle is None:
+        errs.append(f"macOS smoke expected a .app bundle binary, got {program}")
+        return
+    plist_path = app_bundle / "Contents" / "Info.plist"
+    if not plist_path.is_file():
+        errs.append(f"macOS .app bundle missing Info.plist at {plist_path}")
+        return
+    try:
+        with plist_path.open("rb") as fh:
+            pl = plistlib.load(fh)
+    except Exception as exc:
+        errs.append(f"failed to parse {plist_path}: {exc}")
+        return
+    ats = pl.get("NSAppTransportSecurity")
+    if not isinstance(ats, dict):
+        errs.append("Info.plist missing NSAppTransportSecurity dict")
+    else:
+        if set(ats.keys()) != {"NSExceptionDomains"}:
+            errs.append(
+                f"Info.plist NSAppTransportSecurity must have exact keys {{'NSExceptionDomains'}}, "
+                f"got {sorted(ats.keys())!r}"
+            )
+        domains = ats.get("NSExceptionDomains")
+        if not isinstance(domains, dict) or set(domains.keys()) != {"localhost"}:
+            got_keys = sorted(domains.keys()) if isinstance(domains, dict) else type(domains).__name__
+            errs.append(
+                f"Info.plist NSAppTransportSecurity.NSExceptionDomains must have exact key {{'localhost'}}, got {got_keys!r}"
+            )
+        else:
+            loc = domains.get("localhost")
+            expected_loc_keys = {"NSIncludesSubdomains", "NSExceptionAllowsInsecureHTTPLoads"}
+            if not (
+                isinstance(loc, dict)
+                and set(loc.keys()) == expected_loc_keys
+                and loc.get("NSIncludesSubdomains") is True
+                and loc.get("NSExceptionAllowsInsecureHTTPLoads") is True
+            ):
+                got_loc = sorted(loc.keys()) if isinstance(loc, dict) else type(loc).__name__
+                errs.append(
+                    "Info.plist NSAppTransportSecurity.NSExceptionDomains.localhost must have exact keys "
+                    f"{sorted(expected_loc_keys)!r} both true, got {got_loc!r}"
+                )
+    for key in ("NSCameraUsageDescription", "NSMicrophoneUsageDescription"):
+        val = pl.get(key)
+        if not isinstance(val, str) or not val.strip():
+            errs.append(f"Info.plist missing non-empty {key}")
+
+
+def check_wasm_helpers(program):
+    """Proves packaged --wasm-serve-helper (including --archive/--expected-sha256),
+    --wasm-host-helper (real macOS WKWebView self-test + two-ant_id isolation +
+    stdin EOF/QUIT; non-macOS clean unsupported refusal), and unwritable-HOME
+    early-dispatch guards."""
     repo_root = pathlib.Path(__file__).resolve().parents[2]
     toy_dir = repo_root / "fixtures" / "wasm-web-toy"
     if not toy_dir.is_dir():
         return [f"missing wasm-web-toy fixture at {toy_dir}"]
 
     errs = []
+    if sys.platform == "darwin":
+        check_macos_bundle_plist(program, errs)
     with tempfile.TemporaryDirectory() as tmp:
         fake_home = pathlib.Path(tmp, "fake-home")
         fake_home.mkdir()
-        env = {
-            "HOME": str(fake_home),
-            "USERPROFILE": str(fake_home),
-            "XDG_DATA_HOME": str(fake_home),
-            "APPDATA": str(fake_home),
-            "LOCALAPPDATA": str(fake_home),
-            "X0X_API_TOKEN": WASM_SMOKE_SECRET,
-            "X0X_WALLET_SECRET": WASM_SMOKE_SECRET,
-        }
-        for key in ("PATH", "SystemRoot", "SYSTEMROOT", "WINDIR", "windir", "LD_LIBRARY_PATH"):
-            if key in os.environ:
-                env[key] = os.environ[key]
+        env = make_isolated_helper_env(fake_home)
 
-        proc = subprocess.Popen(
-            [
-                program,
-                "--wasm-serve-helper",
-                "--bundle-dir",
-                str(toy_dir),
-                "--ant-id",
-                WASM_SMOKE_ANT_ID,
-                "--port",
-                "0",
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=tmp,
-            env=env,
+        # Build matching ustar .tar.gz for --archive / --expected-sha256 verification
+        archive_path = pathlib.Path(tmp, "wasm-web-toy.tar.gz")
+        archive_sha = build_toy_ustar_gz(toy_dir, archive_path)
+
+        # 1. Serve helper A with real --archive / --expected-sha256 check
+        proc = start_serve_helper(
+            program,
+            toy_dir,
+            WASM_SMOKE_ANT_ID,
+            tmp,
+            env,
+            extra_args=["--archive", str(archive_path), "--expected-sha256", archive_sha],
         )
-        ready_line = ""
-        stderr_txt = ""
+        origin_a = ""
         try:
-            # Bounded wait for single readiness line (never hang)
-            line_box = []
-
-            def read_line():
-                if proc.stdout is not None:
-                    line_box.append(proc.stdout.readline().decode("utf-8", errors="replace"))
-
-            reader = threading.Thread(target=read_line, daemon=True)
-            reader.start()
-            reader.join(timeout=5.0)
-            if not line_box or not line_box[0]:
+            ready_line = read_line_with_timeout(proc.stdout, 5.0).strip()
+            prefix = f"WASM_SERVE_READY http://{WASM_SMOKE_HOST}:"
+            if not ready_line:
                 errs.append("wasm-serve-helper did not emit WASM_SERVE_READY within 5s")
+            elif not ready_line.startswith(prefix) or not ready_line.endswith("/"):
+                errs.append(f"unexpected readiness line: {ready_line!r}")
+            elif "127.0.0.1" in ready_line or WASM_SMOKE_SECRET in ready_line:
+                errs.append("readiness line leaked 127.0.0.1 or secret")
             else:
-                ready_line = line_box[0].strip()
-                prefix = f"WASM_SERVE_READY http://{WASM_SMOKE_HOST}:"
-                if not ready_line.startswith(prefix) or not ready_line.endswith("/"):
-                    errs.append(f"unexpected readiness line: {ready_line!r}")
-                elif "127.0.0.1" in ready_line or WASM_SMOKE_SECRET in ready_line:
-                    errs.append("readiness line leaked 127.0.0.1 or secret")
+                origin_a = ready_line[len("WASM_SERVE_READY ") :]
+                port = int(ready_line[len(prefix) : -1])
+                host_hdr = f"{WASM_SMOKE_HOST}:{port}"
+                h_idx, b_idx = send_raw_http(port, f"GET / HTTP/1.1\r\nHost: {host_hdr}\r\n\r\n")
+                if not h_idx.startswith("HTTP/1.1 200 OK\r\n"):
+                    errs.append(f"wasm-serve-helper GET / failed: {h_idx[:80]!r}")
+                if "Content-Security-Policy: default-src 'none';" not in h_idx:
+                    errs.append("wasm-serve-helper missing CSP header")
+                if "Cross-Origin-Opener-Policy: same-origin\r\n" not in h_idx:
+                    errs.append("wasm-serve-helper missing COOP header")
+                if "Server:" in h_idx:
+                    errs.append("wasm-serve-helper emitted Server banner")
+                if b"app.js" not in b_idx:
+                    errs.append("wasm-serve-helper GET / missing app.js reference")
+
+                h_wasm, b_wasm = send_raw_http(port, f"GET /app.wasm HTTP/1.1\r\nHost: {host_hdr}\r\n\r\n")
+                if not h_wasm.startswith("HTTP/1.1 200 OK\r\n") or b_wasm != b"\x00asm\x01\x00\x00\x00":
+                    errs.append("wasm-serve-helper GET /app.wasm mismatch")
+
+                h_bad, _ = send_raw_http(port, f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                if not h_bad.startswith("HTTP/1.1 421 Misdirected Request\r\n"):
+                    errs.append(f"wasm-serve-helper failed to reject 127.0.0.1 Host: {h_bad[:80]!r}")
+
+                # 2. Packaged --wasm-host-helper checks while serve helper A is live
+                if sys.platform == "darwin":
+                    # Self-test A1 directly on the given (packaged) program
+                    res_a1 = subprocess.run(
+                        [program, "--wasm-host-helper", "--origin", origin_a, "--self-test", "--timeout-ms", "15000"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=20.0,
+                        cwd=tmp,
+                        env=env,
+                    )
+                    out_a1 = res_a1.stdout.strip()
+                    err_a1 = res_a1.stderr.strip()
+                    print(f"smoke wasm-host A1 (rc={res_a1.returncode}): {out_a1 or err_a1}", flush=True)
+                    if res_a1.returncode != 0:
+                        errs.append(
+                            f"wasm-host-helper A1 failed (rc={res_a1.returncode}): stdout={out_a1!r} stderr={err_a1!r}"
+                        )
+                    else:
+                        for required in (
+                            "WASM_HOST_SELFTEST ok=1",
+                            "probe=supported",
+                            f"store_uuid={WASM_SMOKE_UUID}",
+                            "store_id_match=1",
+                            "host_match=1",
+                            "secure_context=1",
+                            "cross_origin_isolated=1",
+                            "wasm_ready=1",
+                            "storage_rw=1",
+                            "ext_nav_blocked=1",
+                            "popup_blocked=1",
+                            "camera_denied=1",
+                            "camera_delegate_denied=1",
+                            "display_native_deny=1",
+                            "display_denied=1",
+                            "display_denied_iframe=1",
+                        ):
+                            if required not in out_a1:
+                                errs.append(
+                                    f"wasm-host-helper A1 missing {required!r}: stdout={out_a1!r} stderr={err_a1!r}"
+                                )
+                        if not re.search(r"\bdisplay_err=Unavailable\b", out_a1):
+                            errs.append(
+                                f"wasm-host-helper A1 missing native display_err=Unavailable: stdout={out_a1!r}"
+                            )
+                        if not re.search(r"\bdisplay_iframe_err=Unavailable\b", out_a1):
+                            errs.append(
+                                f"wasm-host-helper A1 missing native display_iframe_err=Unavailable: stdout={out_a1!r}"
+                            )
+                        if not re.search(r"\bdisplay_delegate_denied_count=[0-9]+\b", out_a1):
+                            errs.append(
+                                f"wasm-host-helper A1 missing display_delegate_denied_count: stdout={out_a1!r}"
+                            )
+                        if not re.search(r"\bproxy_hits=[1-9][0-9]*\b", out_a1):
+                            errs.append(
+                                f"wasm-host-helper A1 did not route via process-local loopback SOCKS5 mapper: stdout={out_a1!r}"
+                            )
+                    if WASM_SMOKE_SECRET in out_a1 or WASM_SMOKE_SECRET in err_a1:
+                        errs.append("wasm-host-helper A1 leaked decoy secret")
+
+                    # Self-test A2 on same origin A proves persistent isolated store
+                    res_a2 = subprocess.run(
+                        [program, "--wasm-host-helper", "--origin", origin_a, "--self-test", "--timeout-ms", "15000"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=20.0,
+                        cwd=tmp,
+                        env=env,
+                    )
+                    out_a2 = res_a2.stdout.strip()
+                    err_a2 = res_a2.stderr.strip()
+                    print(f"smoke wasm-host A2 (rc={res_a2.returncode}): {out_a2 or err_a2}", flush=True)
+                    if (
+                        res_a2.returncode != 0
+                        or f"storage_prev=store:{WASM_SMOKE_UUID}" not in out_a2
+                        or not re.search(r"\bdisplay_err=Unavailable\b", out_a2)
+                        or not re.search(r"\bdisplay_iframe_err=Unavailable\b", out_a2)
+                        or not re.search(r"\bproxy_hits=[1-9][0-9]*\b", out_a2)
+                    ):
+                        errs.append(
+                            f"wasm-host-helper A2 persistence/native-deny/proxy check failed (rc={res_a2.returncode}): "
+                            f"stdout={out_a2!r} stderr={err_a2!r}"
+                        )
+
+                    # Normal-mode lifecycle check directly on the packaged binary: WASM_HOST_READY + clean QUIT exit
+                    hproc = subprocess.Popen(
+                        [program, "--wasm-host-helper", "--origin", origin_a, "--headless", "--timeout-ms", "10000"],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        cwd=tmp,
+                        env=env,
+                    )
+                    hready = read_line_with_timeout(hproc.stdout, 5.0).strip()
+                    if f"WASM_HOST_READY uuid={WASM_SMOKE_UUID} origin={origin_a}" not in hready:
+                        errs.append(f"wasm-host-helper normal readiness mismatch: {hready!r}")
+                    h_err = stop_helper_cleanly(hproc, "wasm-host-helper(QUIT)", errs, send_quit=True)
+                    if WASM_SMOKE_SECRET in h_err or WASM_SMOKE_SECRET in hready:
+                        errs.append("wasm-host-helper(QUIT) leaked decoy secret")
                 else:
-                    port = int(ready_line[len(prefix) : -1])
-                    host_hdr = f"{WASM_SMOKE_HOST}:{port}"
-                    h_idx, b_idx = send_raw_http(port, f"GET / HTTP/1.1\r\nHost: {host_hdr}\r\n\r\n")
-                    if not h_idx.startswith("HTTP/1.1 200 OK\r\n"):
-                        errs.append(f"wasm-serve-helper GET / failed: {h_idx[:80]!r}")
-                    if "Content-Security-Policy: default-src 'none';" not in h_idx:
-                        errs.append("wasm-serve-helper missing CSP header")
-                    if "Cross-Origin-Opener-Policy: same-origin\r\n" not in h_idx:
-                        errs.append("wasm-serve-helper missing COOP header")
-                    if "Server:" in h_idx:
-                        errs.append("wasm-serve-helper emitted Server banner")
-                    if b"app.js" not in b_idx:
-                        errs.append("wasm-serve-helper GET / missing app.js reference")
-
-                    h_wasm, b_wasm = send_raw_http(port, f"GET /app.wasm HTTP/1.1\r\nHost: {host_hdr}\r\n\r\n")
-                    if not h_wasm.startswith("HTTP/1.1 200 OK\r\n") or b_wasm != b"\x00asm\x01\x00\x00\x00":
-                        errs.append("wasm-serve-helper GET /app.wasm mismatch")
-
-                    h_bad, _ = send_raw_http(port, f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
-                    if not h_bad.startswith("HTTP/1.1 421 Misdirected Request\r\n"):
-                        errs.append(f"wasm-serve-helper failed to reject 127.0.0.1 Host: {h_bad[:80]!r}")
-
-            if proc.stdin is not None:
-                proc.stdin.close()
-            try:
-                code = proc.wait(timeout=5.0)
-                if code != 0:
-                    errs.append(f"wasm-serve-helper exited with code {code} on stdin EOF")
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=3.0)
-                errs.append("wasm-serve-helper did not exit within 5s after stdin EOF")
-            if proc.stderr is not None:
-                stderr_txt = proc.stderr.read().decode("utf-8", errors="replace")
+                    # Non-macOS: fail closed with non-zero exit and clear unsupported message
+                    res_unsup = subprocess.run(
+                        [program, "--wasm-host-helper", "--origin", origin_a, "--self-test"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=10.0,
+                        cwd=tmp,
+                        env=env,
+                    )
+                    if res_unsup.returncode == 0 or "unsupported" not in res_unsup.stderr.lower():
+                        errs.append(
+                            f"non-macOS wasm-host-helper did not fail closed unsupported: "
+                            f"rc={res_unsup.returncode} stderr={res_unsup.stderr.strip()!r}"
+                        )
+                    if WASM_SMOKE_SECRET in res_unsup.stdout or WASM_SMOKE_SECRET in res_unsup.stderr:
+                        errs.append("non-macOS wasm-host-helper leaked decoy secret")
         finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=3.0)
-            if proc.stdout is not None:
-                proc.stdout.close()
-            if proc.stderr is not None:
-                proc.stderr.close()
+            stderr_txt = stop_helper_cleanly(proc, "wasm-serve-helper(A)", errs)
+            if WASM_SMOKE_SECRET in stderr_txt:
+                errs.append("wasm-serve-helper(A) leaked decoy secret to stderr")
 
-        if WASM_SMOKE_SECRET in stderr_txt:
-            errs.append("wasm-serve-helper leaked decoy secret to stderr")
+        # 3. On macOS, prove distinct ant_id B gets isolated WKWebsiteDataStore
+        if sys.platform == "darwin":
+            proc_b = start_serve_helper(program, toy_dir, WASM_SMOKE_ANT_ID_B, tmp, env)
+            try:
+                ready_b = read_line_with_timeout(proc_b.stdout, 5.0).strip()
+                prefix_b = f"WASM_SERVE_READY http://{WASM_SMOKE_HOST_B}:"
+                if not ready_b.startswith(prefix_b):
+                    errs.append(f"wasm-serve-helper(B) unexpected readiness: {ready_b!r}")
+                else:
+                    origin_b = ready_b[len("WASM_SERVE_READY ") :]
+                    res_b = subprocess.run(
+                        [program, "--wasm-host-helper", "--origin", origin_b, "--self-test", "--timeout-ms", "15000"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=20.0,
+                        cwd=tmp,
+                        env=env,
+                    )
+                    out_b = res_b.stdout.strip()
+                    err_b = res_b.stderr.strip()
+                    print(f"smoke wasm-host B (rc={res_b.returncode}): {out_b or err_b}", flush=True)
+                    if res_b.returncode != 0 or "WASM_HOST_SELFTEST ok=1" not in out_b:
+                        errs.append(
+                            f"wasm-host-helper(B) failed (rc={res_b.returncode}): stdout={out_b!r} stderr={err_b!r}"
+                        )
+                    elif (
+                        f"store_uuid={WASM_SMOKE_UUID_B}" not in out_b
+                        or WASM_SMOKE_UUID in out_b
+                        or not re.search(r"\bdisplay_err=Unavailable\b", out_b)
+                        or not re.search(r"\bdisplay_iframe_err=Unavailable\b", out_b)
+                        or not re.search(r"\bproxy_hits=[1-9][0-9]*\b", out_b)
+                    ):
+                        errs.append(
+                            f"wasm-host-helper(B) store isolation/native-deny/proxy check failed (rc={res_b.returncode}): "
+                            f"stdout={out_b!r} stderr={err_b!r}"
+                        )
+            finally:
+                stop_helper_cleanly(proc_b, "wasm-serve-helper(B)", errs)
+
         if list(fake_home.iterdir()):
-            errs.append("wasm-serve-helper created files in isolated HOME")
+            errs.append(f"wasm helpers created files in isolated HOME: {list(fake_home.iterdir())}")
+
+        # 4. Early-dispatch unwritable-HOME guard (portable across macOS, Linux/root, Windows):
+        #    pointing HOME/USERPROFILE/APPDATA/XDG_DATA_HOME at an existing regular file proves
+        #    helper dispatch happens before anything reads or writes a HOME directory.
+        not_a_dir = pathlib.Path(tmp, "unwritable-home-file")
+        not_a_dir.write_text("not-a-directory", encoding="utf-8")
+        unwritable_env = make_isolated_helper_env(not_a_dir)
+
+        proc_u = start_serve_helper(program, toy_dir, WASM_SMOKE_ANT_ID, tmp, unwritable_env)
+        try:
+            ready_u = read_line_with_timeout(proc_u.stdout, 5.0).strip()
+            if not ready_u.startswith(f"WASM_SERVE_READY http://{WASM_SMOKE_HOST}:"):
+                errs.append(f"early-dispatch unwritable-HOME serve-helper failed: {ready_u!r}")
+        finally:
+            stop_helper_cleanly(proc_u, "wasm-serve-helper(unwritable-HOME)", errs)
+
+        res_bad_u = subprocess.run(
+            [program, "--wasm-host-helper", "--origin", "https://example.invalid/"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            cwd=tmp,
+            env=unwritable_env,
+        )
+        if res_bad_u.returncode != 2:
+            errs.append(
+                f"early-dispatch unwritable-HOME host-helper refusal expected rc=2, got {res_bad_u.returncode}"
+            )
+        if not_a_dir.read_text(encoding="utf-8") != "not-a-directory":
+            errs.append("unwritable-HOME sentinel file was modified")
+
     return errs
 
 
@@ -358,7 +688,7 @@ def main():
             with state_lock:
                 bad.append("passive --picture mode created app-store state directory")
 
-    helper_failures = check_wasm_serve_helper(program)
+    helper_failures = check_wasm_helpers(program)
     with state_lock:
         for required in REQUIRED_PATHS:
             if required not in seen:
@@ -368,7 +698,12 @@ def main():
         seen_count = len(seen)
     if failures:
         sys.exit("smoke failed:\n  " + "\n  ".join(failures))
-    print(f"smoke passed: {seen_count} paths read, bare /health verified, all GET, --wasm-serve-helper verified; picture at {picture}")
+    host_note = "macOS WKWebView verified" if sys.platform == "darwin" else "non-macOS unsupported refusal verified"
+    print(
+        f"smoke passed: {seen_count} paths read, bare /health verified, all GET, "
+        f"--wasm-serve-helper + --wasm-host-helper ({host_note}) + unwritable-HOME guard verified; "
+        f"picture at {picture}"
+    )
 
 
 main()

@@ -38,6 +38,11 @@ Shared Blood packages live under `packages/`:
   and Blood supervision wrapper wired into `apps/app-store` for fail-closed Windows CLI launching
   (LPAC first, falling back only to verified zero-capability plain AppContainer, never unsandboxed;
   shipped launches remain held by the empty first-party allowlist in pre-alpha).
+- `packages/x0x_wasm_host`: plain C11 runtime-probed macOS WKWebView host shim
+  (`c/wasm_host_mac.c`, `c/wasm_host_policy.c`, `c/wasm_host_stub.c`; `dlopen` WebKit/AppKit with
+  zero link-time WebView dependency, clean stub on Linux/Windows) backing `apps/app-store`'s
+  zero-token `--wasm-host-helper` mode alongside `--wasm-serve-helper` (`wasm-web` install remains
+  refused in the UI).
 
 First-class v1 native targets are `macos-aarch64`, `linux-x86_64`, `linux-aarch64`, and
 `windows-x86_64` (`wasm-web` stays refused).
@@ -80,10 +85,10 @@ After cloning, fetch the workspace dependencies once:
 blood pkg fetch
 ```
 
-Check and run all unit and headless `ui.Scene` tests across every app:
+Check, prebuild the `app-store` Wasm dev test helpers (outside Blood's 30 s per-test cap), and run all unit and headless `ui.Scene` tests across every app:
 
 ```bash
-blood check && blood test
+blood check && scripts/prebuild-wasm-helpers.sh && blood test
 ```
 
 Run an app directly from source:

@@ -9,7 +9,7 @@ ICON="$ROOT/apps/$APP/bundle/icon.png"
 [[ -f "$DIST/$APP_BIN$EXE" ]] || { echo "run scripts/build.sh $APP first" >&2; exit 1; }
 
 mac() {
-  local app="$DIST/$APP_NAME.app" set
+  local app="$DIST/$APP_NAME.app" set extra_plist=""
   rm -rf "$app"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
   cp "$DIST/$APP_BIN" "$app/Contents/MacOS/$APP_BIN"
@@ -20,6 +20,22 @@ mac() {
     sips -z $((size * 2)) $((size * 2)) "$ICON" --out "$set/icon_${size}x${size}@2x.png" >/dev/null
   done
   iconutil -c icns "$set" -o "$app/Contents/Resources/icon.icns"
+  if [[ "$APP" == "app-store" ]]; then
+    extra_plist='
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSExceptionDomains</key>
+    <dict>
+      <key>localhost</key>
+      <dict>
+        <key>NSIncludesSubdomains</key><true/>
+        <key>NSExceptionAllowsInsecureHTTPLoads</key><true/>
+      </dict>
+    </dict>
+  </dict>
+  <key>NSCameraUsageDescription</key><string>Pre-alpha: a pinned web app you open may ask to use the camera.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Pre-alpha: a pinned web app you open may ask to use the microphone.</string>'
+  fi
   cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -35,7 +51,7 @@ mac() {
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSHumanReadableCopyright</key><string>Copyright Saorsa Labs</string>
+  <key>NSHumanReadableCopyright</key><string>Copyright Saorsa Labs</string>${extra_plist}
 </dict>
 </plist>
 PLIST
