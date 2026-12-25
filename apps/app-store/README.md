@@ -124,9 +124,11 @@
     store key, topic, and writer `agent_id`; pending confirmation is cleared on any edit (rating,
     `funded_by`, note), selection change, agent change, or change to the target listing's
     identity, trust, digest, revocation, or source topic/policy.
-  - Before any `PUT`, the action worker re-checks confirmation, passive mode, bare unauthenticated
-    `GET /health`, local `GET /agent` matching the previewed writer `agent_id`, `GET /stores`
-    confirming the target topic has exact `policy == "self_keyed"`, and exact preview/key equality.
+  - Before any `PUT`, the action worker re-checks confirmation, passive mode, preview freshness
+    (refusing previews older than 5 minutes), `preview.topic == app.source_topic`, bare
+    unauthenticated `GET /health`, local `GET /agent` matching the previewed writer `agent_id`,
+    `GET /stores` confirming the target topic has exact `policy == "self_keyed"`, and exact
+    preview/key equality.
   - `PutOutcome.Published` is required; `SavedNotPublished` is reported honestly as a failure
     (`"saved locally, not published"`), never as published.
   - Developer self-votes on one's own listing display a warning without blocking (and remain
@@ -134,6 +136,50 @@
   - Reviewer heartbeats use a separate manual Preview + Confirm button and are **never automatic**.
   - Seeded fixtures are never attestable (controls hidden and worker refuses); everything is
     hidden, ignored, and refused in `--picture` and `--help` passive modes.
+- **Developer DM panel & opt-in incident reports (`packages/x0x_base/dm.blood`, `apps/app-store/incident.blood`, `actions.blood`, `view.blood`, `main.blood`):**
+  - Loopback-only (`127.0.0.1`) `x0x_base.dm` client talking to local `x0xd`: durable-by-default
+    `POST /direct/send` (`{agent_id, base64 payload, logical_id}`), receipt lookup
+    `GET /direct/receipts/:logical_id?agent_id=`, queued-send cancel `DELETE` on the same path,
+    inbound/outbound history via `GET /history?scope=dm:<dev_agent_id>&limit=50` (no SSE;
+    bounded 6 s polling ONLY while the DM panel is open, plus refresh on open, after send, and
+    on manual Refresh; stops immediately when closed), and held stranger replies via
+    `GET /direct/requests?sender_agent_id=<dev>` with **Accept Once** (`trust_sender: false,
+    accept_all_from_sender: false`) and **Drop** (`block_sender: false`). Contact trust is
+    **never** escalated from the DM panel (in x0x, `trusted` also makes an agent a WoT reviewer).
+    `POST /agents/connect` is never called automatically.
+  - Zero local DM thread storage in App Store; if local `x0xd` history is disabled/ephemeral
+    (HTTP 503), the panel reports that honestly.
+  - Recipient is locked to the selected live listing's verified `dev_agent_id` (no free-form
+    recipient; disabled for seeded fixtures, revoked developers, and self).
+  - Two-step **Preview -> Confirm** off the UI thread: Preview shows verbatim message bytes
+    (<= 4096 UTF-8 bytes; rejects NUL bytes, reserved `x0x-*`/`X0X*` daemon protocol prefixes,
+    and control/newline/hidden Unicode direction or zero-width characters so previewed text
+    always matches the sent bytes verbatim), recipient `agent_id`, `logical_id` (fixed at
+    preview, reused on retry and unchanged re-preview after Queued/Held/504, fresh after edit,
+    recipient change, delivery, cancellation, or 409 conflict), and explicitly discloses that
+    sending reveals your `agent_id` and that the developer's `x0xd` may hold or refuse stranger
+    DMs. Pending confirmation is cleared on any edit, selection change, agent change, or change
+    to the target listing's identity/trust/digest/revocation; worker re-checks confirmation,
+    5-minute preview freshness, bare `GET /health`, live `/agent` matching the preview's
+    `sender_agent_id`, and live `/identity/revocations` before sending.
+  - Honest delivery statuses: HTTP 200 delivered to recipient's `x0xd`; HTTP 202 queued locally
+    (not delivered yet, cancellable); HTTP 403 `queued_pending_approval` held by stranger gate
+    (do not resend); HTTP 403 `reject_unverified_sender` refused; HTTP 409 `idempotency_conflict`;
+    HTTP 504 delivery outcome unknown (check receipt or retry with same `logical_id`).
+  - **Opt-in incident reports (`x0x-app-store.incident.v1`):** sent strictly as a confirmed DM
+    (never a public store key, never gossip, never Autonomi, zero WoT rank effect) to either the
+    listing's developer or a chosen trusted contact already reported by local `x0xd` (read-only;
+    never promotes trust). Prefilled from a matching local crash record in already-loaded
+    `launch-records.jsonl` ONLY on explicit user click (never auto-sent, never written back to
+    `launch-records.jsonl`). Builder takes explicit fields (`schema`, `kind`, `app_id`,
+    `dev_agent_id`, `seq`, `target`, `ant_id`, `sha256`, `exit_kind`, `exit_value`, `os`,
+    `os_arch`, optional `note` <= 256 chars), excludes `backend`, `duration_ms`, timestamps,
+    stdout/stderr, env, host paths, tokens, and wallet keys, enforces `<= 2048` B +
+    `deny_unknown_fields`, and **fails closed** before preview if any absolute POSIX path,
+    `~`, Windows drive/UNC path, bearer token, `0x`/bare 32+-hex wallet key, or secret marker
+    is detected.
+  - Hidden, ignored, and worker-refused in `--picture` and `--help` passive modes (zero
+    `/direct/*` or `/history` calls in `--picture`).
 - **Fail-closed OS-sandboxed CLI launcher (`packages/x0x_base/sandbox.blood`, `apps/app-store/launch.blood`, `view.blood`, `main.blood`):**
   - Cross-OS `SandboxBackend` abstraction:
     - **macOS:** `/usr/bin/sandbox-exec` by absolute path with a static compiled-in `(deny default)`
@@ -220,18 +266,22 @@
     `<con_data_dir>/api-token` and `api.port` (read & stat), planted `api-token` / fake `~/.x0x`
     (read & stat), and loopback TCP (paired with an unsandboxed positive control, printing only
     `ALLOWED`/`DENIED`); sandboxed crashing probe (`--exit-code 42`) recorded in
-    `launch-records.jsonl` and reported by the crash-history reader; validated 40-hex `GIT_SHA`
-    + binary SHA-256 hashes in `summary.json`; fail-closed report/log redaction; and clean
-    PID/PGID-only teardown with zero real spend.
+    `launch-records.jsonl` and reported by the crash-history reader; Slice 6b live DM & opt-in
+    incident report E2E (unconfirmed DM & incident report send nothing; injected secret/path in
+    incident note refused; stranger gating reported honestly; confirmed consumer -> developer DM
+    delivered + receipt read; reused `logical_id` with different bytes returns HTTP 409;
+    developer reply accepted once via `trust_sender: false` leaves developer not Trusted on
+    consumer and readable via `/history`; opt-in incident report built from real local crash
+    record delivered verbatim with zero paths, tokens, HOME, or output; stopping developer `x0xd`
+    by recorded PID produces HTTP 202 `queued` which cancels cleanly via
+    `DELETE /direct/receipts`); validated 40-hex `GIT_SHA` (with dirty-tree check) + binary
+    SHA-256 hashes in `summary.json`; fail-closed report/log redaction; and clean PID/PGID-only
+    teardown with zero real spend.
 - **Untrusted text sanitization (`view.blood`):** every rendered app and status field is passed
   through `x0x_base.text.clean` before drawing.
 
 ## What comes in next slices
 
-- **Developer DM panel & opt-in incident reports (Slice 6b):** loopback `packages/x0x_base/dm.blood`
-  client (`POST /direct/send`, receipts/cancel, `/history` polling only while open, accept-once
-  without trust escalation, no local DM storage) and opt-in crash/incident reports sent strictly
-  as confirmed DMs (never to public stores or gossip).
 - **App Store self-upgrade apply (Slice 7):** applying a newly downloaded App Store build
   (pinned release & recovery keys, signed self-upgrade release manifest, external swap helper
   for macOS `.dmg`/bundle and Windows running-exe swap, 60 s health rollback with `bad_seq`,
@@ -280,7 +330,7 @@ scripts/devnet-proof.sh
 
 Evidence (redacted logs, redacted `runner-report.json`, `summary.json`, `teardown.json`) is
 written outside git to `EVIDENCE_DIR` (default
-`~/x0x-review/app-store-gates/slice6a/devnet-evidence/<run-id>`).
+`~/x0x-review/app-store-gates/slice6b/devnet-evidence/<run-id>`).
 
 ## Run
 
@@ -315,8 +365,10 @@ Options: `app-store [data-dir] [--picture file.png]` (or `app-store --help` / `-
 | `actions_tests.blood` | unit tests for Scam/seeded/incomplete-trust/target blocking, two-developer path isolation, staging nonce isolation, existing-install preservation, verified download/install flows, and confirmed `join_store` + `GET /stores` policy verification |
 | `launch.blood` | fail-closed CLI app launcher: fixed `bin/<app_id>` entrypoint validation, pre-launch archive + installed-tree tamper check, strict launch gate + empty compiled-in first-party allowlist, direct `spawn_io` execution with Stop abort, bounded cleaned output, local bounded JSONL launch records, and fail-quiet local crash-history warnings |
 | `launch_tests.blood` | unit and real OS sandboxed-launch tests covering empty allowlist, entrypoint checks, tamper verification, every gate row, bounded records, local crash-history reader/warnings, and real sandboxed `bin/toy.hello` execution |
-| `publish.blood` | canonical 11-field `AppManifest` v1 builder, `POST /agent/sign` + self-verify `SignedManifestEnvelope` publishing (`put_signed_envelope`), attestation/heartbeat publishing (`put_value`, requiring `Published`), and read-only `ant file cost` quotes (zero upload) |
-| `publish_tests.blood` | offline unit tests for canonical manifest round-trip, topic/key validation, confirmation gate, `SavedNotPublished` failure handling, and read-only cost quotes |
+| `publish.blood` | canonical 11-field `AppManifest` v1 builder, `POST /agent/sign` + self-verify `SignedManifestEnvelope` publishing (`put_signed_envelope`), attestation/heartbeat publishing (`put_value`, requiring `Published`), 5-minute preview freshness check, and read-only `ant file cost` quotes (zero upload) |
+| `publish_tests.blood` | offline unit tests for canonical manifest round-trip, topic/key validation, confirmation gate, `SavedNotPublished` failure handling, 300-char note cap, empty policy check, preview expiry, and read-only cost quotes |
+| `incident.blood` | opt-in incident report (`x0x-app-store.incident.v1`) builder from explicit fields, strict `deny_unknown_fields` parser (<= 2048 B, note <= 256 chars), explicit local crash prefill extractor, and fail-closed host-path/secret detector |
+| `incident_tests.blood` | offline unit tests for incident report round-trip, unknown-field denial, 300-char note cap, fail-closed secret/path rejection, and crash prefill extraction |
 | `devnet_runner.blood` | non-shipping `x0x_app_store.devnet_runner.main` CLI called by `scripts/devnet-proof.sh` on `studio1` (opt-in gated, `--evm-network local` + `--devnet-manifest` only, fresh consumer `join_store`, cross-writer refusal, real sandboxed `toy.hello` + `hostile.probe` + crash-probe E2E, never packaged) |
 | `view.blood` | pure Blood UI layout, pre-alpha banner, startup recovery banners, `x0xd` + `ant` status bar with Cancel/Retry/Start controls, incomplete-trust warning, sanitized catalog cards + local crash badges, on-demand `ant` confirm box, Join Store (`self_keyed`) panel, pre-alpha POC Publish panel, Sandbox Launch Summary Card (with crash history and multiline AppArmor instructions), and action controls |
 | `view_tests.blood` | unit tests for status formatting, selection preservation & transient `/stores` preservation, recovery/bootstrap rendering, seeded/incomplete-trust button hiding, Join Store UI, crash-history warnings, and ConfirmCard invalidation/preservation |

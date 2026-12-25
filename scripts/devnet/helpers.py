@@ -207,12 +207,13 @@ def cmd_setup_cluster(dev_dir: str, rev_dir: str, con_dir: str, topic: str) -> i
         except Exception:
             pass
 
-    # Consumer explicitly trusts Reviewer (Web-of-Trust setup) via /contacts as well.
+    # Consumer explicitly trusts Reviewer (Web-of-Trust setup) via PATCH /contacts/:id
+    # so imported machines and dm_capabilities from the card are preserved.
     st_tr, tr_body = http_json(
-        "POST",
-        f"{con_base}/contacts",
+        "PATCH",
+        f"{con_base}/contacts/{rev_id}",
         con_tok,
-        {"agent_id": rev_id, "trust_level": "trusted"},
+        {"trust_level": "trusted"},
     )
     if st_tr not in (200, 201):
         print(f"consumer failed to trust reviewer: HTTP {st_tr} {tr_body}", file=sys.stderr)
@@ -254,6 +255,53 @@ def cmd_setup_cluster(dev_dir: str, rev_dir: str, con_dir: str, topic: str) -> i
         )
         return 1
 
+    # Opt-in owner identity disclosure on the 3 isolated devnet nodes so each node's
+    # owner-signed AgentCertificate propagates over gossip discovery; x0xd's stranger DM
+    # request queue (`queued_pending_approval` -> GET /direct/requests) requires a verified
+    # sender owner certificate (otherwise non-trusted DMs receive `reject_unverified_sender`).
+    for role, base, tok in [("dev", dev_base, dev_tok), ("rev", rev_base, rev_tok), ("con", con_base, con_tok)]:
+        st_an, an_body = http_json(
+            "POST",
+            f"{base}/announce",
+            tok,
+            {"include_user_identity": True, "human_consent": True},
+        )
+        if st_an != 200 or an_body.get("ok") is not True:
+            print(f"{role} POST /announce (user identity) failed: HTTP {st_an} {an_body}", file=sys.stderr)
+            return 1
+
+    cert_deadline = time.monotonic() + 30.0
+    certs_converged = False
+    last_announce_at = time.monotonic()
+    while time.monotonic() < cert_deadline:
+        st_dc, dc_body = http_json("GET", f"{dev_base}/agents/discovered/{con_id}", dev_tok, timeout=3.0)
+        st_cd, cd_body = http_json("GET", f"{con_base}/agents/discovered/{dev_id}", con_tok, timeout=3.0)
+        dev_sees_con_owner = st_dc == 200 and isinstance((dc_body.get("agent") or {}).get("user_id"), str)
+        con_sees_dev_owner = st_cd == 200 and isinstance((cd_body.get("agent") or {}).get("user_id"), str)
+        if dev_sees_con_owner and con_sees_dev_owner:
+            certs_converged = True
+            break
+        if time.monotonic() - last_announce_at >= 3.0:
+            for _, base, tok in [("dev", dev_base, dev_tok), ("con", con_base, con_tok)]:
+                try:
+                    http_json(
+                        "POST",
+                        f"{base}/announce",
+                        tok,
+                        {"include_user_identity": True, "human_consent": True},
+                        timeout=3.0,
+                    )
+                except Exception:
+                    pass
+            last_announce_at = time.monotonic()
+        time.sleep(0.5)
+    if not certs_converged:
+        print(
+            "dev and con failed to converge verified owner identity announcements within 30s",
+            file=sys.stderr,
+        )
+        return 1
+
     # Developer creates the self_keyed store; Reviewer joins it with explicit self_keyed policy.
     # Consumer is intentionally left unjoined here so devnet_runner proves the exact UI join_store
     # + post-join GET /stores policy verification path on a fresh consumer node.
@@ -288,6 +336,7 @@ def cmd_setup_cluster(dev_dir: str, rev_dir: str, con_dir: str, topic: str) -> i
                 "rev_agent_id": rev_id,
                 "con_agent_id": con_id,
                 "distinct_agent_ids": True,
+                "owner_certs_converged": True,
                 "mesh_peer_counts": {"dev": last_counts[0], "rev": last_counts[1], "con": last_counts[2]},
             }
         )
@@ -295,7 +344,7 @@ def cmd_setup_cluster(dev_dir: str, rev_dir: str, con_dir: str, topic: str) -> i
     return 0
 
 
-def cmd_run_runner(runner_bin: str, spec_path: str, out_path: str, devnet_manifest: str) -> int:
+def cmd_run_runner(runner_bin: str, spec_path: str, out_path: str, devnet_manifest: str, *extra_args: str) -> int:
     # Extract the Anvil devnet test wallet key in memory ONLY for the child process.
     # Never print, log, or copy the key or manifest.
     manifest = json.load(open(devnet_manifest, "r", encoding="utf-8"))
@@ -317,7 +366,7 @@ def cmd_run_runner(runner_bin: str, spec_path: str, out_path: str, devnet_manife
     child_env["X0X_DEVNET_PROOF_OPT_IN"] = "1"
     child_env["SECRET_KEY"] = wallet_key
 
-    proc = subprocess.run([runner_bin, "--spec", spec_path, "--out", out_path], env=child_env)
+    proc = subprocess.run([runner_bin, *extra_args, "--spec", spec_path, "--out", out_path], env=child_env)
     return proc.returncode
 
 
@@ -325,20 +374,34 @@ def cmd_redact_file(src_path: str, dst_path: str, *secret_files: str) -> int:
     secrets = []
     for sf in secret_files:
         if not sf or not os.path.isfile(sf):
-            continue
-        raw = open(sf, "r", encoding="utf-8", errors="replace").read().strip()
+            print(f"redact-file failed: expected secret file missing: {sf!r}", file=sys.stderr)
+            return 1
+        try:
+            raw = open(sf, "r", encoding="utf-8", errors="replace").read().strip()
+        except OSError as exc:
+            print(f"redact-file failed: could not read secret file {sf!r}: {exc}", file=sys.stderr)
+            return 1
         if sf.endswith(".json"):
             try:
                 obj = json.loads(raw)
-                evm = obj.get("evm") or {}
-                for cand in (evm.get("wallet_private_key"), obj.get("wallet_private_key")):
-                    if isinstance(cand, str) and len(cand) >= 16:
-                        secrets.append(cand)
-                        if cand.startswith("0x"):
-                            secrets.append(cand[2:])
-            except Exception:
-                pass
-        elif len(raw) >= 8:
+            except Exception as exc:
+                print(f"redact-file failed: unparseable manifest JSON {sf!r}: {exc}", file=sys.stderr)
+                return 1
+            evm = obj.get("evm") or {}
+            found_key = False
+            for cand in (evm.get("wallet_private_key"), obj.get("wallet_private_key")):
+                if isinstance(cand, str) and len(cand) >= 16:
+                    secrets.append(cand)
+                    if cand.startswith("0x"):
+                        secrets.append(cand[2:])
+                    found_key = True
+            if not found_key:
+                print(f"redact-file failed: manifest {sf!r} yielded no wallet key", file=sys.stderr)
+                return 1
+        else:
+            if len(raw) < 8:
+                print(f"redact-file failed: secret file {sf!r} yielded secret shorter than 8 chars", file=sys.stderr)
+                return 1
             secrets.append(raw)
 
     text = open(src_path, "r", encoding="utf-8", errors="replace").read()
@@ -348,9 +411,16 @@ def cmd_redact_file(src_path: str, dst_path: str, *secret_files: str) -> int:
     text = re.sub(r"(?i)(Wallet key:\s*)\S+", r"\1[REDACTED]", text)
     text = re.sub(r"(?i)(SECRET_KEY=)\S+", r"\1[REDACTED]", text)
     tmp_dst = f"{dst_path}.redact.tmp.{os.getpid()}"
-    with open(tmp_dst, "w", encoding="utf-8") as out_f:
-        out_f.write(text)
-    os.replace(tmp_dst, dst_path)
+    try:
+        with open(tmp_dst, "w", encoding="utf-8") as out_f:
+            out_f.write(text)
+        os.replace(tmp_dst, dst_path)
+    except Exception:
+        try:
+            os.unlink(tmp_dst)
+        except OSError:
+            pass
+        raise
     return 0
 
 
@@ -390,6 +460,15 @@ REQUIRED_REPORT_BOOLS = (
     "hostile_sandboxed_denied_real_con_token_and_port",
     "crash_probe_recorded",
     "crash_history_warning_reported",
+    "neg_unconfirmed_dm_and_incident_no_send",
+    "neg_incident_report_secret_refused",
+    "neg_stranger_gating_honest",
+    "dm_consumer_to_dev_delivered_and_receipt_ok",
+    "neg_reused_logical_id_409",
+    "neg_accept_once_leaves_not_trusted",
+    "dm_dev_reply_read_via_history",
+    "incident_report_delivered_verbatim_clean",
+    "neg_queued_offline_send_cancels",
 )
 
 
@@ -401,7 +480,7 @@ def cmd_verify_report(report_path: str) -> int:
     failed = [k for k in REQUIRED_REPORT_BOOLS if report.get(k) is not True]
     if failed:
         print(
-            f"runner-report.json failed required Slice 6a assertions: {', '.join(failed)} "
+            f"runner-report.json failed required Slice 6b assertions: {', '.join(failed)} "
             f"(error={report.get('error')!r})",
             file=sys.stderr,
         )

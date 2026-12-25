@@ -28,7 +28,7 @@
 #   HOSTILE_PROBE_BIN  Path to prebuilt hostile.probe binary (from Mac or built via BLOOD)
 #   APP_STORE_BIN      Optional packaged App Store binary to run in --picture mode against consumer
 #   GIT_SHA            Optional explicit 40-hex git commit SHA (validated & cross-checked vs .git)
-#   EVIDENCE_DIR       Output directory outside git (default: ~/x0x-review/app-store-gates/slice6a/devnet-evidence/<run-id>)
+#   EVIDENCE_DIR       Output directory outside git (default: ~/x0x-review/app-store-gates/slice6b/devnet-evidence/<run-id>)
 #   SYNC_TIMEOUT_SECS  Catalog sync timeout in seconds (default: 90)
 set -euo pipefail
 
@@ -50,6 +50,7 @@ fi
 ANT_BIN="${ANT_BIN:-$HOME/x0x-review/app-store-gates/bin/ant}"
 DEVNET_START_BIN="${DEVNET_START_BIN:-$HOME/x0x-review/app-store-gates/ant-target/release/examples/start-local-devnet}"
 X0XD_BIN="${X0XD_BIN:-$HOME/.local/bin/x0xd}"
+X0X_BIN="${X0X_BIN:-$(dirname "$X0XD_BIN")/x0x}"
 ANVIL_BIN="${ANVIL_BIN:-/opt/homebrew/bin/anvil}"
 BLOOD="${BLOOD:-}"
 DEVNET_RUNNER="${DEVNET_RUNNER:-}"
@@ -60,10 +61,10 @@ GIT_SHA="${GIT_SHA:-}"
 SYNC_TIMEOUT_SECS="${SYNC_TIMEOUT_SECS:-90}"
 
 RUN_ID="$(date -u +%Y%m%dt%H%M%Sz)-$$"
-EVIDENCE_BASE="${EVIDENCE_DIR:-$HOME/x0x-review/app-store-gates/slice6a/devnet-evidence/$RUN_ID}"
+EVIDENCE_BASE="${EVIDENCE_DIR:-$HOME/x0x-review/app-store-gates/slice6b/devnet-evidence/$RUN_ID}"
 
-# Validate GIT_SHA (Fable 6): resolve from git when unset, require exact 40 lowercase hex,
-# and cross-check against `git rev-parse HEAD` whenever .git exists.
+# Validate GIT_SHA (Fable 6 / PR #9 Fable 5): resolve from git when unset, require exact 40 lowercase hex,
+# cross-check against `git rev-parse HEAD`, and refuse a dirty tracked working tree whenever .git exists.
 if [[ -z "$GIT_SHA" ]]; then
   if [[ -e "$ROOT/.git" ]]; then
     GIT_SHA="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)"
@@ -79,6 +80,10 @@ if [[ -e "$ROOT/.git" ]]; then
     echo "ERROR: GIT_SHA='$GIT_SHA' does not match git rev-parse HEAD ('$HEAD_SHA')" >&2
     exit 2
   fi
+  if [[ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null || true)" ]]; then
+    echo "ERROR: refusing devnet proof from a dirty git working tree; commit or stash tracked changes first" >&2
+    exit 2
+  fi
 fi
 
 # Ensure evidence directory is outside this git checkout.
@@ -89,7 +94,7 @@ case "$EVIDENCE_BASE" in
     ;;
 esac
 
-for bin in "$ANT_BIN" "$DEVNET_START_BIN" "$X0XD_BIN" "$ANVIL_BIN"; do
+for bin in "$ANT_BIN" "$DEVNET_START_BIN" "$X0XD_BIN" "$X0X_BIN" "$ANVIL_BIN"; do
   if [[ ! -x "$bin" ]]; then
     echo "ERROR: required executable missing or not executable: $bin" >&2
     exit 1
@@ -130,6 +135,9 @@ DEVNET_PID=""
 X0XD_DEV_PID=""
 X0XD_REV_PID=""
 X0XD_CON_PID=""
+X0XD_DEV_STARTED=0
+X0XD_REV_STARTED=0
+X0XD_CON_STARTED=0
 ALLOCATED_PORTS=()
 DEVNET_MANIFEST=""
 DEVNET_MANIFEST_SNAP=""
@@ -175,17 +183,31 @@ cleanup() {
 
   set +e
   # 1. Collect secret files BEFORE stopping devnet (SIGINT removes devnet-manifest.json).
+  # Always redact from the pre-stop snapshot (DEVNET_MANIFEST_SNAP), never the live
+  # DEVNET_MANIFEST path that start-local-devnet itself deletes on SIGINT.
+  # Stay fail-closed (PR #9 Fable 4): once devnet produced a manifest or an x0xd node
+  # became ready, unconditionally pass its expected secret file path so cmd_redact_file
+  # returns non-zero if an expected secret is genuinely missing.
   if [[ -n "$DEVNET_MANIFEST" && -f "$DEVNET_MANIFEST" && -d "$RUN_DIR/work" ]]; then
     DEVNET_MANIFEST_SNAP="$RUN_DIR/work/.devnet-manifest.snapshot.json"
     cp "$DEVNET_MANIFEST" "$DEVNET_MANIFEST_SNAP" 2>/dev/null || true
     chmod 600 "$DEVNET_MANIFEST_SNAP" 2>/dev/null || true
   fi
   local secret_files=()
-  [[ -n "$DEVNET_MANIFEST_SNAP" && -f "$DEVNET_MANIFEST_SNAP" ]] && secret_files+=("$DEVNET_MANIFEST_SNAP")
-  [[ -n "$DEVNET_MANIFEST" && -f "$DEVNET_MANIFEST" ]] && secret_files+=("$DEVNET_MANIFEST")
-  [[ -f "$RUN_DIR/x0x-dev/api-token" ]] && secret_files+=("$RUN_DIR/x0x-dev/api-token")
-  [[ -f "$RUN_DIR/x0x-rev/api-token" ]] && secret_files+=("$RUN_DIR/x0x-rev/api-token")
-  [[ -f "$RUN_DIR/x0x-con/api-token" ]] && secret_files+=("$RUN_DIR/x0x-con/api-token")
+  if [[ -n "$DEVNET_MANIFEST_SNAP" ]]; then
+    secret_files+=("$DEVNET_MANIFEST_SNAP")
+  elif [[ -n "$DEVNET_MANIFEST" ]]; then
+    secret_files+=("$RUN_DIR/work/.devnet-manifest.snapshot.json")
+  fi
+  if (( X0XD_DEV_STARTED == 1 )) || [[ -f "$RUN_DIR/x0x-dev/api-token" ]]; then
+    secret_files+=("$RUN_DIR/x0x-dev/api-token")
+  fi
+  if (( X0XD_REV_STARTED == 1 )) || [[ -f "$RUN_DIR/x0x-rev/api-token" ]]; then
+    secret_files+=("$RUN_DIR/x0x-rev/api-token")
+  fi
+  if (( X0XD_CON_STARTED == 1 )) || [[ -f "$RUN_DIR/x0x-con/api-token" ]]; then
+    secret_files+=("$RUN_DIR/x0x-con/api-token")
+  fi
 
   # 2. Stop recorded x0xd processes cleanly first, then start-local-devnet (SIGINT removes manifest + stops anvil).
   stop_pgrp "$X0XD_CON_PID" TERM 5
@@ -429,24 +451,34 @@ log_level = "info"
 bootstrap_peers = ["127.0.0.1:$DEV_P2P", "127.0.0.1:$REV_P2P"]
 TOML
 
+echo "Creating isolated per-node owner keys (user.key) inside RUN_DIR..."
+for role in dev rev con; do
+  X0X_HOME="$RUN_DIR/x0x-$role/x0x-home" HOME="$RUN_DIR/x0x-$role/home" \
+    XDG_CONFIG_HOME="$RUN_DIR/x0x-$role/xdg-config" XDG_DATA_HOME="$RUN_DIR/x0x-$role/xdg-data" \
+    "$X0X_BIN" user-id create "$RUN_DIR/x0x-$role/identity/user.key" --json >/dev/null
+done
+
 echo "Starting 3 isolated x0xd nodes (network_id=$NET_ID)..."
 X0XD_DEV_PID="$(X0X_HOME="$RUN_DIR/x0x-dev/x0x-home" HOME="$RUN_DIR/x0x-dev/home" \
   XDG_CONFIG_HOME="$RUN_DIR/x0x-dev/xdg-config" XDG_DATA_HOME="$RUN_DIR/x0x-dev/xdg-data" \
   python3 "$HELPERS" spawn-pgrp "$RUN_DIR/logs/x0xd-dev.log" \
   "$X0XD_BIN" --config "$RUN_DIR/x0x-dev.toml" --no-hard-coded-bootstrap --disable-peer-cache --skip-update-check)"
 python3 "$HELPERS" wait-x0xd "$RUN_DIR/x0x-dev" 30 >/dev/null
+X0XD_DEV_STARTED=1
 
 X0XD_REV_PID="$(X0X_HOME="$RUN_DIR/x0x-rev/x0x-home" HOME="$RUN_DIR/x0x-rev/home" \
   XDG_CONFIG_HOME="$RUN_DIR/x0x-rev/xdg-config" XDG_DATA_HOME="$RUN_DIR/x0x-rev/xdg-data" \
   python3 "$HELPERS" spawn-pgrp "$RUN_DIR/logs/x0xd-rev.log" \
   "$X0XD_BIN" --config "$RUN_DIR/x0x-rev.toml" --no-hard-coded-bootstrap --disable-peer-cache --skip-update-check)"
 python3 "$HELPERS" wait-x0xd "$RUN_DIR/x0x-rev" 30 >/dev/null
+X0XD_REV_STARTED=1
 
 X0XD_CON_PID="$(X0X_HOME="$RUN_DIR/x0x-con/x0x-home" HOME="$RUN_DIR/x0x-con/home" \
   XDG_CONFIG_HOME="$RUN_DIR/x0x-con/xdg-config" XDG_DATA_HOME="$RUN_DIR/x0x-con/xdg-data" \
   python3 "$HELPERS" spawn-pgrp "$RUN_DIR/logs/x0xd-con.log" \
   "$X0XD_BIN" --config "$RUN_DIR/x0x-con.toml" --no-hard-coded-bootstrap --disable-peer-cache --skip-update-check)"
 python3 "$HELPERS" wait-x0xd "$RUN_DIR/x0x-con" 30 >/dev/null
+X0XD_CON_STARTED=1
 
 STORE_TOPIC="x0x/app-store/devnet-$RUN_ID"
 python3 "$HELPERS" setup-cluster "$RUN_DIR/x0x-dev" "$RUN_DIR/x0x-rev" "$RUN_DIR/x0x-con" "$STORE_TOPIC" \
@@ -478,10 +510,26 @@ with open(sys.argv[1], "w", encoding="utf-8") as f:
     json.dump(spec, f, indent=2)
 PY
 
-echo "Running x0x_app_store.devnet_runner..."
+echo "Running x0x_app_store.devnet_runner (Phase 1: online 4b/5b/6a/6b proofs)..."
 if ! python3 "$HELPERS" run-runner "$DEVNET_RUNNER" "$SPEC_FILE" "$REPORT_FILE" "$DEVNET_MANIFEST"; then
   PROOF_EXIT=1
-  echo "ERROR: devnet_runner failed (see $REPORT_FILE)" >&2
+  echo "ERROR: devnet_runner Phase 1 failed (see $REPORT_FILE)" >&2
+  exit 1
+fi
+
+echo "Stopping developer x0xd by recorded PID ($X0XD_DEV_PID) for Slice 6b offline queued-send cancel proof..."
+stop_pgrp "$X0XD_DEV_PID" TERM 5
+if kill -0 "$X0XD_DEV_PID" 2>/dev/null || kill -0 -- "-$X0XD_DEV_PID" 2>/dev/null; then
+  PROOF_EXIT=1
+  echo "ERROR: developer x0xd PID $X0XD_DEV_PID survived stop_pgrp before offline-cancel phase" >&2
+  exit 1
+fi
+X0XD_DEV_PID=""
+
+echo "Running x0x_app_store.devnet_runner (Phase 2: --offline-cancel queued DM cancel proof)..."
+if ! python3 "$HELPERS" run-runner "$DEVNET_RUNNER" "$SPEC_FILE" "$REPORT_FILE" "$DEVNET_MANIFEST" --offline-cancel; then
+  PROOF_EXIT=1
+  echo "ERROR: devnet_runner Phase 2 (--offline-cancel) failed (see $REPORT_FILE)" >&2
   exit 1
 fi
 
@@ -495,11 +543,11 @@ if ! python3 "$HELPERS" redact-file "$REPORT_FILE" "$REPORT_FILE" \
   exit 1
 fi
 
-# Step 6: Verify every Slice 6a (and carried-over Slice 4b/5b) assertion in runner-report.json.
+# Step 6: Verify every Slice 6b (and carried-over Slice 4b/5b/6a) assertion in runner-report.json.
 # The installed toy is NEVER executed unsandboxed here.
 if ! python3 "$HELPERS" verify-report "$REPORT_FILE"; then
   PROOF_EXIT=1
-  echo "ERROR: Slice 6a runner-report.json verification failed" >&2
+  echo "ERROR: Slice 6b runner-report.json verification failed" >&2
   exit 1
 fi
 
@@ -535,6 +583,13 @@ cat > "$EVIDENCE_BASE/summary.json" <<JSON
   "hostile_sandbox_denied_ok": true,
   "hostile_sandbox_denied_real_con_token_and_port": true,
   "crash_history_verified": true,
+  "dm_consumer_to_dev_delivered_and_receipt_ok": true,
+  "dm_dev_reply_read_via_history": true,
+  "incident_report_delivered_verbatim_clean": true,
+  "neg_stranger_gating_honest": true,
+  "neg_accept_once_leaves_not_trusted": true,
+  "neg_reused_logical_id_409": true,
+  "neg_queued_offline_send_cancels": true,
   "ui_picture_captured": $UI_PICTURE_CAPTURED,
   "runner_report": "runner-report.json",
   "teardown_report": "teardown.json"

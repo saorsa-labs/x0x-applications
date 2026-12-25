@@ -44,6 +44,22 @@ pub enum Msg {
     PreviewHeartbeat
     ConfirmPublishHeartbeat
     CancelReviewPreview
+    ToggleDmPanel
+    SetDmMessage(str)
+    PreviewDeveloperDm
+    ConfirmSendDm
+    RetryLastDm
+    CancelDmPreview
+    RefreshDmThread
+    CheckDmReceipt
+    CancelQueuedDm
+    AcceptHeldDmOnce(str)
+    DropHeldDm(str)
+    PrefillIncidentReport
+    CloseIncidentReport
+    SetIncidentNote(str)
+    SelectIncidentRecipient(str)
+    PreviewIncidentReport
     Quit
 }
 
@@ -208,6 +224,387 @@ pub fn prepare_heartbeat_preview(
             false
         }
     }
+}
+
+/// Interactive Developer DM and opt-in Incident Report draft state.
+/// - No local DM thread storage: history is read from local `x0xd` only while open.
+/// - Two-step Preview then explicit Confirm; pending preview cleared on any edit,
+///   selection change, agent change, or target listing/revocation/trust change.
+/// - Hidden and disabled in `--picture`/`--help`, and for seeded, revoked-dev, or self listings.
+pub struct DmDraft {
+    pub open: bool = false
+    pub message_text: str = ""
+    pub pending_preview: Option<x0x_app_store.actions.DmPreview> = .None
+    pub pending_target: Option<x0x_app_store.catalog.AppListing> = .None
+    pub preview_error: str = ""
+    pub last_status: str = ""
+    pub last_logical_id: str = ""
+    pub last_recipient_id: str = ""
+    pub last_can_cancel: bool = false
+    pub last_can_retry: bool = false
+    pub last_idemp_kind: Option<x0x_app_store.actions.DmPayloadKind> = .None
+    pub last_idemp_recipient_id: str = ""
+    pub last_idemp_message_bytes: str = ""
+    pub last_idemp_logical_id: str = ""
+    pub thread_peer_id: str = ""
+    pub thread_history: Option<x0x_base.dm.HistoryResult> = .None
+    pub held_requests: Vec<x0x_base.dm.HeldDirectRequest> = []
+    pub thread_error: str = ""
+    pub incident_open: bool = false
+    pub incident_prefill: Option<x0x_app_store.incident.CrashPrefill> = .None
+    pub incident_note: str = ""
+    pub incident_recipient_id: str = ""
+    pub incident_error: str = ""
+}
+
+pub fn has_trusted_contact(contacts: Vec<x0x_base.stores.Contact>, agent_id: str) -> bool {
+    for c in contacts {
+        if c.agent_id == agent_id && c.trust_level == "trusted" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn clear_dm_preview(mut d: DmDraft) {
+    d.pending_preview = .None
+    d.pending_target = .None
+    d.preview_error = ""
+    d.last_can_retry = false
+}
+
+pub fn clear_dm_idempotency_cache(mut d: DmDraft) {
+    d.last_idemp_kind = .None
+    d.last_idemp_recipient_id = ""
+    d.last_idemp_message_bytes = ""
+    d.last_idemp_logical_id = ""
+}
+
+pub fn clear_dm_thread_state(mut d: DmDraft) {
+    d.thread_peer_id = ""
+    d.thread_history = .None
+    d.held_requests = []
+    d.thread_error = ""
+}
+
+pub fn close_incident_draft(mut d: DmDraft) {
+    d.incident_open = false
+    d.incident_prefill = .None
+    d.incident_note = ""
+    d.incident_recipient_id = ""
+    d.incident_error = ""
+    clear_dm_preview(mut d)
+    clear_dm_idempotency_cache(mut d)
+}
+
+pub fn reset_dm_on_selection_change(mut d: DmDraft) {
+    clear_dm_preview(mut d)
+    clear_dm_idempotency_cache(mut d)
+    d.last_can_cancel = false
+    clear_dm_thread_state(mut d)
+    d.incident_open = false
+    d.incident_prefill = .None
+    d.incident_note = ""
+    d.incident_recipient_id = ""
+    d.incident_error = ""
+}
+
+/// Returns the active peer `dev_agent_id` to poll while the DM panel is open, or `""` when
+/// disabled (passive mode, closed panel, seeded listing, revoked dev, or self).
+pub fn active_dm_poll_peer(s: State) -> str {
+    if s.startup.mode != .Normal || !s.dm.open {
+        return ""
+    }
+    if s.selection_cleared || s.selected >= s.apps.len() {
+        return ""
+    }
+    let app = s.apps[s.selected]
+    if app.source != .LiveStore || !x0x_base.dm.is_64_lower_hex(app.dev_agent_id) {
+        return ""
+    }
+    if list_contains_str(s.revoked_ids.clone(), app.dev_agent_id) {
+        return ""
+    }
+    let local_agent = match s.status {
+        .Some(.Running(info)) => info.agent.agent_id.clone()
+        _ => ""
+    }
+    if local_agent.is_empty() || local_agent == app.dev_agent_id {
+        return ""
+    }
+    app.dev_agent_id.clone()
+}
+
+/// Returns true only when the cached thread snapshot matches the currently active DM peer.
+pub fn dm_thread_matches_active_peer(s: State) -> bool {
+    let active_peer = active_dm_poll_peer(s)
+    !active_peer.is_empty() && s.dm.thread_peer_id == active_peer
+}
+
+/// Builds a two-step Developer DM preview without making any network call.
+/// Reuses `last_idemp_logical_id` when recipient and verbatim message bytes are unchanged
+/// (so re-previewing after Queued/Held/504 cannot duplicate); allocates `logical_id` only
+/// after an edit, recipient change, delivery, cancellation, or 409 conflict.
+pub fn prepare_developer_dm_preview(
+    mut d: DmDraft,
+    app: x0x_app_store.catalog.AppListing,
+    logical_id: str,
+    now_secs: u64,
+    local_agent_id: str,
+    revoked_ids: Vec<str>,
+) -> bool {
+    clear_dm_preview(mut d)
+    let trimmed = d.message_text.trim()
+    let effective_lid = if d.last_idemp_kind == .Some(.DeveloperMessage)
+        && d.last_idemp_recipient_id == app.dev_agent_id
+        && d.last_idemp_message_bytes == trimmed
+        && !d.last_idemp_logical_id.is_empty()
+    {
+        d.last_idemp_logical_id.clone()
+    } else {
+        logical_id
+    }
+    match x0x_app_store.actions.build_developer_dm_preview(
+        app.clone(),
+        d.message_text.clone(),
+        effective_lid,
+        now_secs,
+        local_agent_id,
+        revoked_ids,
+    ) {
+        .Ok(prev) => {
+            d.last_idemp_kind = .Some(.DeveloperMessage)
+            d.last_idemp_recipient_id = prev.recipient_agent_id.clone()
+            d.last_idemp_message_bytes = prev.message_bytes.clone()
+            d.last_idemp_logical_id = prev.logical_id.clone()
+            d.pending_preview = .Some(move prev)
+            d.pending_target = .Some(app.clone())
+            true
+        }
+        .Err(why) => {
+            d.preview_error = move why
+            false
+        }
+    }
+}
+
+/// Explicitly prefills the incident report draft from a matching local crash record in
+/// already-loaded `records` (`s.launch_records`). Never runs automatically, never touches disk,
+/// and never writes back to `launch-records.jsonl`.
+pub fn prefill_incident_from_local_crash(
+    mut d: DmDraft,
+    app: x0x_app_store.catalog.AppListing,
+    records: Vec<x0x_app_store.launch.LaunchRecord>,
+) -> bool {
+    clear_dm_preview(mut d)
+    d.incident_error = ""
+    match x0x_app_store.incident.latest_crash_for_listing(records, app) {
+        .Some(pf) => {
+            d.incident_open = true
+            d.incident_prefill = .Some(move pf)
+            true
+        }
+        .None => {
+            d.incident_open = false
+            d.incident_prefill = .None
+            d.incident_error = "No matching local crash record found for this build."
+            false
+        }
+    }
+}
+
+/// Builds a two-step Incident Report DM preview (fail-closed on secrets/host paths).
+/// Recipient defaults to the listing's developer or a selected trusted contact from `trusted_contacts`.
+pub fn prepare_incident_dm_preview(
+    mut d: DmDraft,
+    app: x0x_app_store.catalog.AppListing,
+    logical_id: str,
+    now_secs: u64,
+    os_name: str,
+    os_arch: str,
+    local_agent_id: str,
+    trusted_contacts: Vec<x0x_base.stores.Contact>,
+    revoked_ids: Vec<str>,
+) -> bool {
+    clear_dm_preview(mut d)
+    d.incident_error = ""
+    let prefill = match d.incident_prefill {
+        .Some(pf) => pf.clone()
+        .None => {
+            d.incident_error = "Click 'Prefill from Local Crash' before previewing an incident report."
+            return false
+        }
+    }
+    let chosen_recipient = if d.incident_recipient_id.trim().is_empty() {
+        app.dev_agent_id.clone()
+    } else {
+        d.incident_recipient_id.trim()
+    }
+    let recipient_label = if chosen_recipient == app.dev_agent_id {
+        "Developer (${x0x_base.text.short_id(app.dev_agent_id, 12)}...)"
+    } else {
+        let lbl = "Trusted contact (${x0x_base.text.short_id(chosen_recipient, 12)}...)"
+        for c in trusted_contacts.clone() {
+            if c.agent_id == chosen_recipient {
+                if c.label is .Some(n) {
+                    lbl = "Trusted contact: ${x0x_base.text.clean(n, 32)} (${x0x_base.text.short_id(chosen_recipient, 10)}...)"
+                }
+                break
+            }
+        }
+        move lbl
+    }
+    match x0x_app_store.actions.build_incident_dm_preview(
+        app.clone(),
+        prefill,
+        d.incident_note.clone(),
+        chosen_recipient,
+        recipient_label,
+        logical_id,
+        now_secs,
+        os_name,
+        os_arch,
+        local_agent_id,
+        trusted_contacts,
+        revoked_ids,
+    ) {
+        .Ok(prev) => {
+            if d.last_idemp_kind == .Some(.IncidentReport)
+                && d.last_idemp_recipient_id == prev.recipient_agent_id
+                && d.last_idemp_message_bytes == prev.message_bytes
+                && !d.last_idemp_logical_id.is_empty()
+            {
+                prev.logical_id = d.last_idemp_logical_id.clone()
+            } else {
+                d.last_idemp_kind = .Some(.IncidentReport)
+                d.last_idemp_recipient_id = prev.recipient_agent_id.clone()
+                d.last_idemp_message_bytes = prev.message_bytes.clone()
+                d.last_idemp_logical_id = prev.logical_id.clone()
+            }
+            d.pending_preview = .Some(move prev)
+            d.pending_target = .Some(app.clone())
+            true
+        }
+        .Err(why) => {
+            d.incident_error = why.clone()
+            d.preview_error = move why
+            false
+        }
+    }
+}
+
+/// Applies an off-UI-thread DM action result to `DmDraft`.
+/// Matches send outcomes and failures against the current pending preview / cached
+/// `logical_id` so a late in-flight result never wipes newly typed text or mislabels
+/// a newer preview as retryable.
+pub fn apply_dm_action_result(mut d: DmDraft, res: x0x_app_store.actions.DmActionResult) {
+    match res {
+        .Sent { recipient_agent_id, logical_id, kind, outcome, summary } => {
+            d.last_status = x0x_base.text.clean(summary, 220)
+            d.last_logical_id = logical_id.clone()
+            d.last_recipient_id = recipient_agent_id.clone()
+            let matches_pending = match d.pending_preview {
+                .Some(prev) => prev.logical_id == logical_id
+                .None => false
+            }
+            let matches_idemp = !d.last_idemp_logical_id.is_empty() && d.last_idemp_logical_id == logical_id
+            match outcome {
+                .Delivered { .. } => {
+                    d.last_can_cancel = false
+                    if matches_pending {
+                        clear_dm_preview(mut d)
+                    }
+                    if matches_idemp {
+                        clear_dm_idempotency_cache(mut d)
+                    }
+                    if matches_pending || matches_idemp {
+                        match kind {
+                            .DeveloperMessage => { d.message_text = "" }
+                            .IncidentReport => { close_incident_draft(mut d) }
+                        }
+                    }
+                }
+                .Queued { .. } => {
+                    d.last_can_cancel = true
+                    if matches_pending {
+                        clear_dm_preview(mut d)
+                    }
+                }
+                .HeldPendingApproval { .. }
+                | .RejectedUnverifiedSender { .. }
+                | .RejectedByPolicy { .. } => {
+                    d.last_can_cancel = false
+                    if matches_pending {
+                        clear_dm_preview(mut d)
+                    }
+                }
+                .IdempotencyConflict { .. } => {
+                    d.last_can_cancel = false
+                    if matches_pending {
+                        clear_dm_preview(mut d)
+                    }
+                    if matches_idemp {
+                        clear_dm_idempotency_cache(mut d)
+                    }
+                }
+                .AckUnknown { .. } => {
+                    // Keep pending_preview + logical_id intact ONLY if it still matches this send.
+                    d.last_can_cancel = false
+                    if matches_pending {
+                        d.last_can_retry = true
+                    }
+                }
+            }
+        }
+        .ReceiptChecked { info, summary } => {
+            d.last_status = x0x_base.text.clean(summary, 220)
+            if d.last_logical_id.is_empty() || d.last_logical_id == info.logical_id {
+                d.last_can_cancel = info.status == "queued"
+            }
+        }
+        .QueuedCancelled { logical_id, summary } => {
+            d.last_status = x0x_base.text.clean(summary, 220)
+            if d.last_logical_id == logical_id {
+                d.last_can_cancel = false
+            }
+            if d.last_idemp_logical_id == logical_id {
+                clear_dm_idempotency_cache(mut d)
+            }
+        }
+        .RequestAcceptedOnce { summary, .. } | .RequestDropped { summary, .. } => {
+            d.last_status = x0x_base.text.clean(summary, 220)
+        }
+        .SendFailed { logical_id, summary } => {
+            d.last_status = x0x_base.text.clean(summary, 220)
+            if d.pending_preview is .Some(prev) {
+                if prev.logical_id == logical_id {
+                    d.last_can_retry = true
+                }
+            }
+        }
+        .Blocked(msg) => {
+            d.last_status = x0x_base.text.clean(msg, 200)
+        }
+        .Failed(msg) => {
+            d.last_status = x0x_base.text.clean(msg, 220)
+        }
+    }
+}
+
+/// Applies a DM poll snapshot only while the panel is open and `snap.peer_agent_id`
+/// matches the currently active DM peer (`expected_peer`).
+pub fn apply_dm_thread_snapshot(
+    mut d: DmDraft,
+    expected_peer: str,
+    snap: x0x_app_store.actions.DmThreadSnapshot,
+) {
+    if !d.open || expected_peer.is_empty() || snap.peer_agent_id != expected_peer {
+        return
+    }
+    d.thread_peer_id = snap.peer_agent_id.clone()
+    d.thread_history = snap.history.clone()
+    d.held_requests = snap.held_requests.clone()
+    d.thread_error = x0x_base.text.clean(snap.error, 180)
 }
 
 /// Pre-alpha POC Publish form state for signing and publishing a listing whose archive
@@ -433,12 +830,14 @@ pub struct State {
     pub startup: x0x_app_store.startup.StartupTracker = x0x_app_store.startup.StartupTracker {}
     pub join_store: JoinStoreDraft = JoinStoreDraft {}
     pub review: ReviewDraft = ReviewDraft {}
+    pub dm: DmDraft = DmDraft {}
     pub publish: PublishDraft = PublishDraft {}
     pub live_mode: bool = false
     pub stores_scanned: u64 = 0
     pub catalog_truncated: bool = false
     pub trust_complete: bool = true
     pub revoked_ids: Vec<str> = []
+    pub trusted_contacts: Vec<x0x_base.stores.Contact> = []
     pub data_dir: str = ""
     pub probed: bool = false
     pub ticks: u64 = 0
@@ -523,6 +922,10 @@ pub fn apply_catalog_update(mut s: State, cat: x0x_app_store.live.LiveCatalogRes
         .Some(app) => list_contains_str(s.revoked_ids.clone(), app.dev_agent_id)
         .None => false
     }
+    let prev_dm_revoked = match s.dm.pending_target {
+        .Some(app) => list_contains_str(s.revoked_ids.clone(), app.dev_agent_id)
+        .None => false
+    }
 
     if cat.transient_error && s.live_mode && !s.apps.is_empty() {
         s.trust_complete = false
@@ -530,6 +933,7 @@ pub fn apply_catalog_update(mut s: State, cat: x0x_app_store.live.LiveCatalogRes
             s.launch_ui = .Idle
         }
         clear_review_previews(mut s.review)
+        clear_dm_preview(mut s.dm)
         return
     }
     let had_identity = false
@@ -550,6 +954,7 @@ pub fn apply_catalog_update(mut s: State, cat: x0x_app_store.live.LiveCatalogRes
     s.catalog_truncated = cat.catalog_truncated
     s.trust_complete = cat.trust_complete
     s.revoked_ids = cat.revoked_ids.clone()
+    s.trusted_contacts = cat.trusted_contacts.clone()
     if cat.live_mode && !cat.apps.is_empty() {
         s.apps = cat.apps.clone()
         s.live_mode = true
@@ -600,6 +1005,33 @@ pub fn apply_catalog_update(mut s: State, cat: x0x_app_store.live.LiveCatalogRes
         ) {
             s.review.pending_heartbeat = .None
             s.review.pending_heartbeat_target = .None
+        }
+    }
+    if s.dm.pending_target is .Some(dm_app) {
+        let target_ok = confirm_card_target_unchanged(
+            dm_app,
+            prev_live_mode,
+            prev_trust_complete,
+            prev_dm_revoked,
+            s.live_mode,
+            s.trust_complete,
+            s.apps.clone(),
+            s.revoked_ids.clone(),
+        )
+        let recipient_ok = match s.dm.pending_preview {
+            .Some(prev) => {
+                if list_contains_str(s.revoked_ids.clone(), prev.recipient_agent_id) {
+                    false
+                } else if prev.is_trusted_contact_recipient {
+                    has_trusted_contact(s.trusted_contacts.clone(), prev.recipient_agent_id)
+                } else {
+                    true
+                }
+            }
+            .None => false
+        }
+        if !target_ok || !recipient_ok {
+            clear_dm_preview(mut s.dm)
         }
     }
 
@@ -1355,6 +1787,261 @@ priv fn review_panel(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn dm_panel(s: State, mut v: ui.View<Msg>) {
+    // Strictly hidden in --picture / --help and whenever no live listing is selected.
+    if s.startup.mode != .Normal { return }
+    if s.selection_cleared || s.selected >= s.apps.len() { return }
+    let app = s.apps[s.selected]
+    if app.source != .LiveStore { return }
+
+    let panel_st = v.style(ui.Style {
+        pad: ui.Insets.all(16.0)
+        radius: 14.0
+        corners: .Squircle
+        bg: .Some(ink(0x10162bu32, 1.0))
+        border_w: 1.0
+        border: .Some(ink(0x27325au32, 1.0))
+    })
+    let head_st = v.style(ui.Style { color: .Some(ink(0xffffffu32, 1.0)), font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD) })
+    let body_st = v.style(ui.Style { color: .Some(ink(0xcfd7f5u32, 0.92)), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let dim_st = v.style(ui.Style { color: .Some(ink(0x8c97beu32, 1.0)), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let caution_st = v.style(ui.Style { color: .Some(ink(0xffd166u32, 1.0)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    let warn_st = v.style(ui.Style { color: .Some(ink(0xff8a94u32, 1.0)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
+    let ok_st = v.style(ui.Style { color: .Some(ink(0x7ef0b4u32, 1.0)), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let field_st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 5.0)
+        radius: 6.0
+        corners: .Squircle
+        bg: .Some(ink(0x0b1020u32, 1.0))
+        border_w: 1.0
+        border: .Some(ink(0x2f3d6au32, 1.0))
+        color: .Some(ink(0xe8ecffu32, 1.0))
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
+    let box_st = v.style(ui.Style {
+        pad: ui.Insets.all(10.0)
+        radius: 8.0
+        corners: .Squircle
+        bg: .Some(ink(0x0d152cu32, 1.0))
+        border_w: 1.0
+        border: .Some(ink(0x3b4d85u32, 1.0))
+    })
+    let mono_st = v.style(ui.Style {
+        pad: ui.Insets.all(8.0)
+        radius: 6.0
+        corners: .Squircle
+        bg: .Some(ink(0x070b18u32, 1.0))
+        border_w: 1.0
+        border: .Some(ink(0x27325au32, 1.0))
+        color: .Some(ink(0xcfd7f5u32, 1.0))
+        font: ui.Font.sized(10.5, ui.FACE_REGULAR)
+    })
+    let fspec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: field_st }
+
+    let local_agent = match s.status {
+        .Some(.Running(info)) => info.agent.agent_id.clone()
+        _ => ""
+    }
+    let is_running = !local_agent.is_empty()
+    let dev_revoked = list_contains_str(s.revoked_ids.clone(), app.dev_agent_id)
+    let is_self = is_running && !app.dev_agent_id.is_empty() && local_agent == app.dev_agent_id
+    let dev_short = x0x_base.text.short_id(x0x_base.text.clean(app.dev_agent_id, 64), 16)
+    let matching_crash = x0x_app_store.incident.latest_crash_for_listing(s.launch_records.clone(), app.clone())
+
+    v.col("dm-panel", ui.Box { gap: 8.0, style: panel_st }) { mut v =>
+        v.row("dm-head", ui.Box { align: .Center }) { mut v =>
+            v.text("h", "Developer DM & Incident Report", head_st)
+            v.space()
+            badge(mut v, "dm-tag", "DIRECT DM", 0x1d2b53u32, 0xb8ccffu32)
+        }
+        if dev_revoked {
+            v.text_box("dm-rev", "Direct messaging is disabled: this listing's developer is revoked.", .Fill, .Hug, warn_st)
+            return
+        }
+        if is_self {
+            v.text_box("dm-self", "Direct messaging is disabled for your own listing (self).", .Fill, .Hug, dim_st)
+            return
+        }
+        v.text_box("dm-rec", "Developer recipient (locked): $dev_short...", .Fill, .Hug, dim_st)
+        let toggle_lbl = if s.dm.open { "Hide Developer DM" } else { "Open Developer DM" }
+        action_button(mut v, "dm-toggle", toggle_lbl, .ToggleDmPanel, 0x1d2b53u32, 0x283c72u32, 0xb8ccffu32)
+        if !s.dm.open {
+            return
+        }
+
+        v.text_box("dm-disc", x0x_app_store.actions.DM_PREVIEW_DISCLOSURE, .Fill, .Hug, caution_st)
+        v.row("dm-poll-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            action_button(mut v, "dm-refresh", "Refresh Replies", .RefreshDmThread, 0x262e4au32, 0x354066u32, 0xdbe5ffu32)
+            v.text("dm-poll-hint", "Polls every 6s while open", dim_st)
+        }
+
+        let thread_matches = dm_thread_matches_active_peer(s)
+
+        // Held inbound replies (accept-once with trust_sender:false or drop).
+        if thread_matches && !s.dm.held_requests.is_empty() {
+            v.col("dm-held", ui.Box { gap: 5.0, style: box_st }) { mut v =>
+                v.text("dm-held-h", "Held Replies (${s.dm.held_requests.len()}) — Accept Once never promotes contact trust", caution_st)
+                for i in 0..s.dm.held_requests.len() {
+                    let hr = s.dm.held_requests[i].clone()
+                    let pv = match hr.preview {
+                        .Some(p) => x0x_base.text.clean(p, 120)
+                        .None => "(no preview, ${hr.payload_bytes} B)"
+                    }
+                    v.text_box("dm-hr-p-$i", "Held: $pv", .Fill, .Hug, body_st)
+                    v.row("dm-hr-b-$i", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        action_button(mut v, "dm-hr-acc-$i", "Accept Once (no trust)", .AcceptHeldDmOnce(hr.id.clone()), 0x163829u32, 0x1f4f3au32, 0x7ef0b4u32)
+                        action_button(mut v, "dm-hr-drp-$i", "Drop", .DropHeldDm(hr.id.clone()), 0x451a24u32, 0x5d2431u32, 0xff8a94u32)
+                    }
+                }
+            }
+        }
+
+        // Thread history from local x0xd (no local App Store storage).
+        if thread_matches && !s.dm.thread_error.is_empty() {
+            v.text_box("dm-terr", s.dm.thread_error, .Fill, .Hug, warn_st)
+        }
+        if !thread_matches {
+            v.text_box("dm-th-wait", "Loading local x0xd DM history...", .Fill, .Hug, dim_st)
+        } else {
+            match s.dm.thread_history {
+                .None => {
+                    v.text_box("dm-th-wait", "Loading local x0xd DM history...", .Fill, .Hug, dim_st)
+                }
+                .Some(.Disabled(why)) => {
+                    v.text_box("dm-th-dis", x0x_base.text.clean(why, 200), .Fill, .Hug, caution_st)
+                }
+                .Some(.Records { messages, .. }) => {
+                    if messages.is_empty() {
+                        v.text_box("dm-th-empty", "No DM history with this developer on local x0xd.", .Fill, .Hug, dim_st)
+                    } else {
+                        v.col("dm-th-list", ui.Box { gap: 4.0, style: mono_st }) { mut v =>
+                            let shown_cap = std.num.min(messages.len(), 8u64)
+                            for i in 0..shown_cap {
+                                let m = messages[i].clone()
+                                let tag = if m.direction == .Inbound { "[IN]" } else { "[OUT]" }
+                                let st_part = match m.delivery_state {
+                                    .Some(ds) => " ($ds)"
+                                    .None => ""
+                                }
+                                let body_txt = match m.payload_text {
+                                    .Some(t) => x0x_base.text.clean(t, 160)
+                                    .None => "(${m.payload_bytes.len()} B binary)"
+                                }
+                                v.text_box("dm-m-$i", "$tag$st_part $body_txt", .Fill, .Hug, body_st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compose Developer DM (<= 4096 UTF-8 bytes)
+        v.text("dm-l-msg", "Message to Developer (<= 4096 UTF-8 bytes)", dim_st)
+        v.field("dm-f-msg", "Write message to developer", s.dm.message_text, fspec, { move t => .SetDmMessage(move t) })
+        v.row("dm-prev-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            action_button(mut v, "dm-prev", "Preview DM", .PreviewDeveloperDm, 0x1d2b53u32, 0x283c72u32, 0xb8ccffu32)
+        }
+
+        // Opt-in Incident Report (explicit user click to prefill from local crash record)
+        if matching_crash.is_some() && !s.dm.incident_open {
+            action_button(
+                mut v,
+                "dm-inc-prefill",
+                "Prefill Incident Report from Local Crash",
+                .PrefillIncidentReport,
+                0x423012u32,
+                0x574018u32,
+                0xffd166u32,
+            )
+        }
+        if s.dm.incident_open {
+            if s.dm.incident_prefill is .Some(pf) {
+                v.col("dm-inc-box", ui.Box { gap: 6.0, style: box_st }) { mut v =>
+                    v.text("dm-inc-h", "Opt-In Incident Report (confirmed DM only)", caution_st)
+                    v.text_box("dm-inc-disc", x0x_app_store.actions.INCIDENT_REPORT_DISCLOSURE, .Fill, .Hug, dim_st)
+                    v.text_box(
+                        "dm-inc-meta",
+                        "Build: ${x0x_base.text.clean(pf.app_id, 48)} seq ${pf.seq} (${x0x_base.text.clean(pf.target, 32)})  |  exit ${x0x_base.text.clean(pf.exit_kind, 16)}=${pf.exit_value}",
+                        .Fill,
+                        .Hug,
+                        body_st,
+                    )
+                    v.text("dm-inc-rec-lbl", "Recipient (Developer or read-only Trusted Contact):", dim_st)
+                    let dev_sel = s.dm.incident_recipient_id.trim().is_empty() || s.dm.incident_recipient_id.trim() == app.dev_agent_id
+                    let dev_bg = if dev_sel { 0x163829u32 } else { 0x1b2444u32 }
+                    let dev_fg = if dev_sel { 0x7ef0b4u32 } else { 0xb8c4eeu32 }
+                    action_button(mut v, "dm-inc-r-dev", "Developer ($dev_short...)", .SelectIncidentRecipient(""), dev_bg, 0x1f4f3au32, dev_fg)
+                    for i in 0..s.trusted_contacts.len() {
+                        let tc = s.trusted_contacts[i].clone()
+                        if tc.agent_id == local_agent || tc.agent_id == app.dev_agent_id { continue }
+                        let sel = s.dm.incident_recipient_id.trim() == tc.agent_id
+                        let tc_bg = if sel { 0x163829u32 } else { 0x1b2444u32 }
+                        let tc_fg = if sel { 0x7ef0b4u32 } else { 0xb8c4eeu32 }
+                        let tc_short = x0x_base.text.short_id(tc.agent_id, 12)
+                        let tc_lbl = match tc.label {
+                            .Some(l) => "Trusted: ${x0x_base.text.clean(l, 24)} ($tc_short...)"
+                            .None => "Trusted: $tc_short..."
+                        }
+                        action_button(mut v, "dm-inc-r-$i", tc_lbl, .SelectIncidentRecipient(tc.agent_id.clone()), tc_bg, 0x1f4f3au32, tc_fg)
+                    }
+                    v.text("dm-inc-l-note", "Optional Note (<= 256 chars; secrets/paths refused)", dim_st)
+                    v.field("dm-inc-f-note", "Optional crash note (no paths or tokens)", s.dm.incident_note, fspec, { move t => .SetIncidentNote(move t) })
+                    v.row("dm-inc-btns", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        action_button(mut v, "dm-inc-prev", "Preview Incident Report DM", .PreviewIncidentReport, 0x423012u32, 0x574018u32, 0xffd166u32)
+                        action_button(mut v, "dm-inc-close", "Close", .CloseIncidentReport, 0x262e4au32, 0x354066u32, 0xb8c4eeu32)
+                    }
+                }
+            }
+        }
+        if !s.dm.incident_error.is_empty() {
+            v.text_box("dm-inc-err", x0x_base.text.clean(s.dm.incident_error, 200), .Fill, .Hug, warn_st)
+        }
+        if !s.dm.preview_error.is_empty() && s.dm.preview_error != s.dm.incident_error {
+            v.text_box("dm-err", x0x_base.text.clean(s.dm.preview_error, 200), .Fill, .Hug, warn_st)
+        }
+
+        // Two-step Verbatim Preview + Confirm box
+        if s.dm.pending_preview is .Some(prev) {
+            let kind_lbl = if prev.kind == .IncidentReport {
+                "Incident Report DM Preview (<= 2048 B)"
+            } else {
+                "Developer DM Preview (<= 4096 B)"
+            }
+            v.col("dm-prev-box", ui.Box { gap: 5.0, style: box_st }) { mut v =>
+                v.text("dm-pv-h", kind_lbl, ok_st)
+                v.text_box("dm-pv-rec", "Recipient: ${x0x_base.text.clean(prev.recipient_label, 64)}  (${x0x_base.text.clean(prev.recipient_agent_id, 64)})", .Fill, .Hug, dim_st)
+                v.text_box("dm-pv-lid", "logical_id: ${x0x_base.text.clean(prev.logical_id, 128)}  |  ${prev.message_bytes.len()} B", .Fill, .Hug, dim_st)
+                v.text_box("dm-pv-disc", x0x_app_store.actions.DM_PREVIEW_DISCLOSURE, .Fill, .Hug, caution_st)
+                v.text_box("dm-pv-body", x0x_base.text.clean(prev.message_bytes, x0x_base.dm.MAX_DM_MESSAGE_BYTES), .Fill, .Hug, mono_st)
+                if is_running {
+                    v.row("dm-pv-btns", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        let go_lbl = if s.dm.last_can_retry { "Retry Send (same logical_id)" } else { "Confirm & Send DM" }
+                        let go_msg = if s.dm.last_can_retry { Msg.RetryLastDm } else { Msg.ConfirmSendDm }
+                        action_button(mut v, "dm-pv-go", go_lbl, go_msg, 0x163829u32, 0x1f4f3au32, 0x7ef0b4u32)
+                        action_button(mut v, "dm-pv-no", "Cancel", .CancelDmPreview, 0x262e4au32, 0x354066u32, 0xb8c4eeu32)
+                    }
+                } else {
+                    v.text_box("dm-pv-nox0x", "Start local x0xd to send this DM.", .Fill, .Hug, warn_st)
+                    action_button(mut v, "dm-pv-no", "Cancel", .CancelDmPreview, 0x262e4au32, 0x354066u32, 0xb8c4eeu32)
+                }
+            }
+        }
+
+        // Last send status, receipt check, and cancel queued send
+        if !s.dm.last_status.is_empty() {
+            v.text_box("dm-last", s.dm.last_status, .Fill, .Hug, body_st)
+        }
+        if !s.dm.last_logical_id.is_empty() && is_running {
+            v.row("dm-rcpt-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                action_button(mut v, "dm-rcpt", "Check Receipt", .CheckDmReceipt, 0x262e4au32, 0x354066u32, 0xdbe5ffu32)
+                if s.dm.last_can_cancel {
+                    action_button(mut v, "dm-cancel-q", "Cancel Queued Send", .CancelQueuedDm, 0x451a24u32, 0x5d2431u32, 0xff8a94u32)
+                }
+            }
+        }
+    }
+}
+
 priv fn join_store_panel(s: State, mut v: ui.View<Msg>) {
     let panel_st = v.style(ui.Style {
         pad: ui.Insets.all(16.0)
@@ -1623,6 +2310,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             v.scroll("side", ui.Box { w: .Fixed(360.0), h: .Fill, gap: 12.0 }) { mut v =>
                 detail_panel(s, mut v)
                 review_panel(s, mut v)
+                dm_panel(s, mut v)
                 join_store_panel(s, mut v)
                 publish_panel(s, mut v)
                 donations_panel(mut v)
@@ -1635,6 +2323,9 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         .SelectApp(i) => {
             if i < s.apps.len() {
+                if i != s.selected || s.selection_cleared {
+                    reset_dm_on_selection_change(mut s.dm)
+                }
                 s.selected = i
                 s.selection_cleared = false
                 if s.launch_ui is .ConfirmCard { .. } {
@@ -1650,6 +2341,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.launch_ui = .Idle
             }
             clear_review_previews(mut s.review)
+            reset_dm_on_selection_change(mut s.dm)
         }
         .CancelLaunchCard => {
             if !(s.launch_ui is .Running { .. }) {
@@ -1717,6 +2409,56 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .CancelReviewPreview => {
             clear_review_previews(mut s.review)
         }
+        .ToggleDmPanel => {
+            if s.startup.mode == .Normal {
+                s.dm.open = !s.dm.open
+                if !s.dm.open {
+                    clear_dm_preview(mut s.dm)
+                    clear_dm_thread_state(mut s.dm)
+                }
+            }
+        }
+        .SetDmMessage(t) => {
+            if s.startup.mode == .Normal {
+                if t != s.dm.message_text {
+                    clear_dm_idempotency_cache(mut s.dm)
+                }
+                s.dm.message_text = move t
+                clear_dm_preview(mut s.dm)
+            }
+        }
+        .CancelDmPreview => {
+            clear_dm_preview(mut s.dm)
+        }
+        .PrefillIncidentReport => {
+            if s.startup.mode == .Normal && !s.selection_cleared && s.selected < s.apps.len() {
+                let app = s.apps[s.selected].clone()
+                let _ = prefill_incident_from_local_crash(mut s.dm, app, s.launch_records.clone())
+            }
+        }
+        .CloseIncidentReport => {
+            close_incident_draft(mut s.dm)
+        }
+        .SetIncidentNote(t) => {
+            if s.startup.mode == .Normal {
+                if t != s.dm.incident_note {
+                    clear_dm_idempotency_cache(mut s.dm)
+                }
+                s.dm.incident_note = move t
+                s.dm.incident_error = ""
+                clear_dm_preview(mut s.dm)
+            }
+        }
+        .SelectIncidentRecipient(agent_id) => {
+            if s.startup.mode == .Normal {
+                if agent_id != s.dm.incident_recipient_id {
+                    clear_dm_idempotency_cache(mut s.dm)
+                }
+                s.dm.incident_recipient_id = move agent_id
+                s.dm.incident_error = ""
+                clear_dm_preview(mut s.dm)
+            }
+        }
         .Quit => cmds.quit()
         .Tick
         | .DownloadSelected
@@ -1736,6 +2478,15 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         | .PreviewAttestation
         | .ConfirmPublishAttestation
         | .PreviewHeartbeat
-        | .ConfirmPublishHeartbeat => {}
+        | .ConfirmPublishHeartbeat
+        | .PreviewDeveloperDm
+        | .ConfirmSendDm
+        | .RetryLastDm
+        | .RefreshDmThread
+        | .CheckDmReceipt
+        | .CancelQueuedDm
+        | .AcceptHeldDmOnce(_)
+        | .DropHeldDm(_)
+        | .PreviewIncidentReport => {}
     }
 }

@@ -16,6 +16,7 @@ pub enum Reading {
     Ant(x0x_base.ant.AntStatus)
     Catalog(x0x_app_store.live.LiveCatalogResult)
     Action(x0x_app_store.actions.ActionStatus)
+    DmThread(x0x_app_store.actions.DmThreadSnapshot)
     Launch {
         gen: u64
         state: x0x_app_store.view.LaunchUiState
@@ -39,6 +40,94 @@ priv struct LaunchRequest {
 const PROBE_INTERVAL_MS: u64 = 2000
 const CATALOG_BASE_INTERVAL_MS: u64 = 20_000
 const CATALOG_MAX_BACKOFF_MS: u64 = 60_000
+const DM_POLL_INTERVAL_MS: u64 = 6_000
+
+pub struct DmPollTarget {
+    pub open: bool = false
+    pub peer_agent_id: str = ""
+    pub refresh_gen: u64 = 0
+}
+
+pub fn update_dm_poll_target(
+    dm_poll: std.sync.Shared<std.sync.Mutex<DmPollTarget>>,
+    open: bool,
+    peer_agent_id: str,
+    bump_refresh: bool,
+) {
+    dm_poll.with_mutex({ mut st =>
+        let changed = st.open != open || st.peer_agent_id != peer_agent_id
+        st.open = open
+        st.peer_agent_id = peer_agent_id.clone()
+        if bump_refresh || (open && changed) {
+            st.refresh_gen += 1
+        }
+    })
+}
+
+pub fn bump_dm_poll_refresh(dm_poll: std.sync.Shared<std.sync.Mutex<DmPollTarget>>) {
+    dm_poll.with_mutex({ mut st =>
+        if st.open {
+            st.refresh_gen += 1
+        }
+    })
+}
+
+/// Bounded DM history & held-request poller.
+/// - Immediately exits in `--picture` / `--help` passive modes (ZERO `/history` or `/direct/*` calls).
+/// - Issues ZERO requests while the DM panel is closed (`open == false`).
+/// - Refreshes immediately on open, peer switch, after send/accept/drop, or on Refresh click,
+///   and polls every 6 s while open, stopping immediately when closed.
+priv fn dm_poll_worker(
+    mode: x0x_app_store.startup.StartupMode,
+    feed: std.sync.Channel<Reading>,
+    shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
+    dm_poll: std.sync.Shared<std.sync.Mutex<DmPollTarget>>,
+) needs { http.Client, std.tasks.Tasks } {
+    if mode != .Normal {
+        return
+    }
+    let last_gen: u64 = 0
+    let last_peer: str = ""
+    loop {
+        let (is_open, peer, req_gen) = dm_poll.with_mutex({ mut st =>
+            (st.open, st.peer_agent_id.clone(), st.refresh_gen)
+        })
+        if !is_open || !x0x_base.dm.is_64_lower_hex(peer) {
+            last_peer = ""
+            let stop = try { std.tasks.sleep(std.time.millis(250))?; false } catch { std.tasks.Cancelled {} => true }
+            if stop { break }
+            continue
+        }
+        let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+            match st.endpoint {
+                .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                .None => Option.None
+            }
+        })
+        let snap = x0x_app_store.actions.execute_refresh_dm_thread(ep_opt, peer.clone())
+        let _ = feed.try_send(Reading.DmThread(move snap))
+        last_gen = req_gen
+        last_peer = peer.clone()
+
+        let slept: u64 = 0
+        let cancelled = false
+        while slept < DM_POLL_INTERVAL_MS {
+            let (cur_open, cur_peer, cur_gen) = dm_poll.with_mutex({ mut st =>
+                (st.open, st.peer_agent_id.clone(), st.refresh_gen)
+            })
+            if !cur_open || cur_peer != last_peer || cur_gen != last_gen {
+                break
+            }
+            let stop = try { std.tasks.sleep(std.time.millis(250))?; false } catch { std.tasks.Cancelled {} => true }
+            if stop {
+                cancelled = true
+                break
+            }
+            slept += 250
+        }
+        if cancelled { break }
+    }
+}
 
 priv fn now_unix_secs() -> u64 needs { std.sys.Clock } {
     let ns = std.time.wall_ns()
@@ -267,7 +356,8 @@ priv fn action_worker(
     requests: std.sync.Channel<x0x_app_store.actions.ActionRequest>,
     feed: std.sync.Channel<Reading>,
     shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
-) needs { std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks } {
+    dm_poll: std.sync.Shared<std.sync.Mutex<DmPollTarget>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } {
     loop {
         match requests.try_recv() {
             .Ok(req) => {
@@ -308,7 +398,7 @@ priv fn action_worker(
                                     .None => Option.None
                                 }
                             })
-                            let res = x0x_app_store.actions.execute_publish_attestation(ep_opt, app, preview, user_confirmed)
+                            let res = x0x_app_store.actions.execute_publish_attestation(ep_opt, app, preview, user_confirmed, now_unix_secs())
                             if res is .AttestationPublished { .. } {
                                 bump_catalog_generation(shared_ep)
                             }
@@ -325,11 +415,94 @@ priv fn action_worker(
                                     .None => Option.None
                                 }
                             })
-                            let res = x0x_app_store.actions.execute_publish_heartbeat(ep_opt, app, preview, user_confirmed)
+                            let res = x0x_app_store.actions.execute_publish_heartbeat(ep_opt, app, preview, user_confirmed, now_unix_secs())
                             if res is .HeartbeatPublished { .. } {
                                 bump_catalog_generation(shared_ep)
                             }
                             move res
+                        }
+                    }
+                    .SendDm { app, preview, trusted_contacts, revoked_ids, user_confirmed } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.DmAction(.Blocked("Direct messaging is disabled in passive mode."))
+                        } else {
+                            let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+                                match st.endpoint {
+                                    .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                                    .None => Option.None
+                                }
+                            })
+                            let dm_res = x0x_app_store.actions.execute_send_dm(ep_opt, app, preview, trusted_contacts, revoked_ids, user_confirmed, now_unix_secs())
+                            if dm_res is .Sent { .. } {
+                                bump_dm_poll_refresh(dm_poll)
+                            }
+                            x0x_app_store.actions.ActionStatus.DmAction(move dm_res)
+                        }
+                    }
+                    .CheckDmReceipt { logical_id, recipient_agent_id } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.DmAction(.Blocked("DM receipt lookup is disabled in passive mode."))
+                        } else {
+                            let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+                                match st.endpoint {
+                                    .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                                    .None => Option.None
+                                }
+                            })
+                            x0x_app_store.actions.ActionStatus.DmAction(
+                                x0x_app_store.actions.execute_check_dm_receipt(ep_opt, logical_id, recipient_agent_id)
+                            )
+                        }
+                    }
+                    .CancelQueuedDm { logical_id, recipient_agent_id } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.DmAction(.Blocked("Cancel queued DM is disabled in passive mode."))
+                        } else {
+                            let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+                                match st.endpoint {
+                                    .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                                    .None => Option.None
+                                }
+                            })
+                            let dm_res = x0x_app_store.actions.execute_cancel_queued_dm(ep_opt, logical_id, recipient_agent_id)
+                            if dm_res is .QueuedCancelled { .. } {
+                                bump_dm_poll_refresh(dm_poll)
+                            }
+                            x0x_app_store.actions.ActionStatus.DmAction(move dm_res)
+                        }
+                    }
+                    .AcceptHeldDmOnce { request_id, peer_agent_id } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.DmAction(.Blocked("Accepting held DMs is disabled in passive mode."))
+                        } else {
+                            let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+                                match st.endpoint {
+                                    .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                                    .None => Option.None
+                                }
+                            })
+                            let dm_res = x0x_app_store.actions.execute_accept_held_dm_once(ep_opt, request_id, peer_agent_id)
+                            if dm_res is .RequestAcceptedOnce { .. } {
+                                bump_dm_poll_refresh(dm_poll)
+                            }
+                            x0x_app_store.actions.ActionStatus.DmAction(move dm_res)
+                        }
+                    }
+                    .DropHeldDm { request_id, peer_agent_id } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.DmAction(.Blocked("Dropping held DMs is disabled in passive mode."))
+                        } else {
+                            let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+                                match st.endpoint {
+                                    .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                                    .None => Option.None
+                                }
+                            })
+                            let dm_res = x0x_app_store.actions.execute_drop_held_dm(ep_opt, request_id, peer_agent_id)
+                            if dm_res is .RequestDropped { .. } {
+                                bump_dm_poll_refresh(dm_poll)
+                            }
+                            x0x_app_store.actions.ActionStatus.DmAction(move dm_res)
                         }
                     }
                     other => x0x_app_store.actions.run_action(other, data_dir, ant_fallback, env_vars.clone(), os, arch)
@@ -658,6 +831,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
         defer std.sync.Channel.release(move boot_tx)
         let shared_ep = std.sync.Shared.new_mutex<SharedEndpointState>(SharedEndpointState {})
         defer std.sync.Shared.release_mutex(move shared_ep)
+        let dm_poll = std.sync.Shared.new_mutex<DmPollTarget>(DmPollTarget {})
+        defer std.sync.Shared.release_mutex(move dm_poll)
         let x0x_gen = std.sync.Shared.new_atomic<u64>(0u64)
         defer std.sync.Shared.release_atomic(move x0x_gen)
         let ant_gen = std.sync.Shared.new_atomic<u64>(0u64)
@@ -672,8 +847,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
             let catalog_task = fork {
                 catalog_watch(host_target, feed, shared_ep)
             }
+            let dm_poll_task = fork {
+                dm_poll_worker(opts.mode, feed, shared_ep, dm_poll)
+            }
             let action_task = fork {
-                action_worker(opts.mode, opts.dir, opts.ant_fallback, env_snapshot, os, arch, action_tx, feed, shared_ep)
+                action_worker(opts.mode, opts.dir, opts.ant_fallback, env_snapshot, os, arch, action_tx, feed, shared_ep, dm_poll)
             }
             let launch_task = fork {
                 launch_worker(opts.mode, opts.dir, host_target, os, launch_tx, feed, launch_gen)
@@ -745,10 +923,17 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                         }
                                         if prev_agent != next_agent {
                                             x0x_app_store.view.clear_review_previews(mut s.review)
+                                            x0x_app_store.view.clear_dm_preview(mut s.dm)
+                                            x0x_app_store.view.clear_dm_idempotency_cache(mut s.dm)
+                                            x0x_app_store.view.clear_dm_thread_state(mut s.dm)
                                         }
                                         let next_cmd = x0x_app_store.startup.on_daemon_status(mut s.startup, st.clone())
                                         s.status = .Some(move st)
                                         s.probed = true
+                                        if prev_agent != next_agent {
+                                            let peer = x0x_app_store.view.active_dm_poll_peer(s)
+                                            update_dm_poll_target(dm_poll, s.dm.open && !peer.is_empty(), peer, false)
+                                        }
                                         if next_cmd is .Some(cmd) {
                                             store_gen(x0x_gen, s.startup.x0x_gen)
                                             if boot_tx.try_send(cmd).is_err() {
@@ -760,8 +945,21 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                         x0x_app_store.startup.on_ant_status(mut s.startup, ast.clone())
                                         s.ant_status = .Some(move ast)
                                     }
-                                    .Catalog(cat) => x0x_app_store.view.apply_catalog_update(mut s, cat)
-                                    .Action(act) => { s.action_status = move act }
+                                    .Catalog(cat) => {
+                                        x0x_app_store.view.apply_catalog_update(mut s, cat)
+                                        let peer = x0x_app_store.view.active_dm_poll_peer(s)
+                                        update_dm_poll_target(dm_poll, s.dm.open && !peer.is_empty(), peer, false)
+                                    }
+                                    .Action(act) => {
+                                        if act.clone() is .DmAction(dm_res) {
+                                            x0x_app_store.view.apply_dm_action_result(mut s.dm, dm_res)
+                                        }
+                                        s.action_status = move act
+                                    }
+                                    .DmThread(snap) => {
+                                        let active_peer = x0x_app_store.view.active_dm_poll_peer(s)
+                                        x0x_app_store.view.apply_dm_thread_snapshot(mut s.dm, active_peer, snap)
+                                    }
                                     .Launch { gen, state, records } => {
                                         if records is .Some(recs) {
                                             s.launch_records = move recs
@@ -1031,6 +1229,146 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                 store_gen(ant_gen, s.startup.ant_gen)
                             }
                         }
+                        .ToggleDmPanel => {
+                            x0x_app_store.view.on(mut s, .ToggleDmPanel, mut cmds)
+                            let peer = x0x_app_store.view.active_dm_poll_peer(s)
+                            update_dm_poll_target(dm_poll, s.dm.open && !peer.is_empty(), peer, s.dm.open)
+                        }
+                        .RefreshDmThread => {
+                            if opts.mode == .Normal && s.dm.open {
+                                let peer = x0x_app_store.view.active_dm_poll_peer(s)
+                                update_dm_poll_target(dm_poll, !peer.is_empty(), peer, true)
+                            }
+                        }
+                        .PreviewDeveloperDm => {
+                            if opts.mode == .Normal && !s.selection_cleared && s.selected < s.apps.len() {
+                                let app = s.apps[s.selected].clone()
+                                let local_agent = match s.status {
+                                    .Some(.Running(info)) => info.agent.agent_id.clone()
+                                    _ => ""
+                                }
+                                let lid = try { x0x_base.dm.generate_logical_id("appstore-dm")? } catch { _ => "" }
+                                let _ = x0x_app_store.view.prepare_developer_dm_preview(
+                                    mut s.dm,
+                                    app,
+                                    lid,
+                                    now_unix_secs(),
+                                    local_agent,
+                                    s.revoked_ids.clone(),
+                                )
+                            }
+                        }
+                        .PreviewIncidentReport => {
+                            if opts.mode == .Normal && !s.selection_cleared && s.selected < s.apps.len() {
+                                let app = s.apps[s.selected].clone()
+                                let local_agent = match s.status {
+                                    .Some(.Running(info)) => info.agent.agent_id.clone()
+                                    _ => ""
+                                }
+                                let lid = try { x0x_base.dm.generate_logical_id("appstore-inc")? } catch { _ => "" }
+                                let _ = x0x_app_store.view.prepare_incident_dm_preview(
+                                    mut s.dm,
+                                    app,
+                                    lid,
+                                    now_unix_secs(),
+                                    x0x_app_store.incident.os_name_for(os),
+                                    x0x_app_store.incident.os_arch_name_for(arch),
+                                    local_agent,
+                                    s.trusted_contacts.clone(),
+                                    s.revoked_ids.clone(),
+                                )
+                            }
+                        }
+                        .ConfirmSendDm | .RetryLastDm => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                if s.dm.pending_preview is .Some(prev) {
+                                    if s.dm.pending_target is .Some(app) {
+                                        if action_tx.try_send(.SendDm {
+                                            app: app.clone()
+                                            preview: prev.clone()
+                                            trusted_contacts: s.trusted_contacts.clone()
+                                            revoked_ids: s.revoked_ids.clone()
+                                            user_confirmed: true
+                                        }).is_ok() {
+                                            s.action_status = .Working("Sending confirmed DM (logical_id: ${x0x_base.text.clean(prev.logical_id, 48)})...")
+                                        } else {
+                                            s.action_status = .Failed("Action queue busy; please retry.")
+                                        }
+                                    } else {
+                                        s.action_status = .Blocked("Preview the DM before confirming.")
+                                    }
+                                } else {
+                                    s.action_status = .Blocked("Preview the DM before confirming.")
+                                }
+                            }
+                        }
+                        .CheckDmReceipt => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                if !s.dm.last_logical_id.is_empty() && !s.dm.last_recipient_id.is_empty() {
+                                    if action_tx.try_send(.CheckDmReceipt {
+                                        logical_id: s.dm.last_logical_id.clone()
+                                        recipient_agent_id: s.dm.last_recipient_id.clone()
+                                    }).is_ok() {
+                                        s.action_status = .Working("Checking DM receipt...")
+                                    } else {
+                                        s.action_status = .Failed("Action queue busy; please retry.")
+                                    }
+                                }
+                            }
+                        }
+                        .CancelQueuedDm => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                if s.dm.last_can_cancel && !s.dm.last_logical_id.is_empty() && !s.dm.last_recipient_id.is_empty() {
+                                    if action_tx.try_send(.CancelQueuedDm {
+                                        logical_id: s.dm.last_logical_id.clone()
+                                        recipient_agent_id: s.dm.last_recipient_id.clone()
+                                    }).is_ok() {
+                                        s.action_status = .Working("Cancelling queued DM...")
+                                    } else {
+                                        s.action_status = .Failed("Action queue busy; please retry.")
+                                    }
+                                }
+                            }
+                        }
+                        .AcceptHeldDmOnce(req_id) => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                let peer = x0x_app_store.view.active_dm_poll_peer(s)
+                                if !peer.is_empty() && s.dm.thread_peer_id == peer {
+                                    if action_tx.try_send(.AcceptHeldDmOnce {
+                                        request_id: req_id
+                                        peer_agent_id: peer
+                                    }).is_ok() {
+                                        s.action_status = .Working("Accepting held DM reply once (no trust change)...")
+                                    } else {
+                                        s.action_status = .Failed("Action queue busy; please retry.")
+                                    }
+                                }
+                            }
+                        }
+                        .DropHeldDm(req_id) => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                let peer = x0x_app_store.view.active_dm_poll_peer(s)
+                                if !peer.is_empty() && s.dm.thread_peer_id == peer {
+                                    if action_tx.try_send(.DropHeldDm {
+                                        request_id: req_id
+                                        peer_agent_id: peer
+                                    }).is_ok() {
+                                        s.action_status = .Working("Dropping held DM reply...")
+                                    } else {
+                                        s.action_status = .Failed("Action queue busy; please retry.")
+                                    }
+                                }
+                            }
+                        }
+                        .SelectApp(i) => {
+                            x0x_app_store.view.on(mut s, .SelectApp(i), mut cmds)
+                            let peer = x0x_app_store.view.active_dm_poll_peer(s)
+                            update_dm_poll_target(dm_poll, s.dm.open && !peer.is_empty(), peer, false)
+                        }
+                        .ClearSelection => {
+                            x0x_app_store.view.on(mut s, .ClearSelection, mut cmds)
+                            update_dm_poll_target(dm_poll, false, "", false)
+                        }
                         other => x0x_app_store.view.on(mut s, move other, mut cmds)
                     }
                 },
@@ -1050,6 +1388,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
             store_gen(launch_gen, s.launch_gen + 1)
             std.tasks.Task.cancel(move probe_task)
             std.tasks.Task.cancel(move catalog_task)
+            std.tasks.Task.cancel(move dm_poll_task)
             std.tasks.Task.cancel(move action_task)
             std.tasks.Task.cancel(move launch_task)
             std.tasks.Task.cancel(move boot_task)
