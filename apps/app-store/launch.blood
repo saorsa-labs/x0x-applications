@@ -25,6 +25,8 @@
 namespace x0x_app_store.launch
 
 pub const MAX_LAUNCH_RECORDS: u64 = 50
+pub const MAX_LAUNCH_RECORDS_FILE_BYTES: u64 = 262_144
+pub const MAX_LAUNCH_RECORD_LINE_BYTES: u64 = 4_096
 pub const MAX_CAPTURED_OUTPUT_BYTES: u64 = 16_384
 pub const MAX_DISPLAY_OUTPUT_CHARS: u64 = 4_096
 pub const LAUNCH_POLL_SLICE_NS: u64 = 40_000_000u64 // 40ms
@@ -519,33 +521,145 @@ pub fn launch_records_path(data_dir: str) -> str {
     }
 }
 
-/// Reads existing local launch records (ignoring malformed lines; returns empty if missing).
+/// Reads existing local launch records boundedly (fail-quiet on missing, symlink,
+/// non-regular, oversized, non-UTF-8, or corrupt files; ignores malformed lines and
+/// retains at most the last `MAX_LAUNCH_RECORDS` valid entries).
 pub fn read_launch_records(data_dir: str) -> Vec<LaunchRecord> needs { std.sys.Fs } {
     let path = launch_records_path(data_dir)
     if path.is_empty() { return [] }
+    let st = match try std.sys.Fs.lstat(path) {
+        .Ok(s) => s
+        .Err(_) => return []
+    }
+    if st.kind != std.sys.FileKind.File || st.len == 0u64 || st.len > MAX_LAUNCH_RECORDS_FILE_BYTES {
+        return []
+    }
     let text_opt: Option<str> = try std.sys.Fs.read_text(path)
     let text = match text_opt {
         .Some(t) => t
         .None => return []
     }
-    let out: Vec<LaunchRecord> = []
+    let parsed: Vec<LaunchRecord> = []
     let start: u64 = 0
     for i in 0..=text.len() {
         let at_end = i == text.len()
         if at_end || text.byte(i) == '\n' {
-            if i > start {
+            if i > start && (i - start) <= MAX_LAUNCH_RECORD_LINE_BYTES {
                 let line_v: view str = text[start..i]
                 let line = "$line_v".trim()
                 if !line.is_empty() {
                     if (try std.json.decode<LaunchRecord>(line)) is .Ok(rec) {
-                        out.push(move rec)
+                        parsed.push(move rec)
                     }
                 }
             }
             start = i + 1
         }
     }
+    if parsed.len() <= MAX_LAUNCH_RECORDS {
+        return move parsed
+    }
+    let trimmed: Vec<LaunchRecord> = []
+    let first = parsed.len() - MAX_LAUNCH_RECORDS
+    for j in first..parsed.len() {
+        trimmed.push(parsed[j].clone())
+    }
+    move trimmed
+}
+
+/// Local-only crash history summary for a specific `(dev_agent_id, app_id, seq)` build.
+/// Warning-only: never blocks launches, never auto-rolls back, never transmitted anywhere.
+@derive(Eq, Show)
+pub struct CrashHistorySummary {
+    pub total_launches: u64 = 0
+    pub crash_count: u64 = 0
+    pub non_zero_exits: u64 = 0
+    pub signal_exits: u64 = 0
+    pub last_crash_kind: str = ""
+    pub last_crash_value: i32 = 0
+}
+
+/// Returns true iff `rec` represents a non-zero exit code or signal termination.
+/// Clean exits (`code == 0`) and explicit Stop aborts (`aborted`) are not counted as crashes.
+pub fn is_crash_record(rec: LaunchRecord) -> bool {
+    if rec.exit_kind == "code" {
+        return rec.exit_value != 0i32
+    }
+    if rec.exit_kind == "signal" {
+        return true
+    }
+    false
+}
+
+/// Computes the local crash history summary for `(dev_agent_id, app_id, seq)` from `records`.
+pub fn summarize_crash_history_from_records(
+    records: Vec<LaunchRecord>,
+    dev_agent_id: str,
+    app_id: str,
+    seq: u64,
+) -> CrashHistorySummary {
+    let out = CrashHistorySummary {}
+    if dev_agent_id.is_empty() || app_id.is_empty() || seq == 0u64 {
+        return move out
+    }
+    for rec in records {
+        if rec.dev_agent_id != dev_agent_id || rec.app_id != app_id || rec.seq != seq {
+            continue
+        }
+        out.total_launches += 1
+        if rec.exit_kind == "code" && rec.exit_value != 0i32 {
+            out.non_zero_exits += 1
+            out.crash_count += 1
+            out.last_crash_kind = "code"
+            out.last_crash_value = rec.exit_value
+        } else if rec.exit_kind == "signal" {
+            out.signal_exits += 1
+            out.crash_count += 1
+            out.last_crash_kind = "signal"
+            out.last_crash_value = rec.exit_value
+        }
+    }
     move out
+}
+
+/// Reads `<data_dir>/app-store/launch-records.jsonl` fail-quietly and summarizes local crash
+/// history for `(dev_agent_id, app_id, seq)`.
+pub fn crash_history_for_app(
+    data_dir: str,
+    dev_agent_id: str,
+    app_id: str,
+    seq: u64,
+) -> CrashHistorySummary needs { std.sys.Fs } {
+    let recs = read_launch_records(data_dir)
+    summarize_crash_history_from_records(recs, dev_agent_id, app_id, seq)
+}
+
+/// Formats a compact badge label when at least one local crash is recorded (warning only).
+pub fn format_crash_badge(summary: CrashHistorySummary) -> Option<str> {
+    if summary.crash_count == 0u64 {
+        return .None
+    }
+    if summary.crash_count == 1u64 {
+        .Some("1 CRASH (LOCAL)")
+    } else {
+        .Some("${summary.crash_count} CRASHES (LOCAL)")
+    }
+}
+
+/// Formats a human-readable local-only crash history warning for listings and the Confirm Launch card.
+/// Returns `.None` when `summary.crash_count == 0`.
+pub fn format_crash_warning(summary: CrashHistorySummary) -> Option<str> {
+    if summary.crash_count == 0u64 {
+        return .None
+    }
+    let detail = if summary.non_zero_exits > 0 && summary.signal_exits > 0 {
+        "${summary.non_zero_exits} non-zero exit(s), ${summary.signal_exits} signal(s)"
+    } else if summary.signal_exits > 0 {
+        "${summary.signal_exits} signal exit(s), last signal ${summary.last_crash_value}"
+    } else {
+        "${summary.non_zero_exits} non-zero exit(s), last code ${summary.last_crash_value}"
+    }
+    .Some("Local crash history: ${summary.crash_count} crash(es) recorded for this build ($detail; warning only, local-only).")
 }
 
 /// Appends one `LaunchRecord` to `<data_dir>/app-store/launch-records.jsonl` atomically,

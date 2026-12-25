@@ -562,9 +562,13 @@ test "execute_sandboxed_launch runs installed bin/toy.hello sandboxed, records b
             return
         }
 
-        let host_target = match os {
-            .MacOs => x0x_app_store.manifest.TARGET_MACOS_AARCH64
-            _ => x0x_app_store.manifest.TARGET_LINUX_X86_64
+        let detected = x0x_app_store.manifest.current_host_target()
+        let host_target = if !detected.is_empty() {
+            detected
+        } else if os is .MacOs {
+            x0x_app_store.manifest.TARGET_MACOS_AARCH64
+        } else {
+            x0x_app_store.manifest.TARGET_LINUX_X86_64
         }
         let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
         let (pid_i, seed) = std.sys.Fs.temp_seed("launch-e2e")
@@ -634,5 +638,104 @@ test "execute_sandboxed_launch runs installed bin/toy.hello sandboxed, records b
             || -> bool { false },
         )
         assert r_tamper is .Err(.TreeTampered(.ExtraEntry(_)))
+    }
+}
+
+priv fn make_crash_rec(dev: str, app_id: str, seq: u64, kind: str, val: i32) -> LaunchRecord {
+    LaunchRecord {
+        app_id: app_id.clone()
+        dev_agent_id: dev.clone()
+        seq
+        target: "macos-aarch64"
+        ant_id: L_ANT
+        sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        backend: "macos-seatbelt"
+        started_at_ms: 1000
+        finished_at_ms: 1010
+        duration_ms: 10
+        exit_kind: kind.clone()
+        exit_value: val
+    }
+}
+
+test "crash history reader counts non-zero exits and signals per (dev_agent_id, app_id, seq), tolerates corrupt/oversized/missing files, and never blocks launch" {
+    // 1. Missing file -> quiet zero summary.
+    provide { std.sys.MemFs } {
+        let s0 = crash_history_for_app("/missing-dir", L_DEV_A, "toy.hello", 1u64)
+        assert s0.total_launches == 0 && s0.crash_count == 0
+        assert format_crash_warning(s0).is_none()
+        assert format_crash_badge(s0).is_none()
+    }
+
+    // 2. Mixed records: clean exit 0, aborted, non-zero exit 42, signal 9, plus other dev/app/seq.
+    let recs: Vec<LaunchRecord> = [
+        make_crash_rec(L_DEV_A, "toy.hello", 1u64, "code", 0i32)
+        make_crash_rec(L_DEV_A, "toy.hello", 1u64, "aborted", -1i32)
+        make_crash_rec(L_DEV_A, "toy.hello", 1u64, "code", 42i32)
+        make_crash_rec(L_DEV_A, "toy.hello", 1u64, "signal", 9i32)
+        make_crash_rec(L_DEV_A, "toy.hello", 2u64, "code", 7i32)
+        make_crash_rec(L_DEV_B, "toy.hello", 1u64, "code", 99i32)
+        make_crash_rec(L_DEV_A, "other.app", 1u64, "signal", 11i32)
+    ]
+    assert !is_crash_record(recs[0].clone())
+    assert !is_crash_record(recs[1].clone())
+    assert is_crash_record(recs[2].clone())
+    assert is_crash_record(recs[3].clone())
+
+    let s1 = summarize_crash_history_from_records(recs.clone(), L_DEV_A, "toy.hello", 1u64)
+    assert s1.total_launches == 4
+    assert s1.crash_count == 2
+    assert s1.non_zero_exits == 1
+    assert s1.signal_exits == 1
+    assert s1.last_crash_kind == "signal"
+    assert s1.last_crash_value == 9i32
+    assert format_crash_badge(s1.clone()) == .Some("2 CRASHES (LOCAL)")
+    match format_crash_warning(s1) {
+        .Some(w) => {
+            assert w.contains("2 crash(es)")
+            assert w.contains("1 non-zero exit(s), 1 signal(s)")
+            assert w.contains("warning only")
+        }
+        .None => assert false
+    }
+
+    let s2 = summarize_crash_history_from_records(recs.clone(), L_DEV_A, "toy.hello", 2u64)
+    assert s2.crash_count == 1 && s2.non_zero_exits == 1 && s2.signal_exits == 0
+    assert format_crash_badge(s2) == .Some("1 CRASH (LOCAL)")
+
+    // 3. Corrupt lines mixed with valid JSONL, oversized file, and symlink all fail quiet with no crash.
+    provide { std.sys.MemFs } {
+        let dir = "/crash-corrupt"
+        let path = launch_records_path(dir)
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
+        let valid_line = std.json.encode<LaunchRecord>(make_crash_rec(L_DEV_A, "toy.hello", 1u64, "code", 13i32))
+        std.sys.write_text(path.clone(), "{corrupt json\n\n$valid_line\nnot-json-at-all\n")?
+        let sc = crash_history_for_app(dir, L_DEV_A, "toy.hello", 1u64)
+        assert sc.crash_count == 1 && sc.last_crash_value == 13i32
+
+        // Oversized (> MAX_LAUNCH_RECORDS_FILE_BYTES) fails quiet -> empty summary.
+        let huge = std.bytes.Bytes.zeroed(MAX_LAUNCH_RECORDS_FILE_BYTES + 16u64)
+        std.sys.Fs.write(path.clone(), huge.into_vec())?
+        let sh = crash_history_for_app(dir, L_DEV_A, "toy.hello", 1u64)
+        assert sh.crash_count == 0 && sh.total_launches == 0
+
+        // Symlink at launch-records.jsonl fails quiet -> empty summary.
+        std.sys.Fs.remove(path.clone())?
+        std.sys.write_text("/outside-records", "$valid_line\n")?
+        std.sys.Fs.symlink("/outside-records", path)?
+        let ss = crash_history_for_app(dir, L_DEV_A, "toy.hello", 1u64)
+        assert ss.crash_count == 0 && ss.total_launches == 0
+    }
+
+    // 4. Crash history is warning-only: check_launch_gate still allows launch!
+    let (tgz, sha) = build_toy_archive_bytes(l_str_bytes("toy-binary-payload"))
+    let app = make_live_listing("toy.hello", L_DEV_A, "macos-aarch64", 1, sha, tgz.len(), .Good)
+    let policy = LaunchPolicy { first_party_dev_agents: [L_DEV_A] }
+    provide { std.sys.MemFs } {
+        let dir = "/crash-nonblocking"
+        stage_installed_app(dir, app.clone(), tgz.view_of())?
+        append_launch_record(dir, make_crash_rec(L_DEV_A, "toy.hello", 1u64, "code", 42i32))?
+        assert crash_history_for_app(dir, L_DEV_A, "toy.hello", 1u64).crash_count == 1
+        assert check_launch_gate(app.clone(), true, true, [app], [], dir, "macos-aarch64", .MacOs, policy) is .Allowed(_)
     }
 }

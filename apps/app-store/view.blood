@@ -30,10 +30,74 @@ pub enum Msg {
     PreviewPublishManifest
     QuotePublishCost
     ConfirmPublishListing
+    ToggleJoinStorePanel
+    SetJoinStoreTopic(str)
+    PickJoinStoreSuggestion(str)
+    PrepareJoinStore
+    ConfirmJoinStore
+    CancelJoinStore
     Quit
 }
 
 pub const AUTO_UPGRADE_STUB_LINE: str = "App Store updates: pre-alpha (startup journal recovery wired; no signed self-upgrade pinned)"
+
+pub const JOIN_STORE_CONFIRM_NOTICE: str = "Joining this self_keyed store syncs its app listings to your local x0xd, writes nothing on your behalf, and trusts no reviewers."
+
+/// Curated pre-alpha directory store suggestion. Clicking a suggestion ONLY fills the topic
+/// input field and NEVER auto-joins.
+@derive(Eq, Show)
+pub struct CuratedStoreSuggestion {
+    pub label: str
+    pub topic: str
+    pub note: str
+}
+
+/// Curated pre-alpha store picker entries.
+/// Ships EMPTY until a real first-party `x0x/app-store/...` topic is officially pinned
+/// (no invented official topics).
+pub fn curated_store_suggestions() -> Vec<CuratedStoreSuggestion> {
+    []
+}
+
+/// Interactive `join_store` form state (`x0x/app-store/` prefix, `self_keyed` policy only).
+pub struct JoinStoreDraft {
+    pub open: bool = false
+    pub topic: str = ""
+    pub pending_confirm_topic: Option<str> = .None
+    pub validation_error: str = ""
+}
+
+pub fn clear_join_store_confirm(mut d: JoinStoreDraft) {
+    d.pending_confirm_topic = .None
+    d.validation_error = ""
+}
+
+/// Fills the topic field from a curated picker suggestion. NEVER auto-joins or confirms.
+pub fn pick_join_store_suggestion(mut d: JoinStoreDraft, topic: str) {
+    d.topic = topic.clone()
+    d.pending_confirm_topic = .None
+    d.validation_error = ""
+}
+
+/// Validates `d.topic` strictly via `publish.validate_topic` (`x0x/app-store/` prefix,
+/// bounded length, safe ASCII chars, no control chars, no `..`, no trailing `/`) and opens
+/// the explicit confirmation step without issuing any network call.
+pub fn prepare_join_store(mut d: JoinStoreDraft) -> bool {
+    d.pending_confirm_topic = .None
+    d.validation_error = ""
+    let trimmed = d.topic.trim()
+    match try x0x_app_store.publish.validate_topic(trimmed) {
+        .Ok(()) => {
+            d.topic = trimmed.clone()
+            d.pending_confirm_topic = .Some(move trimmed)
+            true
+        }
+        .Err(err) => {
+            d.validation_error = "Invalid store topic: ${x0x_base.text.clean(std.text.show(err), 140)}"
+            false
+        }
+    }
+}
 
 /// Pre-alpha POC Publish form state for signing and publishing a listing whose archive
 /// is ALREADY uploaded to Autonomi. Never invokes `ant file upload` and holds no wallet keys.
@@ -153,6 +217,7 @@ pub enum LaunchUiState {
         confirmed_tone: x0x_app_store.catalog.WotTone
         caution_acknowledged: bool
         caution_warning: str
+        crash_warning: str = ""
         blocked_reason: str
         can_confirm: bool
     }
@@ -171,11 +236,13 @@ pub enum LaunchUiState {
     Failed {
         app_id: str
         reason: str
+        instructions: str = ""
     }
 }
 
 /// Evaluates the strict launch gate for `app` and builds the Sandbox & Permission Summary Card
 /// state (never auto-launches; requires a second explicit click on Confirm Launch when allowed).
+/// Surfaces any local crash-history warning for `(dev_agent_id, app_id, seq)` as warning-only.
 pub fn build_launch_confirm_card(
     s: State,
     app: x0x_app_store.catalog.AppListing,
@@ -189,6 +256,19 @@ pub fn build_launch_confirm_card(
     let backend = x0x_base.sandbox.backend_for_os(os)
     let b_label = x0x_base.sandbox.backend_label(backend)
     let denials = x0x_base.sandbox.denial_summary()
+    let disk_recs = if !s.data_dir.is_empty() {
+        x0x_app_store.launch.read_launch_records(s.data_dir)
+    } else {
+        []
+    }
+    let crash_recs = if !disk_recs.is_empty() { disk_recs } else { s.launch_records.clone() }
+    let crash_sum = x0x_app_store.launch.summarize_crash_history_from_records(
+        crash_recs,
+        app.dev_agent_id,
+        app.id,
+        app.seq,
+    )
+    let crash_warn = x0x_app_store.launch.format_crash_warning(crash_sum) ?? ""
     match x0x_app_store.launch.check_launch_gate(
         app.clone(),
         s.live_mode,
@@ -207,6 +287,7 @@ pub fn build_launch_confirm_card(
             backend_label: move b_label
             denials: move denials
             caution_warning: move plan.caution_warning
+            crash_warning: move crash_warn
             blocked_reason: ""
             can_confirm: true
         }
@@ -217,6 +298,7 @@ pub fn build_launch_confirm_card(
             backend_label: move b_label
             denials: move denials
             caution_warning: ""
+            crash_warning: move crash_warn
             blocked_reason: move reason
             can_confirm: false
         }
@@ -241,8 +323,10 @@ pub struct State {
     pub action_status: x0x_app_store.actions.ActionStatus = .Idle
     pub launch_ui: LaunchUiState = .Idle
     pub launch_gen: u64 = 0
+    pub launch_records: Vec<x0x_app_store.launch.LaunchRecord> = []
     pub recovery: x0x_app_store.startup.StartupRecoveryOutcome = x0x_app_store.startup.StartupRecoveryOutcome {}
     pub startup: x0x_app_store.startup.StartupTracker = x0x_app_store.startup.StartupTracker {}
+    pub join_store: JoinStoreDraft = JoinStoreDraft {}
     pub publish: PublishDraft = PublishDraft {}
     pub live_mode: bool = false
     pub stores_scanned: u64 = 0
@@ -264,20 +348,71 @@ priv fn same_listing_identity(
     a.id == id && a.dev_agent_id == dev_agent_id && a.publisher == publisher && a.target == target
 }
 
+priv fn list_contains_str(list: Vec<str>, needle: str) -> bool {
+    for item in list {
+        if item == needle { return true }
+    }
+    false
+}
+
+priv fn confirm_card_target_unchanged(
+    card_app: x0x_app_store.catalog.AppListing,
+    prev_live_mode: bool,
+    prev_trust_complete: bool,
+    prev_revoked: bool,
+    cur_live_mode: bool,
+    cur_trust_complete: bool,
+    cur_apps: Vec<x0x_app_store.catalog.AppListing>,
+    cur_revoked_ids: Vec<str>,
+) -> bool {
+    if cur_live_mode != prev_live_mode || cur_trust_complete != prev_trust_complete {
+        return false
+    }
+    if list_contains_str(cur_revoked_ids, card_app.dev_agent_id) != prev_revoked {
+        return false
+    }
+    for cur in cur_apps {
+        if cur.source == card_app.source
+            && cur.id == card_app.id
+            && cur.dev_agent_id == card_app.dev_agent_id
+            && cur.target == card_app.target
+            && cur.version == card_app.version
+            && cur.seq == card_app.seq
+            && cur.ant_id == card_app.ant_id
+            && cur.sha256 == card_app.sha256
+            && cur.byte_size == card_app.byte_size
+            && cur.wot_tone == card_app.wot_tone
+            && cur.wot_badge == card_app.wot_badge
+        {
+            return true
+        }
+    }
+    false
+}
+
 /// Applies a catalog poll update while preserving UI selection:
-/// - Closes any open `LaunchUiState.ConfirmCard` so a stale card can never confirm a listing
-///   whose WoT tone or trust status changed since the card was opened.
+/// - Keeps an open `LaunchUiState.ConfirmCard` open across unchanged catalog polls; closes it
+///   immediately whenever the target listing's trust/version/seq/digest/revocation/availability
+///   actually changes or a transient scan error drops `trust_complete` (worker-side
+///   `verify_launch_acknowledgement` remains the fail-closed backstop).
 /// - On a transient `/stores` or `/health` scan error while live listings are already displayed,
 ///   keeps the last live catalog and selection intact and marks `trust_complete = false` (Fable #11).
 /// - If the user cleared selection (Escape), keeps selection cleared (`selected = apps.len()`).
 /// - Otherwise preserves the selected listing by `(id, dev_agent_id, publisher, target)` identity
 ///   rather than raw list index when the catalog ordering or membership changes.
 pub fn apply_catalog_update(mut s: State, cat: x0x_app_store.live.LiveCatalogResult) {
-    if s.launch_ui is .ConfirmCard { .. } {
-        s.launch_ui = .Idle
+    let prev_live_mode = s.live_mode
+    let prev_trust_complete = s.trust_complete
+    let prev_revoked = match s.launch_ui {
+        .ConfirmCard { app, .. } => list_contains_str(s.revoked_ids.clone(), app.dev_agent_id)
+        _ => false
     }
+
     if cat.transient_error && s.live_mode && !s.apps.is_empty() {
         s.trust_complete = false
+        if s.launch_ui is .ConfirmCard { .. } {
+            s.launch_ui = .Idle
+        }
         return
     }
     let had_identity = false
@@ -304,6 +439,21 @@ pub fn apply_catalog_update(mut s: State, cat: x0x_app_store.live.LiveCatalogRes
     } else {
         s.apps = x0x_app_store.catalog.seeded_apps()
         s.live_mode = false
+    }
+
+    if s.launch_ui is .ConfirmCard { app: card_app, .. } {
+        if !confirm_card_target_unchanged(
+            card_app,
+            prev_live_mode,
+            prev_trust_complete,
+            prev_revoked,
+            s.live_mode,
+            s.trust_complete,
+            s.apps.clone(),
+            s.revoked_ids.clone(),
+        ) {
+            s.launch_ui = .Idle
+        }
     }
 
     if s.selection_cleared {
@@ -604,6 +754,17 @@ priv fn app_card(s: State, idx: u64, mut v: ui.View<Msg>) {
     } else {
         "Select for Download & Verify (PRE-ALPHA)"
     }
+    let crash_badge: Option<str> = if s.startup.mode == .Normal && app.source == .LiveStore {
+        let cs = x0x_app_store.launch.summarize_crash_history_from_records(
+            s.launch_records.clone(),
+            app.dev_agent_id,
+            app.id,
+            app.seq,
+        )
+        x0x_app_store.launch.format_crash_badge(cs)
+    } else {
+        .None
+    }
 
     v.col_at("app", idx, ui.Box { gap: 8.0, style: card_st }) { mut v =>
         v.on_click(.SelectApp(idx))
@@ -611,6 +772,9 @@ priv fn app_card(s: State, idx: u64, mut v: ui.View<Msg>) {
             v.text("name", name, name_st)
             badge(mut v, "ver", "v$version (seq ${app.seq})", 0x1e294eu32, 0xb8c4eeu32)
             badge(mut v, "price", price, 0x163829u32, 0x8be36fu32)
+            if crash_badge is .Some(cb) {
+                badge(mut v, "crash", cb, 0x423012u32, 0xffd166u32)
+            }
             v.space()
             badge(mut v, "wot", wot_badge, wot_bg, wot_fg)
         }
@@ -637,6 +801,7 @@ priv fn detail_panel(s: State, mut v: ui.View<Msg>) {
     let label_st = v.style(ui.Style { color: .Some(ink(0x8c97beu32, 1.0)), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
     let val_st = v.style(ui.Style { color: .Some(ink(0xe8ecffu32, 1.0)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
     let warn_st = v.style(ui.Style { color: .Some(ink(0xff8a94u32, 1.0)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
+    let caution_st = v.style(ui.Style { color: .Some(ink(0xffd166u32, 1.0)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
     let status_st = v.style(ui.Style { color: .Some(ink(0xb8ccffu32, 1.0)), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
 
     let title_lbl = if s.live_mode { "Selected Live Listing" } else { "Selected Toy App (PRE-ALPHA)" }
@@ -664,6 +829,17 @@ priv fn detail_panel(s: State, mut v: ui.View<Msg>) {
             v.text("l-auto", "WoT Auto-Apply: $auto_lbl  |  Size: ${app.byte_size} B", label_st)
             v.text("l-ant", "Content Address (canonical bare hex, displayed with ant::)", label_st)
             v.text_box("v-ant", ant_disp, .Fill, .Hug, val_st)
+            if s.startup.mode == .Normal && app.source == .LiveStore {
+                let cs = x0x_app_store.launch.summarize_crash_history_from_records(
+                    s.launch_records.clone(),
+                    app.dev_agent_id,
+                    app.id,
+                    app.seq,
+                )
+                if x0x_app_store.launch.format_crash_warning(cs) is .Some(cw) {
+                    v.text_box("v-crash-warn", x0x_base.text.clean(cw, 220), .Fill, .Hug, caution_st)
+                }
+            }
 
             match detail_action_mode(s, app.clone()) {
                 .BlockedScam => {
@@ -767,7 +943,7 @@ priv fn launch_section(s: State, mut v: ui.View<Msg>) {
 
     match s.launch_ui {
         .Idle => {}
-        .ConfirmCard { app, backend_label, denials, caution_warning, blocked_reason, can_confirm, .. } => {
+        .ConfirmCard { app, backend_label, denials, caution_warning, crash_warning, blocked_reason, can_confirm, .. } => {
             let (wot_bg, wot_fg) = wot_colors(app.wot_tone)
             let short_dev = x0x_base.text.short_id(x0x_base.text.clean(app.dev_agent_id, 64), 12)
             let short_sha = x0x_base.text.short_id(x0x_base.text.clean(app.sha256, 64), 16)
@@ -791,8 +967,11 @@ priv fn launch_section(s: State, mut v: ui.View<Msg>) {
                 if !caution_warning.is_empty() {
                     v.text_box("lc-caution", x0x_base.text.clean(caution_warning, 220), .Fill, .Hug, caution_st)
                 }
+                if !crash_warning.is_empty() {
+                    v.text_box("lc-crash", x0x_base.text.clean(crash_warning, 240), .Fill, .Hug, caution_st)
+                }
                 if !blocked_reason.is_empty() || !can_confirm {
-                    v.text_box("lc-blocked", x0x_base.text.clean(blocked_reason, 260), .Fill, .Hug, warn_st)
+                    v.text_box("lc-blocked", x0x_base.text.clean(blocked_reason, 400), .Fill, .Hug, warn_st)
                     v.row("lc-btns", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                         action_button(mut v, "lc-close", "Close", .CancelLaunchCard, 0x262e4au32, 0x354066u32, 0xb8c4eeu32)
                     }
@@ -840,12 +1019,121 @@ priv fn launch_section(s: State, mut v: ui.View<Msg>) {
                 }
             }
         }
-        .Failed { app_id, reason } => {
+        .Failed { app_id, reason, instructions } => {
             v.col("launch-fail", ui.Box { gap: 6.0, style: card_st }) { mut v =>
                 v.text("h", "Launch Refused: ${x0x_base.text.clean(app_id, 48)}", head_st)
-                v.text_box("lf-why", x0x_base.text.clean(reason, 260), .Fill, .Hug, warn_st)
+                v.text_box("lf-why", x0x_base.text.clean(reason, 512), .Fill, .Hug, warn_st)
+                if !instructions.is_empty() {
+                    let clean_inst = x0x_app_store.launch.clean_output_text(instructions, 1600)
+                    v.text_box("lf-inst", clean_inst, .Fill, .Hug, out_st)
+                }
                 v.row("lf-btns", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                     action_button(mut v, "lf-dismiss", "Dismiss", .CancelLaunchCard, 0x262e4au32, 0x354066u32, 0xb8c4eeu32)
+                }
+            }
+        }
+    }
+}
+
+priv fn join_store_panel(s: State, mut v: ui.View<Msg>) {
+    let panel_st = v.style(ui.Style {
+        pad: ui.Insets.all(16.0)
+        radius: 14.0
+        corners: .Squircle
+        bg: .Some(ink(0x10162bu32, 1.0))
+        border_w: 1.0
+        border: .Some(ink(0x27325au32, 1.0))
+    })
+    let head_st = v.style(ui.Style { color: .Some(ink(0xffffffu32, 1.0)), font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD) })
+    let body_st = v.style(ui.Style { color: .Some(ink(0xcfd7f5u32, 0.92)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let dim_st = v.style(ui.Style { color: .Some(ink(0x8c97beu32, 1.0)), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let warn_st = v.style(ui.Style { color: .Some(ink(0xff8a94u32, 1.0)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
+    let ok_st = v.style(ui.Style { color: .Some(ink(0x7ef0b4u32, 1.0)), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let field_st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 5.0)
+        radius: 6.0
+        corners: .Squircle
+        bg: .Some(ink(0x0b1020u32, 1.0))
+        border_w: 1.0
+        border: .Some(ink(0x2f3d6au32, 1.0))
+        color: .Some(ink(0xe8ecffu32, 1.0))
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
+    let confirm_st = v.style(ui.Style {
+        pad: ui.Insets.all(10.0)
+        radius: 8.0
+        corners: .Squircle
+        bg: .Some(ink(0x0d152cu32, 1.0))
+        border_w: 1.0
+        border: .Some(ink(0x3b4d85u32, 1.0))
+    })
+    let fspec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: field_st }
+    let is_normal = s.startup.mode == .Normal
+    let is_running = s.status is .Some(.Running(_))
+    let suggestions = curated_store_suggestions()
+
+    v.col("join-store", ui.Box { gap: 8.0, style: panel_st }) { mut v =>
+        v.row("hrow", ui.Box { align: .Center }) { mut v =>
+            v.text("h", "Join Store Directory", head_st)
+            v.space()
+            badge(mut v, "pol", "SELF_KEYED ONLY", 0x163829u32, 0x7ef0b4u32)
+        }
+        v.text_box(
+            "msg",
+            "Join an x0x/app-store/... directory store with explicit self_keyed policy verification.",
+            .Fill,
+            .Hug,
+            body_st,
+        )
+        if is_normal {
+            let toggle_lbl = if s.join_store.open { "Hide Join Store" } else { "Join Store (self_keyed)" }
+            action_button(mut v, "js-toggle", toggle_lbl, .ToggleJoinStorePanel, 0x1d2b53u32, 0x283c72u32, 0xb8ccffu32)
+            if s.join_store.open {
+                if suggestions.is_empty() {
+                    v.text_box(
+                        "js-curated-empty",
+                        "Curated picker: no official first-party store topics are pinned yet in pre-alpha. Enter an x0x/app-store/... topic below.",
+                        .Fill,
+                        .Hug,
+                        dim_st,
+                    )
+                } else {
+                    v.text("js-curated-lbl", "Curated suggestions (click to fill topic; never auto-joins):", dim_st)
+                    for i in 0..suggestions.len() {
+                        let sug = suggestions[i].clone()
+                        action_button(
+                            mut v,
+                            "js-sug-$i",
+                            "${x0x_base.text.clean(sug.label, 32)}: ${x0x_base.text.clean(sug.topic, 48)}",
+                            .PickJoinStoreSuggestion(sug.topic),
+                            0x1b2444u32,
+                            0x283666u32,
+                            0xdbe5ffu32,
+                        )
+                    }
+                }
+                v.text("js-l-topic", "Store Topic (must start with x0x/app-store/)", dim_st)
+                v.field("js-f-topic", "x0x/app-store/...", s.join_store.topic, fspec, { move t => .SetJoinStoreTopic(move t) })
+                v.row("js-prep-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    action_button(mut v, "js-prep", "Review & Prepare Join", .PrepareJoinStore, 0x1d2b53u32, 0x283c72u32, 0xb8ccffu32)
+                }
+                if !s.join_store.validation_error.is_empty() {
+                    v.text_box("js-err", x0x_base.text.clean(s.join_store.validation_error, 180), .Fill, .Hug, warn_st)
+                }
+                if s.join_store.pending_confirm_topic is .Some(t) {
+                    v.col("js-confirm-box", ui.Box { gap: 6.0, style: confirm_st }) { mut v =>
+                        v.text_box("js-cf-topic", "Topic: ${x0x_base.text.clean(t, 128)}  |  Policy: self_keyed", .Fill, .Hug, ok_st)
+                        v.text_box("js-cf-notice", JOIN_STORE_CONFIRM_NOTICE, .Fill, .Hug, body_st)
+                        if is_running {
+                            v.row("js-cf-btns", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                                action_button(mut v, "js-go", "Confirm Join (self_keyed)", .ConfirmJoinStore, 0x163829u32, 0x1f4f3au32, 0x7ef0b4u32)
+                                action_button(mut v, "js-cancel", "Cancel", .CancelJoinStore, 0x262e4au32, 0x354066u32, 0xb8c4eeu32)
+                            }
+                        } else {
+                            v.text_box("js-nox0x", "Start local x0xd to join this store.", .Fill, .Hug, warn_st)
+                            action_button(mut v, "js-cancel", "Cancel", .CancelJoinStore, 0x262e4au32, 0x354066u32, 0xb8c4eeu32)
+                        }
+                    }
                 }
             }
         }
@@ -1014,6 +1302,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             }
             v.scroll("side", ui.Box { w: .Fixed(360.0), h: .Fill, gap: 12.0 }) { mut v =>
                 detail_panel(s, mut v)
+                join_store_panel(s, mut v)
                 publish_panel(s, mut v)
                 donations_panel(mut v)
             }
@@ -1057,6 +1346,33 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .SetPublishSha256(t) => { s.publish.sha256 = move t; clear_publish_preview(mut s.publish) }
         .SetPublishByteSize(t) => { s.publish.byte_size = move t; clear_publish_preview(mut s.publish) }
         .SetPublishArchivePath(t) => { s.publish.archive_path = move t }
+        .ToggleJoinStorePanel => {
+            if s.startup.mode == .Normal {
+                s.join_store.open = !s.join_store.open
+                if !s.join_store.open {
+                    clear_join_store_confirm(mut s.join_store)
+                }
+            }
+        }
+        .SetJoinStoreTopic(t) => {
+            if s.startup.mode == .Normal {
+                s.join_store.topic = move t
+                clear_join_store_confirm(mut s.join_store)
+            }
+        }
+        .PickJoinStoreSuggestion(t) => {
+            if s.startup.mode == .Normal {
+                pick_join_store_suggestion(mut s.join_store, t)
+            }
+        }
+        .PrepareJoinStore => {
+            if s.startup.mode == .Normal {
+                let _ = prepare_join_store(mut s.join_store)
+            }
+        }
+        .CancelJoinStore => {
+            clear_join_store_confirm(mut s.join_store)
+        }
         .Quit => cmds.quit()
         .Tick
         | .DownloadSelected
@@ -1071,6 +1387,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         | .CancelAntInstall
         | .PreviewPublishManifest
         | .QuotePublishCost
-        | .ConfirmPublishListing => {}
+        | .ConfirmPublishListing
+        | .ConfirmJoinStore => {}
     }
 }
