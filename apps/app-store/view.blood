@@ -120,11 +120,16 @@ pub struct SelfUpgradeDraft {
     pub pending_preview: Option<SelfUpgradePreview> = .None
     pub preview_error: str = ""
     pub last_rollback_notice: str = ""
+    pub verifying_apply: bool = false
+    pub pending_apply_staged: Option<x0x_app_store.self_upgrade.StagedSelfUpgrade> = .None
+    pub last_apply_error: str = ""
 }
 
 pub fn clear_self_upgrade_preview(mut d: SelfUpgradeDraft) {
     d.pending_preview = .None
     d.preview_error = ""
+    d.verifying_apply = false
+    d.pending_apply_staged = .None
 }
 
 priv fn format_rollback_notice(r: x0x_app_store.startup.StartupRecoveryOutcome) -> str {
@@ -132,28 +137,36 @@ priv fn format_rollback_notice(r: x0x_app_store.startup.StartupRecoveryOutcome) 
         .Some(from_seq) => {
             let to_seq = r.prior_rollback_to_seq ?? x0x_app_store.startup.APP_STORE_RELEASE_SEQ
             let bad_seq = r.prior_rollback_bad_seq ?? from_seq
+            let restored_lbl = x0x_app_store.startup.format_restored_build_label(to_seq)
             let why = if r.prior_rollback_reason.is_empty() {
                 ""
             } else {
                 " (${x0x_base.text.clean(r.prior_rollback_reason, 80)})"
             }
-            "Rolled back upgrade seq $from_seq to v${x0x_app_store.startup.APP_STORE_VERSION} (seq $to_seq)$why; seq <= $bad_seq recorded bad and refused afterwards."
+            "Rolled back upgrade seq $from_seq to $restored_lbl$why; seq <= $bad_seq recorded bad and refused afterwards."
         }
         .None => ""
     }
 }
 
 /// Initializes the self-upgrade UI draft from startup mode, pre-window recovery outcome,
-/// and host target. Passive modes remain strictly inactive with zero actions.
+/// host target, release-key pin state, and any consumed post-close apply error notice.
+/// Passive modes remain strictly inactive with zero actions.
 pub fn init_self_upgrade_draft(
     mode: x0x_app_store.startup.StartupMode,
     recovery: x0x_app_store.startup.StartupRecoveryOutcome,
     host_target: str,
+    pin: x0x_app_store.self_upgrade.ReleaseKeyPin = x0x_app_store.self_upgrade.PRODUCTION_RELEASE_KEY_PIN,
+    post_close_apply_error: Option<str> = .None,
 ) -> SelfUpgradeDraft {
     if mode != .Normal {
         return SelfUpgradeDraft {
             status: .UnpinnedPreAlpha(x0x_app_store.self_upgrade.PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE)
         }
+    }
+    let apply_err = match post_close_apply_error {
+        .Some(msg) => x0x_base.text.clean(msg, 220)
+        .None => ""
     }
     let rb_notice = format_rollback_notice(recovery.clone())
     if recovery.self_upgrade_disabled {
@@ -164,12 +177,14 @@ pub fn init_self_upgrade_draft(
         return SelfUpgradeDraft {
             status: .DisabledRecoveryError(move msg)
             last_rollback_notice: move rb_notice
+            last_apply_error: move apply_err
         }
     }
     if !(x0x_app_store.manifest.check_target(host_target) is .Supported(_)) {
         return SelfUpgradeDraft {
             status: .UnsupportedHost("Host target '${x0x_base.text.clean(host_target, 32)}' has no v1 self-upgrade target (Linux arm64 fails closed).")
             last_rollback_notice: move rb_notice
+            last_apply_error: move apply_err
         }
     }
     if recovery.prior_rollback_from_seq is .Some(from_seq) {
@@ -183,11 +198,28 @@ pub fn init_self_upgrade_draft(
                 reason: x0x_base.text.clean(recovery.prior_rollback_reason, 120)
             }
             last_rollback_notice: move rb_notice
+            last_apply_error: move apply_err
         }
     }
+    let initial_status: SelfUpgradeStatus = match pin {
+        .UnsetPreAlpha => .UnpinnedPreAlpha(x0x_app_store.self_upgrade.PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE)
+        .Pinned(_) => .Checking
+    }
     SelfUpgradeDraft {
-        status: .UnpinnedPreAlpha(x0x_app_store.self_upgrade.PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE)
+        status: move initial_status
         last_rollback_notice: move rb_notice
+        last_apply_error: move apply_err
+    }
+}
+
+priv fn soak_identity_matches(
+    a: x0x_app_store.self_upgrade.SoakState,
+    b: x0x_app_store.self_upgrade.SoakState,
+) -> bool {
+    match (a, b) {
+        (.Soaking { first_seen_at: fa, .. }, .Soaking { first_seen_at: fb, .. }) => fa == fb
+        (.SoakComplete { first_seen_at: fa }, .SoakComplete { first_seen_at: fb }) => fa == fb
+        _ => false
     }
 }
 
@@ -202,7 +234,8 @@ priv fn preview_matches_staged(
         && prev.ant_id == release.manifest.ant_id
         && prev.sha256 == release.manifest.sha256
         && prev.byte_size == release.manifest.byte_size
-        && prev.soak == release.soak
+        && prev.staged.manifest.target == staged.manifest.target
+        && soak_identity_matches(prev.soak, release.soak)
         && prev.staged.staged_path == staged.staged_path
 }
 
@@ -250,7 +283,12 @@ pub fn apply_self_upgrade_check_result(
         }
         .Staged { release, staged } => {
             if d.pending_preview is .Some(prev) {
-                if !preview_matches_staged(prev, release.clone(), staged.clone()) {
+                if preview_matches_staged(prev.clone(), release.clone(), staged.clone()) {
+                    let updated = prev.clone()
+                    updated.soak = release.soak
+                    updated.staged = staged.clone()
+                    d.pending_preview = .Some(move updated)
+                } else {
                     clear_self_upgrade_preview(mut d)
                 }
             }
@@ -400,6 +438,104 @@ pub fn confirm_self_upgrade_apply(
     .Some(prev.staged)
 }
 
+/// Begins pre-quit verification on "Apply & Restart" without closing the window yet.
+/// Keeps the preview visible in a "verifying" state while the background worker runs
+/// `preverify_staged_for_ui_apply` off the UI thread.
+pub fn begin_self_upgrade_apply_verify(
+    mut d: SelfUpgradeDraft,
+    mode: x0x_app_store.startup.StartupMode,
+    recovery: x0x_app_store.startup.StartupRecoveryOutcome,
+    trust_complete: bool,
+) -> Option<x0x_app_store.self_upgrade.StagedSelfUpgrade> {
+    if d.verifying_apply {
+        return .None
+    }
+    if mode != .Normal || recovery.self_upgrade_disabled || !trust_complete {
+        d.preview_error = "Apply & Restart refused: trust data incomplete, recovery disabled, or passive mode."
+        return .None
+    }
+    let prev = match d.pending_preview.clone() {
+        .Some(p) => p
+        .None => {
+            d.preview_error = "Preview the staged self-upgrade before confirming Apply & Restart."
+            return .None
+        }
+    }
+    if !prev.scam_veto_clear {
+        d.preview_error = "Apply & Restart refused: reviewer Scam veto is active."
+        clear_self_upgrade_preview(mut d)
+        return .None
+    }
+    if !prev.parent_writable {
+        d.preview_error = "Apply & Restart refused: install folder is not writable (never elevates)."
+        return .None
+    }
+    let matches_current = match d.status.clone() {
+        .StagedReady { release, staged } | .StagedSoaking { release, staged, .. } => {
+            preview_matches_staged(prev.clone(), release, staged)
+        }
+        _ => false
+    }
+    if !matches_current {
+        d.preview_error = "Staged release changed since preview; please re-preview before applying."
+        clear_self_upgrade_preview(mut d)
+        return .None
+    }
+    d.preview_error = ""
+    d.last_apply_error = ""
+    d.verifying_apply = true
+    d.pending_apply_staged = .Some(prev.staged.clone())
+    .Some(prev.staged)
+}
+
+/// Processes the background worker's pre-quit verification result:
+/// - On `.Err(check_res)`: maps the refusal into `SelfUpgradeDraft` via `apply_self_upgrade_check_result`
+///   and returns `.None` so the window stays open showing the exact refusal reason.
+/// - On `.Ok(verified)`: returns `.Some(verified)` to proceed with `cmds.quit()` + post-close swap
+///   ONLY if the preview/confirmation was not cancelled or superseded while verification ran.
+pub fn complete_self_upgrade_apply_verify(
+    mut d: SelfUpgradeDraft,
+    res: Result<x0x_app_store.self_upgrade.StagedSelfUpgrade, x0x_app_store.self_upgrade.SelfUpgradeCheckResult>,
+    mode: x0x_app_store.startup.StartupMode,
+    recovery: x0x_app_store.startup.StartupRecoveryOutcome,
+    trust_complete: bool,
+) -> Option<x0x_app_store.self_upgrade.StagedSelfUpgrade> {
+    let was_verifying = d.verifying_apply
+    let expected_opt = d.pending_apply_staged.clone()
+    d.verifying_apply = false
+    d.pending_apply_staged = .None
+    if !was_verifying {
+        return .None
+    }
+    match res {
+        .Err(check_res) => {
+            apply_self_upgrade_check_result(mut d, check_res, recovery)
+            .None
+        }
+        .Ok(verified) => {
+            if mode != .Normal || recovery.self_upgrade_disabled || !trust_complete {
+                d.preview_error = "Apply & Restart refused: trust data incomplete, recovery disabled, or passive mode."
+                clear_self_upgrade_preview(mut d)
+                return .None
+            }
+            let matches_expected = match expected_opt {
+                .Some(exp) => {
+                    x0x_app_store.self_upgrade.staged_matches_candidate(exp.clone(), verified.manifest.clone(), verified.swap_unit.clone())
+                        && exp.staged_path == verified.staged_path
+                }
+                .None => false
+            }
+            if !matches_expected {
+                d.preview_error = "Self-upgrade confirmation was cancelled or superseded; please re-preview."
+                clear_self_upgrade_preview(mut d)
+                return .None
+            }
+            clear_self_upgrade_preview(mut d)
+            .Some(verified.clone())
+        }
+    }
+}
+
 /// Formats an honest, state-driven single-line self-upgrade status for UI display.
 pub fn self_upgrade_status_line(
     d: SelfUpgradeDraft,
@@ -420,8 +556,9 @@ pub fn self_upgrade_status_line(
         .BadSeqBlocked { seq } => "App Store self-upgrade seq $seq refused: recorded bad after prior rollback."
         .ReleaseKeyRevoked => "App Store self-upgrade blocked: release signing key is revoked."
         .RolledBack { from_seq, to_seq, bad_seq, reason } => {
+            let restored_lbl = x0x_app_store.startup.format_restored_build_label(to_seq)
             let why = if reason.is_empty() { "" } else { " (${x0x_base.text.clean(reason, 64)})" }
-            "Previous self-upgrade seq $from_seq rolled back to v${x0x_app_store.startup.APP_STORE_VERSION} (seq $to_seq)$why; seq <= $bad_seq recorded bad and refused afterwards."
+            "Previous self-upgrade seq $from_seq rolled back to $restored_lbl$why; seq <= $bad_seq recorded bad and refused afterwards."
         }
         .NotWritable { version, seq, reason } => "App Store update v${x0x_base.text.clean(version, 24)} (seq $seq) cannot install: install folder not writable (${x0x_base.text.clean(reason, 96)})."
         .UnsupportedHost(msg) => "App Store self-upgrade unsupported on this host (fails closed): ${x0x_base.text.clean(msg, 120)}"
@@ -2722,6 +2859,15 @@ priv fn self_upgrade_panel(s: State, mut v: ui.View<Msg>) {
             dim_st,
         )
         v.text_box("su-status", status_txt, .Fill, .Hug, body_st)
+        if !s.self_upgrade.last_apply_error.is_empty() {
+            v.text_box(
+                "su-apply-err",
+                "Last Apply & Restart aborted: ${x0x_base.text.clean(s.self_upgrade.last_apply_error, 200)}",
+                .Fill,
+                .Hug,
+                warn_st,
+            )
+        }
         if !s.self_upgrade.last_rollback_notice.is_empty() && !(s.self_upgrade.status is .RolledBack { .. }) {
             v.text_box("su-rb-note", x0x_base.text.clean(s.self_upgrade.last_rollback_notice, 200), .Fill, .Hug, warn_st)
         }
@@ -2763,7 +2909,9 @@ priv fn self_upgrade_panel(s: State, mut v: ui.View<Msg>) {
                 v.text_box("su-pv-wr", x0x_base.text.clean(prev.writability_summary, 160), .Fill, .Hug, if prev.parent_writable { ok_st } else { warn_st })
                 v.text_box("su-pv-note", "Swap happens after this window closes; v1 supervises v2 for 60s and rolls back automatically on failure.", .Fill, .Hug, dim_st)
                 v.row("su-pv-btns", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    if prev.parent_writable && prev.scam_veto_clear && s.trust_complete {
+                    if s.self_upgrade.verifying_apply {
+                        v.text_box("su-verifying", "Re-verifying release & trust before closing...", .Fill, .Hug, caution_st)
+                    } else if prev.parent_writable && prev.scam_veto_clear && s.trust_complete {
                         action_button(mut v, "su-apply", "Apply & Restart", .ConfirmApplySelfUpgrade, 0x163829u32, 0x1f4f3au32, 0x7ef0b4u32)
                     }
                     action_button(mut v, "su-cancel", "Cancel", .CancelSelfUpgradePreview, 0x262e4au32, 0x354066u32, 0xb8c4eeu32)

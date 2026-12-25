@@ -73,7 +73,8 @@ def cmd_pick_ports(count_str: str) -> int:
 
 
 def cmd_pack_ustar(src_path: str, arcname: str, out_path: str, mode_oct: str = "0755") -> int:
-    data = open(src_path, "rb").read()
+    with open(src_path, "rb") as src_f:
+        data = src_f.read()
     mode = int(mode_oct, 8)
     with open(out_path, "wb") as raw_f:
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, compresslevel=9, mtime=0) as gz:
@@ -89,7 +90,8 @@ def cmd_pack_ustar(src_path: str, arcname: str, out_path: str, mode_oct: str = "
                 info.type = tarfile.REGTYPE
                 import io
                 tf.addfile(info, io.BytesIO(data))
-    sha = hashlib.sha256(open(out_path, "rb").read()).hexdigest()
+    with open(out_path, "rb") as out_f:
+        sha = hashlib.sha256(out_f.read()).hexdigest()
     size = os.path.getsize(out_path)
     print(json.dumps({"path": out_path, "sha256": sha, "byte_size": size}))
     return 0
@@ -137,7 +139,8 @@ def cmd_pack_dir_ustar(src_dir: str, root_name: str, out_path: str) -> int:
                             print(f"pack-dir-ustar: refusing symlink {full}", file=sys.stderr)
                             return 1
                         arc_f = f"{root_name}/{fname}" if rel_dir == "." else f"{root_name}/{rel_dir}/{fname}"
-                        data = open(full, "rb").read()
+                        with open(full, "rb") as in_f:
+                            data = in_f.read()
                         st = os.stat(full)
                         finfo = tarfile.TarInfo(name=arc_f)
                         finfo.type = tarfile.REGTYPE
@@ -149,7 +152,8 @@ def cmd_pack_dir_ustar(src_dir: str, root_name: str, out_path: str) -> int:
                         finfo.uname = ""
                         finfo.gname = ""
                         tf.addfile(finfo, io.BytesIO(data))
-    sha = hashlib.sha256(open(out_path, "rb").read()).hexdigest()
+    with open(out_path, "rb") as out_f:
+        sha = hashlib.sha256(out_f.read()).hexdigest()
     size = os.path.getsize(out_path)
     print(json.dumps({"path": out_path, "sha256": sha, "byte_size": size}))
     return 0
@@ -160,8 +164,10 @@ def read_node_endpoint(data_dir: str):
     tok_file = os.path.join(data_dir, "api-token")
     if not os.path.isfile(port_file) or not os.path.isfile(tok_file):
         return None
-    addr = open(port_file, "r", encoding="utf-8").read().strip()
-    token = open(tok_file, "r", encoding="utf-8").read().strip()
+    with open(port_file, "r", encoding="utf-8") as pf:
+        addr = pf.read().strip()
+    with open(tok_file, "r", encoding="utf-8") as tf:
+        token = tf.read().strip()
     if not addr.startswith("127.0.0.1:") or not token:
         return None
     return f"http://{addr}", token
@@ -415,7 +421,8 @@ def cmd_setup_cluster(dev_dir: str, rev_dir: str, con_dir: str, topic: str) -> i
 def cmd_run_runner(runner_bin: str, spec_path: str, out_path: str, devnet_manifest: str, *extra_args: str) -> int:
     # Extract the Anvil devnet test wallet key in memory ONLY for the child process.
     # Never print, log, or copy the key or manifest.
-    manifest = json.load(open(devnet_manifest, "r", encoding="utf-8"))
+    with open(devnet_manifest, "r", encoding="utf-8") as mf:
+        manifest = json.load(mf)
     evm = manifest.get("evm") or {}
     wallet_key = evm.get("wallet_private_key") or manifest.get("wallet_private_key") or ""
     if not wallet_key:
@@ -445,7 +452,8 @@ def cmd_redact_file(src_path: str, dst_path: str, *secret_files: str) -> int:
             print(f"redact-file failed: expected secret file missing: {sf!r}", file=sys.stderr)
             return 1
         try:
-            raw = open(sf, "r", encoding="utf-8", errors="replace").read().strip()
+            with open(sf, "r", encoding="utf-8", errors="replace") as sec_f:
+                raw = sec_f.read().strip()
         except OSError as exc:
             print(f"redact-file failed: could not read secret file {sf!r}: {exc}", file=sys.stderr)
             return 1
@@ -472,7 +480,8 @@ def cmd_redact_file(src_path: str, dst_path: str, *secret_files: str) -> int:
                 return 1
             secrets.append(raw)
 
-    text = open(src_path, "r", encoding="utf-8", errors="replace").read()
+    with open(src_path, "r", encoding="utf-8", errors="replace") as src_f:
+        text = src_f.read()
     for sec in secrets:
         text = text.replace(sec, "[REDACTED]")
     text = re.sub(r"(?i)(Authorization:\s*Bearer\s+)\S+", r"\1[REDACTED]", text)
@@ -559,7 +568,8 @@ def cmd_verify_report(report_path: str) -> int:
     if not os.path.isfile(report_path):
         print(f"runner report missing: {report_path}", file=sys.stderr)
         return 1
-    report = json.load(open(report_path, "r", encoding="utf-8"))
+    with open(report_path, "r", encoding="utf-8") as rf:
+        report = json.load(rf)
     failed = [k for k in REQUIRED_REPORT_BOOLS if report.get(k) is not True]
     if failed:
         print(

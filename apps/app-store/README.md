@@ -29,9 +29,10 @@
     the window (immediately restoring `.previous -> live` when `live` is missing during
     `pending_health`, even before the 60 s deadline). Recovery errors disable self-upgrade and
     display a warning banner while still opening the window; rollbacks display a restart-required
-    banner, and on the next launch of the restored build both the recovery banner and the
-    Self-Upgrade panel honestly surface the prior rollback (`rolled back to version X`, `seq <= N`
-    recorded bad and refused afterwards).
+    banner (without mislabeling the restored build with the failed build's version), and on the
+    next launch of the restored build both the recovery banner and the Self-Upgrade panel
+    honestly surface the prior rollback once (`rollback_notice_seen` prevents repeating the warning
+    on every subsequent launch while `seq <= N` stays recorded bad and refused afterwards).
   - After the first rendered frame (independent of `x0xd` availability), `upgrade.confirm_startup_health`
     validates paths/seq/deadline/`sha256_hex` (refusing `seq <= bad_seq` floor or membership in
     `bad_seqs` even if the wall clock steps backwards) and atomically transitions a matching
@@ -45,26 +46,32 @@
       `<release_agent64>/self-upgrade/<target>` across joined `self_keyed` `x0x/app-store/*` stores
       (ignored by `live.parse_store_key`, refusing conflicting digests at the same `seq`), exact
       3309 B ML-DSA-65 verification + local `agent_id` derivation + complete revocation check,
-      Scam veto on exact `(ant_id, sha256)` (including writer-verified Scam flags in non-`self_keyed`
-      `x0x/app-store/*` stores), 24 h local `first_seen_at` soak, plain-ustar single-root `.tar.gz`/`.zip`
-      unwrap, macOS `codesign --verify --strict`, parent writability preflight (never elevates),
-      exclusive non-blocking `<data_dir>/app-store/self-upgrade.lock`, pre-apply discovery and
-      trust re-verification, `swap_staged_for_restart` (Windows running-`.exe` rename + `.stale-<nonce>`
-      rename-aside rollback), and a 60 s v1 watchdog via detached `std.sys.spawn_io` (forwarding
-      custom `data-dir` CLI arguments to v2). Note: on Windows, if the App Store is launched inside
-      an enclosing kill-on-close Job Object, v2 dies when v1 exits and is then rolled back cleanly
-      by startup recovery.
+      Scam veto on exact `(ant_id, sha256)` from joined `self_keyed` `x0x/app-store/*` stores
+      (matching `live.blood`), 24 h local `first_seen_at` soak, plain-ustar single-root `.tar.gz`/`.zip`
+      unwrap into an app-scoped sibling staging directory (`.x0x-upgrade-stage-<leaf>-<seq>-<nonce>`),
+      macOS `codesign --verify --strict`, parent writability preflight (never elevates),
+      exclusive non-blocking `<data_dir>/app-store/self-upgrade.lock`, pre-quit and post-close
+      discovery and trust re-verification, `swap_staged_for_restart` (Windows running-`.exe` rename
+      + `.stale-<nonce>` rename-aside rollback), and a 60 s v1 watchdog via detached
+      `std.sys.spawn_io` (forwarding custom `data-dir` CLI arguments to v2). Note: on Windows, if
+      the App Store is launched inside an enclosing kill-on-close Job Object, v2 dies when v1 exits
+      and is then rolled back cleanly by startup recovery.
     - The **App Store Self-Upgrade** panel shows honest state-driven status text for unpinned/pre-alpha,
       checking, up to date, staged, soaking, Scam-blocked, trust incomplete, expired, bad seq,
       revoked release key, rolled back, not writable, and unsupported host (Linux arm64 fails closed).
       When a release key is pinned (reachable only via test policy in tests / non-shipping
       `devnet_runner`), a background worker automatically checks, downloads, verifies, and stages
-      off the UI thread; the user gets an explicit two-step preview (new version & seq, shortened
-      release signer, `ant_id`, `sha256`, soak status — soaking is displayed but does not block a
-      user-confirmed apply, reviewer Scam veto result, and install-folder writability; invalidated on
-      any candidate/trust/selection/agent change) and ONE **Apply & Restart** confirm button. On
-      confirm, the window closes first, discovery & trust are re-verified right before swap, and v1
-      swaps and supervises v2 detached for 60 s.
+      off the UI thread (reusing an already-staged release with a candidate-derived nonce across
+      polls without re-downloading or dismissing an open preview while still re-running discovery
+      and trust checks every poll); the user gets an explicit two-step preview (new version & seq,
+      shortened release signer, `ant_id`, `sha256`, soak status — soaking is displayed but does not
+      block a user-confirmed apply, reviewer Scam veto result, and install-folder writability;
+      invalidated on any candidate/trust/selection/agent change) and ONE **Apply & Restart** confirm
+      button. On confirm, the worker re-verifies discovery, trust, writability, lock, and staged
+      files BEFORE closing the window (showing any refusal in the panel without exiting); after the
+      window closes, a final re-check runs right before swap, and on any pre-swap failure the reason
+      is persisted for display and v1 relaunches automatically so the user is never left with a
+      closed app.
     - In shipped builds, the compiled-in release key pin stays `ReleaseKeyPin.UnsetPreAlpha`
       (`"App Store self-upgrade is inactive until the release key is pinned"` — zero env/CLI/file
       override; zero join, download, stage, or disk write while unset). Mandatory auto-upgrade is

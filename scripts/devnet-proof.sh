@@ -27,7 +27,7 @@
 #   TOY_BIN            Path to prebuilt toy.hello binary (from Mac or built via BLOOD)
 #   HOSTILE_PROBE_BIN  Path to prebuilt hostile.probe binary (from Mac or built via BLOOD)
 #   UPGRADE_PROBE_BIN  Path to prebuilt upgrade.probe binary (from Mac or built via BLOOD; packaged into macOS .app probe bundles)
-#   APP_STORE_BIN      Optional packaged App Store binary to run in --picture mode against consumer (and verify UnsetPreAlpha with fake env vars)
+#   APP_STORE_BIN      Required packaged App Store binary (default: dist/App Store.app/Contents/MacOS/app-store if present; verified in passive --picture and brief normal mode with fake override env vars)
 #   GIT_SHA            Optional explicit 40-hex git commit SHA (validated & cross-checked vs .git)
 #   EVIDENCE_DIR       Output directory outside git (default: ~/x0x-review/app-store-gates/slice7b/devnet-evidence/<run-id>)
 #   SYNC_TIMEOUT_SECS  Catalog sync timeout in seconds (default: 90)
@@ -305,12 +305,13 @@ mkdir -p \
   "$RUN_DIR/x0x-rev/identity" "$RUN_DIR/x0x-rev/x0x-home" "$RUN_DIR/x0x-rev/home" "$RUN_DIR/x0x-rev/xdg-config" "$RUN_DIR/x0x-rev/xdg-data" \
   "$RUN_DIR/x0x-con/identity" "$RUN_DIR/x0x-con/x0x-home" "$RUN_DIR/x0x-con/home" "$RUN_DIR/x0x-con/xdg-config" "$RUN_DIR/x0x-con/xdg-data"
 
-# Determine host target string.
+# Determine host target string. Slice 7b live self-upgrade proof packages and codesigns macOS .app
+# bundles (plutil + codesign + MacAppBundle swap unit) and runs on macOS arm64 (studio1) only;
+# Linux and Windows are covered by real-process CI swap tests.
 TARGET=""
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64|Darwin-aarch64) TARGET="macos-aarch64" ;;
-  Linux-x86_64) TARGET="linux-x86_64" ;;
-  *) echo "ERROR: unsupported devnet proof host $(uname -s)-$(uname -m)" >&2; exit 1 ;;
+  *) echo "ERROR: devnet-proof.sh Slice 7b live self-upgrade proof supports macOS arm64 (studio1) only (got $(uname -s)-$(uname -m)); Linux/Windows use CI real-process swap tests" >&2; exit 1 ;;
 esac
 
 # Step 1: Build or validate prebuilt toy.hello, hostile.probe, upgrade.probe, and app-store-devnet-runner binaries.
@@ -367,14 +368,18 @@ fi
 [[ -x "$UPGRADE_PROBE_BIN" ]] || { echo "ERROR: UPGRADE_PROBE_BIN not executable: $UPGRADE_PROBE_BIN" >&2; exit 1; }
 [[ -x "$DEVNET_RUNNER" ]] || { echo "ERROR: DEVNET_RUNNER not executable: $DEVNET_RUNNER" >&2; exit 1; }
 
+if [[ -z "$APP_STORE_BIN" && -x "$ROOT/dist/App Store.app/Contents/MacOS/app-store" ]]; then
+  APP_STORE_BIN="$ROOT/dist/App Store.app/Contents/MacOS/app-store"
+fi
+if [[ -z "$APP_STORE_BIN" || ! -x "$APP_STORE_BIN" ]]; then
+  echo "ERROR: APP_STORE_BIN is required and must be executable (build/package app-store first or set APP_STORE_BIN)" >&2
+  exit 1
+fi
 TOY_BIN_SHA="$(sha256_file "$TOY_BIN")"
 HOSTILE_PROBE_BIN_SHA="$(sha256_file "$HOSTILE_PROBE_BIN")"
 UPGRADE_PROBE_BIN_SHA="$(sha256_file "$UPGRADE_PROBE_BIN")"
 DEVNET_RUNNER_SHA="$(sha256_file "$DEVNET_RUNNER")"
-APP_STORE_BIN_SHA=""
-if [[ -n "$APP_STORE_BIN" && -x "$APP_STORE_BIN" ]]; then
-  APP_STORE_BIN_SHA="$(sha256_file "$APP_STORE_BIN")"
-fi
+APP_STORE_BIN_SHA="$(sha256_file "$APP_STORE_BIN")"
 TOY_OUT="$("$TOY_BIN")"
 echo "toy-hello output: $TOY_OUT"
 

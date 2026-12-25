@@ -26,6 +26,12 @@ pub enum Reading {
     AntBoot { gen: u64, state: x0x_app_store.startup.AntBootstrapState }
     Recovery(x0x_app_store.startup.StartupRecoveryOutcome)
     SelfUpgrade(x0x_app_store.self_upgrade.SelfUpgradeCheckResult)
+    SelfUpgradeApplyVerified(Result<x0x_app_store.self_upgrade.StagedSelfUpgrade, x0x_app_store.self_upgrade.SelfUpgradeCheckResult>)
+}
+
+priv enum SelfUpgradeCmd {
+    CheckNow
+    VerifyBeforeApply(x0x_app_store.self_upgrade.StagedSelfUpgrade)
 }
 
 priv struct LaunchRequest {
@@ -44,11 +50,15 @@ const CATALOG_MAX_BACKOFF_MS: u64 = 60_000
 const DM_POLL_INTERVAL_MS: u64 = 6_000
 const SELF_UPGRADE_POLL_INTERVAL_MS: u64 = 60_000
 
-/// Background self-upgrade worker (automatic check / download / verify / stage off the UI thread).
+/// Background self-upgrade worker (automatic check / download / verify / stage and
+/// pre-quit apply re-verification off the UI thread).
 /// - Immediately exits in `--picture` / `--help` passive modes (ZERO network, ZERO FS).
 /// - While `PRODUCTION_RELEASE_KEY_PIN` is `UnsetPreAlpha`: emits `UnpinnedPreAlpha` immediately
 ///   with ZERO joins, ZERO network calls, ZERO downloads, ZERO staging, and ZERO disk writes.
-/// - Never swaps or restarts; explicit user confirmation closes the window first and swaps afterwards.
+/// - Reuses an already-staged release on consecutive polls (without re-downloading or churning
+///   stage dirs) while still re-running discovery/trust checks every poll.
+/// - Never swaps or restarts; explicit user confirmation runs pre-quit verification here first,
+///   then closes the window and runs the final re-check + swap afterwards.
 priv fn self_upgrade_worker(
     mode: x0x_app_store.startup.StartupMode,
     recovery_disabled: bool,
@@ -58,7 +68,7 @@ priv fn self_upgrade_worker(
     host_target: str,
     os: std.os.Os,
     swap_unit_opt: Option<x0x_base.upgrade.SwapUnit>,
-    triggers: std.sync.Channel<u64>,
+    triggers: std.sync.Channel<SelfUpgradeCmd>,
     feed: std.sync.Channel<Reading>,
     shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } {
@@ -72,7 +82,7 @@ priv fn self_upgrade_worker(
         )
         loop {
             match triggers.try_recv() {
-                .Ok(_) => {
+                .Ok(.CheckNow) => {
                     if !send_guaranteed(
                         feed,
                         Reading.SelfUpgrade(.UnpinnedPreAlpha(x0x_app_store.self_upgrade.PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE)),
@@ -80,8 +90,16 @@ priv fn self_upgrade_worker(
                         break
                     }
                 }
+                .Ok(.VerifyBeforeApply(_)) => {
+                    if !send_guaranteed(
+                        feed,
+                        Reading.SelfUpgradeApplyVerified(.Err(.UnpinnedPreAlpha(x0x_app_store.self_upgrade.PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE))),
+                    ) {
+                        break
+                    }
+                }
                 .Err(_) => {
-                    let stop = try { std.tasks.sleep(std.time.millis(500))?; false } catch { std.tasks.Cancelled {} => true }
+                    let stop = try { std.tasks.sleep(std.time.millis(250))?; false } catch { std.tasks.Cancelled {} => true }
                     if stop { break }
                 }
             }
@@ -89,43 +107,84 @@ priv fn self_upgrade_worker(
         return
     }
 
-    let attempt: u64 = 0
+    let current_staged: Option<x0x_app_store.self_upgrade.StagedSelfUpgrade> = .None
     loop {
-        let (ep_opt, blocked) = shared_ep.with_mutex({ mut st =>
+        let (ep_opt, blocked, ep_gen) = shared_ep.with_mutex({ mut st =>
             let cloned: Option<x0x_base.daemon.Endpoint> = match st.endpoint {
                 .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
                 .None => Option.None
             }
-            (move cloned, st.blocked_topics.clone())
+            (move cloned, st.blocked_topics.clone(), st.generation)
         })
-        if ep_opt.is_some() {
-            attempt += 1
-            let ant_prog = x0x_app_store.actions.resolve_ant_program(ant_fallback.clone(), env_vars.clone())
-            let res = x0x_app_store.self_upgrade.check_and_stage_shipped(
-                ep_opt,
-                ant_prog,
-                swap_unit_opt.clone(),
-                x0x_app_store.startup.APP_STORE_RELEASE_SEQ,
-                host_target.clone(),
-                data_dir.clone(),
-                "ui-$attempt",
-                now_unix_secs(),
-                os,
-                env_vars.clone(),
-                blocked,
-            )
-            if !send_guaranteed(feed, Reading.SelfUpgrade(move res)) { break }
+        let ant_prog = x0x_app_store.actions.resolve_ant_program(ant_fallback.clone(), env_vars.clone())
+        let res = x0x_app_store.self_upgrade.check_and_stage_shipped(
+            ep_opt,
+            ant_prog,
+            swap_unit_opt.clone(),
+            x0x_app_store.startup.APP_STORE_RELEASE_SEQ,
+            host_target.clone(),
+            data_dir.clone(),
+            "",
+            now_unix_secs(),
+            os,
+            env_vars.clone(),
+            blocked,
+            current_staged.clone(),
+        )
+        match res.clone() {
+            .Staged { staged, .. } => { current_staged = .Some(move staged) }
+            .UpToDate { .. }
+            | .ScamBlocked { .. }
+            | .Expired { .. }
+            | .BadSeqBlocked { .. }
+            | .ReleaseKeyRevoked => { current_staged = .None }
+            _ => {}
         }
+        if !send_guaranteed(feed, Reading.SelfUpgrade(move res)) { break }
+
         let slept: u64 = 0
         let cancelled = false
         while slept < SELF_UPGRADE_POLL_INTERVAL_MS {
-            if triggers.try_recv().is_ok() { break }
-            let stop = try { std.tasks.sleep(std.time.millis(500))?; false } catch { std.tasks.Cancelled {} => true }
-            if stop {
-                cancelled = true
+            if shared_ep.with_mutex({ mut st => st.generation }) != ep_gen {
                 break
             }
-            slept += 500
+            match triggers.try_recv() {
+                .Ok(.CheckNow) => break
+                .Ok(.VerifyBeforeApply(staged)) => {
+                    let (v_ep, v_blocked) = shared_ep.with_mutex({ mut st =>
+                        let cloned: Option<x0x_base.daemon.Endpoint> = match st.endpoint {
+                            .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                            .None => Option.None
+                        }
+                        (move cloned, st.blocked_topics.clone())
+                    })
+                    let v_res = x0x_app_store.self_upgrade.preverify_staged_for_ui_apply_shipped(
+                        v_ep,
+                        staged,
+                        x0x_app_store.startup.APP_STORE_RELEASE_SEQ,
+                        host_target.clone(),
+                        data_dir.clone(),
+                        now_unix_secs(),
+                        os,
+                        v_blocked,
+                    )
+                    if v_res is .Err(_) {
+                        current_staged = .None
+                    }
+                    if !send_guaranteed(feed, Reading.SelfUpgradeApplyVerified(move v_res)) {
+                        cancelled = true
+                        break
+                    }
+                }
+                .Err(_) => {
+                    let stop = try { std.tasks.sleep(std.time.millis(100))?; false } catch { std.tasks.Cancelled {} => true }
+                    if stop {
+                        cancelled = true
+                        break
+                    }
+                    slept += 100
+                }
+            }
         }
         if cancelled { break }
     }
@@ -756,6 +815,9 @@ priv fn bootstrap_worker(
                             x0x_app_store.startup.APP_STORE_RELEASE_SEQ,
                             now_unix_secs(),
                         )
+                        if recovery_state.state is .HealthConfirmed { .. } {
+                            x0x_app_store.self_upgrade.cleanup_self_upgrade_downloads(data_dir.clone())
+                        }
                         if !send_guaranteed(feed, Reading.Recovery(recovery_state.clone())) { break }
                     }
                     .AutoInstallX0x { gen } => {
@@ -910,6 +972,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
         live_path,
         now_unix_secs(),
     )
+    let initial_apply_error: Option<str> = if opts.mode == .Normal {
+        x0x_app_store.self_upgrade.consume_post_close_apply_error(opts.dir.clone())
+    } else {
+        .None
+    }
 
     let arch = x0x_base.bootstrap.current_arch()
     let env_snapshot = std.sys.Env.vars()
@@ -926,7 +993,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
         defer std.sync.Channel.release(move launch_tx)
         let boot_tx = std.sync.Channel.new<x0x_app_store.startup.BootstrapCmd>(16)
         defer std.sync.Channel.release(move boot_tx)
-        let self_upgrade_tx = std.sync.Channel.new<u64>(4)
+        let self_upgrade_tx = std.sync.Channel.new<SelfUpgradeCmd>(4)
         defer std.sync.Channel.release(move self_upgrade_tx)
         let shared_ep = std.sync.Shared.new_mutex<SharedEndpointState>(SharedEndpointState {})
         defer std.sync.Shared.release_mutex(move shared_ep)
@@ -1012,6 +1079,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                     opts.mode,
                     initial_recovery.clone(),
                     host_target.clone(),
+                    x0x_app_store.self_upgrade.PRODUCTION_RELEASE_KEY_PIN,
+                    initial_apply_error.clone(),
                 )
             }
             let health_confirm_dispatched = false
@@ -1095,12 +1164,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                         let _ = x0x_app_store.startup.apply_ant_boot_result(mut s.startup, gen, state)
                                     }
                                     .Recovery(rec) => {
-                                        if rec.state is .HealthConfirmed { .. } {
-                                            x0x_app_store.self_upgrade.cleanup_self_upgrade_downloads(opts.dir.clone())
-                                        }
                                         if rec.self_upgrade_disabled {
                                             x0x_app_store.view.clear_self_upgrade_preview(mut s.self_upgrade)
-                                            s.self_upgrade.status = .DisabledRecoveryError("startup health confirmation refused")
+                                            let msg = match rec.state {
+                                                .RecoveryError { message } => x0x_base.text.clean(message, 160)
+                                                _ => "startup health confirmation refused"
+                                            }
+                                            s.self_upgrade.status = .DisabledRecoveryError(move msg)
                                         }
                                         s.recovery = move rec
                                     }
@@ -1110,6 +1180,18 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                             su_res,
                                             s.recovery.clone(),
                                         )
+                                    }
+                                    .SelfUpgradeApplyVerified(v_res) => {
+                                        if x0x_app_store.view.complete_self_upgrade_apply_verify(
+                                            mut s.self_upgrade,
+                                            v_res,
+                                            opts.mode,
+                                            s.recovery.clone(),
+                                            s.trust_complete,
+                                        ) is .Some(verified_staged) {
+                                            pending_self_upgrade = .Some(move verified_staged)
+                                            cmds.quit()
+                                        }
                                     }
                                 }
                             }
@@ -1500,6 +1582,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                         }
                         .CheckSelfUpgrade => {
                             if opts.mode == .Normal && !s.recovery.self_upgrade_disabled {
+                                s.self_upgrade.last_apply_error = ""
                                 if x0x_app_store.self_upgrade.PRODUCTION_RELEASE_KEY_PIN is .UnsetPreAlpha {
                                     x0x_app_store.view.apply_self_upgrade_check_result(
                                         mut s.self_upgrade,
@@ -1509,12 +1592,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                 } else {
                                     s.self_upgrade.status = .Checking
                                     x0x_app_store.view.clear_self_upgrade_preview(mut s.self_upgrade)
-                                    let _ = self_upgrade_tx.try_send(s.ticks)
+                                    let _ = self_upgrade_tx.try_send(.CheckNow)
                                 }
                             }
                         }
                         .PreviewSelfUpgrade => {
                             if opts.mode == .Normal {
+                                s.self_upgrade.last_apply_error = ""
                                 let _ = x0x_app_store.view.prepare_self_upgrade_preview(
                                     mut s.self_upgrade,
                                     opts.mode,
@@ -1525,14 +1609,17 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                         }
                         .ConfirmApplySelfUpgrade => {
                             if opts.mode == .Normal {
-                                if x0x_app_store.view.confirm_self_upgrade_apply(
+                                if x0x_app_store.view.begin_self_upgrade_apply_verify(
                                     mut s.self_upgrade,
                                     opts.mode,
                                     s.recovery.clone(),
                                     s.trust_complete,
                                 ) is .Some(staged) {
-                                    pending_self_upgrade = .Some(move staged)
-                                    cmds.quit()
+                                    if self_upgrade_tx.try_send(.VerifyBeforeApply(move staged)).is_err() {
+                                        s.self_upgrade.verifying_apply = false
+                                        s.self_upgrade.pending_apply_staged = .None
+                                        s.self_upgrade.preview_error = "Self-upgrade worker busy; please retry Apply & Restart."
+                                    }
                                 }
                             }
                         }
@@ -1580,25 +1667,27 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
         // Swap happens AFTER the window closes (off the UI thread / after the UI loop exits),
         // re-verifying discovery & trust (release-key revocation + Scam veto) right before swap,
         // and forwarding custom data-dir args so v2 locates the journal.
-        // Shipped builds keep ReleaseKeyPin.UnsetPreAlpha and fail closed with zero disk/network work.
+        // On any failure before the swap (including x0xd down, veto/revocation, busy lock, or missing
+        // stage dir), records the cleaned reason for next launch and relaunches v1 with
+        // `relaunch_args_for_data_dir` so the user is never left with a closed app.
+        // Shipped builds keep ReleaseKeyPin.UnsetPreAlpha and fail closed with zero disk/network/process work.
         if opts.mode == .Normal {
             if pending_self_upgrade is .Some(staged) {
-                if post_close_ep is .Some(ep) {
-                    let v2_args = x0x_app_store.self_upgrade.relaunch_args_for_data_dir(opts.dir.clone(), opts.custom_data_dir)
-                    let _ = try x0x_app_store.self_upgrade.reverify_and_apply_staged_self_upgrade_shipped(
-                        ep,
-                        staged,
-                        .UserConfirmed,
-                        true,
-                        x0x_app_store.startup.APP_STORE_RELEASE_SEQ,
-                        host_target,
-                        opts.dir,
-                        now_unix_secs(),
-                        os,
-                        v2_args.clone(),
-                        .Some(v2_args),
-                        post_close_blocked,
-                    )
+                match x0x_app_store.self_upgrade.execute_post_close_self_upgrade_shipped(
+                    post_close_ep,
+                    staged,
+                    x0x_app_store.startup.APP_STORE_RELEASE_SEQ,
+                    host_target,
+                    opts.dir,
+                    opts.custom_data_dir,
+                    now_unix_secs(),
+                    os,
+                    post_close_blocked,
+                ) {
+                    .PreSwapFailed { reason, .. } => {
+                        std.sys.Stdio.eprintln("app-store self-upgrade: $reason")
+                    }
+                    _ => {}
                 }
             }
         }

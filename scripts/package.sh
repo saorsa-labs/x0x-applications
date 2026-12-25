@@ -65,6 +65,8 @@ Icon=$APP
 Categories=Network;Monitor;
 DESKTOP
   docs "$dir"
+  # Plain ustar matches packages/x0x_base/archive.blood (rejects PAX/GNU-long/AppleDouble).
+  # Note: ustar limits UIDs to <= 2097151 and path lengths to 100+155 chars (fine on CI/packaged trees).
   COPYFILE_DISABLE=1 tar --format=ustar -C "$DIST" -czf "$DIST/$NAME.tar.gz" "$NAME"
   echo "packaged dist/$NAME.tar.gz"
 }

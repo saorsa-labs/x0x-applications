@@ -190,6 +190,7 @@ pub struct UpgradeJournal {
     pub bad_seq: Option<u64> = .None
     pub bad_seqs: Vec<u64> = []
     pub reason: Option<str> = .None
+    pub rollback_notice_seen: bool = false
 }
 
 @derive(Eq, Show)
@@ -256,13 +257,58 @@ pub fn is_seq_blocked(j: UpgradeJournal, seq: u64) -> bool {
     bad_seqs_contains(j.bad_seqs, seq)
 }
 
-/// Computes the sibling staging path prefix in the same parent directory as `live_path`.
-pub fn sibling_staging_prefix(live_path: str) -> str {
+priv fn sanitize_stage_leaf(leaf: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    let prev_dot = false
+    for c in leaf.chars() {
+        if n >= 32 { break }
+        if (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+        {
+            prev_dot = false
+            std.text.push_scalar(mut out, c)
+            n += 1
+        } else if c == '.' {
+            if n == 0 || prev_dot { continue }
+            prev_dot = true
+            std.text.push_scalar(mut out, c)
+            n += 1
+        } else {
+            prev_dot = false
+            out = "${out}_"
+            n += 1
+        }
+    }
+    if out.is_empty() { "app" } else { move out }
+}
+
+priv fn sibling_staging_leaf_prefix(live_path: str) -> str {
+    let (_, leaf) = split_parent_leaf(live_path)
+    let tag = sanitize_stage_leaf(leaf)
+    "$STAGING_LEAF_PREFIX$tag-"
+}
+
+priv fn legacy_sibling_staging_prefix(live_path: str) -> str {
     let parent = std.path.parent(live_path) ?? ""
     if parent.is_empty() {
         STAGING_LEAF_PREFIX
     } else {
         std.path.join(parent, STAGING_LEAF_PREFIX)
+    }
+}
+
+/// Computes the app-scoped sibling staging path prefix in the same parent directory as `live_path`.
+pub fn sibling_staging_prefix(live_path: str) -> str {
+    let parent = std.path.parent(live_path) ?? ""
+    let leaf_prefix = sibling_staging_leaf_prefix(live_path)
+    if parent.is_empty() {
+        move leaf_prefix
+    } else {
+        std.path.join(parent, leaf_prefix)
     }
 }
 
@@ -283,15 +329,18 @@ priv fn sanitize_nonce(nonce: str, max_len: u64) -> str {
     out
 }
 
-/// Computes a sibling staging directory on the same filesystem as `live_path`.
+/// Computes an app-scoped sibling staging directory on the same filesystem as `live_path`
+/// (`.x0x-upgrade-stage-<leaf>-<seq>[-<nonce>]`) so multiple apps sharing a parent folder
+/// never collide or delete each other's staged upgrades.
 /// Nonce is restricted strictly to `[A-Za-z0-9_-]` and truncated to 24 chars without ellipsis.
 pub fn sibling_staging_dir(live_path: str, seq: u64, nonce: str) -> str {
     let parent = std.path.parent(live_path) ?? ""
+    let leaf_prefix = sibling_staging_leaf_prefix(live_path)
     let clean_nonce = sanitize_nonce(nonce, 24)
     let leaf = if clean_nonce.is_empty() {
-        "$STAGING_LEAF_PREFIX$seq"
+        "$leaf_prefix$seq"
     } else {
-        "$STAGING_LEAF_PREFIX$seq-$clean_nonce"
+        "$leaf_prefix$seq-$clean_nonce"
     }
     if parent.is_empty() { leaf } else { std.path.join(parent, leaf) }
 }
@@ -302,7 +351,8 @@ pub fn previous_backup_path(live_path: str) -> str {
 }
 
 /// Returns true iff `staged_path` is strictly a sibling staging directory derived from
-/// `expected_live_path` (same parent directory, starts with `.x0x-upgrade-stage-<digit>`,
+/// `expected_live_path` (same parent directory, starts with app-scoped
+/// `.x0x-upgrade-stage-<leaf>-<digit>` or legacy `.x0x-upgrade-stage-<digit>`,
 /// single clean path component with no separators, `..`, or control characters).
 pub fn is_valid_sibling_staging_path(staged_path: str, expected_live_path: str) -> bool {
     if expected_live_path.trim().is_empty() || staged_path.is_empty() {
@@ -316,12 +366,17 @@ pub fn is_valid_sibling_staging_path(staged_path: str, expected_live_path: str) 
     if staged_parent != expected_parent {
         return false
     }
-    let prefix = sibling_staging_prefix(expected_live_path)
-    if !staged_path.starts_with(prefix) || staged_path.len() <= prefix.len() {
+    let scoped_prefix = sibling_staging_prefix(expected_live_path)
+    let legacy_prefix = legacy_sibling_staging_prefix(expected_live_path)
+    let rest = if staged_path.starts_with(scoped_prefix) && staged_path.len() > scoped_prefix.len() {
+        let v: view str = staged_path[scoped_prefix.len()..staged_path.len()]
+        "$v"
+    } else if staged_path.starts_with(legacy_prefix) && staged_path.len() > legacy_prefix.len() {
+        let v: view str = staged_path[legacy_prefix.len()..staged_path.len()]
+        "$v"
+    } else {
         return false
     }
-    let rest_v: view str = staged_path[prefix.len()..staged_path.len()]
-    let rest = "$rest_v"
     let first = rest.byte(0)
     if first < '0' || first > '9' {
         return false
@@ -1612,18 +1667,20 @@ pub fn cleanup_stale_files(live_path: str) needs { std.sys.Fs } {
     }
 }
 
-/// Best-effort cleanup of superseded `.x0x-upgrade-stage-*` sibling entries in
-/// `live_path`'s parent directory, preserving `keep_staged_path` if non-empty.
+/// Best-effort cleanup of superseded app-scoped `.x0x-upgrade-stage-<leaf>-*` sibling
+/// entries in `live_path`'s parent directory, preserving `keep_staged_path` if non-empty
+/// and leaving other apps' stage dirs in the same parent folder untouched.
 /// Skips symlinks and never fails the caller.
 pub fn cleanup_superseded_stage_dirs(live_path: str, keep_staged_path: str = "") needs { std.sys.Fs } {
     let (parent, _) = split_parent_leaf(live_path)
     if parent.is_empty() { return }
+    let leaf_prefix = sibling_staging_leaf_prefix(live_path)
     let entries = match try std.sys.Fs.list(parent.clone()) {
         .Ok(list) => list
         .Err(_) => return
     }
     for de in entries {
-        if de.name.starts_with(STAGING_LEAF_PREFIX) && de.name.len() > STAGING_LEAF_PREFIX.len() {
+        if de.name.starts_with(leaf_prefix) && de.name.len() > leaf_prefix.len() {
             let full = std.path.join(parent.clone(), de.name)
             if !keep_staged_path.is_empty() && full == keep_staged_path {
                 continue
@@ -2034,17 +2091,20 @@ priv fn try_relaunch_detached(cmd_opt: Option<std.sys.Command>) -> Option<u32> n
 
 /// Detaches a confirmed v2 child without ever calling `close_exit()` (which would block v1
 /// for v2's lifetime). If `detach()` unexpectedly fails, aborts the non-detachable handle
-/// and relaunches v2 cleanly detached.
+/// and relaunches v2 cleanly detached; fails closed if relaunch also fails rather than
+/// reporting `Confirmed` with a dead PID.
 priv fn detach_confirmed_v2(
     move child: std.sys.IoChild,
-    child_pid: u32,
     v2_relaunch_cmd: std.sys.Command,
-) -> u32 needs { std.sys.Process } {
+) -> u32 needs { std.sys.Process } fails { UpgradeError } {
     match (move child).detach() {
         .Ok(pid) => pid
         .Err(std.sys.IoDetachError { child: c, .. }) => {
             (move c).abort()
-            try_relaunch_detached(.Some(v2_relaunch_cmd.clone())) ?? child_pid
+            match try_relaunch_detached(.Some(v2_relaunch_cmd.clone())) {
+                .Some(pid) => pid
+                .None => fail UpgradeError.IoError("confirmed v2 detach failed and detached relaunch also failed")
+            }
         }
     }
 }
@@ -2053,7 +2113,7 @@ priv fn detach_confirmed_v2(
 /// where v2 committed `status == "applied"` right between the journal check and `abort()`:
 /// if `rollback_pending_restart` refuses with `GateRefused` and the journal is already `applied`
 /// for `expected_seq`, treats the outcome as `Confirmed` (relaunching v2 detached if it was
-/// just aborted so nothing is left unrunning).
+/// just aborted, and failing closed if that relaunch fails rather than returning a dead PID).
 priv fn rollback_or_confirm_race(
     journal_path: str,
     expected_live_path: str,
@@ -2081,7 +2141,10 @@ priv fn rollback_or_confirm_race(
             if (try read_journal(journal_path)) is .Ok(.Some(j)) {
                 if j.status == "applied" && j.seq == expected_seq {
                     let final_pid = if relaunch_v2_if_applied {
-                        try_relaunch_detached(.Some(v2_relaunch_cmd.clone())) ?? child_pid
+                        match try_relaunch_detached(.Some(v2_relaunch_cmd.clone())) {
+                            .Some(pid) => pid
+                            .None => fail UpgradeError.IoError("v2 confirmed right before abort, but detached relaunch failed")
+                        }
                     } else {
                         child_pid
                     }
@@ -2158,7 +2221,7 @@ pub fn supervise_restarted_v2(
     loop {
         if (try read_journal(journal_path)) is .Ok(.Some(j)) {
             if j.status == "applied" && j.seq == expected_seq {
-                let detached_pid = detach_confirmed_v2(move child, child_pid, v2_relaunch_cmd)
+                let detached_pid = detach_confirmed_v2(move child, v2_relaunch_cmd)?
                 return WatchdogOutcome.Confirmed { seq: expected_seq, child_pid: detached_pid }
             }
             if j.status == "rolled_back" && j.seq == expected_seq {
@@ -2178,7 +2241,7 @@ pub fn supervise_restarted_v2(
             // Re-read the journal before aborting v2 in case v2 confirmed health right at the deadline.
             if (try read_journal(journal_path)) is .Ok(.Some(j)) {
                 if j.status == "applied" && j.seq == expected_seq {
-                    let detached_pid = detach_confirmed_v2(move child, child_pid, v2_relaunch_cmd)
+                    let detached_pid = detach_confirmed_v2(move child, v2_relaunch_cmd)?
                     return WatchdogOutcome.Confirmed { seq: expected_seq, child_pid: detached_pid }
                 }
                 if j.status == "rolled_back" && j.seq == expected_seq {

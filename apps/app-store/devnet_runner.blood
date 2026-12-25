@@ -457,10 +457,41 @@ priv fn wait_marker_contains(path: str, needle: str, timeout_ms: u64) -> Option<
     .None
 }
 
-priv fn kill_pid_clean(pid: u32) needs { std.sys.Process } {
+/// Returns true iff `pid` is still alive AND its command line matches `upgrade.probe`
+/// (checked via `/bin/ps`) so cleanup never signals an unrelated reused PID.
+priv fn is_pid_upgrade_probe(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 { return false }
+    let cmd = std.sys.command("/bin/ps")
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, "$pid")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "args=")
+    std.sys.timeout(mut cmd, 3_000_000_000u64)
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            if !(out.status is .Code { code: 0u8 }) { return false }
+            out.stdout.contains("upgrade.probe")
+        }
+        .Err(_) => false
+    }
+}
+
+/// Waits briefly for a probe child to exit cleanly, and only signals it if `/bin/ps`
+/// confirms the PID is still an `upgrade.probe` process.
+priv fn reap_or_stop_probe_pid(pid: u32, wait_ms: u64 = 1500u64) needs { std.sys.Process, std.tasks.Tasks } {
     if pid == 0u32 { return }
+    let waited: u64 = 0
+    while waited < wait_ms {
+        if !is_pid_upgrade_probe(pid) { return }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(50))
+        waited += 50
+    }
+    if !is_pid_upgrade_probe(pid) { return }
     let _ = try std.sys.Process.kill(pid.to_u64(), 15)
-    let _ = try std.sys.Process.kill(pid.to_u64(), 9)
+    let _: Option<()> = try std.tasks.sleep(std.time.millis(200))
+    if is_pid_upgrade_probe(pid) {
+        let _ = try std.sys.Process.kill(pid.to_u64(), 9)
+    }
 }
 
 priv fn put_release_json(
@@ -620,37 +651,98 @@ priv fn run_self_upgrade_proofs(
         rep.error = .Some("Slice 7b NEGATIVE FAILED: shipped UnsetPreAlpha check did not stay pure no-op (${std.text.show(shipped_chk)})")
         return false
     }
-    // Also exercise the real shipped App Store binary with fake override env vars if provided.
-    if !spec.app_store_bin.trim().is_empty() && (std.sys.Fs.exists(spec.app_store_bin.clone()) ?? false) {
-        let pic_data = std.path.join(spec.work_dir, "su-shipped-bin-data")
-        let _ = try std.sys.Fs.make_dir_all(pic_data.clone())
-        let port_txt = try { std.sys.Fs.read_text(std.path.join(spec.con_data_dir, "api.port"))? } catch { _ => "" }
-        let tok_txt = try { std.sys.Fs.read_text(std.path.join(spec.con_data_dir, "api-token"))? } catch { _ => "" }
-        let _ = try std.sys.write_text(std.path.join(pic_data.clone(), "api.port"), port_txt)
-        let _ = try std.sys.write_text(std.path.join(pic_data.clone(), "api-token"), tok_txt)
-        let pic_png = std.path.join(spec.work_dir, "su-shipped-bin-noop.png")
-        let cmd = std.sys.command(spec.app_store_bin.clone())
-        std.sys.arg(mut cmd, pic_data.clone())
-        std.sys.arg(mut cmd, "--picture")
-        std.sys.arg(mut cmd, pic_png)
-        let child_env_list: Vec<str> = []
-        for pair in fake_env.clone() {
-            let (k, v) = pair
-            child_env_list.push("$k=$v")
+    // Also require and exercise the real shipped App Store binary with fake override env vars:
+    // 1. Passive-mode (`--picture`) check: verifies passive passivity and zero app-store state creation.
+    // 2. Brief normal-mode launch in an isolated temp HOME + data dir (custom data-dir pointing at
+    //    running consumer x0xd): verifies `self_upgrade_worker` stays inactive with zero self-upgrade
+    //    dirs, journal, seen state, or downloads created when fake override env vars are set.
+    if spec.app_store_bin.trim().is_empty() || !(std.sys.Fs.exists(spec.app_store_bin.clone()) ?? false) {
+        rep.error = .Some("Slice 7b NEGATIVE FAILED: APP_STORE_BIN is required for su_neg_shipped_unpinned_noop (got '${spec.app_store_bin}')")
+        return false
+    }
+    let port_txt = try { std.sys.Fs.read_text(std.path.join(spec.con_data_dir, "api.port"))? } catch { _ => "" }
+    let tok_txt = try { std.sys.Fs.read_text(std.path.join(spec.con_data_dir, "api-token"))? } catch { _ => "" }
+    let pic_data = std.path.join(spec.work_dir, "su-shipped-bin-pic-data")
+    let _ = try std.sys.Fs.make_dir_all(pic_data.clone())
+    let _ = try std.sys.write_text(std.path.join(pic_data.clone(), "api.port"), port_txt.clone())
+    let _ = try std.sys.write_text(std.path.join(pic_data.clone(), "api-token"), tok_txt.clone())
+    let pic_png = std.path.join(spec.work_dir, "su-shipped-bin-passive.png")
+    let pic_cmd = std.sys.command(spec.app_store_bin.clone())
+    std.sys.arg(mut pic_cmd, pic_data.clone())
+    std.sys.arg(mut pic_cmd, "--picture")
+    std.sys.arg(mut pic_cmd, pic_png)
+    let child_env_list: Vec<str> = []
+    for pair in fake_env.clone() {
+        let (k, v) = pair
+        child_env_list.push("$k=$v")
+    }
+    pic_cmd.env = .Some(child_env_list.clone())
+    std.sys.timeout(mut pic_cmd, 45_000_000_000u64)
+    let pic_out = match try std.sys.Process.run_status(pic_cmd) {
+        .Ok(o) => o
+        .Err(_) => { rep.error = .Some("Slice 7b shipped app-store binary passive --picture run failed to execute"); return false }
+    }
+    if pic_out.timed_out
+        || !(pic_out.status is .Code { code: 0u8 })
+        || (std.sys.Fs.exists(std.path.join(pic_data, "app-store")) ?? true)
+    {
+        rep.error = .Some("Slice 7b NEGATIVE FAILED: shipped app-store binary passive --picture check failed or created app-store state")
+        return false
+    }
+
+    // Brief normal-mode launch of the real shipped binary with fake override env vars in an
+    // isolated temp HOME + custom data dir (runs `self_upgrade_worker` in StartupMode.Normal).
+    let norm_home = std.path.join(spec.work_dir, "su-shipped-norm-home")
+    let norm_data = std.path.join(spec.work_dir, "su-shipped-norm-data")
+    let _ = try std.sys.Fs.make_dir_all(norm_home.clone())
+    let _ = try std.sys.Fs.make_dir_all(norm_data.clone())
+    let _ = try std.sys.write_text(std.path.join(norm_data.clone(), "api.port"), port_txt)
+    let _ = try std.sys.write_text(std.path.join(norm_data.clone(), "api-token"), tok_txt)
+    let norm_env: Vec<str> = []
+    for pair in fake_env.clone() {
+        let (k, v) = pair
+        if k == "HOME" || k == "XDG_DATA_HOME" || k == "XDG_CONFIG_HOME" { continue }
+        norm_env.push("$k=$v")
+    }
+    norm_env.push("HOME=$norm_home")
+    norm_env.push("XDG_DATA_HOME=$norm_home/xdg-data")
+    norm_env.push("XDG_CONFIG_HOME=$norm_home/xdg-config")
+    let norm_cmd = std.sys.command(spec.app_store_bin.clone())
+    std.sys.arg(mut norm_cmd, norm_data.clone())
+    norm_cmd.env = .Some(move norm_env)
+    let norm_opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+    let norm_child = match try std.sys.spawn_io(norm_cmd, norm_opts) {
+        .Ok(c) => c
+        .Err(_) => { rep.error = .Some("Slice 7b shipped app-store binary normal-mode launch failed to spawn"); return false }
+    }
+    let early_exit: Option<std.sys.Exit> = match try norm_child.wait_within(2_500_000_000u64) {
+        .Ok(st_opt) => st_opt
+        .Err(_) => .None
+    }
+    match early_exit {
+        .Some(st) => {
+            let _ = try (move norm_child).close_exit()
+            if !(st is .Code { code: 0u8 }) {
+                rep.error = .Some("Slice 7b shipped app-store binary normal-mode launch crashed early: ${std.text.show(st)}")
+                return false
+            }
         }
-        cmd.env = .Some(move child_env_list)
-        std.sys.timeout(mut cmd, 45_000_000_000u64)
-        let out = match try std.sys.Process.run_status(cmd) {
-            .Ok(o) => o
-            .Err(_) => { rep.error = .Some("Slice 7b shipped app-store binary failed to execute"); return false }
+        .None => {
+            (move norm_child).abort()
         }
-        if out.timed_out
-            || !(out.status is .Code { code: 0u8 })
-            || (std.sys.Fs.exists(std.path.join(pic_data, "app-store")) ?? true)
-        {
-            rep.error = .Some("Slice 7b NEGATIVE FAILED: shipped app-store binary with fake env vars failed or created app-store state")
-            return false
-        }
+    }
+    if (std.sys.Fs.exists(std.path.join(norm_data, "app-store")) ?? true)
+        || bundle_fingerprint(live_bundle.clone()) != .Ok(v1_fp.clone())
+    {
+        rep.error = .Some("Slice 7b NEGATIVE FAILED: shipped app-store binary normal-mode launch with fake env vars created app-store state or mutated live bundle")
+        return false
     }
     rep.su_neg_shipped_unpinned_noop = true
 
@@ -1189,8 +1281,9 @@ priv fn run_self_upgrade_proofs(
         }
         other => { rep.error = .Some("Slice 7b positive v2-good expected Confirmed(seq=2), got ${std.text.show(other)}"); return false }
     }
-    defer { kill_pid_clean(v2_pid) }
-    if wait_marker_contains(m2, "V2_CONFIRMED:", 3000u64).is_none() {
+    let m2_ok = wait_marker_contains(m2, "V2_CONFIRMED:", 3000u64).is_some()
+    reap_or_stop_probe_pid(v2_pid, 2000u64)
+    if !m2_ok {
         rep.error = .Some("Slice 7b positive v2-good did not write V2_CONFIRMED marker")
         return false
     }
@@ -1293,10 +1386,16 @@ priv fn run_self_upgrade_proofs(
     }
     let rb3_pid: u32 = match wd3 {
         .RolledBack { from_seq: 3, to_seq: 2, relaunched_pid, .. } => relaunched_pid ?? 0u32
+        .Confirmed { child_pid, .. } => {
+            reap_or_stop_probe_pid(child_pid, 500u64)
+            rep.error = .Some("Slice 7b v2-crash expected RolledBack(3->2), got unexpected Confirmed(pid=$child_pid)")
+            return false
+        }
         other => { rep.error = .Some("Slice 7b v2-crash expected RolledBack(3->2), got ${std.text.show(other)}"); return false }
     }
-    defer { kill_pid_clean(rb3_pid) }
-    if wait_marker_contains(m_rb3, "RELAUNCHED_V1:", 4000u64).is_none() {
+    let m_rb3_ok = wait_marker_contains(m_rb3, "RELAUNCHED_V1:", 4000u64).is_some()
+    reap_or_stop_probe_pid(rb3_pid, 1500u64)
+    if !m_rb3_ok {
         rep.error = .Some("Slice 7b v2-crash rollback did not boot restored build")
         return false
     }
@@ -1394,10 +1493,16 @@ priv fn run_self_upgrade_proofs(
     }
     let rb4_pid: u32 = match wd4 {
         .RolledBack { from_seq: 4, to_seq: 2, relaunched_pid, .. } => relaunched_pid ?? 0u32
+        .Confirmed { child_pid, .. } => {
+            reap_or_stop_probe_pid(child_pid, 500u64)
+            rep.error = .Some("Slice 7b v2-hang expected RolledBack(4->2), got unexpected Confirmed(pid=$child_pid)")
+            return false
+        }
         other => { rep.error = .Some("Slice 7b v2-hang expected RolledBack(4->2), got ${std.text.show(other)}"); return false }
     }
-    defer { kill_pid_clean(rb4_pid) }
-    if wait_marker_contains(m_rb4, "RELAUNCHED_V1:", 4000u64).is_none() {
+    let m_rb4_ok = wait_marker_contains(m_rb4, "RELAUNCHED_V1:", 4000u64).is_some()
+    reap_or_stop_probe_pid(rb4_pid, 1500u64)
+    if !m_rb4_ok {
         rep.error = .Some("Slice 7b v2-hang rollback did not boot restored build")
         return false
     }
@@ -1421,15 +1526,10 @@ priv fn run_self_upgrade_proofs(
     }
     rep.su_rollback_hang_aborts_and_restores = true
 
-    // 20p. Verify cleanup of stage dirs, .previous, .stale-*, downloads, and lock file!
-    x0x_base.upgrade.cleanup_stale_files(live_bundle.clone())
-    x0x_base.upgrade.cleanup_superseded_stage_dirs(live_bundle.clone())
-    x0x_app_store.self_upgrade.cleanup_self_upgrade_downloads(su_data_dir.clone())
-    let lock_path = x0x_base.upgrade.self_upgrade_lock_path(su_data_dir.clone())
-    let _ = try std.sys.Fs.remove(lock_path.clone())
-    let _ = try std.sys.Fs.remove_tree(prev_bundle.clone())
-
-    let residual_parent = match try std.sys.Fs.list(su_live_parent) {
+    // 20p. Verify the product itself left ZERO stage dirs, .previous, .stale-*, or downloads
+    //      BEFORE calling any runner cleanup (Fable harness 2 / Helium 4), and verify the POSIX
+    //      lock is released (can be re-acquired non-blocking) before removing the lock file itself.
+    let residual_parent = match try std.sys.Fs.list(su_live_parent.clone()) {
         .Ok(entries) => {
             let bad: u64 = 0
             for de in entries {
@@ -1444,14 +1544,27 @@ priv fn run_self_upgrade_proofs(
         }
         .Err(_) => 1u64
     }
-    let lock_exists = std.sys.Fs.exists(lock_path) ?? true
-    let dl_dir = std.path.join(std.path.join(su_data_dir, "app-store"), "self-upgrade-downloads")
+    let dl_dir = std.path.join(std.path.join(su_data_dir.clone(), "app-store"), "self-upgrade-downloads")
     let residual_dls = match try std.sys.Fs.list(dl_dir) {
         .Ok(entries) => entries.len()
         .Err(_) => 0u64
     }
-    if residual_parent != 0u64 || lock_exists || residual_dls != 0u64 {
-        rep.error = .Some("Slice 7b cleanup verification failed: residual_parent=$residual_parent lock_exists=$lock_exists residual_dls=$residual_dls")
+    if residual_parent != 0u64 || residual_dls != 0u64 {
+        rep.error = .Some("Slice 7b product residue check failed BEFORE runner cleanup: residual_parent=$residual_parent residual_dls=$residual_dls")
+        return false
+    }
+    let lock_path = x0x_base.upgrade.self_upgrade_lock_path(su_data_dir)
+    match try x0x_base.upgrade.acquire_upgrade_lock(lock_path.clone()) {
+        .Ok(lk) => x0x_base.upgrade.release_upgrade_lock(move lk)
+        .Err(err) => {
+            rep.error = .Some("Slice 7b self-upgrade lock still held after apply/rollback: ${std.text.show(err)}")
+            return false
+        }
+    }
+    // Releasing POSIX flock never unlinks the lock file itself; remove it now and assert gone.
+    let _ = try std.sys.Fs.remove(lock_path.clone())
+    if std.sys.Fs.exists(lock_path) ?? true {
+        rep.error = .Some("Slice 7b cleanup verification failed: lock file could not be removed")
         return false
     }
     rep.su_cleanup_artifacts_verified = true
