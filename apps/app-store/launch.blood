@@ -213,6 +213,19 @@ pub fn win_exit_code_from_i32(val: i32) -> x0x_win_sandbox.WinExitCode {
     x0x_win_sandbox.WinExitCode { raw }
 }
 
+/// Maps a full 32-bit Windows `WinExitCode` to `(exit_kind, exit_value)`:
+/// - `0x8000_0000..=0xFFFF_FFFF` (high bit set / negative two's-complement `i32`) ->
+///   `("ntstatus", win_exit_code_to_i32(ec))`
+/// - `0x0000_0000..=0x7FFF_FFFF` -> `("code", win_exit_code_to_i32(ec))`
+pub fn win_exit_kind_and_value(ec: x0x_win_sandbox.WinExitCode) -> (str, i32) {
+    let val = win_exit_code_to_i32(ec)
+    if ec.is_ntstatus_error() {
+        ("ntstatus", val)
+    } else {
+        ("code", val)
+    }
+}
+
 /// Formats an `exit_value` for UI display: decimal for standard `0..=255` exit codes,
 /// and 8-digit hex (`0xXXXXXXXX`) for NTSTATUS / high 32-bit Windows codes.
 pub fn format_exit_value_display(val: i32) -> str {
@@ -656,15 +669,19 @@ pub struct CrashHistorySummary {
     pub last_crash_value: i32 = 0
 }
 
-/// Returns true iff `rec` represents a non-zero exit code (including full 32-bit Windows
-/// NTSTATUS/abort codes encoded via `win_exit_code_to_i32`) or signal termination.
-/// Clean exits (`code == 0`) and explicit user Stop aborts (`aborted`) are not counted as crashes.
+/// Returns true iff `rec` represents a non-zero exit code, Windows NTSTATUS crash
+/// (`exit_kind == "ntstatus"` with negative `i32` encoding, i.e. raw `>= 0x80000000`),
+/// or signal termination. Clean exits (`code == 0`) and explicit user Stop aborts
+/// (`aborted`) are not counted as crashes.
 pub fn is_crash_record(rec: LaunchRecord) -> bool {
     if rec.exit_kind == "code" {
         return rec.exit_value != 0i32
     }
-    if rec.exit_kind == "signal" || rec.exit_kind == "ntstatus" {
+    if rec.exit_kind == "signal" {
         return true
+    }
+    if rec.exit_kind == "ntstatus" {
+        return rec.exit_value < 0i32
     }
     false
 }
@@ -690,6 +707,9 @@ pub fn summarize_crash_history_from_records(
             if rec.exit_kind == "signal" {
                 out.signal_exits += 1
                 out.last_crash_kind = "signal"
+            } else if rec.exit_kind == "ntstatus" {
+                out.non_zero_exits += 1
+                out.last_crash_kind = "ntstatus"
             } else {
                 out.non_zero_exits += 1
                 out.last_crash_kind = "code"
@@ -734,6 +754,8 @@ pub fn format_crash_warning(summary: CrashHistorySummary) -> Option<str> {
         "${summary.non_zero_exits} non-zero exit(s), ${summary.signal_exits} signal(s)"
     } else if summary.signal_exits > 0 {
         "${summary.signal_exits} signal exit(s), last signal ${summary.last_crash_value}"
+    } else if summary.last_crash_kind == "ntstatus" {
+        "${summary.non_zero_exits} non-zero exit(s), last NTSTATUS ${format_exit_value_display(summary.last_crash_value)}"
     } else {
         "${summary.non_zero_exits} non-zero exit(s), last code ${format_exit_value_display(summary.last_crash_value)}"
     }
@@ -836,12 +858,11 @@ priv fn normalize_windows_host_path(path: str) -> str {
         path.clone()
     }
     let out = ""
-    for i in 0..stripped.len() {
-        let b = stripped.byte(i)
-        if b == '/' {
+    for c in stripped.chars() {
+        if c == '/' {
             out.push("\\")
         } else {
-            std.text.push_scalar(mut out, b.to_u32())
+            std.text.push_scalar(mut out, c)
         }
     }
     while out.len() > 3u64 && out.byte(out.len() - 1u64) == '\\' {
@@ -872,9 +893,15 @@ pub fn map_win_sandbox_error(
             "Windows sandbox refused launch: a hard-linked file (multiple directory links) was detected in the app install or private data directory ($msg). Remove the hard link and retry."
         ))
         .UnsafePath(msg) => {
-            if msg.contains("depth/node") || msg.contains("limits") || msg.contains("MAX_PATH") {
+            let is_tree_limit = msg.contains("tree exceeded depth/node or MAX_PATH limits")
+            let is_path_too_long = msg.contains("exceeds MAX_PATH") || msg.contains("exceed MAX_PATH")
+            if is_tree_limit {
                 .SandboxUnavailable(.UnsafePath(
-                    "Windows sandbox refused launch: the app install or private data directory exceeded sandbox safety limits (max 4096 files/directories, max depth 16, or 259-char MAX_PATH; $msg). Clean up old files in the private data directory and retry."
+                    "Windows sandbox refused launch: the app install or private data directory tree exceeded sandbox safety limits (max 4096 files/directories, max depth 16, or path length limit; $msg). Clean up old files in the private data directory and retry."
+                ))
+            } else if is_path_too_long {
+                .SandboxUnavailable(.UnsafePath(
+                    "Windows sandbox refused launch: the app install or private data directory path is too long for Windows sandbox path limits ($msg). Choose a shorter data or install directory path and retry."
                 ))
             } else {
                 .SandboxUnavailable(.UnsafePath("Windows sandbox refused launch due to unsafe path or safety limit ($msg)."))
@@ -962,6 +989,8 @@ priv fn finalize_launch_execution(
         "Stopped ${x0x_base.text.clean(app.id, 48)} (${rec.backend}, ${duration_ms} ms)."
     } else if exit_kind == "code" {
         "Exited ${x0x_base.text.clean(app.id, 48)} with code ${format_exit_value_display(exit_value)} (${rec.backend}, ${duration_ms} ms)."
+    } else if exit_kind == "ntstatus" {
+        "Crashed ${x0x_base.text.clean(app.id, 48)} with NTSTATUS ${format_exit_value_display(exit_value)} (${rec.backend}, ${duration_ms} ms)."
     } else if exit_kind == "signal" {
         "Terminated ${x0x_base.text.clean(app.id, 48)} by signal $exit_value (${rec.backend}, ${duration_ms} ms)."
     } else {
@@ -1033,7 +1062,11 @@ pub fn execute_sandboxed_launch(
     let probe_parent = std.path.join(app_store_dir, "sandbox-probe")
     let win_probe_opt: Option<x0x_win_sandbox.ProbeOutcome> = .None
     let verified_backend = if os is .Windows {
-        let _ = try std.sys.Fs.make_dir_all(app_store_dir)
+        try { std.sys.Fs.make_dir_all(app_store_dir)? } catch {
+            err => fail LaunchError.SandboxUnavailable(.IoError(
+                "failed to create app-store directory for Windows sandbox probe: ${x0x_base.text.clean(std.text.show(err), 120)}"
+            ))
+        }
         let probe_parent_win = normalize_windows_host_path(probe_parent)
         let outcome = try { x0x_win_sandbox.probe(probe_parent_win)? } catch {
             err => fail map_win_sandbox_error(err, .WindowsLpac)
@@ -1083,8 +1116,11 @@ pub fn execute_sandboxed_launch(
                 _ => fail LaunchError.SandboxUnavailable(.IoError("failed to create parent directory for per-app private data"))
             }
         }
-        let resolved_install = std.sys.Fs.resolve(plan.install_dir) ?? plan.install_dir.clone()
-        let norm_install_dir = normalize_windows_host_path(resolved_install)
+        // Pass both install_dir and app_data_dir directly without Fs.resolve so the C shim's
+        // reparse checks symmetrically see and refuse any junction at or above either path
+        // (including a junction swapped in before spawn). 8.3 short paths are canonicalized
+        // inside the shim via GetFinalPathNameByHandleW.
+        let norm_install_dir = normalize_windows_host_path(plan.install_dir)
         let norm_app_data_dir = normalize_windows_host_path(plan.app_data_dir)
 
         if should_stop() {
@@ -1203,7 +1239,7 @@ pub fn execute_sandboxed_launch(
             ("aborted", -1i32)
         } else {
             match exit_opt {
-                .Some(ec) => ("code", win_exit_code_to_i32(ec))
+                .Some(ec) => win_exit_kind_and_value(ec)
                 .None => ("unknown", -1i32)
             }
         }

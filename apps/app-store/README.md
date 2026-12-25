@@ -291,21 +291,31 @@
       targeted `/usr/bin/bwrap` AppArmor profile guidance rather than disabling system restrictions).
     - **Windows:** statically linked C11 Win32 AppContainer/LPAC shim in `packages/x0x_win_sandbox/`
       (`packages/x0x_base` stays 100% FFI-free; zero sidecar `.exe`). Runs a live canary self-test
-      (`x0x_win_sandbox.probe`, ephemeral `x0x.probe.*` profile + stock `System32\findstr.exe`)
-      before every launch: tries **LPAC** (`windows-lpac`) first, falls back ONLY to verified
+      (`x0x_win_sandbox.probe`, ephemeral `x0x.probe.*` profile + stock `System32\findstr.exe`
+      invoked with host-verified ASCII relative paths from the UTF-16 probe `data` CWD so
+      Latin/CJK/non-ASCII user profile directories are independent of the Windows ANSI/OEM code
+      page) before every launch: tries **LPAC** (`windows-lpac`) first, falls back ONLY to verified
       zero-capability plain **AppContainer** (`windows-appcontainer`) if LPAC fails its canary AND
       plain AppContainer passes positive, outside-negative, and `S-1-15-2-1` canaries, and fails
       closed if neither passes (NEVER unsandboxed). `spawn` requires a verified `ProbeOutcome`,
       uses deterministic per-app profiles (`x0x.app.<32-hex>`), applies handle-based protected
       DACLs (`SetSecurityInfo`, RX on install dir, RWX+DELETE with zero `WRITE_DAC`/`WRITE_OWNER`
       on private data dir), pre-creates `<data>\home\AppData\Local\Packages\<profile>\AC\Temp`
-      inside the private data dir (when within `MAX_PATH`) for Windows' rewritten AppContainer
-      `LOCALAPPDATA`/`TEMP`/`TMP`, refuses reparse points/junctions and hard links
-      (`nNumberOfLinks > 1`) in managed trees, fails closed on loopback exemptions, verifies the
-      suspended child token (AppContainer, exact SID, zero capabilities, `S-1-15-2-1` policy),
-      confines the child in a `KILL_ON_JOB_CLOSE` Job Object (`ACTIVE_PROCESS=1`, 1 GiB, full CLI
-      UI limits, no breakaway), and records full 32-bit Windows `DWORD` exit codes (two's-complement
-      `i32` in `LaunchRecord.exit_value` so a failure with zero low byte never records as clean `0`).
+      inside the private data dir (long-path-safe via `\\?\` up to 512 WCHARs, reparse-checked and
+      ACL-protected, failing closed if exceeded) for Windows' rewritten AppContainer
+      `LOCALAPPDATA`/`TEMP`/`TMP`, symmetrically refuses reparse points/junctions at or above both
+      `install_dir` and `data_dir` (including redirected profiles using NTFS junctions) as well as
+      hard links (`nNumberOfLinks > 1`) in managed trees, preserves non-ASCII UTF-8 host paths,
+      fails closed on loopback exemptions, verifies the suspended child token (AppContainer, exact
+      SID, zero capabilities, `S-1-15-2-1` policy), confines the child in a `KILL_ON_JOB_CLOSE`
+      Job Object (`ACTIVE_PROCESS=1`, 1 GiB, full CLI UI limits, no breakaway), and records full
+      32-bit Windows `DWORD` exit codes (two's-complement `i32` in `LaunchRecord.exit_value`,
+      emitting `exit_kind: "ntstatus"` for codes `>= 0x80000000` so a failure with zero low byte
+      never records as clean `0`, accepted by opt-in incident reports). Note: if a sandboxed app
+      creates hard links or exceeds the 4096-node / depth-16 safety caps inside its own private
+      data directory, subsequent launches fail closed with a clear diagnostic until the user
+      manually cleans up that directory (no destructive in-app data-dir reset is shipped in
+      pre-alpha).
       In shipped pre-alpha builds, Windows launches run through the same empty compiled-in
       first-party allowlist (`FIRST_PARTY_DEV_AGENTS_COUNT = 0`) and remain held by policy.
       *LPAC network evidence note:* under LPAC, Blood 0.0.22's `wsa_ensure()` fails (`errno=5`)
