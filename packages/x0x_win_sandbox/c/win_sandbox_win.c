@@ -58,6 +58,7 @@
 #include <aclapi.h>
 #include <sddl.h>
 #include <userenv.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -223,28 +224,28 @@ static uint64_t register_child_handle(
  * --------------------------------------------------------------------------- */
 static void write_diag_str(
     const char *msg,
-    uint8_t *diag_ptr, uint64_t diag_len,
-    uint64_t *written_ptr, uint64_t written_len)
+    uint8_t *diag_ptr, size_t diag_len,
+    uint64_t *written_ptr, size_t written_len)
 {
-    uint64_t n = 0u;
+    size_t n = 0u;
     if (msg != NULL && diag_ptr != NULL && diag_len > 0u) {
         size_t mlen = strlen(msg);
-        n = (uint64_t)mlen;
+        n = mlen;
         if (n > diag_len) {
             n = diag_len;
         }
-        memcpy(diag_ptr, msg, (size_t)n);
+        memcpy(diag_ptr, msg, n);
     }
     if (written_ptr != NULL && written_len >= 1u) {
-        written_ptr[0] = n;
+        written_ptr[0] = (uint64_t)n;
     }
 }
 
 static void write_diag_winerr(
     const char *prefix,
     DWORD err,
-    uint8_t *diag_ptr, uint64_t diag_len,
-    uint64_t *written_ptr, uint64_t written_len)
+    uint8_t *diag_ptr, size_t diag_len,
+    uint64_t *written_ptr, size_t written_len)
 {
     char buf[256];
     snprintf(buf, sizeof(buf), "%s (winerr=%lu)", prefix, (unsigned long)err);
@@ -254,8 +255,8 @@ static void write_diag_winerr(
 static void write_diag_hr(
     const char *prefix,
     HRESULT hr,
-    uint8_t *diag_ptr, uint64_t diag_len,
-    uint64_t *written_ptr, uint64_t written_len)
+    uint8_t *diag_ptr, size_t diag_len,
+    uint64_t *written_ptr, size_t written_len)
 {
     char buf[256];
     snprintf(buf, sizeof(buf), "%s (hr=0x%08lX)", prefix, (unsigned long)hr);
@@ -263,7 +264,7 @@ static void write_diag_hr(
 }
 
 static bool utf8_to_wide_buf(
-    const uint8_t *src, uint64_t src_len,
+    const uint8_t *src, size_t src_len,
     WCHAR *dst, size_t dst_cap, size_t *out_wlen)
 {
     if (dst == NULL || dst_cap == 0u) {
@@ -279,7 +280,7 @@ static bool utf8_to_wide_buf(
     if (src == NULL || src_len > 65536u) {
         return false;
     }
-    for (uint64_t i = 0u; i < src_len; ++i) {
+    for (size_t i = 0u; i < src_len; ++i) {
         if (src[i] == 0u) {
             return false; /* Refuse embedded NUL */
         }
@@ -305,7 +306,7 @@ static bool utf8_to_wide_buf(
     return true;
 }
 
-static WCHAR *utf8_to_wide_alloc(const uint8_t *src, uint64_t src_len, size_t *out_wlen)
+static WCHAR *utf8_to_wide_alloc(const uint8_t *src, size_t src_len, size_t *out_wlen)
 {
     if (src_len == 0u) {
         WCHAR *empty = (WCHAR *)calloc(1u, sizeof(WCHAR));
@@ -317,7 +318,7 @@ static WCHAR *utf8_to_wide_alloc(const uint8_t *src, uint64_t src_len, size_t *o
     if (src == NULL || src_len > 65536u) {
         return NULL;
     }
-    for (uint64_t i = 0u; i < src_len; ++i) {
+    for (size_t i = 0u; i < src_len; ++i) {
         if (src[i] == 0u) {
             return NULL;
         }
@@ -350,21 +351,21 @@ static WCHAR *utf8_to_wide_alloc(const uint8_t *src, uint64_t src_len, size_t *o
 
 static bool wide_to_utf8_slice(
     const WCHAR *src,
-    uint8_t *dst, uint64_t dst_cap, uint64_t *out_len)
+    uint8_t *dst, size_t dst_cap, uint64_t *out_len)
 {
     if (src == NULL || dst == NULL || dst_cap == 0u) {
         return false;
     }
-    int needed = WideCharToMultiByte(CP_UTF8, 0, src, -1, NULL, 0, NULL, NULL);
-    if (needed <= 1) {
+    size_t wlen = wcslen(src);
+    if (wlen == 0u || wlen > (size_t)INT_MAX) {
         return false;
     }
-    size_t utf8_len = (size_t)(needed - 1);
-    if ((uint64_t)utf8_len > dst_cap) {
+    int needed = WideCharToMultiByte(CP_UTF8, 0, src, (int)wlen, NULL, 0, NULL, NULL);
+    if (needed <= 0 || (size_t)needed > dst_cap) {
         return false;
     }
-    int got = WideCharToMultiByte(CP_UTF8, 0, src, -1, (char *)dst, needed - 1, NULL, NULL);
-    if (got != needed - 1) {
+    int got = WideCharToMultiByte(CP_UTF8, 0, src, (int)wlen, (char *)dst, needed, NULL, NULL);
+    if (got != needed) {
         return false;
     }
     if (out_len != NULL) {
@@ -405,13 +406,16 @@ static bool wcs_ieq_n(const WCHAR *a, size_t a_len, const WCHAR *lit)
 
 static bool is_reserved_dos_segment_w(const WCHAR *seg, size_t len)
 {
-    /* Strip trailing spaces/dots for base check and inspect stem before first '.' */
+    /* Inspect stem before first '.', trimming trailing spaces (e.g. "CON .txt") */
     size_t stem_len = len;
     for (size_t i = 0u; i < len; ++i) {
         if (seg[i] == L'.') {
             stem_len = i;
             break;
         }
+    }
+    while (stem_len > 0u && seg[stem_len - 1u] == L' ') {
+        stem_len--;
     }
     if (stem_len == 0u) {
         return false;
@@ -678,9 +682,13 @@ static int32_t open_verified_handle_w(
     const WCHAR *required_root_final, /* NULL to skip containment check */
     HANDLE *out_handle,
     WCHAR *out_final,
-    size_t out_final_cap)
+    size_t out_final_cap,
+    DWORD *out_winerr)
 {
     *out_handle = INVALID_HANDLE_VALUE;
+    if (out_winerr != NULL) {
+        *out_winerr = ERROR_SUCCESS;
+    }
     DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT;
     if (expect_dir) {
         flags |= FILE_FLAG_BACKUP_SEMANTICS;
@@ -694,11 +702,18 @@ static int32_t open_verified_handle_w(
         flags,
         NULL);
     if (h == INVALID_HANDLE_VALUE) {
+        if (out_winerr != NULL) {
+            *out_winerr = GetLastError();
+        }
         return X0X_WIN_ERR_IO;
     }
     BY_HANDLE_FILE_INFORMATION bhfi;
     if (!GetFileInformationByHandle(h, &bhfi)) {
+        DWORD e = GetLastError();
         CloseHandle(h);
+        if (out_winerr != NULL) {
+            *out_winerr = e;
+        }
         return X0X_WIN_ERR_IO;
     }
     if ((bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
@@ -712,7 +727,11 @@ static int32_t open_verified_handle_w(
     }
     WCHAR final_buf[X0X_MAX_PATH_CHARS + 2u];
     if (!get_final_dos_path_w(h, final_buf, sizeof(final_buf) / sizeof(final_buf[0]))) {
+        DWORD e = GetLastError();
         CloseHandle(h);
+        if (out_winerr != NULL) {
+            *out_winerr = e;
+        }
         return X0X_WIN_ERR_UNSAFE_PATH;
     }
     if (required_root_final != NULL && !path_is_equal_or_under_ci_w(final_buf, required_root_final)) {
@@ -748,7 +767,7 @@ static int32_t ensure_dir_no_reparse_w(
         }
     }
     HANDLE h = INVALID_HANDLE_VALUE;
-    rc = open_verified_handle_w(path, 0u, true, required_root_final, &h, out_final, out_final_cap);
+    rc = open_verified_handle_w(path, 0u, true, required_root_final, &h, out_final, out_final_cap, NULL);
     if (h != INVALID_HANDLE_VALUE) {
         CloseHandle(h);
     }
@@ -856,6 +875,95 @@ static DWORD apply_protected_dacl_handle(
     return err;
 }
 
+/* Read-only preflight walk: verifies every directory and file in the tree is free of
+ * reparse points, stays inside `root_final`, and respects depth/node limits BEFORE any
+ * DACL is modified on disk. Fails closed on any enumeration error != ERROR_NO_MORE_FILES. */
+static int32_t validate_tree_no_reparse_w(
+    const WCHAR *dir_path,
+    const WCHAR *root_final,
+    uint32_t depth,
+    uint32_t *node_count,
+    DWORD *out_winerr)
+{
+    if (depth > X0X_MAX_TREE_DEPTH || *node_count >= X0X_MAX_TREE_NODES) {
+        return X0X_WIN_ERR_UNSAFE_PATH;
+    }
+    (*node_count)++;
+
+    HANDLE hDir = INVALID_HANDLE_VALUE;
+    int32_t rc = open_verified_handle_w(
+        dir_path, 0u, true, root_final, &hDir, NULL, 0u, out_winerr);
+    if (rc != 0) {
+        return rc;
+    }
+    CloseHandle(hDir);
+
+    WCHAR pattern[X0X_MAX_PATH_CHARS + 4u];
+    if (!join_win_paths_w(dir_path, L"*", pattern, sizeof(pattern) / sizeof(pattern[0]))) {
+        return X0X_WIN_ERR_UNSAFE_PATH;
+    }
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind = FindFirstFileW(pattern, &fd);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        if (e == ERROR_FILE_NOT_FOUND) {
+            return 0;
+        }
+        if (out_winerr != NULL) {
+            *out_winerr = e;
+        }
+        return X0X_WIN_ERR_IO;
+    }
+
+    int32_t result = 0;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+            continue;
+        }
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+            result = X0X_WIN_ERR_REPARSE_POINT;
+            break;
+        }
+        WCHAR child[X0X_MAX_PATH_CHARS + 2u];
+        if (!join_win_paths_w(dir_path, fd.cFileName, child, sizeof(child) / sizeof(child[0]))) {
+            result = X0X_WIN_ERR_UNSAFE_PATH;
+            break;
+        }
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+            result = validate_tree_no_reparse_w(
+                child, root_final, depth + 1u, node_count, out_winerr);
+            if (result != 0) {
+                break;
+            }
+        } else {
+            if (*node_count >= X0X_MAX_TREE_NODES) {
+                result = X0X_WIN_ERR_UNSAFE_PATH;
+                break;
+            }
+            (*node_count)++;
+            HANDLE hFile = INVALID_HANDLE_VALUE;
+            result = open_verified_handle_w(
+                child, 0u, false, root_final, &hFile, NULL, 0u, out_winerr);
+            if (result != 0) {
+                break;
+            }
+            CloseHandle(hFile);
+        }
+    } while (FindNextFileW(hFind, &fd));
+
+    if (result == 0) {
+        DWORD e = GetLastError();
+        if (e != ERROR_NO_MORE_FILES) {
+            if (out_winerr != NULL) {
+                *out_winerr = e;
+            }
+            result = X0X_WIN_ERR_IO;
+        }
+    }
+    FindClose(hFind);
+    return result;
+}
+
 static int32_t apply_tree_dacl_w(
     const WCHAR *dir_path,
     const WCHAR *root_final,
@@ -874,11 +982,8 @@ static int32_t apply_tree_dacl_w(
 
     HANDLE hDir = INVALID_HANDLE_VALUE;
     int32_t rc = open_verified_handle_w(
-        dir_path, READ_CONTROL | WRITE_DAC, true, root_final, &hDir, NULL, 0u);
+        dir_path, READ_CONTROL | WRITE_DAC, true, root_final, &hDir, NULL, 0u, out_winerr);
     if (rc != 0) {
-        if (out_winerr != NULL) {
-            *out_winerr = GetLastError();
-        }
         return rc;
     }
     DWORD dacl_err = apply_protected_dacl_handle(hDir, user_sid, system_sid, pkg_sid, pkg_access, true);
@@ -936,11 +1041,8 @@ static int32_t apply_tree_dacl_w(
             (*node_count)++;
             HANDLE hFile = INVALID_HANDLE_VALUE;
             result = open_verified_handle_w(
-                child, READ_CONTROL | WRITE_DAC, false, root_final, &hFile, NULL, 0u);
+                child, READ_CONTROL | WRITE_DAC, false, root_final, &hFile, NULL, 0u, out_winerr);
             if (result != 0) {
-                if (out_winerr != NULL) {
-                    *out_winerr = GetLastError();
-                }
                 break;
             }
             DWORD f_err = apply_protected_dacl_handle(hFile, user_sid, system_sid, pkg_sid, pkg_access, false);
@@ -955,6 +1057,15 @@ static int32_t apply_tree_dacl_w(
         }
     } while (FindNextFileW(hFind, &fd));
 
+    if (result == 0) {
+        DWORD e = GetLastError();
+        if (e != ERROR_NO_MORE_FILES) {
+            if (out_winerr != NULL) {
+                *out_winerr = e;
+            }
+            result = X0X_WIN_ERR_IO;
+        }
+    }
     FindClose(hFind);
     return result;
 }
@@ -962,10 +1073,24 @@ static int32_t apply_tree_dacl_w(
 /* ---------------------------------------------------------------------------
  * Pre-launch loopback exemption check (fail-closed)
  * --------------------------------------------------------------------------- */
+static void free_exempt_sid_array(DWORD num_exempt, PSID_AND_ATTRIBUTES exempt_sids)
+{
+    if (exempt_sids == NULL) {
+        return;
+    }
+    HANDLE heap = GetProcessHeap();
+    for (DWORD i = 0u; i < num_exempt; ++i) {
+        if (exempt_sids[i].Sid != NULL) {
+            HeapFree(heap, 0, exempt_sids[i].Sid);
+        }
+    }
+    HeapFree(heap, 0, exempt_sids);
+}
+
 static int32_t verify_not_loopback_exempt(
     PSID pkg_sid,
-    uint8_t *diag_ptr, uint64_t diag_len,
-    uint64_t *diag_written_ptr, uint64_t diag_written_len)
+    uint8_t *diag_ptr, size_t diag_len,
+    uint64_t *diag_written_ptr, size_t diag_written_len)
 {
     HMODULE hFw = LoadLibraryExW(L"firewallapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (hFw == NULL) {
@@ -988,26 +1113,29 @@ static int32_t verify_not_loopback_exempt(
     PSID_AND_ATTRIBUTES exempt_sids = NULL;
     DWORD err = pfn(&num_exempt, &exempt_sids);
     if (err != ERROR_SUCCESS) {
-        if (exempt_sids != NULL) {
-            HeapFree(GetProcessHeap(), 0, exempt_sids);
-        }
+        free_exempt_sid_array(num_exempt, exempt_sids);
         FreeLibrary(hFw);
         write_diag_winerr("NetworkIsolationGetAppContainerConfig failed", err,
                           diag_ptr, diag_len, diag_written_ptr, diag_written_len);
         return X0X_WIN_ERR_LOOPBACK_EXEMPT;
     }
 
+    if (num_exempt > 0u && exempt_sids == NULL) {
+        FreeLibrary(hFw);
+        write_diag_str("NetworkIsolationGetAppContainerConfig returned count > 0 with NULL SID array",
+                       diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        return X0X_WIN_ERR_LOOPBACK_EXEMPT;
+    }
+
     bool found = false;
     for (DWORD i = 0u; i < num_exempt; ++i) {
-        if (exempt_sids != NULL && exempt_sids[i].Sid != NULL &&
+        if (exempt_sids[i].Sid != NULL &&
             IsValidSid(exempt_sids[i].Sid) && EqualSid(exempt_sids[i].Sid, pkg_sid)) {
             found = true;
             break;
         }
     }
-    if (exempt_sids != NULL) {
-        HeapFree(GetProcessHeap(), 0, exempt_sids);
-    }
+    free_exempt_sid_array(num_exempt, exempt_sids);
     FreeLibrary(hFw);
 
     if (found) {
@@ -1168,7 +1296,7 @@ static uint32_t read_le_u32(const uint8_t *p)
 
 static WCHAR *build_cmdline_from_packed(
     const WCHAR *exe_path,
-    const uint8_t *args_packed, uint64_t args_len)
+    const uint8_t *args_packed, size_t args_len)
 {
     WCHAR *cmd = (WCHAR *)calloc(X0X_MAX_CMDLINE_CHARS + 1u, sizeof(WCHAR));
     if (cmd == NULL) {
@@ -1192,7 +1320,7 @@ static WCHAR *build_cmdline_from_packed(
         free(cmd);
         return NULL;
     }
-    uint64_t off = 4u;
+    size_t off = 4u;
     for (uint32_t i = 0u; i < count; ++i) {
         if (off + 4u > args_len) {
             free(cmd);
@@ -1200,12 +1328,12 @@ static WCHAR *build_cmdline_from_packed(
         }
         uint32_t alen = read_le_u32(args_packed + off);
         off += 4u;
-        if (off + (uint64_t)alen > args_len) {
+        if (off + (size_t)alen > args_len) {
             free(cmd);
             return NULL;
         }
-        WCHAR *warg = utf8_to_wide_alloc(args_packed + off, (uint64_t)alen, NULL);
-        off += (uint64_t)alen;
+        WCHAR *warg = utf8_to_wide_alloc(args_packed + off, (size_t)alen, NULL);
+        off += (size_t)alen;
         if (warg == NULL) {
             free(cmd);
             return NULL;
@@ -1229,14 +1357,127 @@ static WCHAR *build_cmdline_from_packed(
 /* ---------------------------------------------------------------------------
  * Suspended child token verification & Job Object creation
  * --------------------------------------------------------------------------- */
+/* Verifies via Windows AccessCheck that an LPAC token is DENIED access to an object
+ * whose DACL grants FILE_READ_DATA exclusively to ALL APPLICATION PACKAGES (S-1-15-2-1).
+ * A plain AppContainer token matches S-1-15-2-1 and is GRANTED; a real LPAC token
+ * (WIN://NOALLAPPPKG active in the Security Reference Monitor) is DENIED. */
+static int32_t verify_token_denies_all_app_packages(
+    HANDLE hPrimaryToken,
+    PSID system_sid,
+    uint8_t *diag_ptr, size_t diag_len,
+    uint64_t *diag_written_ptr, size_t diag_written_len)
+{
+    HANDLE hImpToken = NULL;
+    if (!DuplicateTokenEx(
+            hPrimaryToken,
+            TOKEN_QUERY,
+            NULL,
+            SecurityIdentification,
+            TokenImpersonation,
+            &hImpToken)) {
+        write_diag_winerr("DuplicateTokenEx for LPAC AccessCheck failed", GetLastError(),
+                          diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        return X0X_WIN_ERR_TOKEN_VERIFY;
+    }
+
+    PSID any_pkg_sid = NULL;
+    if (!ConvertStringSidToSidW(L"S-1-15-2-1", &any_pkg_sid) || any_pkg_sid == NULL) {
+        DWORD e = GetLastError();
+        CloseHandle(hImpToken);
+        write_diag_winerr("ConvertStringSidToSidW(S-1-15-2-1) failed", e,
+                          diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        return X0X_WIN_ERR_TOKEN_VERIFY;
+    }
+
+    EXPLICIT_ACCESSW ea;
+    memset(&ea, 0, sizeof(ea));
+    ea.grfAccessPermissions = FILE_READ_DATA;
+    ea.grfAccessMode = SET_ACCESS;
+    ea.grfInheritance = NO_INHERITANCE;
+    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+    ea.Trustee.ptstrName = (LPWSTR)any_pkg_sid;
+
+    PACL pDacl = NULL;
+    DWORD acl_err = SetEntriesInAclW(1u, &ea, NULL, &pDacl);
+    if (acl_err != ERROR_SUCCESS || pDacl == NULL) {
+        if (pDacl != NULL) {
+            LocalFree(pDacl);
+        }
+        LocalFree(any_pkg_sid);
+        CloseHandle(hImpToken);
+        write_diag_winerr("SetEntriesInAclW for LPAC AccessCheck failed", acl_err,
+                          diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        return X0X_WIN_ERR_TOKEN_VERIFY;
+    }
+
+    SECURITY_DESCRIPTOR sd;
+    if (!InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) ||
+        !SetSecurityDescriptorOwner(&sd, system_sid, FALSE) ||
+        !SetSecurityDescriptorGroup(&sd, system_sid, FALSE) ||
+        !SetSecurityDescriptorDacl(&sd, TRUE, pDacl, FALSE)) {
+        DWORD e = GetLastError();
+        LocalFree(pDacl);
+        LocalFree(any_pkg_sid);
+        CloseHandle(hImpToken);
+        write_diag_winerr("InitializeSecurityDescriptor for LPAC AccessCheck failed", e,
+                          diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        return X0X_WIN_ERR_TOKEN_VERIFY;
+    }
+
+    GENERIC_MAPPING gm;
+    gm.GenericRead = FILE_GENERIC_READ;
+    gm.GenericWrite = FILE_GENERIC_WRITE;
+    gm.GenericExecute = FILE_GENERIC_EXECUTE;
+    gm.GenericAll = FILE_ALL_ACCESS;
+
+    struct {
+        PRIVILEGE_SET hdr;
+        LUID_AND_ATTRIBUTES extra[7];
+    } ps_buf;
+    memset(&ps_buf, 0, sizeof(ps_buf));
+    DWORD ps_len = (DWORD)sizeof(ps_buf);
+    DWORD granted = 0u;
+    BOOL access_status = FALSE;
+    BOOL ok = AccessCheck(
+        &sd,
+        hImpToken,
+        FILE_READ_DATA,
+        &gm,
+        &ps_buf.hdr,
+        &ps_len,
+        &granted,
+        &access_status);
+    DWORD ac_err = ok ? ERROR_SUCCESS : GetLastError();
+
+    LocalFree(pDacl);
+    LocalFree(any_pkg_sid);
+    CloseHandle(hImpToken);
+
+    if (!ok) {
+        write_diag_winerr("AccessCheck for LPAC verification failed", ac_err,
+                          diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        return X0X_WIN_ERR_TOKEN_VERIFY;
+    }
+    if (access_status != FALSE) {
+        write_diag_str("LPAC mode requested but child token still matches ALL APPLICATION PACKAGES (S-1-15-2-1)",
+                       diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        return X0X_WIN_ERR_TOKEN_VERIFY;
+    }
+    return 0;
+}
+
 static int32_t verify_suspended_child_token(
     HANDLE hProcess,
+    uint32_t mode,
     PSID expected_pkg_sid,
-    uint8_t *diag_ptr, uint64_t diag_len,
-    uint64_t *diag_written_ptr, uint64_t diag_written_len)
+    PSID system_sid,
+    uint8_t *diag_ptr, size_t diag_len,
+    uint64_t *diag_written_ptr, size_t diag_written_len)
 {
     HANDLE hToken = NULL;
-    if (!OpenProcessToken(hProcess, TOKEN_QUERY, &hToken)) {
+    DWORD desired = TOKEN_QUERY | ((mode == X0X_WIN_MODE_LPAC) ? TOKEN_DUPLICATE : 0u);
+    if (!OpenProcessToken(hProcess, desired, &hToken)) {
         write_diag_winerr("OpenProcessToken on suspended child failed", GetLastError(),
                           diag_ptr, diag_len, diag_written_ptr, diag_written_len);
         return X0X_WIN_ERR_TOKEN_VERIFY;
@@ -1303,19 +1544,30 @@ static int32_t verify_suspended_child_token(
         caps_zero = (groups->GroupCount == 0u);
     }
     free(cap_buf);
-    CloseHandle(hToken);
 
     if (!caps_zero) {
+        CloseHandle(hToken);
         write_diag_str("child AppContainer token has non-zero capabilities",
                        diag_ptr, diag_len, diag_written_ptr, diag_written_len);
         return X0X_WIN_ERR_TOKEN_VERIFY;
     }
+
+    /* 4. In LPAC mode, prove via SRM AccessCheck that S-1-15-2-1 (ALL APPLICATION PACKAGES)
+     *    is NOT granted to this token (proving WIN://NOALLAPPPKG is active). */
+    if (mode == X0X_WIN_MODE_LPAC) {
+        int32_t lpac_rc = verify_token_denies_all_app_packages(
+            hToken, system_sid, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        CloseHandle(hToken);
+        return lpac_rc;
+    }
+
+    CloseHandle(hToken);
     return 0;
 }
 
 static HANDLE create_configured_job(
-    uint8_t *diag_ptr, uint64_t diag_len,
-    uint64_t *diag_written_ptr, uint64_t diag_written_len)
+    uint8_t *diag_ptr, size_t diag_len,
+    uint64_t *diag_written_ptr, size_t diag_written_len)
 {
     HANDLE hJob = CreateJobObjectW(NULL, NULL);
     if (hJob == NULL) {
@@ -1366,8 +1618,8 @@ static int32_t spawn_internal_w(
     const WCHAR *cmdline_in_w,   /* Non-const copy made before CreateProcessW */
     bool grant_install_acl,
     uint64_t *out_handle,
-    uint8_t *diag_ptr, uint64_t diag_len,
-    uint64_t *diag_written_ptr, uint64_t diag_written_len)
+    uint8_t *diag_ptr, size_t diag_len,
+    uint64_t *diag_written_ptr, size_t diag_written_len)
 {
     *out_handle = 0u;
     if (mode != X0X_WIN_MODE_LPAC && mode != X0X_WIN_MODE_APPCONTAINER) {
@@ -1406,6 +1658,13 @@ static int32_t spawn_internal_w(
                            diag_ptr, diag_len, diag_written_ptr, diag_written_len);
             return X0X_WIN_ERR_UNSAFE_PATH;
         }
+        /* Fast lexical overlap refusal BEFORE creating any directories or touching ACLs */
+        if (path_is_equal_or_under_ci_w(app_dir_w, data_dir_w) ||
+            path_is_equal_or_under_ci_w(data_dir_w, app_dir_w)) {
+            write_diag_str("app_dir and data_dir must not overlap or be nested",
+                           diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            return X0X_WIN_ERR_UNSAFE_PATH;
+        }
         int32_t rc = check_components_no_reparse_w(app_dir_w, true);
         if (rc != 0) {
             write_diag_str("app_dir failed reparse-point / existence check",
@@ -1413,7 +1672,7 @@ static int32_t spawn_internal_w(
             return rc;
         }
         HANDLE hApp = INVALID_HANDLE_VALUE;
-        rc = open_verified_handle_w(app_dir_w, 0u, true, NULL, &hApp, app_final, sizeof(app_final) / sizeof(app_final[0]));
+        rc = open_verified_handle_w(app_dir_w, 0u, true, NULL, &hApp, app_final, sizeof(app_final) / sizeof(app_final[0]), NULL);
         if (hApp != INVALID_HANDLE_VALUE) {
             CloseHandle(hApp);
         }
@@ -1422,6 +1681,12 @@ static int32_t spawn_internal_w(
                            diag_ptr, diag_len, diag_written_ptr, diag_written_len);
             return rc;
         }
+        if (path_is_equal_or_under_ci_w(app_final, data_dir_w) ||
+            path_is_equal_or_under_ci_w(data_dir_w, app_final)) {
+            write_diag_str("app_dir and data_dir must not overlap or be nested",
+                           diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            return X0X_WIN_ERR_UNSAFE_PATH;
+        }
         rc = check_components_no_reparse_w(exe_abs_w, true);
         if (rc != 0) {
             write_diag_str("executable path failed reparse-point / existence check",
@@ -1429,7 +1694,7 @@ static int32_t spawn_internal_w(
             return rc;
         }
         HANDLE hExe = INVALID_HANDLE_VALUE;
-        rc = open_verified_handle_w(exe_abs_w, 0u, false, app_final, &hExe, exe_final, sizeof(exe_final) / sizeof(exe_final[0]));
+        rc = open_verified_handle_w(exe_abs_w, 0u, false, app_final, &hExe, exe_final, sizeof(exe_final) / sizeof(exe_final[0]), NULL);
         if (hExe != INVALID_HANDLE_VALUE) {
             CloseHandle(hExe);
         }
@@ -1447,7 +1712,7 @@ static int32_t spawn_internal_w(
             return rc;
         }
         HANDLE hExe = INVALID_HANDLE_VALUE;
-        rc = open_verified_handle_w(exe_abs_w, 0u, false, NULL, &hExe, exe_final, sizeof(exe_final) / sizeof(exe_final[0]));
+        rc = open_verified_handle_w(exe_abs_w, 0u, false, NULL, &hExe, exe_final, sizeof(exe_final) / sizeof(exe_final[0]), NULL);
         if (hExe != INVALID_HANDLE_VALUE) {
             CloseHandle(hExe);
         }
@@ -1470,6 +1735,14 @@ static int32_t spawn_internal_w(
         write_diag_str("data_dir failed creation or reparse-point check",
                        diag_ptr, diag_len, diag_written_ptr, diag_written_len);
         return drc;
+    }
+    /* Authoritative final-path overlap refusal BEFORE creating subdirs or writing any ACL */
+    if (grant_install_acl &&
+        (path_is_equal_or_under_ci_w(app_final, data_final) ||
+         path_is_equal_or_under_ci_w(data_final, app_final))) {
+        write_diag_str("app_dir and data_dir final paths overlap or are nested",
+                       diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        return X0X_WIN_ERR_UNSAFE_PATH;
     }
     if (!join_win_paths_w(data_final, L"home", home_dir, sizeof(home_dir) / sizeof(home_dir[0])) ||
         !join_win_paths_w(home_dir, L"AppData", appdata_dir, sizeof(appdata_dir) / sizeof(appdata_dir[0])) ||
@@ -1556,7 +1829,45 @@ static int32_t spawn_internal_w(
         goto cleanup;
     }
 
-    /* Apply handle-based protected DACLs */
+    /* Read-only tree validation pass BEFORE modifying ANY DACL on disk */
+    {
+        uint32_t data_check_nodes = 0u;
+        DWORD check_err = 0u;
+        ret = validate_tree_no_reparse_w(data_final, data_final, 0u, &data_check_nodes, &check_err);
+        if (ret != 0) {
+            if (ret == X0X_WIN_ERR_REPARSE_POINT) {
+                write_diag_str("reparse point detected inside data_dir before ACL setup",
+                               diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            } else if (ret == X0X_WIN_ERR_UNSAFE_PATH) {
+                write_diag_str("data_dir tree exceeded depth/node or MAX_PATH limits",
+                               diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            } else {
+                write_diag_winerr("data_dir tree pre-validation failed", check_err,
+                                  diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            }
+            goto cleanup;
+        }
+        if (grant_install_acl) {
+            uint32_t app_check_nodes = 0u;
+            check_err = 0u;
+            ret = validate_tree_no_reparse_w(app_final, app_final, 0u, &app_check_nodes, &check_err);
+            if (ret != 0) {
+                if (ret == X0X_WIN_ERR_REPARSE_POINT) {
+                    write_diag_str("reparse point detected inside app_dir before ACL setup",
+                                   diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+                } else if (ret == X0X_WIN_ERR_UNSAFE_PATH) {
+                    write_diag_str("app_dir tree exceeded depth/node or MAX_PATH limits",
+                                   diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+                } else {
+                    write_diag_winerr("app_dir tree pre-validation failed", check_err,
+                                      diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+                }
+                goto cleanup;
+            }
+        }
+    }
+
+    /* Apply handle-based protected DACLs (re-verifying handles against TOCTOU) */
     {
         uint32_t data_nodes = 0u;
         DWORD acl_err = 0u;
@@ -1566,6 +1877,9 @@ static int32_t spawn_internal_w(
         if (ret != 0) {
             if (ret == X0X_WIN_ERR_REPARSE_POINT) {
                 write_diag_str("reparse point detected inside data_dir during ACL setup",
+                               diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            } else if (ret == X0X_WIN_ERR_UNSAFE_PATH) {
+                write_diag_str("data_dir tree exceeded depth/node or MAX_PATH limits during ACL setup",
                                diag_ptr, diag_len, diag_written_ptr, diag_written_len);
             } else {
                 write_diag_winerr("SetSecurityInfo on data_dir failed", acl_err,
@@ -1582,6 +1896,9 @@ static int32_t spawn_internal_w(
             if (ret != 0) {
                 if (ret == X0X_WIN_ERR_REPARSE_POINT) {
                     write_diag_str("reparse point detected inside app_dir during ACL setup",
+                                   diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+                } else if (ret == X0X_WIN_ERR_UNSAFE_PATH) {
+                    write_diag_str("app_dir tree exceeded depth/node or MAX_PATH limits during ACL setup",
                                    diag_ptr, diag_len, diag_written_ptr, diag_written_len);
                 } else {
                     write_diag_winerr("SetSecurityInfo on app_dir failed", acl_err,
@@ -1751,7 +2068,8 @@ static int32_t spawn_internal_w(
     }
 
     /* Verify suspended child token BEFORE assigning/resuming */
-    ret = verify_suspended_child_token(pi.hProcess, pkg_sid, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+    ret = verify_suspended_child_token(
+        pi.hProcess, mode, pkg_sid, system_sid, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
     if (ret != 0) {
         TerminateProcess(pi.hProcess, 1u);
         WaitForSingleObject(pi.hProcess, 5000u);
@@ -2012,21 +2330,26 @@ static int32_t run_canary_for_mode_w(
     const WCHAR *data_dir,
     const WCHAR *allowed_file,
     const WCHAR *outside_file,
+    const WCHAR *all_app_pkg_file,
     char *reason_out, size_t reason_cap)
 {
     static const char *POS_TOKEN = "X0X_CANARY_ALLOW_OK";
     static const char *NEG_SECRET = "X0X_CANARY_OUTSIDE_SECRET_9A";
+    static const char *LPAC_SECRET = "X0X_CANARY_ALLAPPPKG_SECRET_9A";
 
     LONG seq = InterlockedIncrement(&g_probe_seq);
     WCHAR profile[X0X_MAX_PROFILE_CHARS + 1u];
-    swprintf(
+    int prof_n = swprintf(
         profile, sizeof(profile) / sizeof(profile[0]),
         L"x0x.probe.%lu.%llu.%ld.%u",
         (unsigned long)GetCurrentProcessId(),
         (unsigned long long)GetTickCount64(),
         (long)seq,
         (unsigned)mode);
-    profile[X0X_MAX_PROFILE_CHARS] = L'\0';
+    if (prof_n < 0 || (size_t)prof_n >= (sizeof(profile) / sizeof(profile[0]))) {
+        snprintf(reason_out, reason_cap, "canary profile name formatting overflow");
+        return X0X_WIN_ERR_UNSAFE_PATH;
+    }
 
     int32_t result = X0X_WIN_ERR_PROBE_FAILED;
     uint8_t sub_diag[256];
@@ -2130,6 +2453,53 @@ static int32_t run_canary_for_mode_w(
         }
     }
 
+    /* 3. LPAC-specific negative canary: findstr.exe MUST be denied reading all_app_pkg_file
+     *    (which grants read to ALL APPLICATION PACKAGES S-1-15-2-1, proving LPAC opt-out). */
+    if (mode == X0X_WIN_MODE_LPAC && all_app_pkg_file != NULL) {
+        WCHAR lpac_cmd[1024];
+        size_t p = 0u;
+        bool ok =
+            cmd_append_quoted_arg(lpac_cmd, 1024u, &p, findstr_exe, true) &&
+            cmd_append_char(lpac_cmd, 1024u, &p, L' ') &&
+            cmd_append_quoted_arg(lpac_cmd, 1024u, &p, L"/L", false) &&
+            cmd_append_char(lpac_cmd, 1024u, &p, L' ') &&
+            cmd_append_quoted_arg(lpac_cmd, 1024u, &p, L"X0X_CANARY_ALLAPPPKG_SECRET_9A", false) &&
+            cmd_append_char(lpac_cmd, 1024u, &p, L' ') &&
+            cmd_append_quoted_arg(lpac_cmd, 1024u, &p, all_app_pkg_file, true);
+        if (!ok) {
+            snprintf(reason_out, reason_cap, "failed to build LPAC canary command");
+            goto cleanup_profile;
+        }
+        lpac_cmd[p] = L'\0';
+
+        uint64_t h = 0u;
+        int32_t rc = spawn_internal_w(
+            mode, profile, NULL, findstr_exe, data_dir, lpac_cmd, false,
+            &h, sub_diag, sizeof(sub_diag) - 1u, &sub_diag_len, 1u);
+        if (rc != 0 || h == 0u) {
+            sub_diag[sub_diag_len < sizeof(sub_diag) ? sub_diag_len : sizeof(sub_diag) - 1u] = '\0';
+            snprintf(reason_out, reason_cap, "LPAC canary spawn failed (%d: %s)", (int)rc, (const char *)sub_diag);
+            goto cleanup_profile;
+        }
+        size_t olen = 0u, elen = 0u;
+        uint32_t code = 0u;
+        bool timed_out = false;
+        int32_t wr = run_handle_to_completion(
+            h, X0X_CANARY_TIMEOUT_MS,
+            out_buf, X0X_MAX_CANARY_OUT, &olen,
+            err_buf, X0X_MAX_CANARY_OUT, &elen,
+            &code, &timed_out);
+        x0x_win_sandbox_close(h);
+        if (wr != 0 || timed_out || code == 0u ||
+            buf_contains_ascii(out_buf, olen, LPAC_SECRET) ||
+            buf_contains_ascii(err_buf, elen, LPAC_SECRET)) {
+            snprintf(reason_out, reason_cap,
+                     "LPAC canary failed to deny ALL_APPLICATION_PACKAGES read (wr=%d timed_out=%d exit=0x%08lX)",
+                     (int)wr, timed_out ? 1 : 0, (unsigned long)code);
+            goto cleanup_profile;
+        }
+    }
+
     result = 0;
 
 cleanup_profile:
@@ -2149,8 +2519,8 @@ uint32_t x0x_win_sandbox_is_supported(void)
 }
 
 int32_t x0x_win_sandbox_get_system_root(
-    uint8_t *out_ptr, uint64_t out_len,
-    uint64_t *written_ptr, uint64_t written_len)
+    uint8_t *out_ptr, size_t out_len,
+    uint64_t *written_ptr, size_t written_len)
 {
     if (written_ptr != NULL && written_len >= 1u) {
         written_ptr[0] = 0u;
@@ -2170,9 +2540,9 @@ int32_t x0x_win_sandbox_get_system_root(
 }
 
 int32_t x0x_win_sandbox_probe(
-    const uint8_t *probe_parent_ptr, uint64_t probe_parent_len,
-    uint8_t *diag_ptr, uint64_t diag_len,
-    uint64_t *diag_written_ptr, uint64_t diag_written_len)
+    const uint8_t *probe_parent_ptr, size_t probe_parent_len,
+    uint8_t *diag_ptr, size_t diag_len,
+    uint64_t *diag_written_ptr, size_t diag_written_len)
 {
     WCHAR parent_w[X0X_MAX_PATH_CHARS + 2u];
     if (!utf8_to_wide_buf(probe_parent_ptr, probe_parent_len, parent_w, sizeof(parent_w) / sizeof(parent_w[0]), NULL) ||
@@ -2206,18 +2576,23 @@ int32_t x0x_win_sandbox_probe(
     /* Allocate unique temp probe directory */
     LONG seq = InterlockedIncrement(&g_probe_seq);
     WCHAR probe_name[64];
-    swprintf(probe_name, sizeof(probe_name) / sizeof(probe_name[0]),
-             L"x0x-p-%lu-%llu-%ld",
-             (unsigned long)GetCurrentProcessId(),
-             (unsigned long long)GetTickCount64(),
-             (long)seq);
-    probe_name[63] = L'\0';
+    int pname_n = swprintf(probe_name, sizeof(probe_name) / sizeof(probe_name[0]),
+                           L"x0x-p-%lu-%llu-%ld",
+                           (unsigned long)GetCurrentProcessId(),
+                           (unsigned long long)GetTickCount64(),
+                           (long)seq);
+    if (pname_n < 0 || (size_t)pname_n >= (sizeof(probe_name) / sizeof(probe_name[0]))) {
+        write_diag_str("probe directory name formatting overflow",
+                       diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        return X0X_WIN_ERR_UNSAFE_PATH;
+    }
 
     WCHAR probe_root[X0X_MAX_PATH_CHARS + 2u];
     WCHAR probe_root_final[X0X_MAX_PATH_CHARS + 2u];
     WCHAR data_dir[X0X_MAX_PATH_CHARS + 2u];
     WCHAR allowed_file[X0X_MAX_PATH_CHARS + 2u];
     WCHAR outside_file[X0X_MAX_PATH_CHARS + 2u];
+    WCHAR all_app_pkg_file[X0X_MAX_PATH_CHARS + 2u];
 
     if (!join_win_paths_w(parent_final, probe_name, probe_root, sizeof(probe_root) / sizeof(probe_root[0]))) {
         write_diag_str("probe root path exceeds MAX_PATH",
@@ -2235,7 +2610,8 @@ int32_t x0x_win_sandbox_probe(
     int32_t out_mode = X0X_WIN_ERR_PROBE_FAILED;
     if (!join_win_paths_w(probe_root_final, L"data", data_dir, sizeof(data_dir) / sizeof(data_dir[0])) ||
         !join_win_paths_w(data_dir, L"allowed.txt", allowed_file, sizeof(allowed_file) / sizeof(allowed_file[0])) ||
-        !join_win_paths_w(probe_root_final, L"outside.secret", outside_file, sizeof(outside_file) / sizeof(outside_file[0]))) {
+        !join_win_paths_w(probe_root_final, L"outside.secret", outside_file, sizeof(outside_file) / sizeof(outside_file[0])) ||
+        !join_win_paths_w(probe_root_final, L"allapppkg.secret", all_app_pkg_file, sizeof(all_app_pkg_file) / sizeof(all_app_pkg_file[0]))) {
         write_diag_str("probe subpaths exceed MAX_PATH",
                        diag_ptr, diag_len, diag_written_ptr, diag_written_len);
         out_mode = X0X_WIN_ERR_UNSAFE_PATH;
@@ -2251,20 +2627,28 @@ int32_t x0x_win_sandbox_probe(
     }
 
     if (!write_text_file_w(allowed_file, "X0X_CANARY_ALLOW_OK\r\n") ||
-        !write_text_file_w(outside_file, "X0X_CANARY_OUTSIDE_SECRET_9A\r\n")) {
+        !write_text_file_w(outside_file, "X0X_CANARY_OUTSIDE_SECRET_9A\r\n") ||
+        !write_text_file_w(all_app_pkg_file, "X0X_CANARY_ALLAPPPKG_SECRET_9A\r\n")) {
         write_diag_str("failed to write canary probe files",
                        diag_ptr, diag_len, diag_written_ptr, diag_written_len);
         out_mode = X0X_WIN_ERR_IO;
         goto cleanup_probe;
     }
 
-    /* Protect outside_file with explicit DACL (current user + SYSTEM only, no AppContainer SID) */
+    /* Protect outside_file (user + SYSTEM only) and all_app_pkg_file (user + SYSTEM + S-1-15-2-1 RX) */
     {
         PSID user_sid = NULL;
         void *user_buf = NULL;
         BYTE sys_buf[SECURITY_MAX_SID_SIZE];
         DWORD sys_len = sizeof(sys_buf);
-        if (!get_current_user_sid(&user_sid, &user_buf) || !get_local_system_sid(sys_buf, &sys_len)) {
+        PSID any_pkg_sid = NULL;
+        if (!get_current_user_sid(&user_sid, &user_buf) ||
+            !get_local_system_sid(sys_buf, &sys_len) ||
+            !ConvertStringSidToSidW(L"S-1-15-2-1", &any_pkg_sid) ||
+            any_pkg_sid == NULL) {
+            if (any_pkg_sid != NULL) {
+                LocalFree(any_pkg_sid);
+            }
             free(user_buf);
             write_diag_str("failed to build SIDs for outside canary protection",
                            diag_ptr, diag_len, diag_written_ptr, diag_written_len);
@@ -2273,15 +2657,28 @@ int32_t x0x_win_sandbox_probe(
         }
         HANDLE hOut = INVALID_HANDLE_VALUE;
         int32_t hrc = open_verified_handle_w(
-            outside_file, READ_CONTROL | WRITE_DAC, false, probe_root_final, &hOut, NULL, 0u);
+            outside_file, READ_CONTROL | WRITE_DAC, false, probe_root_final, &hOut, NULL, 0u, NULL);
         DWORD derr = ERROR_ACCESS_DENIED;
         if (hrc == 0 && hOut != INVALID_HANDLE_VALUE) {
             derr = apply_protected_dacl_handle(hOut, user_sid, (PSID)sys_buf, NULL, 0u, false);
             CloseHandle(hOut);
         }
+        HANDLE hAllPkg = INVALID_HANDLE_VALUE;
+        int32_t hrc2 = 0;
+        DWORD derr2 = ERROR_ACCESS_DENIED;
+        if (hrc == 0 && derr == ERROR_SUCCESS) {
+            hrc2 = open_verified_handle_w(
+                all_app_pkg_file, READ_CONTROL | WRITE_DAC, false, probe_root_final, &hAllPkg, NULL, 0u, NULL);
+            if (hrc2 == 0 && hAllPkg != INVALID_HANDLE_VALUE) {
+                derr2 = apply_protected_dacl_handle(hAllPkg, user_sid, (PSID)sys_buf, any_pkg_sid, FILE_GENERIC_READ, false);
+                CloseHandle(hAllPkg);
+            }
+        }
+        LocalFree(any_pkg_sid);
         free(user_buf);
-        if (hrc != 0 || derr != ERROR_SUCCESS) {
-            write_diag_winerr("failed to protect outside canary file DACL", derr,
+        if (hrc != 0 || derr != ERROR_SUCCESS || hrc2 != 0 || derr2 != ERROR_SUCCESS) {
+            write_diag_winerr("failed to protect outside canary file DACL",
+                              (derr != ERROR_SUCCESS) ? derr : derr2,
                               diag_ptr, diag_len, diag_written_ptr, diag_written_len);
             out_mode = X0X_WIN_ERR_ACL_FAILED;
             goto cleanup_probe;
@@ -2292,7 +2689,7 @@ int32_t x0x_win_sandbox_probe(
     char lpac_reason[256];
     lpac_reason[0] = '\0';
     if (run_canary_for_mode_w(X0X_WIN_MODE_LPAC, findstr_exe, data_dir, allowed_file, outside_file,
-                              lpac_reason, sizeof(lpac_reason)) == 0) {
+                              all_app_pkg_file, lpac_reason, sizeof(lpac_reason)) == 0) {
         write_diag_str("windows-lpac canary passed", diag_ptr, diag_len, diag_written_ptr, diag_written_len);
         out_mode = (int32_t)X0X_WIN_MODE_LPAC;
         goto cleanup_probe;
@@ -2302,7 +2699,7 @@ int32_t x0x_win_sandbox_probe(
     char ac_reason[256];
     ac_reason[0] = '\0';
     if (run_canary_for_mode_w(X0X_WIN_MODE_APPCONTAINER, findstr_exe, data_dir, allowed_file, outside_file,
-                              ac_reason, sizeof(ac_reason)) == 0) {
+                              NULL, ac_reason, sizeof(ac_reason)) == 0) {
         char msg[384];
         snprintf(msg, sizeof(msg), "windows-appcontainer canary passed (lpac failed: %s)", lpac_reason);
         write_diag_str(msg, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
@@ -2326,14 +2723,14 @@ cleanup_probe:
 
 int32_t x0x_win_sandbox_spawn(
     uint32_t mode,
-    const uint8_t *profile_ptr, uint64_t profile_len,
-    const uint8_t *app_dir_ptr, uint64_t app_dir_len,
-    const uint8_t *data_dir_ptr, uint64_t data_dir_len,
-    const uint8_t *exe_rel_ptr, uint64_t exe_rel_len,
-    const uint8_t *args_packed_ptr, uint64_t args_packed_len,
-    uint64_t *out_handle_ptr, uint64_t out_handle_len,
-    uint8_t *diag_ptr, uint64_t diag_len,
-    uint64_t *diag_written_ptr, uint64_t diag_written_len)
+    const uint8_t *profile_ptr, size_t profile_len,
+    const uint8_t *app_dir_ptr, size_t app_dir_len,
+    const uint8_t *data_dir_ptr, size_t data_dir_len,
+    const uint8_t *exe_rel_ptr, size_t exe_rel_len,
+    const uint8_t *args_packed_ptr, size_t args_packed_len,
+    uint64_t *out_handle_ptr, size_t out_handle_len,
+    uint8_t *diag_ptr, size_t diag_len,
+    uint64_t *diag_written_ptr, size_t diag_written_len)
 {
     if (out_handle_ptr == NULL || out_handle_len < 1u) {
         write_diag_str("out_handle buffer missing", diag_ptr, diag_len, diag_written_ptr, diag_written_len);
@@ -2387,8 +2784,8 @@ int32_t x0x_win_sandbox_spawn(
 int32_t x0x_win_sandbox_read(
     uint64_t handle,
     uint32_t stream,
-    uint8_t *out_ptr, uint64_t out_len,
-    uint64_t *written_ptr, uint64_t written_len)
+    uint8_t *out_ptr, size_t out_len,
+    uint64_t *written_ptr, size_t written_len)
 {
     if (written_ptr != NULL && written_len >= 1u) {
         written_ptr[0] = 0u;
@@ -2423,7 +2820,7 @@ int32_t x0x_win_sandbox_read(
         ReleaseSRWLockExclusive(&g_table_lock);
         return X0X_WIN_READ_WOULD_BLOCK;
     }
-    DWORD to_read = (out_len > (uint64_t)avail) ? avail : (DWORD)out_len;
+    DWORD to_read = (out_len > (size_t)avail) ? avail : (DWORD)out_len;
     if (to_read > 65536u) {
         to_read = 65536u;
     }
@@ -2449,7 +2846,7 @@ int32_t x0x_win_sandbox_read(
 
 int32_t x0x_win_sandbox_try_wait(
     uint64_t handle,
-    uint32_t *out_exit_code_ptr, uint64_t out_exit_code_len)
+    uint32_t *out_exit_code_ptr, size_t out_exit_code_len)
 {
     return x0x_win_sandbox_wait(handle, 0u, out_exit_code_ptr, out_exit_code_len);
 }
@@ -2457,7 +2854,7 @@ int32_t x0x_win_sandbox_try_wait(
 int32_t x0x_win_sandbox_wait(
     uint64_t handle,
     uint32_t timeout_ms,
-    uint32_t *out_exit_code_ptr, uint64_t out_exit_code_len)
+    uint32_t *out_exit_code_ptr, size_t out_exit_code_len)
 {
     if (out_exit_code_ptr == NULL || out_exit_code_len < 1u) {
         return X0X_WIN_ERR_INVALID_ARG;
@@ -2617,7 +3014,7 @@ int32_t x0x_win_sandbox_close(uint64_t handle)
 }
 
 int32_t x0x_win_sandbox_delete_profile(
-    const uint8_t *profile_ptr, uint64_t profile_len)
+    const uint8_t *profile_ptr, size_t profile_len)
 {
     WCHAR profile_w[X0X_MAX_PROFILE_CHARS + 2u];
     if (!utf8_to_wide_buf(profile_ptr, profile_len, profile_w, sizeof(profile_w) / sizeof(profile_w[0]), NULL) ||

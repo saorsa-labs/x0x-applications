@@ -7,20 +7,20 @@
 
 static void write_diag(
     const char *msg,
-    uint8_t *diag_ptr, uint64_t diag_len,
-    uint64_t *written_ptr, uint64_t written_len)
+    uint8_t *diag_ptr, size_t diag_len,
+    uint64_t *written_ptr, size_t written_len)
 {
-    uint64_t n = 0;
+    size_t n = 0;
     if (msg != NULL && diag_ptr != NULL && diag_len > 0) {
         size_t mlen = strlen(msg);
-        n = (uint64_t)mlen;
+        n = mlen;
         if (n > diag_len) {
             n = diag_len;
         }
-        memcpy(diag_ptr, msg, (size_t)n);
+        memcpy(diag_ptr, msg, n);
     }
     if (written_ptr != NULL && written_len >= 1) {
-        written_ptr[0] = n;
+        written_ptr[0] = (uint64_t)n;
     }
 }
 
@@ -30,8 +30,8 @@ uint32_t x0x_win_sandbox_is_supported(void)
 }
 
 int32_t x0x_win_sandbox_get_system_root(
-    uint8_t *out_ptr, uint64_t out_len,
-    uint64_t *written_ptr, uint64_t written_len)
+    uint8_t *out_ptr, size_t out_len,
+    uint64_t *written_ptr, size_t written_len)
 {
     (void)out_ptr;
     (void)out_len;
@@ -42,9 +42,9 @@ int32_t x0x_win_sandbox_get_system_root(
 }
 
 int32_t x0x_win_sandbox_probe(
-    const uint8_t *probe_parent_ptr, uint64_t probe_parent_len,
-    uint8_t *diag_ptr, uint64_t diag_len,
-    uint64_t *diag_written_ptr, uint64_t diag_written_len)
+    const uint8_t *probe_parent_ptr, size_t probe_parent_len,
+    uint8_t *diag_ptr, size_t diag_len,
+    uint64_t *diag_written_ptr, size_t diag_written_len)
 {
     (void)probe_parent_ptr;
     (void)probe_parent_len;
@@ -56,14 +56,14 @@ int32_t x0x_win_sandbox_probe(
 
 int32_t x0x_win_sandbox_spawn(
     uint32_t mode,
-    const uint8_t *profile_ptr, uint64_t profile_len,
-    const uint8_t *app_dir_ptr, uint64_t app_dir_len,
-    const uint8_t *data_dir_ptr, uint64_t data_dir_len,
-    const uint8_t *exe_rel_ptr, uint64_t exe_rel_len,
-    const uint8_t *args_packed_ptr, uint64_t args_packed_len,
-    uint64_t *out_handle_ptr, uint64_t out_handle_len,
-    uint8_t *diag_ptr, uint64_t diag_len,
-    uint64_t *diag_written_ptr, uint64_t diag_written_len)
+    const uint8_t *profile_ptr, size_t profile_len,
+    const uint8_t *app_dir_ptr, size_t app_dir_len,
+    const uint8_t *data_dir_ptr, size_t data_dir_len,
+    const uint8_t *exe_rel_ptr, size_t exe_rel_len,
+    const uint8_t *args_packed_ptr, size_t args_packed_len,
+    uint64_t *out_handle_ptr, size_t out_handle_len,
+    uint8_t *diag_ptr, size_t diag_len,
+    uint64_t *diag_written_ptr, size_t diag_written_len)
 {
     (void)mode;
     (void)profile_ptr;
@@ -88,8 +88,8 @@ int32_t x0x_win_sandbox_spawn(
 int32_t x0x_win_sandbox_read(
     uint64_t handle,
     uint32_t stream,
-    uint8_t *out_ptr, uint64_t out_len,
-    uint64_t *written_ptr, uint64_t written_len)
+    uint8_t *out_ptr, size_t out_len,
+    uint64_t *written_ptr, size_t written_len)
 {
     (void)handle;
     (void)stream;
@@ -103,7 +103,7 @@ int32_t x0x_win_sandbox_read(
 
 int32_t x0x_win_sandbox_try_wait(
     uint64_t handle,
-    uint32_t *out_exit_code_ptr, uint64_t out_exit_code_len)
+    uint32_t *out_exit_code_ptr, size_t out_exit_code_len)
 {
     (void)handle;
     if (out_exit_code_ptr != NULL && out_exit_code_len >= 1) {
@@ -115,7 +115,7 @@ int32_t x0x_win_sandbox_try_wait(
 int32_t x0x_win_sandbox_wait(
     uint64_t handle,
     uint32_t timeout_ms,
-    uint32_t *out_exit_code_ptr, uint64_t out_exit_code_len)
+    uint32_t *out_exit_code_ptr, size_t out_exit_code_len)
 {
     (void)handle;
     (void)timeout_ms;
@@ -145,7 +145,7 @@ int32_t x0x_win_sandbox_close(uint64_t handle)
 }
 
 int32_t x0x_win_sandbox_delete_profile(
-    const uint8_t *profile_ptr, uint64_t profile_len)
+    const uint8_t *profile_ptr, size_t profile_len)
 {
     (void)profile_ptr;
     (void)profile_len;
