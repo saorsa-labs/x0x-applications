@@ -1,9 +1,11 @@
 # x0x-applications
 
 Blood apps that talk to a local `x0xd` over HTTP. One package per folder in `apps/`; shared
-Blood library packages live in `packages/` (`packages/x0x_base`, which stays 100% FFI-free, and
+Blood library packages live in `packages/` (`packages/x0x_base`, which stays 100% FFI-free,
 `packages/x0x_win_sandbox`, which statically links the C11 Win32 AppContainer/LPAC sandbox shim on
-Windows with a no-op stub on macOS/Linux).
+Windows with a no-op stub on macOS/Linux, and `packages/x0x_wasm_host`, which links the plain C11
+runtime-probed macOS WKWebView host shim via `libobjc` + `dlopen` with a clean stub on
+Linux/Windows and zero link-time WebKit/AppKit dependency).
 
 - Blood syntax: `blood guide`, `blood guide std`, `blood guide list`.
 - After an edit: `blood check && blood test`. For a UI change, also `scripts/build.sh APP`,
@@ -36,7 +38,11 @@ Windows with a no-op stub on macOS/Linux).
   with pair-bound changed-payout acknowledgement, fail-closed `payout-pins.json`, 0% cut, hidden
   totals, zero copy/QR/wallet/upload affordances), and a non-shipping local devnet proof harness
   (`fixtures/toy-hello/`, `fixtures/toy-calc/`, `fixtures/toy-notes/`, `fixtures/hostile-probe/`,
-  `fixtures/upgrade-probe/`, `apps/app-store/devnet_runner.blood`, `scripts/devnet-proof.sh`).
+  `fixtures/upgrade-probe/`, `apps/app-store/devnet_runner.blood`, `scripts/devnet-proof.sh`), plus
+  v1.1 WebAssembly helper modes wired at the top of `apps/app-store/main.blood` before UI/HOME/`x0xd`
+  init (`--wasm-serve-helper` hardened dual-stack loopback server and `--wasm-host-helper`
+  runtime-probed macOS WKWebView host via `packages/x0x_wasm_host`; `wasm-web` install stays refused
+  in the UI pending Slice 11d).
 - The Blood version is pinned in `workspace.blood` and `scripts/toolchain.env`; change both, then
   run `blood pkg update`.
 - Pictures committed here come from `smoke.py`, never from a live network: real agent and space

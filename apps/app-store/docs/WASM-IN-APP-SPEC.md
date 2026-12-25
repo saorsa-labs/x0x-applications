@@ -1,9 +1,14 @@
 # x0x App Store v1.1: In-App WebAssembly Architecture and Slice Plan
 
-> **PRE-ALPHA / PRE-LAUNCH TEST.** This is a design specification. No v1.1 WebAssembly code ships yet.
+> **PRE-ALPHA / PRE-LAUNCH TEST.** Slices 11a (core policy), 11b (`--wasm-serve-helper`
+> loopback server and browser command/probe contract), and 11c (`packages/x0x_wasm_host/`
+> runtime-probed macOS WKWebView shim and `--wasm-host-helper`) are implemented on the
+> helper/library plane while Slice 11d UI launch wiring remains unshipped.
 > Every shipped safety hold stays in place: the compiled-in first-party allowlist stays empty
 > (`FIRST_PARTY_DEV_AGENTS_COUNT = 0`), the release-key pin stays `ReleaseKeyPin.UnsetPreAlpha`
-> with no runtime override, the App Store spends nothing, and neither `x0x` nor `ant` core changes.
+> with no runtime override, `AppManifest` v1 stays frozen at 11 fields, `wasm-web` install stays
+> refused in the UI, `wasm-wasi` and `connectivity: "x0x"` stay refused, the App Store spends
+> nothing, and neither `x0x` nor `ant` core changes.
 > Shipping these slices does not lift the hold on public third-party apps.
 
 - **Status:** Locked by 2-of-3 majority consensus.
@@ -96,12 +101,12 @@ Windows AppContainer and LPAC block loopback traffic by default (and `packages/x
   base-uri 'none'; form-action 'none'; frame-ancestors 'none'
   ```
 
-- **macOS origin probe.** Slice 11c first checks whether WKWebView resolves `*.localhost` and treats it as a secure context. Three outcomes:
+- **macOS origin probe (Slice 11c outcome: Option 1 — `*.localhost` works).** Slice 11c tested whether WKWebView resolves `*.localhost` and treats it as a secure context with cross-origin isolation. Three candidate outcomes were defined:
   1. It works: use `*.localhost` everywhere.
   2. It fails: embedded macOS may use `http://localhost:<persisted-port>/`, only inside WKWebView with that `ant_id`'s own `WKWebsiteDataStore(forIdentifier:)`. In that case "Open in Browser" is disabled on macOS 14+ in-app hosts, because browsers share cookies across ports. For macOS older than 14 or missing the WebView runtime, section 4.7 wins and the app uses the `*.localhost` system-browser path (with isolation verification) even when `macos_origin_probe` is `LocalhostFallback`.
   3. Secure context or cross-origin isolation also fails there: macOS uses the browser path.
 
-  The choice is made once before release and never switched at runtime. `127.0.0.1` is never used as an origin.
+  **Recorded Slice 11c probe result (macOS 27.3.1 arm64, real `WKWebView` + `--wasm-serve-helper` serving `fixtures/wasm-web-toy/`):** **Outcome (1) passed.** `http://<52-char-base32>.localhost:<port>/` resolved in `WKWebView`, reported `location.host == <52-char-base32>.localhost:<port>`, `window.isSecureContext === true`, `self.crossOriginIsolated === true`, and instantiated `app.wasm` cleanly (`window.__x0xWasmToyReady === true`). Decision: **use `*.localhost` everywhere** (`MacOsOriginProbe.Works`); do not switch origins at runtime, and never use `127.0.0.1` as an origin. **Packaging requirement resolved in Slice 11c:** inside a packaged macOS `.app` bundle with `Info.plist`, App Transport Security (ATS) blocks cleartext `http://*.localhost` subdomains by default (even though bare `localhost` is exempt). `scripts/package.sh` now adds the narrow domain-scoped ATS exception `NSAppTransportSecurity -> NSExceptionDomains -> localhost -> { NSIncludesSubdomains: true, NSExceptionAllowsInsecureHTTPLoads: true }` (without `NSAllowsArbitraryLoads` or `NSAllowsLocalNetworking`) plus pre-alpha `NSCameraUsageDescription` and `NSMicrophoneUsageDescription` keys to `App Store.app/Contents/Info.plist` only (leaving other apps' plists byte-identical), and `apps/app-store/smoke.py` verifies both the bundle plist and live `WKWebView` `*.localhost` loading directly on the packaged `App Store.app` binary.
 
 ### 4.4 Storage
 
@@ -208,7 +213,7 @@ v1.1 refuses `wasm-wasi`. A later design must guarantee:
 
 ## 10. Open probes (not decisions)
 
-- Does WKWebView resolve `*.localhost` as a secure context? Slice 11c decides the macOS origin form.
-- Can the loopback server run inside a Windows sandbox that still reaches loopback? Slice 11b decides the Windows server containment.
+- **Does WKWebView resolve `*.localhost` as a secure context?** **Resolved in Slice 11c (Outcome 1 — works):** verified live on macOS 27.3.1 arm64 via `--wasm-host-helper --self-test` against `--wasm-serve-helper`: `location.host` matches `<52-char-base32>.localhost:<port>`, `window.isSecureContext === true`, and `self.crossOriginIsolated === true`. Use `*.localhost` everywhere; never switch origins at runtime and never use `127.0.0.1`.
+- **Can the loopback server run inside a Windows sandbox that still reaches loopback?** **Resolved in Slice 11b (section 4.2):** `--wasm-serve-helper` runs as a tokenless helper process (not inside AppContainer/LPAC, which blocks loopback); stronger Windows server containment without loopback blocking is deferred to Slice 11e.
 - Which WebView2 loader strategy works without undocumented entry points? Slice 11e decides.
 - Is the WebView2 runtime present on the `windows-2025` runner? Record it in Slice 11e; a skip is not proof.

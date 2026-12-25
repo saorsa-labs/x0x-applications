@@ -1,0 +1,277 @@
+/// Zero-token `--wasm-host-helper` CLI contract and entrypoint (Slice 11c, spec D3/D9).
+///
+/// Security properties:
+/// - Dispatched at the very top of `x0x_app_store.main`, right beside `--wasm-serve-helper`,
+///   BEFORE `parse_options`, `x0x_base.places.homes()`, UI init, journal recovery, self-upgrade,
+///   `x0xd` discovery, bearer token loading, wallet, or keystore access.
+/// - `run_host_helper_cli` requires ONLY `{ std.sys.Stdio, x0x_wasm_host.WasmHostFfi }` — the
+///   Blood capability system statically prevents any direct `HOME`, filesystem, `Env`, or `x0xd`
+///   access from the helper dispatch path.
+/// - Strict CLI validation reuses `wasm_browser.validate_canonical_origin_url` and
+///   `wasm_policy.format_origin_url` (never a looser validator).
+/// - Fails closed with non-zero exit on unsupported OSes, failed runtime probe, bad flags,
+///   or isolated data-store failures (the browser fallback decision belongs to Slice 11d).
+namespace x0x_app_store.wasm_host
+
+pub const HOST_HELPER_FLAG: str = "--wasm-host-helper"
+pub const DEFAULT_SELF_TEST_TIMEOUT_MS: u32 = 12_000u32
+pub const MIN_TIMEOUT_MS: u32 = 1_000u32
+pub const MAX_TIMEOUT_MS: u32 = 25_000u32
+
+@derive(Eq, Show)
+pub struct HostHelperArgs {
+    pub origin_url: str
+    pub label: str
+    pub ant_id: str
+    pub port: u16
+    pub allow_camera: bool = false
+    pub allow_microphone: bool = false
+    pub self_test: bool = false
+    pub headless: bool = false
+    pub timeout_ms: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub enum WasmHostCliError {
+    InvalidArgs(str)
+    InvalidOrigin(str)
+}
+
+/// Returns `true` iff `args` starts with `--wasm-host-helper`.
+pub fn is_wasm_host_helper_args(args: Vec<str>) -> bool {
+    !args.is_empty() && args[0] == HOST_HELPER_FLAG
+}
+
+priv fn base32_val(b: u8) -> Option<u8> {
+    if b >= 'a' && b <= 'z' {
+        return .Some(b - 'a')
+    }
+    if b >= '2' && b <= '7' {
+        return .Some(26u8 + (b - '2'))
+    }
+    .None
+}
+
+priv fn hex_char_lower(nibble: u8) -> u8 {
+    if nibble < 10u8 { '0' + nibble } else { 'a' + (nibble - 10u8) }
+}
+
+/// Decodes a canonical 52-char RFC 4648 lowercase unpadded base32 `ant_id` label
+/// back into the canonical 64-lowercase-hex `ant_id`, verifying that the 4 unused
+/// trailing bits are strictly zero and that `wasm_policy.encode_ant_id_base32`
+/// round-trips identically.
+pub fn decode_ant_id_base32(label: str) -> str fails { WasmHostCliError } {
+    if label.len() != x0x_app_store.wasm_policy.BASE32_ANT_ID_LEN {
+        fail WasmHostCliError.InvalidOrigin("origin host label must be 52 lowercase base32 characters")
+    }
+    let out_bytes: Vec<u8> = []
+    let bit_buf: u32 = 0u32
+    let bits: u32 = 0u32
+    for i in 0u64..52u64 {
+        let v = match base32_val(label.byte(i)) {
+            .Some(val) => val
+            .None => fail WasmHostCliError.InvalidOrigin("origin host label contains non-base32 character")
+        }
+        bit_buf = (bit_buf << 5u32) | v.to_u32()
+        bits += 5u32
+        while bits >= 8u32 {
+            bits -= 8u32
+            let byte_v = ((bit_buf >> bits) & 0xFFu32).to_u8()
+            out_bytes.push(byte_v)
+        }
+    }
+    // 52 * 5 = 260 bits = 32 bytes (256 bits) + 4 trailing padding bits that MUST be zero.
+    if out_bytes.len() != 32u64 || bits != 4u32 || (bit_buf & 0xFu32) != 0u32 {
+        fail WasmHostCliError.InvalidOrigin("origin host label has non-zero RFC 4648 base32 trailing padding bits")
+    }
+    let hex_buf = std.bytes.Bytes.with_capacity(64u64)
+    for b in out_bytes {
+        hex_buf.push_byte(hex_char_lower((b >> 4u8) & 0xFu8))
+        hex_buf.push_byte(hex_char_lower(b & 0xFu8))
+    }
+    let ant_id = try { hex_buf.to_str()? } catch {
+        _ => fail WasmHostCliError.InvalidOrigin("failed to format decoded ant_id")
+    }
+    // Cross-check exact canonical round-trip via Slice 11a policy encoder.
+    let reencoded = try { x0x_app_store.wasm_policy.encode_ant_id_base32(ant_id)? } catch {
+        _ => fail WasmHostCliError.InvalidOrigin("decoded ant_id failed wasm_policy validation")
+    }
+    if reencoded != label {
+        fail WasmHostCliError.InvalidOrigin("origin host label failed canonical base32 round-trip")
+    }
+    move ant_id
+}
+
+priv fn parse_timeout_ms(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 5u64 { return .None }
+    if s.byte(0) == '0' { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    if acc < MIN_TIMEOUT_MS.to_u64() || acc > MAX_TIMEOUT_MS.to_u64() {
+        return .None
+    }
+    .Some(acc.to_u32())
+}
+
+/// Parses and validates `--wasm-host-helper` CLI arguments fail-closed.
+///
+/// Contract:
+/// `app-store --wasm-host-helper --origin http://<52-char-base32-ant-id>.localhost:<port>/ [--allow-camera] [--allow-microphone] [--self-test] [--headless] [--timeout-ms <1000..=25000>]`
+pub fn parse_host_helper_args(args: Vec<str>) -> HostHelperArgs fails { WasmHostCliError } {
+    if !is_wasm_host_helper_args(args) {
+        fail WasmHostCliError.InvalidArgs("missing --wasm-host-helper mode flag")
+    }
+
+    let origin_url = ""
+    let seen_origin = false
+    let allow_camera = false
+    let allow_microphone = false
+    let self_test = false
+    let headless = false
+    let timeout_ms: u32 = 0u32
+    let seen_timeout = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--origin" {
+            if seen_origin { fail WasmHostCliError.InvalidArgs("duplicate --origin") }
+            if i + 1u64 >= args.len() { fail WasmHostCliError.InvalidArgs("--origin requires a value") }
+            seen_origin = true
+            origin_url = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--allow-camera" {
+            if allow_camera { fail WasmHostCliError.InvalidArgs("duplicate --allow-camera") }
+            allow_camera = true
+            i += 1u64
+        } else if flag == "--allow-microphone" {
+            if allow_microphone { fail WasmHostCliError.InvalidArgs("duplicate --allow-microphone") }
+            allow_microphone = true
+            i += 1u64
+        } else if flag == "--self-test" {
+            if self_test { fail WasmHostCliError.InvalidArgs("duplicate --self-test") }
+            self_test = true
+            i += 1u64
+        } else if flag == "--headless" {
+            if headless { fail WasmHostCliError.InvalidArgs("duplicate --headless") }
+            headless = true
+            i += 1u64
+        } else if flag == "--timeout-ms" {
+            if seen_timeout { fail WasmHostCliError.InvalidArgs("duplicate --timeout-ms") }
+            if i + 1u64 >= args.len() { fail WasmHostCliError.InvalidArgs("--timeout-ms requires a value") }
+            seen_timeout = true
+            timeout_ms = match parse_timeout_ms(args[i + 1u64]) {
+                .Some(ms) => ms
+                .None => fail WasmHostCliError.InvalidArgs("--timeout-ms must be an integer 1000..=25000")
+            }
+            i += 2u64
+        } else {
+            fail WasmHostCliError.InvalidArgs("unknown argument in --wasm-host-helper mode")
+        }
+    }
+
+    if !seen_origin || origin_url.is_empty() {
+        fail WasmHostCliError.InvalidArgs("--origin is required")
+    }
+
+    // Strict canonical origin validation using Slice 11b + Slice 11a validators.
+    let port = try { x0x_app_store.wasm_browser.validate_canonical_origin_url(origin_url)? } catch {
+        x0x_app_store.wasm_browser.WasmBrowserError.InvalidOriginUrl(msg) => fail WasmHostCliError.InvalidOrigin(msg)
+        other => fail WasmHostCliError.InvalidOrigin(std.text.show(other))
+    }
+
+    // Extract the 52-char base32 label (`origin_url[7..59]`), decode to canonical 64-hex ant_id,
+    // and verify full round-trip via `wasm_policy.format_origin_url`.
+    let label_v: view str = origin_url[7u64..59u64]
+    let label = "$label_v"
+    let ant_id = decode_ant_id_base32(label)?
+    let canonical = try { x0x_app_store.wasm_policy.format_origin_url(ant_id, port)? } catch {
+        err => fail WasmHostCliError.InvalidOrigin(std.text.show(err))
+    }
+    if canonical != origin_url {
+        fail WasmHostCliError.InvalidOrigin("origin URL is not canonical")
+    }
+
+    let effective_timeout = if self_test && timeout_ms == 0u32 {
+        DEFAULT_SELF_TEST_TIMEOUT_MS
+    } else {
+        timeout_ms
+    }
+
+    HostHelperArgs {
+        origin_url: move origin_url
+        label: move label
+        ant_id: move ant_id
+        port
+        allow_camera
+        allow_microphone
+        self_test
+        headless
+        timeout_ms: effective_timeout
+    }
+}
+
+/// Entrypoint invoked from the very start of `x0x_app_store.main` when `--wasm-host-helper`
+/// is passed. Touches NO HOME, NO data directory, NO journal, NO `x0xd`, NO tokens, NO secrets.
+pub fn run_host_helper_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, x0x_wasm_host.WasmHostFfi } {
+    let parsed = match try parse_host_helper_args(args) {
+        .Ok(p) => p
+        .Err(err) => {
+            std.sys.Stdio.eprintln("wasm-host-helper: ${std.text.show(err)}")
+            return 2u8
+        }
+    }
+
+    let p = x0x_wasm_host.probe()
+    if !p.supported {
+        std.sys.Stdio.eprintln("wasm-host-helper: unsupported: ${p.reason}")
+        return 1u8
+    }
+
+    let cfg = x0x_wasm_host.HostRunConfig {
+        origin: parsed.origin_url.clone()
+        label: parsed.label.clone()
+        port: parsed.port
+        ant_id: parsed.ant_id.clone()
+        allow_camera: parsed.allow_camera
+        allow_microphone: parsed.allow_microphone
+        self_test: parsed.self_test
+        headless: parsed.headless
+        timeout_ms: parsed.timeout_ms
+    }
+    match try x0x_wasm_host.run(cfg) {
+        .Ok(report) => {
+            if parsed.self_test && !report.is_empty() {
+                let line = "$report\n"
+                let bytes = std.bytes.Bytes.with_capacity(line.len())
+                bytes.push_str(line)
+                let _ = try std.sys.Stdio.write_out(bytes.view_of())
+            }
+            0u8
+        }
+        .Err(.Unsupported(msg)) => {
+            std.sys.Stdio.eprintln("wasm-host-helper: unsupported: $msg")
+            1u8
+        }
+        .Err(.SelfTestFailed(report)) => {
+            std.sys.Stdio.eprintln(report)
+            1u8
+        }
+        .Err(.Timeout(report)) => {
+            std.sys.Stdio.eprintln("wasm-host-helper: timeout: $report")
+            1u8
+        }
+        .Err(.LoadFailed(report)) => {
+            std.sys.Stdio.eprintln("wasm-host-helper: load failed: $report")
+            1u8
+        }
+        .Err(other) => {
+            std.sys.Stdio.eprintln("wasm-host-helper: ${std.text.show(other)}")
+            1u8
+        }
+    }
+}
