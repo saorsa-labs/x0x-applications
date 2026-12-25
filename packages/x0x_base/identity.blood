@@ -3,6 +3,12 @@ namespace x0x_base.identity
 
 /// Length in bytes of an ML-DSA-65 public key.
 pub const ML_DSA_65_PUBKEY_LEN: u64 = 1952
+/// Length in bytes of an ML-DSA-65 detached signature.
+pub const ML_DSA_65_SIG_LEN: u64 = 3309
+/// Maximum signable payload size accepted by `POST /agent/sign` (64 KiB).
+pub const AGENT_SIGN_MAX_PAYLOAD_BYTES: u64 = 65_536
+/// Maximum response body size accepted from `POST /agent/sign` (32 KiB).
+pub const MAX_SIGN_RESPONSE_BYTES: u64 = 32_768
 /// Domain separation prefix for v2 agent IDs.
 pub const AGENT_ID_DOMAIN_PREFIX: str = "AUTONOMI_PEER_ID_V2:"
 /// Leading tag byte for `POST /agent/sign` domain-separated input.
@@ -11,6 +17,8 @@ pub const EXTERNAL_SIGN_TAG: u8 = 0xF0u8
 pub const EXTERNAL_SIGN_DOMAIN: str = "x0x.external-agent-sign.v1"
 /// Signature algorithm name reported by `x0xd` for ML-DSA-65 agent signatures.
 pub const SIGN_ALGORITHM: str = "x0x.agent-sign.v2.ml-dsa-65"
+/// Signing context for x0x App Store manifests.
+pub const MANIFEST_SIGN_CONTEXT: str = "x0x-app-store.manifest.v1"
 
 @derive(Copy, Eq, Show)
 pub enum IdentityError {
@@ -30,6 +38,52 @@ pub enum VerifyError {
     BadToken
     HttpError
     InvalidSignature
+}
+
+/// Typed error for `sign_payload`; deliberately contains no bearer token material.
+@derive(Copy, Eq, Show)
+pub enum SignError {
+    InvalidContext
+    InvalidPayload
+    BadExpectedAgentId
+    NonLoopbackEndpoint
+    BadToken
+    HttpError
+    ResponseTooLarge
+    MalformedResponse
+    WrongAlgorithm
+    ContextMismatch
+    WrongKeyLength
+    WrongSignatureLength
+    AgentIdMismatch
+    SelfVerifyFailed
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AgentSignRequest {
+    pub context: str
+    pub payload_b64: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AgentSignResponse {
+    pub ok: Option<bool> = .None
+    pub agent_id: Option<str> = .None
+    pub public_key_b64: Option<str> = .None
+    pub signature_b64: Option<str> = .None
+    pub algorithm: Option<str> = .None
+    pub context: Option<str> = .None
+}
+
+/// Verified result returned by `sign_payload` (`POST /agent/sign` + local self-verification).
+@derive(Eq, Show)
+pub struct SignedPayload {
+    pub agent_id: str
+    pub public_key_b64: str
+    pub signature_b64: str
+    pub payload_b64: str
+    pub context: str
+    pub algorithm: str
 }
 
 @derive(std.Json, Eq, Show)
@@ -195,6 +249,173 @@ pub fn verify_signed_record(
         }
     }
     check_agent_binding(pubkey_bytes.view_of(), expected_bytes.view_of())?
+}
+
+/// Validates an external signing context string against `[a-z0-9._-]{1,64}`.
+pub fn is_valid_sign_context(context: str) -> bool {
+    if context.is_empty() || context.len() > 64 {
+        return false
+    }
+    for i in 0..context.len() {
+        let b = context.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Signs `payload` via loopback `POST /agent/sign` using the durable bearer token, validates
+/// every response field (bounded size, `ok == true`, `algorithm == x0x.agent-sign.v2.ml-dsa-65`,
+/// echoed `context`, 1952-byte ML-DSA-65 public key, 3309-byte ML-DSA-65 signature, constant-time
+/// `agent_id` derivation matching both returned `agent_id` and optional `expected_agent_id`),
+/// and self-verifies the resulting signature via `verify_signed_record` BEFORE returning success.
+/// Never includes the bearer token in any error or `Show` output.
+pub fn sign_payload(
+    endpoint: x0x_base.daemon.Endpoint,
+    context: str,
+    payload: [u8],
+    expected_agent_id: Option<str> = .None,
+) -> SignedPayload needs { http.Client } fails { SignError } {
+    if !is_valid_sign_context(context) {
+        fail SignError.InvalidContext
+    }
+    if payload.is_empty() || payload.len > AGENT_SIGN_MAX_PAYLOAD_BYTES {
+        fail SignError.InvalidPayload
+    }
+    let expected_bytes_opt: Option<Vec<u8>> = match expected_agent_id {
+        .None => .None
+        .Some(exp) => {
+            if exp.len() != 64 || !std.enc.is_lower_hex(exp) {
+                fail SignError.BadExpectedAgentId
+            }
+            let decoded = try { std.enc.hex_decode_vec(exp)? } catch {
+                _ => fail SignError.BadExpectedAgentId
+            }
+            if decoded.len() != 32 {
+                fail SignError.BadExpectedAgentId
+            }
+            .Some(move decoded)
+        }
+    }
+    if !x0x_base.daemon.is_loopback_base(endpoint.base) {
+        fail SignError.NonLoopbackEndpoint
+    }
+    if !x0x_base.daemon.is_valid_token(endpoint.token) {
+        fail SignError.BadToken
+    }
+
+    let payload_b64 = std.enc.base64_str(payload, .Standard)
+    let base_req = try { x0x_base.daemon.build_auth_request(endpoint.clone(), .Post, "/agent/sign")? } catch {
+        _ => fail SignError.BadToken
+    }
+    let body_json = std.json.encode<AgentSignRequest>(AgentSignRequest {
+        context: context.clone()
+        payload_b64: payload_b64.clone()
+    })
+    let req = (move base_req).with_json_body(body_json)
+    let resp = try { http.Client.execute(req)? } catch {
+        _ => fail SignError.HttpError
+    }
+    if resp.status != 200u16 {
+        fail SignError.HttpError
+    }
+    if resp.body.len() > MAX_SIGN_RESPONSE_BYTES {
+        fail SignError.ResponseTooLarge
+    }
+    let text = try { resp.text()? } catch {
+        _ => fail SignError.MalformedResponse
+    }
+    let parsed = try { std.json.decode<AgentSignResponse>(text)? } catch {
+        _ => fail SignError.MalformedResponse
+    }
+    if parsed.ok != .Some(true) {
+        fail SignError.MalformedResponse
+    }
+    let alg = match parsed.algorithm {
+        .Some(a) => a
+        .None => fail SignError.WrongAlgorithm
+    }
+    if alg != SIGN_ALGORITHM {
+        fail SignError.WrongAlgorithm
+    }
+    let echoed_ctx = match parsed.context {
+        .Some(c) => c
+        .None => fail SignError.ContextMismatch
+    }
+    if echoed_ctx != context {
+        fail SignError.ContextMismatch
+    }
+    let pk_b64 = match parsed.public_key_b64 {
+        .Some(p) => if p.is_empty() { fail SignError.MalformedResponse } else { p }
+        .None => fail SignError.MalformedResponse
+    }
+    let sig_b64 = match parsed.signature_b64 {
+        .Some(s) => if s.is_empty() { fail SignError.MalformedResponse } else { s }
+        .None => fail SignError.MalformedResponse
+    }
+    let ret_agent = match parsed.agent_id {
+        .Some(a) => a
+        .None => fail SignError.AgentIdMismatch
+    }
+    if ret_agent.len() != 64 || !std.enc.is_lower_hex(ret_agent) {
+        fail SignError.AgentIdMismatch
+    }
+
+    let pk_bytes = try { std.enc.base64_decode_vec_with(pk_b64, .Standard, .Strict)? } catch {
+        _ => fail SignError.MalformedResponse
+    }
+    if pk_bytes.len() != ML_DSA_65_PUBKEY_LEN {
+        fail SignError.WrongKeyLength
+    }
+    let sig_bytes = try { std.enc.base64_decode_vec_with(sig_b64, .Standard, .Strict)? } catch {
+        _ => fail SignError.MalformedResponse
+    }
+    if sig_bytes.len() != ML_DSA_65_SIG_LEN {
+        fail SignError.WrongSignatureLength
+    }
+
+    let derived = try { agent_id_from_public_key(pk_bytes.view_of())? } catch {
+        _ => fail SignError.WrongKeyLength
+    }
+    let ret_agent_bytes = try { std.enc.hex_decode_vec(ret_agent)? } catch {
+        _ => fail SignError.AgentIdMismatch
+    }
+    if !ct_eq_32(derived, ret_agent_bytes.view_of()) {
+        fail SignError.AgentIdMismatch
+    }
+    if expected_bytes_opt is .Some(exp_bytes) {
+        if !ct_eq_32(derived, exp_bytes.view_of()) {
+            fail SignError.AgentIdMismatch
+        }
+    }
+    let derived_hex = std.enc.hex_32(derived)
+
+    // Mandatory self-verification via POST /agent/verify before returning success.
+    try {
+        verify_signed_record(
+            endpoint,
+            derived_hex.clone(),
+            pk_b64.clone(),
+            payload_b64.clone(),
+            sig_b64.clone(),
+            context.clone(),
+        )?
+    } catch {
+        _ => fail SignError.SelfVerifyFailed
+    }
+
+    SignedPayload {
+        agent_id: move derived_hex
+        public_key_b64: move pk_b64
+        signature_b64: move sig_b64
+        payload_b64: move payload_b64
+        context: context.clone()
+        algorithm: move alg
+    }
 }
 
 /// Builds the exact domain-separated bytes signed by `POST /agent/sign`:

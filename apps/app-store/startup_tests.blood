@@ -192,23 +192,26 @@ test "pre-window recovery + post-render health confirmation ordering: missing jo
 test "x0x once-per-launch guards, Trouble refusal, mid-session stop Start x0xd, and Cancel/Retry transitions" {
     // 1. NotInstalled triggers AutoInstallX0x ONCE per launch; Cancel & Retry work cleanly.
     let t1 = StartupTracker { mode: .Normal }
-    assert on_daemon_status(mut t1, .NotInstalled("missing")) == .Some(.AutoInstallX0x)
+    assert on_daemon_status(mut t1, .NotInstalled("missing")) == .Some(.AutoInstallX0x { gen: 1 })
     assert t1.auto_install_attempted
+    assert t1.x0x_gen == 1
     assert x0x_in_flight(t1.x0x_state.clone())
     // Second NotInstalled probe while in flight or after pin-block does NOT auto-trigger again.
     assert on_daemon_status(mut t1, .NotInstalled("missing")).is_none()
     assert on_cancel_x0x(mut t1)
+    assert t1.x0x_gen == 2
     assert t1.x0x_state is .Cancelled(_)
     assert on_daemon_status(mut t1, .NotInstalled("missing")).is_none()
-    // Explicit Retry triggers again.
-    assert on_retry_x0x(mut t1, .Some(.NotInstalled("missing"))) == .Some(.AutoInstallX0x)
+    // Explicit Retry triggers again with strictly higher generation.
+    assert on_retry_x0x(mut t1, .Some(.NotInstalled("missing"))) == .Some(.AutoInstallX0x { gen: 3 })
+    assert t1.x0x_gen == 3
     t1.x0x_state = state_from_x0x_error(.PinUnsetPreAlpha)
     assert t1.x0x_state == .PinBlocked(x0x_base.bootstrap.PRE_ALPHA_DISABLED_MESSAGE)
     assert x0x_bootstrap_line(t1.x0x_state.clone()).contains("pre-alpha")
 
     // 2. Installed-but-stopped triggers StartDaemon ONCE per launch.
     let t2 = StartupTracker { mode: .Normal }
-    assert on_daemon_status(mut t2, .NotRunning("no api.port")) == .Some(.StartDaemon)
+    assert on_daemon_status(mut t2, .NotRunning("no api.port")) == .Some(.StartDaemon { gen: 1 })
     assert t2.auto_start_attempted
     assert t2.x0x_state == .StartingDaemon
     assert on_daemon_status(mut t2, .NotRunning("no api.port")).is_none()
@@ -216,7 +219,7 @@ test "x0x once-per-launch guards, Trouble refusal, mid-session stop Start x0xd, 
     assert t2.x0x_state is .Cancelled(_)
     assert on_daemon_status(mut t2, .NotRunning("no api.port")).is_none()
     // Manual Retry / Start x0xd works.
-    assert on_retry_x0x(mut t2, .Some(.NotRunning("no api.port"))) == .Some(.StartDaemon)
+    assert on_retry_x0x(mut t2, .Some(.NotRunning("no api.port"))) == .Some(.StartDaemon { gen: 3 })
 
     // 3. Mid-session stop: if x0xd was Running and later stops, NO silent auto-restart!
     let t3 = StartupTracker { mode: .Normal }
@@ -228,7 +231,7 @@ test "x0x once-per-launch guards, Trouble refusal, mid-session stop Start x0xd, 
     assert t3.ever_saw_running
     assert on_daemon_status(mut t3, .NotRunning("stopped mid-session")).is_none()
     // Explicit user click ("Start x0xd") starts it.
-    assert on_retry_x0x(mut t3, .Some(.NotRunning("stopped mid-session"))) == .Some(.StartDaemon)
+    assert on_retry_x0x(mut t3, .Some(.NotRunning("stopped mid-session"))) == .Some(.StartDaemon { gen: 1 })
 
     // 4. Trouble: NEVER auto-installs, NEVER auto-starts, NEVER allows manual Retry/Start.
     let t4 = StartupTracker { mode: .Normal }
@@ -259,7 +262,7 @@ test "ant bootstrap is strictly on-demand with one-click confirm, Cancel, Retry,
 
     // Confirming triggers InstallAnt; Cancel during Installing signals cancellation.
     request_ant_confirm(mut t)
-    assert confirm_ant_install(mut t) == .Some(.InstallAnt)
+    assert confirm_ant_install(mut t) == .Some(.InstallAnt { gen: 1 })
     assert t.ant_state == .Installing
     assert confirm_ant_install(mut t).is_none()
     assert cancel_ant_install(mut t)
@@ -273,4 +276,53 @@ test "ant bootstrap is strictly on-demand with one-click confirm, Cancel, Retry,
     // Becoming Available clears ant_state back to Idle.
     on_ant_status(mut t, .Available("0.3.4-beta.2"))
     assert t.ant_state == .Idle
+}
+
+test "PR5 carryover: Cancel then Retry uses monotonic generation IDs so prior run stays cancelled and stale results cannot overwrite UI state" {
+    // x0x lane: Run 1 -> Cancel -> immediate Retry (Run 2) while Run 1 is still finishing.
+    let tx = StartupTracker { mode: .Normal }
+    let cmd1 = on_daemon_status(mut tx, .NotRunning("stopped"))
+    assert cmd1 == .Some(.StartDaemon { gen: 1 })
+    assert !is_gen_cancelled(tx.x0x_gen, 1)
+
+    // User cancels Run 1 -> gen advances to 2; Run 1 sees cancelled.
+    assert on_cancel_x0x(mut tx)
+    assert tx.x0x_gen == 2
+    assert is_gen_cancelled(tx.x0x_gen, 1)
+
+    // User immediately clicks Retry -> gen advances to 3; Run 1 STILL sees cancelled!
+    let cmd2 = on_retry_x0x(mut tx, .Some(.NotRunning("stopped")))
+    assert cmd2 == .Some(.StartDaemon { gen: 3 })
+    assert tx.x0x_gen == 3
+    assert is_gen_cancelled(tx.x0x_gen, 1)
+    assert !is_gen_cancelled(tx.x0x_gen, 3)
+
+    // Stale result from Run 1 arrives late -> MUST be dropped and cannot overwrite Run 2's StartingDaemon state!
+    assert !apply_x0x_boot_result(mut tx, 1, .Cancelled("late run 1 cancel"))
+    assert tx.x0x_state == .StartingDaemon
+    assert !apply_x0x_boot_result(mut tx, 2, .StartFailed("stale"))
+    assert tx.x0x_state == .StartingDaemon
+
+    // Current Run 2 result (gen 3) IS applied.
+    assert apply_x0x_boot_result(mut tx, 3, .StartFailed("real run 2 failure"))
+    assert tx.x0x_state == .StartFailed("real run 2 failure")
+
+    // ant lane: same monotonic generation guarantees.
+    let ta = StartupTracker { mode: .Normal }
+    request_ant_confirm(mut ta)
+    assert confirm_ant_install(mut ta) == .Some(.InstallAnt { gen: 1 })
+    assert !is_gen_cancelled(ta.ant_gen, 1)
+    assert cancel_ant_install(mut ta)
+    assert ta.ant_gen == 2
+    assert is_gen_cancelled(ta.ant_gen, 1)
+    assert confirm_ant_install(mut ta) == .Some(.InstallAnt { gen: 3 })
+    assert ta.ant_gen == 3
+    assert is_gen_cancelled(ta.ant_gen, 1)
+    assert !is_gen_cancelled(ta.ant_gen, 3)
+
+    // Late Run 1 result is ignored; Run 2 remains Installing.
+    assert !apply_ant_boot_result(mut ta, 1, .Cancelled("late ant cancel"))
+    assert ta.ant_state == .Installing
+    assert apply_ant_boot_result(mut ta, 3, .PinBlocked(x0x_base.ant_bootstrap.PRE_ALPHA_DISABLED_MESSAGE))
+    assert ta.ant_state is .PinBlocked(_)
 }

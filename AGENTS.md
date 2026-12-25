@@ -14,6 +14,9 @@ Blood library packages live in `packages/` (starting with `packages/x0x_base`).
   (`x0x_base.ant_bootstrap`) are wired into normal launches (failing closed on
   `ChecksumPin.UnsetPreAlpha` before any network call; `--picture` and `--help` remain strictly
   passive and offline), while applying a new App Store build as a self-upgrade is a next slice.
+  App Store also provides signed manifest/attestation/heartbeat publishing (`apps/app-store/publish.blood`
+  + pre-alpha POC Publish panel with zero Autonomi upload capability) and a non-shipping local
+  devnet proof harness (`fixtures/toy-hello/`, `scripts/devnet-proof.sh`).
 - The Blood version is pinned in `workspace.blood` and `scripts/toolchain.env`; change both, then
   run `blood pkg update`.
 - Pictures committed here come from `smoke.py`, never from a live network: real agent and space

@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""Helper utilities for scripts/devnet-proof.sh (studio1 local devnet E2E harness).
+
+Provides:
+- pick-ports: allocate 6 free ephemeral loopback TCP/UDP ports on 127.0.0.1
+- pack-ustar: create a deterministic USTAR .tar.gz archive accepted by x0x_base.archive
+- wait-x0xd: wait for /health + /agent on a local x0xd data dir (never prints api-token)
+- setup-cluster: connect reviewer & consumer to developer, create/join self_keyed store,
+  and mark reviewer as trusted on consumer (all loopback, zero secrets printed)
+- run-runner: read devnet wallet key from devnet-manifest.json into child env ONLY,
+  invoke app-store-devnet-runner, never print/copy wallet key or api-tokens
+- redact-file: redact known secrets (wallet key, api-tokens, bearer headers) from a log
+- check-ports-closed: assert all allocated ports have no listener
+- spawn-pgrp: start a command in its own POSIX session/process-group and print its PID
+"""
+
+import gzip
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+def cmd_pick_ports(count_str: str) -> int:
+    count = int(count_str)
+    sockets = []
+    ports = []
+    seen = set()
+    try:
+        attempts = 0
+        while len(ports) < count:
+            attempts += 1
+            if attempts > count * 50:
+                print("failed to allocate free TCP+UDP loopback ports", file=sys.stderr)
+                return 1
+            tcp_s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                tcp_s.bind(("127.0.0.1", 0))
+                port = tcp_s.getsockname()[1]
+                if port in seen:
+                    tcp_s.close()
+                    continue
+                udp_s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    udp_s.bind(("127.0.0.1", port))
+                except OSError:
+                    udp_s.close()
+                    tcp_s.close()
+                    continue
+                seen.add(port)
+                ports.append(port)
+                sockets.append(tcp_s)
+                sockets.append(udp_s)
+            except OSError:
+                tcp_s.close()
+    finally:
+        for s in sockets:
+            s.close()
+    print(" ".join(str(p) for p in ports))
+    return 0
+
+
+def cmd_pack_ustar(src_path: str, arcname: str, out_path: str, mode_oct: str = "0755") -> int:
+    data = open(src_path, "rb").read()
+    mode = int(mode_oct, 8)
+    with open(out_path, "wb") as raw_f:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, compresslevel=9, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+                info = tarfile.TarInfo(name=arcname)
+                info.size = len(data)
+                info.mtime = 0
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                info.mode = mode
+                info.type = tarfile.REGTYPE
+                import io
+                tf.addfile(info, io.BytesIO(data))
+    sha = hashlib.sha256(open(out_path, "rb").read()).hexdigest()
+    size = os.path.getsize(out_path)
+    print(json.dumps({"path": out_path, "sha256": sha, "byte_size": size}))
+    return 0
+
+
+def read_node_endpoint(data_dir: str):
+    port_file = os.path.join(data_dir, "api.port")
+    tok_file = os.path.join(data_dir, "api-token")
+    if not os.path.isfile(port_file) or not os.path.isfile(tok_file):
+        return None
+    addr = open(port_file, "r", encoding="utf-8").read().strip()
+    token = open(tok_file, "r", encoding="utf-8").read().strip()
+    if not addr.startswith("127.0.0.1:") or not token:
+        return None
+    return f"http://{addr}", token
+
+
+def http_json(method: str, url: str, token: str | None = None, payload=None, timeout: float = 10.0):
+    headers = {}
+    body = None
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            return exc.code, json.loads(raw)
+        except Exception:
+            return exc.code, {"raw": raw[:200]}
+
+
+def cmd_wait_x0xd(data_dir: str, timeout_s: str = "30") -> int:
+    deadline = time.monotonic() + float(timeout_s)
+    while time.monotonic() < deadline:
+        ep = read_node_endpoint(data_dir)
+        if ep is not None:
+            base, token = ep
+            try:
+                st_h, h = http_json("GET", f"{base}/health", token=None, timeout=3.0)
+                if st_h == 200 and h.get("ok") is True:
+                    st_a, a = http_json("GET", f"{base}/agent", token=token, timeout=3.0)
+                    if st_a == 200 and isinstance(a.get("agent_id"), str) and len(a["agent_id"]) == 64:
+                        print(a["agent_id"])
+                        return 0
+            except Exception:
+                pass
+        time.sleep(0.25)
+    print(f"timed out waiting for x0xd in {data_dir}", file=sys.stderr)
+    return 1
+
+
+def cmd_setup_cluster(dev_dir: str, rev_dir: str, con_dir: str, topic: str) -> int:
+    dev_ep = read_node_endpoint(dev_dir)
+    rev_ep = read_node_endpoint(rev_dir)
+    con_ep = read_node_endpoint(con_dir)
+    if not dev_ep or not rev_ep or not con_ep:
+        print("missing node api.port or api-token", file=sys.stderr)
+        return 1
+
+    dev_base, dev_tok = dev_ep
+    rev_base, rev_tok = rev_ep
+    con_base, con_tok = con_ep
+
+    # Fetch developer, reviewer, and consumer identities (public agent_ids only).
+    st_d, dev_info = http_json("GET", f"{dev_base}/agent", dev_tok)
+    st_r, rev_info = http_json("GET", f"{rev_base}/agent", rev_tok)
+    st_c, con_info = http_json("GET", f"{con_base}/agent", con_tok)
+    if st_d != 200 or st_r != 200 or st_c != 200:
+        print(f"failed to fetch /agent: dev={st_d} rev={st_r} con={st_c}", file=sys.stderr)
+        return 1
+    dev_id = dev_info.get("agent_id", "")
+    rev_id = rev_info.get("agent_id", "")
+    con_id = con_info.get("agent_id", "")
+    hex64 = re.compile(r"^[0-9a-f]{64}$")
+    if not (hex64.match(dev_id) and hex64.match(rev_id) and hex64.match(con_id)):
+        print(f"invalid agent_id(s): dev={dev_id!r} rev={rev_id!r} con={con_id!r}", file=sys.stderr)
+        return 1
+    if len({dev_id, rev_id, con_id}) != 3:
+        print(
+            f"isolated x0xd nodes MUST have 3 pairwise distinct agent_ids "
+            f"(got dev={dev_id}, rev={rev_id}, con={con_id})",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Exchange signed local cards across all 3 nodes to speed local discovery & DM fallback.
+    # Consumer marks ONLY reviewer as "trusted"; developer stays "known" so listing trust
+    # must come strictly from the reviewer's WoT attestation.
+    cards = {}
+    for role, base, tok in [("dev", dev_base, dev_tok), ("rev", rev_base, rev_tok), ("con", con_base, con_tok)]:
+        st_card, card_resp = http_json("GET", f"{base}/agent/card?include_local_addresses=true", tok)
+        if st_card == 200 and isinstance(card_resp.get("link"), str):
+            cards[role] = card_resp["link"]
+
+    imports = [
+        (rev_base, rev_tok, cards.get("dev"), "known"),
+        (rev_base, rev_tok, cards.get("con"), "known"),
+        (con_base, con_tok, cards.get("dev"), "known"),
+        (con_base, con_tok, cards.get("rev"), "trusted"),
+        (dev_base, dev_tok, cards.get("rev"), "known"),
+        (dev_base, dev_tok, cards.get("con"), "known"),
+    ]
+    for base, tok, link, trust in imports:
+        if not link:
+            continue
+        try:
+            http_json("POST", f"{base}/agent/card/import", tok, {"card": link, "trust_level": trust})
+        except Exception:
+            pass
+
+    # Consumer explicitly trusts Reviewer (Web-of-Trust setup) via /contacts as well.
+    st_tr, tr_body = http_json(
+        "POST",
+        f"{con_base}/contacts",
+        con_tok,
+        {"agent_id": rev_id, "trust_level": "trusted"},
+    )
+    if st_tr not in (200, 201):
+        print(f"consumer failed to trust reviewer: HTTP {st_tr} {tr_body}", file=sys.stderr)
+        return 1
+
+    # Verify consumer trust table: reviewer is trusted, developer is NOT trusted.
+    st_ct, ct_body = http_json("GET", f"{con_base}/contacts", con_tok)
+    if st_ct != 200 or ct_body.get("ok") is not True:
+        print(f"consumer GET /contacts failed: HTTP {st_ct} {ct_body}", file=sys.stderr)
+        return 1
+    trust_map = {c.get("agent_id"): c.get("trust_level") for c in ct_body.get("contacts", [])}
+    if trust_map.get(rev_id) != "trusted":
+        print(f"expected reviewer to be trusted on consumer, got {trust_map.get(rev_id)!r}", file=sys.stderr)
+        return 1
+    if trust_map.get(dev_id) == "trusted":
+        print("developer must NOT be directly trusted on consumer", file=sys.stderr)
+        return 1
+
+    # Wait for 3-node peer mesh formation; fail loudly if the mesh never connects.
+    peer_deadline = time.monotonic() + 30.0
+    mesh_ok = False
+    last_counts = (0, 0, 0)
+    while time.monotonic() < peer_deadline:
+        try:
+            _, dp = http_json("GET", f"{dev_base}/peers", dev_tok, timeout=3.0)
+            _, rp = http_json("GET", f"{rev_base}/peers", rev_tok, timeout=3.0)
+            _, cp = http_json("GET", f"{con_base}/peers", con_tok, timeout=3.0)
+            last_counts = (len(dp.get("peers", [])), len(rp.get("peers", [])), len(cp.get("peers", [])))
+            if last_counts[0] >= 2 and last_counts[1] >= 1 and last_counts[2] >= 1:
+                mesh_ok = True
+                break
+        except Exception:
+            pass
+        time.sleep(0.5)
+    if not mesh_ok:
+        print(
+            f"3-node x0xd mesh failed to form within 30s (peer counts dev/rev/con={last_counts})",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Developer creates the self_keyed store; Reviewer and Consumer join it with explicit self_keyed policy.
+    st_cr, cr_body = http_json(
+        "POST",
+        f"{dev_base}/stores",
+        dev_tok,
+        {"name": "Devnet Proof Directory", "topic": topic, "policy": "self_keyed"},
+    )
+    if st_cr not in (200, 201) or cr_body.get("ok") is not True:
+        print(f"failed to create self_keyed store: HTTP {st_cr} {cr_body}", file=sys.stderr)
+        return 1
+
+    enc_topic = urllib.parse.quote(topic, safe="")
+    for label, base, tok in [("reviewer", rev_base, rev_tok), ("consumer", con_base, con_tok)]:
+        st_j, j_body = http_json(
+            "POST",
+            f"{base}/stores/{enc_topic}/join",
+            tok,
+            {"policy": "self_keyed"},
+        )
+        if st_j not in (200, 201) or j_body.get("ok") is not True:
+            print(f"{label} failed to join store: HTTP {st_j} {j_body}", file=sys.stderr)
+            return 1
+
+    # Brief pause so gossip topic subscriptions propagate across the 3-node mesh.
+    time.sleep(2.0)
+
+    print(
+        json.dumps(
+            {
+                "dev_agent_id": dev_id,
+                "rev_agent_id": rev_id,
+                "con_agent_id": con_id,
+                "distinct_agent_ids": True,
+                "mesh_peer_counts": {"dev": last_counts[0], "rev": last_counts[1], "con": last_counts[2]},
+            }
+        )
+    )
+    return 0
+
+
+def cmd_run_runner(runner_bin: str, spec_path: str, out_path: str, devnet_manifest: str) -> int:
+    # Extract the Anvil devnet test wallet key in memory ONLY for the child process.
+    # Never print, log, or copy the key or manifest.
+    manifest = json.load(open(devnet_manifest, "r", encoding="utf-8"))
+    evm = manifest.get("evm") or {}
+    wallet_key = evm.get("wallet_private_key") or manifest.get("wallet_private_key") or ""
+    if not wallet_key:
+        print("devnet-manifest.json missing evm.wallet_private_key", file=sys.stderr)
+        return 1
+
+    # Scrub any inherited EVM_* overrides or unrelated wallet secrets before running.
+    child_env = {}
+    for k, v in os.environ.items():
+        ku = k.upper()
+        if ku.startswith("EVM_") or ku.startswith("AUTONOMI_EVM_"):
+            continue
+        if ku in ("SECRET_KEY", "AUTONOMI_WALLET_KEY", "X0X_API_TOKEN"):
+            continue
+        child_env[k] = v
+    child_env["X0X_DEVNET_PROOF_OPT_IN"] = "1"
+    child_env["SECRET_KEY"] = wallet_key
+
+    proc = subprocess.run([runner_bin, "--spec", spec_path, "--out", out_path], env=child_env)
+    return proc.returncode
+
+
+def cmd_redact_file(src_path: str, dst_path: str, *secret_files: str) -> int:
+    secrets = []
+    for sf in secret_files:
+        if not sf or not os.path.isfile(sf):
+            continue
+        raw = open(sf, "r", encoding="utf-8", errors="replace").read().strip()
+        if sf.endswith(".json"):
+            try:
+                obj = json.loads(raw)
+                evm = obj.get("evm") or {}
+                for cand in (evm.get("wallet_private_key"), obj.get("wallet_private_key")):
+                    if isinstance(cand, str) and len(cand) >= 16:
+                        secrets.append(cand)
+                        if cand.startswith("0x"):
+                            secrets.append(cand[2:])
+            except Exception:
+                pass
+        elif len(raw) >= 8:
+            secrets.append(raw)
+
+    text = open(src_path, "r", encoding="utf-8", errors="replace").read()
+    for sec in secrets:
+        text = text.replace(sec, "[REDACTED]")
+    text = re.sub(r"(?i)(Authorization:\s*Bearer\s+)\S+", r"\1[REDACTED]", text)
+    text = re.sub(r"(?i)(Wallet key:\s*)\S+", r"\1[REDACTED]", text)
+    text = re.sub(r"(?i)(SECRET_KEY=)\S+", r"\1[REDACTED]", text)
+    with open(dst_path, "w", encoding="utf-8") as out_f:
+        out_f.write(text)
+    return 0
+
+
+def cmd_check_ports_closed(*port_strs: str) -> int:
+    still_open = []
+    for ps in port_strs:
+        port = int(ps)
+        in_use = False
+        s_tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s_tcp.settimeout(0.3)
+        try:
+            if s_tcp.connect_ex(("127.0.0.1", port)) == 0:
+                in_use = True
+        finally:
+            s_tcp.close()
+        if not in_use:
+            s_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s_udp.bind(("127.0.0.1", port))
+            except OSError:
+                in_use = True
+            finally:
+                s_udp.close()
+        if in_use:
+            still_open.append(port)
+    print(json.dumps({"open_ports": still_open}))
+    return 0 if not still_open else 1
+
+
+def cmd_spawn_pgrp(log_path: str, *argv: str) -> int:
+    with open(log_path, "ab") as lf:
+        proc = subprocess.Popen(
+            list(argv),
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    print(proc.pid)
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("missing subcommand", file=sys.stderr)
+        return 2
+    sub = sys.argv[1]
+    args = sys.argv[2:]
+    if sub == "pick-ports":
+        return cmd_pick_ports(*args)
+    if sub == "pack-ustar":
+        return cmd_pack_ustar(*args)
+    if sub == "wait-x0xd":
+        return cmd_wait_x0xd(*args)
+    if sub == "setup-cluster":
+        return cmd_setup_cluster(*args)
+    if sub == "run-runner":
+        return cmd_run_runner(*args)
+    if sub == "redact-file":
+        return cmd_redact_file(*args)
+    if sub == "check-ports-closed":
+        return cmd_check_ports_closed(*args)
+    if sub == "spawn-pgrp":
+        return cmd_spawn_pgrp(*args)
+    print(f"unknown subcommand: {sub}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -9,10 +9,11 @@ the `x0xd` daemon on your own machine.
 | [App Store](apps/app-store) | Pre-alpha desktop catalog for x0x apps: live `x0xd` store discovery, subjective Web-of-Trust badges, manual read-only `ant` Download & Verify and explicit Install Verified into namespaced local paths (blocking Scam/incomplete-trust/non-host listings; seeded toy fallback is non-downloadable; no automatic installs, launches, or payments) |
 
 Shared Blood packages live under `packages/` (currently `packages/x0x_base` for loopback `x0xd`
-discovery, untrusted-text sanitization, agent identity verification, typed `x0xd` store/WoT
-reads + library-only `put_signed_envelope`, read-only verified `ant` CLI downloads/probing,
-pure-Blood archive validation/extraction, and library-only `bootstrap.auto_install` and
-`upgrade` stage/apply/recovery primitives).
+discovery and daemon startup, untrusted-text sanitization, agent identity signing (`POST /agent/sign`)
+and ML-DSA-65 verification (`POST /agent/verify`), typed `x0xd` store/WoT reads and
+`put_signed_envelope`/`put_value`, read-only verified `ant` CLI downloads/cost quotes/probing,
+pure-Blood archive validation/extraction, pin-gated `bootstrap.auto_install` and `ant_bootstrap`,
+and `upgrade` stage/apply/recovery/health-confirmation primitives).
 
 ## Mandatory app requirements
 
@@ -23,10 +24,12 @@ Every app in this repository must:
 - Auto-install `x0x`/`x0xd` on startup if it is missing from the user's machine.
 
 Constellation's auto-upgrade and `x0x` auto-install are a tracked follow-up. In App Store,
-`packages/x0x_base`'s `bootstrap.auto_install` and `upgrade` (`stage_archive`,
-`apply_staged_with_health`, `recover_startup_journal`) pipelines are implemented as library
-primitives (failing closed on `ChecksumPin.UnsetPreAlpha`), not yet wired into app startup; the
-UI shows pre-alpha status notices for both.
+startup journal recovery (`upgrade.recover_startup_journal`), post-render health confirmation
+(`upgrade.confirm_startup_health`), once-per-launch pin-gated `x0x` auto-install / stopped-daemon
+startup, and on-demand `ant` bootstrap (`ant_bootstrap`) are wired into normal launches (failing
+closed on `ChecksumPin.UnsetPreAlpha` before any network call; `--picture` and `--help` remain
+strictly passive and offline), while applying a new App Store build as a self-upgrade is a next
+slice.
 
 ## Build an app
 

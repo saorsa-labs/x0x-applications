@@ -16,8 +16,8 @@ pub enum Reading {
     Ant(x0x_base.ant.AntStatus)
     Catalog(x0x_app_store.live.LiveCatalogResult)
     Action(x0x_app_store.actions.ActionStatus)
-    X0xBoot(x0x_app_store.startup.X0xBootstrapState)
-    AntBoot(x0x_app_store.startup.AntBootstrapState)
+    X0xBoot { gen: u64, state: x0x_app_store.startup.X0xBootstrapState }
+    AntBoot { gen: u64, state: x0x_app_store.startup.AntBootstrapState }
     Recovery(x0x_app_store.startup.StartupRecoveryOutcome)
 }
 
@@ -175,9 +175,11 @@ priv fn catalog_watch(
 }
 
 /// Off-UI-thread worker executing user-triggered pre-alpha actions (`Download & Verify`,
-/// `Install Verified`, `Check Updates / Auto-Install x0x`). Uses guaranteed delivery so
-/// terminal action results are never dropped on a full channel (Fable #10).
+/// `Install Verified`, `Check Updates / Auto-Install x0x`, read-only `Quote Cost`, and
+/// explicitly confirmed `Publish POC`). Uses guaranteed delivery so terminal action results
+/// are never dropped on a full channel (Fable #10).
 priv fn action_worker(
+    mode: x0x_app_store.startup.StartupMode,
     data_dir: str,
     ant_fallback: str,
     env_vars: Vec<(str, str)>,
@@ -185,11 +187,27 @@ priv fn action_worker(
     arch: Option<x0x_base.bootstrap.Arch>,
     requests: std.sync.Channel<x0x_app_store.actions.ActionRequest>,
     feed: std.sync.Channel<Reading>,
-) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
+) needs { std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks } {
     loop {
         match requests.try_recv() {
             .Ok(req) => {
-                let res = x0x_app_store.actions.run_action(req, data_dir, ant_fallback, env_vars.clone(), os, arch)
+                let res = match move req {
+                    .PublishListingPoc { topic, manifest, user_confirmed } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.Blocked("Publish POC is disabled in passive mode.")
+                        } else {
+                            let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+                                match st.endpoint {
+                                    .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                                    .None => Option.None
+                                }
+                            })
+                            x0x_app_store.actions.execute_publish_listing_poc(ep_opt, topic, manifest, user_confirmed)
+                        }
+                    }
+                    other => x0x_app_store.actions.run_action(other, data_dir, ant_fallback, env_vars.clone(), os, arch)
+                }
                 if !send_guaranteed(feed, Reading.Action(move res)) { break }
             }
             .Err(_) => {
@@ -200,10 +218,22 @@ priv fn action_worker(
     }
 }
 
-priv fn wait_poll_slice(cancel_flag: std.sync.Shared<std.sync.Atomic<bool>>, total_ms: u64) -> bool needs { std.tasks.Tasks } {
+priv fn load_gen(counter: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    counter.with({ a => a.load(std.sync.Ordering.Acquire) })
+}
+
+priv fn store_gen(counter: std.sync.Shared<std.sync.Atomic<u64>>, val: u64) {
+    counter.with({ a => a.store(val, std.sync.Ordering.Release) })
+}
+
+priv fn wait_poll_slice_gen(
+    gen_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    run_gen: u64,
+    total_ms: u64,
+) -> bool needs { std.tasks.Tasks } {
     let slept: u64 = 0
     while slept < total_ms {
-        if cancel_flag.with({ a => a.load(std.sync.Ordering.Acquire) }) {
+        if x0x_app_store.startup.is_gen_cancelled(load_gen(gen_counter), run_gen) {
             return false
         }
         let step = std.num.min(100u64, total_ms - slept)
@@ -211,15 +241,7 @@ priv fn wait_poll_slice(cancel_flag: std.sync.Shared<std.sync.Atomic<bool>>, tot
         if stop { return false }
         slept += step
     }
-    !cancel_flag.with({ a => a.load(std.sync.Ordering.Acquire) })
-}
-
-priv fn is_flag_set(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
-    flag.with({ a => a.load(std.sync.Ordering.Acquire) })
-}
-
-priv fn set_flag(flag: std.sync.Shared<std.sync.Atomic<bool>>, val: bool) {
-    flag.with({ a => a.store(val, std.sync.Ordering.Release) })
+    !x0x_app_store.startup.is_gen_cancelled(load_gen(gen_counter), run_gen)
 }
 
 /// Dedicated off-UI-thread bootstrap worker handling:
@@ -227,6 +249,8 @@ priv fn set_flag(flag: std.sync.Shared<std.sync.Atomic<bool>>, val: bool) {
 /// - Installed-but-stopped `x0xd` startup with bounded `/health` + `/agent` poll
 /// - One-click on-demand `ant` bootstrap (fails closed on `UnsetPreAlpha` before any network call)
 /// - Post-render startup health confirmation (`confirm_startup_health`)
+/// Uses monotonic generation counters (`x0x_gen`, `ant_gen`) so Cancel + Retry never clears
+/// an in-flight operation's cancel state and stale results cannot overwrite newer UI state.
 priv fn bootstrap_worker(
     mode: x0x_app_store.startup.StartupMode,
     data_dir: str,
@@ -241,8 +265,8 @@ priv fn bootstrap_worker(
     requests: std.sync.Channel<x0x_app_store.startup.BootstrapCmd>,
     feed: std.sync.Channel<Reading>,
     shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
-    x0x_cancel: std.sync.Shared<std.sync.Atomic<bool>>,
-    ant_cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    x0x_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+    ant_gen: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
     let path_env = x0x_base.daemon.path_env_from_vars(env_vars.clone())
     let recovery_state = initial_recovery.clone()
@@ -262,7 +286,10 @@ priv fn bootstrap_worker(
                         )
                         if !send_guaranteed(feed, Reading.Recovery(recovery_state.clone())) { break }
                     }
-                    .AutoInstallX0x => {
+                    .AutoInstallX0x { gen } => {
+                        if x0x_app_store.startup.is_gen_cancelled(load_gen(x0x_gen), gen) {
+                            continue
+                        }
                         let next_st: x0x_app_store.startup.X0xBootstrapState = match arch {
                             .None => .Failed("Unsupported host architecture for x0x auto-install.")
                             .Some(a) => {
@@ -272,7 +299,7 @@ priv fn bootstrap_worker(
                                     homes.clone(),
                                     data_dir,
                                     env_vars.clone(),
-                                    || -> bool { is_flag_set(x0x_cancel) },
+                                    || -> bool { x0x_app_store.startup.is_gen_cancelled(load_gen(x0x_gen), gen) },
                                 ) {
                                     .Ok(res) => {
                                         if res.daemon_healthy {
@@ -285,9 +312,12 @@ priv fn bootstrap_worker(
                                 }
                             }
                         }
-                        if !send_guaranteed(feed, Reading.X0xBoot(move next_st)) { break }
+                        if !send_guaranteed(feed, Reading.X0xBoot { gen, state: move next_st }) { break }
                     }
-                    .StartDaemon => {
+                    .StartDaemon { gen } => {
+                        if x0x_app_store.startup.is_gen_cancelled(load_gen(x0x_gen), gen) {
+                            continue
+                        }
                         let bin_opt = x0x_base.daemon.locate_x0x_binary(os, homes.clone(), path_env)
                         let outcome = match bin_opt {
                             .None => x0x_base.daemon.StartDaemonOutcome.Failed("x0x binary not found in user bin dir or PATH")
@@ -298,7 +328,7 @@ priv fn bootstrap_worker(
                                 os,
                                 env_vars.clone(),
                                 x0x_base.daemon.DAEMON_START_POLL_ATTEMPTS,
-                                || -> bool { wait_poll_slice(x0x_cancel, x0x_base.daemon.DAEMON_START_POLL_INTERVAL_MS) },
+                                || -> bool { wait_poll_slice_gen(x0x_gen, gen, x0x_base.daemon.DAEMON_START_POLL_INTERVAL_MS) },
                             )
                         }
                         match outcome {
@@ -306,21 +336,24 @@ priv fn bootstrap_worker(
                                 let status_msg = move probed.status
                                 update_shared_endpoint(shared_ep, move probed.endpoint)
                                 if !send_guaranteed(feed, Reading.Status(move status_msg)) { break }
-                                if !send_guaranteed(feed, Reading.X0xBoot(.Idle)) { break }
+                                if !send_guaranteed(feed, Reading.X0xBoot { gen, state: .Idle }) { break }
                             }
                             .Trouble(why) => {
                                 if !send_guaranteed(feed, Reading.Status(.Trouble(why))) { break }
-                                if !send_guaranteed(feed, Reading.X0xBoot(.Idle)) { break }
+                                if !send_guaranteed(feed, Reading.X0xBoot { gen, state: .Idle }) { break }
                             }
                             .Cancelled => {
-                                if !send_guaranteed(feed, Reading.X0xBoot(.Cancelled("x0xd startup cancelled."))) { break }
+                                if !send_guaranteed(feed, Reading.X0xBoot { gen, state: .Cancelled("x0xd startup cancelled.") }) { break }
                             }
                             .Failed(why) => {
-                                if !send_guaranteed(feed, Reading.X0xBoot(.StartFailed(why))) { break }
+                                if !send_guaranteed(feed, Reading.X0xBoot { gen, state: .StartFailed(why) }) { break }
                             }
                         }
                     }
-                    .InstallAnt => {
+                    .InstallAnt { gen } => {
+                        if x0x_app_store.startup.is_gen_cancelled(load_gen(ant_gen), gen) {
+                            continue
+                        }
                         let next_st: x0x_app_store.startup.AntBootstrapState = match arch {
                             .None => .Failed("Unsupported host architecture for ant auto-install.")
                             .Some(a) => {
@@ -329,7 +362,7 @@ priv fn bootstrap_worker(
                                     a,
                                     homes.clone(),
                                     env_vars.clone(),
-                                    || -> bool { is_flag_set(ant_cancel) },
+                                    || -> bool { x0x_app_store.startup.is_gen_cancelled(load_gen(ant_gen), gen) },
                                 ) {
                                     .Ok(res) => {
                                         let probed_ant = x0x_base.ant.probe_with_env(ant_fallback, env_vars.clone())
@@ -340,7 +373,7 @@ priv fn bootstrap_worker(
                                 }
                             }
                         }
-                        if !send_guaranteed(feed, Reading.AntBoot(move next_st)) { break }
+                        if !send_guaranteed(feed, Reading.AntBoot { gen, state: move next_st }) { break }
                     }
                 }
             }
@@ -413,10 +446,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
         defer std.sync.Channel.release(move boot_tx)
         let shared_ep = std.sync.Shared.new_mutex<SharedEndpointState>(SharedEndpointState {})
         defer std.sync.Shared.release_mutex(move shared_ep)
-        let x0x_cancel = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic(move x0x_cancel)
-        let ant_cancel = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic(move ant_cancel)
+        let x0x_gen = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move x0x_gen)
+        let ant_gen = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move ant_gen)
 
         scope {
             let probe_task = fork {
@@ -426,7 +459,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                 catalog_watch(host_target, feed, shared_ep)
             }
             let action_task = fork {
-                action_worker(opts.dir, opts.ant_fallback, env_snapshot, os, arch, action_tx, feed)
+                action_worker(opts.mode, opts.dir, opts.ant_fallback, env_snapshot, os, arch, action_tx, feed, shared_ep)
             }
             let boot_task = fork {
                 bootstrap_worker(
@@ -443,8 +476,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                     boot_tx,
                     feed,
                     shared_ep,
-                    x0x_cancel,
-                    ant_cancel,
+                    x0x_gen,
+                    ant_gen,
                 )
             }
             let r = ui.app.Runner.open<ui.app.Main, x0x_app_store.view.Msg>()
@@ -467,7 +500,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                 },
                 { _, s, mut v => x0x_app_store.view.draw(s, mut v) },
                 { mut s, move msg, mut cmds =>
-                    match msg {
+                    match move msg {
                         .Tick => {
                             s.ticks += 1
                             // After the first rendered frame (independent of x0xd health),
@@ -483,8 +516,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                         s.status = .Some(move st)
                                         s.probed = true
                                         if next_cmd is .Some(cmd) {
-                                            set_flag(x0x_cancel, false)
-                                            let _ = boot_tx.try_send(cmd)
+                                            store_gen(x0x_gen, s.startup.x0x_gen)
+                                            if boot_tx.try_send(cmd).is_err() {
+                                                s.startup.x0x_state = .Failed("Bootstrap queue busy; please retry.")
+                                            }
                                         }
                                     }
                                     .Ant(ast) => {
@@ -493,8 +528,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                     }
                                     .Catalog(cat) => x0x_app_store.view.apply_catalog_update(mut s, cat)
                                     .Action(act) => { s.action_status = move act }
-                                    .X0xBoot(bst) => { s.startup.x0x_state = move bst }
-                                    .AntBoot(ast) => { s.startup.ant_state = move ast }
+                                    .X0xBoot { gen, state } => {
+                                        let _ = x0x_app_store.startup.apply_x0x_boot_result(mut s.startup, gen, state)
+                                    }
+                                    .AntBoot { gen, state } => {
+                                        let _ = x0x_app_store.startup.apply_ant_boot_result(mut s.startup, gen, state)
+                                    }
                                     .Recovery(rec) => { s.recovery = move rec }
                                 }
                             }
@@ -554,29 +593,73 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                 }
                             }
                         }
+                        .PreviewPublishManifest => {
+                            if opts.mode == .Normal {
+                                let dev_id = match s.status {
+                                    .Some(.Running(info)) => info.agent.agent_id.clone()
+                                    _ => ""
+                                }
+                                if dev_id.is_empty() {
+                                    s.publish.preview_error = "Start local x0xd first so dev_agent_id can be bound to your agent."
+                                } else {
+                                    let _ = x0x_app_store.view.build_publish_preview(mut s.publish, dev_id, host_target, now_unix_secs())
+                                }
+                            }
+                        }
+                        .QuotePublishCost => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                if s.ant_status is .Some(.NotInstalled(_)) {
+                                    x0x_app_store.startup.request_ant_confirm(mut s.startup)
+                                    s.action_status = .Info("ant CLI is not installed. Confirm 'Install ant' to quote archive cost.")
+                                } else if action_tx.try_send(.QuoteArchiveCost { archive_path: s.publish.archive_path.clone() }).is_ok() {
+                                    s.action_status = .Working("Running read-only ant file cost quote (zero spend)...")
+                                } else {
+                                    s.action_status = .Failed("Action queue busy; please retry.")
+                                }
+                            }
+                        }
+                        .ConfirmPublishListing => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                if s.publish.preview_manifest is .Some(m) {
+                                    let topic = s.publish.topic.trim()
+                                    if action_tx.try_send(.PublishListingPoc { topic: move topic, manifest: m.clone(), user_confirmed: true }).is_ok() {
+                                        s.action_status = .Working("Signing & publishing manifest POC to local x0xd store...")
+                                        x0x_app_store.view.clear_publish_preview(mut s.publish)
+                                    } else {
+                                        s.action_status = .Failed("Action queue busy; please retry.")
+                                    }
+                                } else {
+                                    s.action_status = .Blocked("Preview the manifest before confirming publish.")
+                                }
+                            }
+                        }
                         .RetryX0xBootstrap => {
                             if x0x_app_store.startup.on_retry_x0x(mut s.startup, s.status.clone()) is .Some(cmd) {
-                                set_flag(x0x_cancel, false)
-                                let _ = boot_tx.try_send(cmd)
+                                store_gen(x0x_gen, s.startup.x0x_gen)
+                                if boot_tx.try_send(cmd).is_err() {
+                                    s.startup.x0x_state = .Failed("Bootstrap queue busy; please retry.")
+                                }
                             }
                         }
                         .CancelX0xBootstrap => {
                             if x0x_app_store.startup.on_cancel_x0x(mut s.startup) {
-                                set_flag(x0x_cancel, true)
+                                store_gen(x0x_gen, s.startup.x0x_gen)
                             }
                         }
                         .ConfirmInstallAnt => {
                             if x0x_app_store.startup.confirm_ant_install(mut s.startup) is .Some(cmd) {
-                                set_flag(ant_cancel, false)
-                                let _ = boot_tx.try_send(cmd)
+                                store_gen(ant_gen, s.startup.ant_gen)
+                                if boot_tx.try_send(cmd).is_err() {
+                                    s.startup.ant_state = .Failed("Bootstrap queue busy; please retry.")
+                                }
                             }
                         }
                         .CancelAntInstall => {
                             if x0x_app_store.startup.cancel_ant_install(mut s.startup) {
-                                set_flag(ant_cancel, true)
+                                store_gen(ant_gen, s.startup.ant_gen)
                             }
                         }
-                        other => x0x_app_store.view.on(mut s, other, mut cmds)
+                        other => x0x_app_store.view.on(mut s, move other, mut cmds)
                     }
                 },
             ) {
@@ -590,8 +673,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                     break
                 }
             }
-            set_flag(x0x_cancel, true)
-            set_flag(ant_cancel, true)
+            store_gen(x0x_gen, s.startup.x0x_gen + 1)
+            store_gen(ant_gen, s.startup.ant_gen + 1)
             std.tasks.Task.cancel(move probe_task)
             std.tasks.Task.cancel(move catalog_task)
             std.tasks.Task.cancel(move action_task)
