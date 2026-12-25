@@ -1126,3 +1126,209 @@ pub fn build_zip(items: Vec<(ArchiveEntry, Vec<u8>)>, deflate: bool = true) -> V
 
     out.into_vec()
 }
+
+// ============================================================================
+// Pre-launch in-place installed tree verification against verified archive bytes
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum TreeVerifyError {
+    ArchiveInvalid(ArchiveError)
+    MissingFile(str)
+    MissingDirectory(str)
+    ExtraEntry(str)
+    SymlinkFound(str)
+    UnexpectedKind(str)
+    UnsafePermissions(str)
+    HardLinkFound(str)
+    SizeMismatch { path: str, actual: u64, expected: u64 }
+    HashMismatch(str)
+    IoError(str)
+}
+
+priv struct ExpectedFileSpec {
+    size: u64
+    sha256: str
+}
+
+priv fn strip_trailing_slash(p: str) -> str {
+    if p.len() > 1 && p.byte(p.len() - 1) == '/' {
+        let v: view str = p[0..(p.len() - 1)]
+        "$v"
+    } else {
+        p.clone()
+    }
+}
+
+priv fn register_ancestor_dirs(rel_path: str, mut expected_dirs: std.BTreeMap<str, bool>) {
+    for i in 0..rel_path.len() {
+        if rel_path.byte(i) == '/' {
+            let prefix_v: view str = rel_path[0..i]
+            expected_dirs.insert("$prefix_v", true)
+        }
+    }
+}
+
+priv fn walk_and_verify_dir(
+    abs_dir: str,
+    rel_prefix: str,
+    expected_files: std.BTreeMap<str, ExpectedFileSpec>,
+    expected_dirs: std.BTreeMap<str, bool>,
+    mut seen_files: std.BTreeSet<str>,
+    mut seen_dirs: std.BTreeSet<str>,
+    depth: u64,
+) needs { std.sys.Fs } fails { TreeVerifyError } {
+    if depth > 64u64 {
+        fail TreeVerifyError.IoError("installed tree exceeded maximum directory depth")
+    }
+    let entries = try { std.sys.Fs.list(abs_dir)? } catch {
+        _ => fail TreeVerifyError.IoError("failed to list installed directory")
+    }
+    for de in entries {
+        let name = de.name
+        if name.is_empty() || name == "." || name == ".." {
+            continue
+        }
+        let rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
+        let full = std.path.join(abs_dir, name)
+        let st = try { std.sys.Fs.lstat(full)? } catch {
+            _ => fail TreeVerifyError.IoError("failed to lstat installed entry $rel")
+        }
+        match st.kind {
+            .Symlink => fail TreeVerifyError.SymlinkFound(rel)
+            .Other => fail TreeVerifyError.UnexpectedKind(rel)
+            .Dir => {
+                if expected_dirs.get_cloned(rel).is_none() {
+                    fail TreeVerifyError.ExtraEntry(rel)
+                }
+                let _ = seen_dirs.insert(rel.clone())
+                walk_and_verify_dir(full, rel, expected_files, expected_dirs, mut seen_files, mut seen_dirs, depth + 1)?
+            }
+            .File => {
+                let spec = match expected_files.get_cloned(rel) {
+                    .Some(s) => s
+                    .None => fail TreeVerifyError.ExtraEntry(rel)
+                }
+                if (st.mode & 0x0C00u16) != 0u16 {
+                    fail TreeVerifyError.UnsafePermissions(rel)
+                }
+                if st.nlink > 1u64 {
+                    fail TreeVerifyError.HardLinkFound(rel)
+                }
+                if st.len != spec.size {
+                    fail TreeVerifyError.SizeMismatch { path: rel, actual: st.len, expected: spec.size }
+                }
+                let data = try { std.sys.Fs.read(full)? } catch {
+                    _ => fail TreeVerifyError.IoError("failed to read installed file $rel")
+                }
+                if data.len() != spec.size {
+                    fail TreeVerifyError.SizeMismatch { path: rel, actual: data.len(), expected: spec.size }
+                }
+                if !x0x_base.bootstrap.verify_sha256(data.view_of(), spec.sha256) {
+                    fail TreeVerifyError.HashMismatch(rel)
+                }
+                let _ = seen_files.insert(rel)
+            }
+        }
+    }
+}
+
+/// Verifies an installed directory tree in place against already-verified archive bytes:
+/// - Rejects any symlink, special file, hardlink (`nlink > 1`), or setuid/setgid bit anywhere in `install_dir`.
+/// - Rejects any extra file or extra directory not present in the archive.
+/// - Rejects any missing file or missing directory from the archive.
+/// - Verifies exact byte size and constant-time SHA-256 of every regular file against the archive payload.
+/// Returns the number of verified regular files on success.
+pub fn verify_tree_matches_archive_bytes(
+    format: ArchiveFormat,
+    archive_bytes: [u8],
+    install_dir: str,
+    limits: ArchiveLimits = DEFAULT_LIMITS,
+) -> u64 needs { std.sys.Fs } fails { TreeVerifyError } {
+    if install_dir.trim().is_empty() {
+        fail TreeVerifyError.IoError("install_dir must not be empty")
+    }
+    let root_st = try { std.sys.Fs.lstat(install_dir)? } catch {
+        _ => fail TreeVerifyError.IoError("failed to lstat install_dir")
+    }
+    if root_st.kind == std.sys.FileKind.Symlink {
+        fail TreeVerifyError.SymlinkFound(install_dir.clone())
+    }
+    if root_st.kind != std.sys.FileKind.Dir {
+        fail TreeVerifyError.UnexpectedKind(install_dir.clone())
+    }
+
+    let expected_files = std.BTreeMap.new<str, ExpectedFileSpec>()
+    let expected_dirs = std.BTreeMap.new<str, bool>()
+
+    match format {
+        .TarGz => {
+            let (raw, spans) = try { parse_tar_gz(archive_bytes, limits)? } catch {
+                err => fail TreeVerifyError.ArchiveInvalid(err)
+            }
+            let tar_bytes = raw.view_of()
+            for sp in spans {
+                match sp.entry.kind {
+                    .Directory => {
+                        let norm = strip_trailing_slash(sp.entry.path)
+                        register_ancestor_dirs(norm, mut expected_dirs)
+                        expected_dirs.insert(move norm, true)
+                    }
+                    .RegularFile => {
+                        let norm = sp.entry.path.clone()
+                        register_ancestor_dirs(norm, mut expected_dirs)
+                        let slice: [u8] = tar_bytes[sp.data_offset..(sp.data_offset + sp.data_len)]
+                        let sha = std.enc.hex_32(std.crypto.sha256(slice))
+                        expected_files.insert(move norm, ExpectedFileSpec { size: sp.data_len, sha256: move sha })
+                    }
+                    _ => fail TreeVerifyError.ArchiveInvalid(.SpecialEntryKind)
+                }
+            }
+        }
+        .Zip => {
+            let records = try { parse_zip_records(archive_bytes, limits)? } catch {
+                err => fail TreeVerifyError.ArchiveInvalid(err)
+            }
+            let total: u64 = 0
+            for rec in records {
+                match rec.entry.kind {
+                    .Directory => {
+                        let norm = strip_trailing_slash(rec.entry.path)
+                        register_ancestor_dirs(norm, mut expected_dirs)
+                        expected_dirs.insert(move norm, true)
+                    }
+                    .RegularFile => {
+                        let rem = limits.max_total_bytes - total
+                        let plain = try { inflate_zip_record(archive_bytes, rec.clone(), limits.max_entry_bytes, rem)? } catch {
+                            err => fail TreeVerifyError.ArchiveInvalid(err)
+                        }
+                        total += plain.len()
+                        let norm = rec.entry.path.clone()
+                        register_ancestor_dirs(norm, mut expected_dirs)
+                        let sha = std.enc.hex_32(std.crypto.sha256(plain.view_of()))
+                        expected_files.insert(move norm, ExpectedFileSpec { size: plain.len(), sha256: move sha })
+                    }
+                    _ => fail TreeVerifyError.ArchiveInvalid(.SpecialEntryKind)
+                }
+            }
+        }
+    }
+
+    let seen_files = std.BTreeSet.new<str>()
+    let seen_dirs = std.BTreeSet.new<str>()
+    walk_and_verify_dir(install_dir, "", expected_files, expected_dirs, mut seen_files, mut seen_dirs, 0u64)?
+
+    for pair in expected_files.entries_cloned() {
+        let (path, _) = pair
+        if !seen_files.contains(path) {
+            fail TreeVerifyError.MissingFile(path.clone())
+        }
+    }
+    for pair in expected_dirs.entries_cloned() {
+        let (dir, _) = pair
+        if !seen_dirs.contains(dir) {
+            fail TreeVerifyError.MissingDirectory(dir.clone())
+        }
+    }
+    seen_files.len()
+}

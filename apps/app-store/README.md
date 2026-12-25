@@ -59,12 +59,16 @@
   - When local `x0xd` is running and has `x0x/app-store/*` stores, reads `GET /stores`,
     `GET /stores/:topic/keys`, `GET /stores/:topic/:key`, `GET /contacts`, and
     `GET /identity/revocations` (strict percent-encoding, canonical `<agent64>/...` key grammar,
-    pre-GET trust filtering across all key rows, Tier-1 network-GET budget capped at 512 without
-    counting cache hits so larger trusted sets converge cleanly while marking `trust_complete = false`
-    on overflow or non-UTF-8 Tier-1 replies, content-only negative caching so writer-state
-    rejections never hide a later valid Scam/Caution vote under the same `content_hash`,
-    `(topic, key, content_hash)` verification caching, `writer.verified` checks, and ML-DSA-65 +
-    `agent_id` verification via `POST /agent/verify`).
+    pre-GET trust filtering across all key rows, Tier-1 tasks enqueued strictly from
+    `self_keyed` app-store topics with a 512 network-GET cap not counting cache hits so larger
+    trusted sets converge cleanly while marking `trust_complete = false` on overflow or
+    non-UTF-8 Tier-1 replies, content-only negative caching so writer-state rejections never
+    hide a later valid Scam/Caution vote under the same `content_hash`,
+    `(topic, policy, key, content_hash)` verification caching, `self_keyed` key-implied writer
+    provenance for heartbeats/attestations when `x0xd` omits `x0x.writer.*` marks outside
+    `x0x/group/`, `is_self_keyed || writer_verified` + ML-DSA-65 + `agent_id` verification via
+    `POST /agent/verify` for signed manifests, and strict `writer.verified == true` for raw
+    unsigned manifests).
   - Transient `/stores` or `/health` scan errors keep the last live catalog and selection visible
     while marking `trust_complete = false` (blocking downloads/installs until the next clean scan).
 - **Subjective Web-of-Trust evaluator (`packages/x0x_base/wot.blood`):** no global scores. Counts
@@ -104,7 +108,44 @@
     UI thread) sign and publish a listing for an archive **already** on Autonomi. It has **zero
     Autonomi upload capability**, holds no wallet keys, spends nothing, and is completely disabled
     in `--picture` and `--help` passive modes.
-- **Reproducible local devnet E2E harness (`fixtures/toy-hello/`, `apps/app-store/devnet_runner.blood`, `scripts/devnet-proof.sh`):**
+- **Fail-closed OS-sandboxed CLI launcher (`packages/x0x_base/sandbox.blood`, `apps/app-store/launch.blood`, `view.blood`, `main.blood`):**
+  - Cross-OS `SandboxBackend` abstraction:
+    - **macOS:** `/usr/bin/sandbox-exec` by absolute path with a static compiled-in `(deny default)`
+      Seatbelt profile passed via `-p` (zero network including loopback, zero Mach services, zero
+      display, scoped `file-read-metadata` only on allowed subpaths and fixed system ancestors so
+      host paths such as `~/.x0x/api-token` cannot be `stat`ed, zero access to host `$HOME`,
+      `~/.x0x`, `<data_dir>`, SSH keys, wallets, or other apps' data), canonical resolved paths
+      passed exclusively via `-D` argv entries, and a live self-test denial probe.
+    - **Linux:** `bwrap` resolved strictly by fixed absolute paths (`/usr/bin/bwrap`, `/bin/bwrap`),
+      `--unshare-all --unshare-user --disable-userns --die-with-parent --new-session --cap-drop ALL --clearenv`,
+      private `/tmp`, minimal read-only system binds, app install dir read-only at `/app`, private
+      `0700` per-app data dir read-write at `/data`, `--chdir /data`, and a live canary isolation
+      probe (failing closed on missing `bwrap` or Ubuntu 24.04+ AppArmor userns restrictions, with
+      targeted `/usr/bin/bwrap` AppArmor profile guidance rather than disabling system restrictions).
+    - **Windows:** honest fail-closed refusal (`UnsupportedPlatform`, spawns nothing) until
+      AppContainer/LPAC lands in a separate FFI package; `x0x_base` stays FFI-free.
+  - Exact 6-variable child environment allowlist (`HOME`, `TMPDIR` inside per-app private data dir,
+    `PATH=/usr/bin:/bin`, `LANG=C.UTF-8`, `TERM=dumb`, `NO_COLOR=1`); never inherits host env.
+  - Fixed CLI entrypoint `bin/<app_id>` (`bin/<app_id>.exe` on Windows) with per-component `lstat`,
+    symlink/non-file/setuid/setgid/hardlink rejection, POSIX exec-bit enforcement, and canonical
+    real-path containment inside the install dir.
+  - Pre-launch in-place tamper check: re-verifies the kept archive's exact size + constant-time
+    SHA-256 against the current listing and verifies the entire installed tree matches the
+    verified archive entries (no extra, missing, modified, or symlinked files).
+  - Strict launch gate: verified installed + live-store listing + `trust_complete` + developer not
+    revoked + `WoT != Flagged` + installed seq present in the current clean live scan +
+    compiled-in empty first-party allowlist (`FIRST_PARTY_DEV_AGENTS_COUNT = 0`,
+    `default_launch_policy()`; fails closed like `ChecksumPin.UnsetPreAlpha` so the shipped UI
+    launches nothing until first-party developer agent IDs are pinned; tests pass an explicit
+    `LaunchPolicy`). Seeded fixtures are never launchable; `Caution`/`Unranked` require a visible
+    warning and explicit confirmation verified against the card acknowledgement inside the worker.
+  - Launch opens a Sandbox & Permission Summary Card, requires a second explicit click on
+    **Confirm Launch**, runs on a dedicated `launch_worker` via direct `std.sys.spawn_io` with
+    `own_group: true` (never a shell), supports **Stop** (process-group abort), displays bounded
+    cleaned output (never persisted), and records local bounded JSONL audit entries
+    (`launch-records.jsonl`, last 50; IDs/digests/backend/timestamps/exit only, never output, env,
+    host paths, or tokens). Completely disabled in `--picture`/`--help` modes and never auto-launches.
+- **Reproducible local devnet E2E harness (`fixtures/toy-hello/`, `fixtures/hostile-probe/`, `apps/app-store/devnet_runner.blood`, `scripts/devnet-proof.sh`):**
   - Non-shipping devnet runner (`x0x_app_store.devnet_runner.main`, unreachable from the shipped
     `x0x_app_store.main` binary, which remains strictly `--evm-network arbitrum-one` only) plus
     top-level `fixtures/toy-hello/` toy app and `scripts/devnet-proof.sh` for isolated 3-node
@@ -118,9 +159,13 @@
   macOS `.dmg`/bundle handling, Windows running-exe swap, and signed self-upgrade release manifest)
   is deferred to a next slice. Today, startup journal recovery and post-render health confirmation
   are wired, and `packages/x0x_base/upgrade.blood` provides the paced staging/swap library.
-- **Cross-OS sandboxing & app launching:** launching installed apps remains disabled until Slice 5
-  ships OS-native sandboxing (`sandbox-exec`, `bwrap`+AppArmor+seccomp, AppContainer/LPAC), a
-  durable-token broker, and a typed capability proxy. Public submissions remain held until then.
+- **Cross-OS sandboxing & app launching (remaining before public/third-party gate):** Slice 5a
+  ships fail-closed macOS Seatbelt and Linux `bwrap` CLI sandboxing gated behind an empty
+  compiled-in first-party allowlist (`FIRST_PARTY_DEV_AGENTS_COUNT = 0` / `default_launch_policy()`).
+  Lifting the first-party-only gate still requires
+  Windows AppContainer/LPAC, Linux Landlock + seccomp, GUI display containment, a durable-token
+  broker, and a typed capability proxy. `join_store` UI, local crash-history warnings, and
+  `studio1` sandboxed devnet E2E proof come in Slice 5b.
 - **Pinned production checksums, mainnet uploads & donations/tips:** release SHA-256 pins for
   `x0x` and `ant` remain `ChecksumPin.UnsetPreAlpha` until launch; the shipped App Store binary
   never invokes `ant file upload` and holds no wallet keys. Optional Arbitrum One tips come later.
@@ -182,6 +227,8 @@ Options: `app-store [data-dir] [--picture file.png]` (or `app-store --help` / `-
 | `live_tests.blood` | offline and loopback e2e tests for live store loading, junk-key flood resistance, Tier-1 budget/negative cache/non-UTF-8, caching, and WoT evaluation |
 | `actions.blood` | off-UI-thread manual Download & Verify (`ant` read-only, pre-read `lstat` guard), explicit single-read Install Verified (namespaced paths, unique staging nonce, no clobber, never auto-launched), read-only Publish POC cost quote & confirmed store publish, Scam/seeded/incomplete-trust/target gates, and pre-alpha pin check |
 | `actions_tests.blood` | unit tests for Scam/seeded/incomplete-trust/target blocking, two-developer path isolation, staging nonce isolation, existing-install preservation, and verified download/install flows |
+| `launch.blood` | fail-closed CLI app launcher: fixed `bin/<app_id>` entrypoint validation, pre-launch archive + installed-tree tamper check, strict launch gate + empty compiled-in first-party allowlist, direct `spawn_io` execution with Stop abort, bounded cleaned output, and local bounded JSONL launch records |
+| `launch_tests.blood` | unit and real OS sandboxed-launch tests covering empty allowlist, entrypoint checks, tamper verification, every gate row, bounded records, and real sandboxed `bin/toy.hello` execution |
 | `publish.blood` | canonical 11-field `AppManifest` v1 builder, `POST /agent/sign` + self-verify `SignedManifestEnvelope` publishing (`put_signed_envelope`), attestation/heartbeat publishing (`put_value`, requiring `Published`), and read-only `ant file cost` quotes (zero upload) |
 | `publish_tests.blood` | offline unit tests for canonical manifest round-trip, topic/key validation, confirmation gate, `SavedNotPublished` failure handling, and read-only cost quotes |
 | `devnet_runner.blood` | non-shipping `x0x_app_store.devnet_runner.main` CLI called by `scripts/devnet-proof.sh` on `studio1` (opt-in gated, `--evm-network local` + `--devnet-manifest` only, never packaged) |

@@ -9,6 +9,10 @@ pub enum Msg {
     ClearSelection
     DownloadSelected
     InstallSelected
+    OpenLaunchCard
+    ConfirmLaunch
+    CancelLaunchCard
+    StopLaunchedApp
     CheckUpdates
     RetryX0xBootstrap
     CancelX0xBootstrap
@@ -52,6 +56,29 @@ pub fn clear_publish_preview(mut d: PublishDraft) {
     d.preview_manifest = .None
     d.preview_json = ""
     d.preview_error = ""
+}
+
+/// Formats all 11 fields of a validated `AppManifest` for the Publish confirmation preview
+/// with no fixed truncation cutoff that could hide trailing fields (`sha256`, `byte_size`, `expiry`, etc.).
+pub fn format_publish_preview_fields(m: x0x_app_store.manifest.AppManifest) -> Vec<str> {
+    let rec = match m.recovery_key {
+        .Some(k) => x0x_base.text.clean(k, 256)
+        .None => "(none)"
+    }
+    let pay = match m.payout_addr {
+        .Some(p) => x0x_base.text.clean(p, 256)
+        .None => "(none)"
+    }
+    [
+        "app_id: ${x0x_base.text.clean(m.app_id, 128)}"
+        "dev_agent_id: ${x0x_base.text.clean(m.dev_agent_id, 128)}"
+        "version: ${x0x_base.text.clean(m.version, 128)}  |  seq: ${m.seq}  |  target: ${x0x_base.text.clean(m.target, 64)}"
+        "ant_id: ${x0x_base.text.clean(m.ant_id, 128)}"
+        "sha256: ${x0x_base.text.clean(m.sha256, 128)}"
+        "byte_size: ${m.byte_size}  |  expiry: ${m.expiry}"
+        "recovery_key: $rec"
+        "payout_addr: $pay"
+    ]
 }
 
 /// Validates all Publish POC draft fields against `publish.validate_topic` and `manifest.validate`
@@ -116,6 +143,95 @@ pub fn build_publish_preview(
     true
 }
 
+@derive(Eq, Show)
+pub enum LaunchUiState {
+    Idle
+    ConfirmCard {
+        app: x0x_app_store.catalog.AppListing
+        backend_label: str
+        denials: Vec<str>
+        confirmed_tone: x0x_app_store.catalog.WotTone
+        caution_acknowledged: bool
+        caution_warning: str
+        blocked_reason: str
+        can_confirm: bool
+    }
+    Running {
+        gen: u64
+        app_id: str
+        backend_label: str
+        status_line: str
+    }
+    Finished {
+        app_id: str
+        summary: str
+        output: str
+        aborted: bool
+    }
+    Failed {
+        app_id: str
+        reason: str
+    }
+}
+
+/// Evaluates the strict launch gate for `app` and builds the Sandbox & Permission Summary Card
+/// state (never auto-launches; requires a second explicit click on Confirm Launch when allowed).
+pub fn build_launch_confirm_card(
+    s: State,
+    app: x0x_app_store.catalog.AppListing,
+    host_target: str,
+    os: std.os.Os,
+    policy: x0x_app_store.launch.LaunchPolicy,
+) -> LaunchUiState needs { std.sys.Fs } {
+    if s.startup.mode != .Normal {
+        return .Idle
+    }
+    let backend = x0x_base.sandbox.backend_for_os(os)
+    let b_label = x0x_base.sandbox.backend_label(backend)
+    let denials = x0x_base.sandbox.denial_summary()
+    match x0x_app_store.launch.check_launch_gate(
+        app.clone(),
+        s.live_mode,
+        s.trust_complete,
+        s.apps.clone(),
+        s.revoked_ids.clone(),
+        s.data_dir,
+        host_target,
+        os,
+        policy,
+    ) {
+        .Allowed(plan) => LaunchUiState.ConfirmCard {
+            confirmed_tone: plan.app.wot_tone
+            caution_acknowledged: plan.needs_caution_warning
+            app: move plan.app
+            backend_label: move b_label
+            denials: move denials
+            caution_warning: move plan.caution_warning
+            blocked_reason: ""
+            can_confirm: true
+        }
+        .Blocked(reason) => LaunchUiState.ConfirmCard {
+            confirmed_tone: app.wot_tone
+            caution_acknowledged: false
+            app: app.clone()
+            backend_label: move b_label
+            denials: move denials
+            caution_warning: ""
+            blocked_reason: move reason
+            can_confirm: false
+        }
+    }
+}
+
+/// Applies a launch worker terminal reading to UI state, matching either the current
+/// `launch_gen` or the generation of an active `.Running` state (so a pre-dequeue Stop
+/// reply always clears `.Running` cleanly).
+pub fn apply_launch_reading(mut s: State, gen: u64, move state: LaunchUiState) {
+    if gen == s.launch_gen || (s.launch_ui is .Running { gen: rg, .. } && rg == gen) {
+        s.launch_ui = move state
+    }
+}
+
 pub struct State {
     pub apps: Vec<x0x_app_store.catalog.AppListing> = x0x_app_store.catalog.seeded_apps()
     pub selected: u64 = 0
@@ -123,6 +239,8 @@ pub struct State {
     pub status: Option<x0x_base.daemon.DaemonStatus> = .None
     pub ant_status: Option<x0x_base.ant.AntStatus> = .None
     pub action_status: x0x_app_store.actions.ActionStatus = .Idle
+    pub launch_ui: LaunchUiState = .Idle
+    pub launch_gen: u64 = 0
     pub recovery: x0x_app_store.startup.StartupRecoveryOutcome = x0x_app_store.startup.StartupRecoveryOutcome {}
     pub startup: x0x_app_store.startup.StartupTracker = x0x_app_store.startup.StartupTracker {}
     pub publish: PublishDraft = PublishDraft {}
@@ -130,6 +248,7 @@ pub struct State {
     pub stores_scanned: u64 = 0
     pub catalog_truncated: bool = false
     pub trust_complete: bool = true
+    pub revoked_ids: Vec<str> = []
     pub data_dir: str = ""
     pub probed: bool = false
     pub ticks: u64 = 0
@@ -146,12 +265,17 @@ priv fn same_listing_identity(
 }
 
 /// Applies a catalog poll update while preserving UI selection:
+/// - Closes any open `LaunchUiState.ConfirmCard` so a stale card can never confirm a listing
+///   whose WoT tone or trust status changed since the card was opened.
 /// - On a transient `/stores` or `/health` scan error while live listings are already displayed,
 ///   keeps the last live catalog and selection intact and marks `trust_complete = false` (Fable #11).
 /// - If the user cleared selection (Escape), keeps selection cleared (`selected = apps.len()`).
 /// - Otherwise preserves the selected listing by `(id, dev_agent_id, publisher, target)` identity
 ///   rather than raw list index when the catalog ordering or membership changes.
 pub fn apply_catalog_update(mut s: State, cat: x0x_app_store.live.LiveCatalogResult) {
+    if s.launch_ui is .ConfirmCard { .. } {
+        s.launch_ui = .Idle
+    }
     if cat.transient_error && s.live_mode && !s.apps.is_empty() {
         s.trust_complete = false
         return
@@ -173,6 +297,7 @@ pub fn apply_catalog_update(mut s: State, cat: x0x_app_store.live.LiveCatalogRes
     s.stores_scanned = cat.stores_scanned
     s.catalog_truncated = cat.catalog_truncated
     s.trust_complete = cat.trust_complete
+    s.revoked_ids = cat.revoked_ids.clone()
     if cat.live_mode && !cat.apps.is_empty() {
         s.apps = cat.apps.clone()
         s.live_mode = true
@@ -553,17 +678,24 @@ priv fn detail_panel(s: State, mut v: ui.View<Msg>) {
                 .ReadyToInstall => {
                     v.row("acts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                         action_button(mut v, "inst", "Install Verified (PRE-ALPHA)", .InstallSelected, 0x163829u32, 0x1f4f3au32, 0x7ef0b4u32)
+                        if s.startup.mode == .Normal {
+                            action_button(mut v, "launch-open", "Launch (Sandboxed)", .OpenLaunchCard, 0x262e4au32, 0x354066u32, 0xdbe5ffu32)
+                        }
                     }
                 }
                 .ReadyToDownload => {
                     v.row("acts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                         action_button(mut v, "dl", "Download & Verify (PRE-ALPHA)", .DownloadSelected, 0x1d2b53u32, 0x283c72u32, 0xb8ccffu32)
+                        if s.startup.mode == .Normal {
+                            action_button(mut v, "launch-open", "Launch (Sandboxed)", .OpenLaunchCard, 0x262e4au32, 0x354066u32, 0xdbe5ffu32)
+                        }
                     }
                 }
             }
         } else {
             v.text("none", "Click an app card to inspect its verified manifest fields.", label_st)
         }
+        launch_section(s, mut v)
         let ant_boot_line = x0x_app_store.startup.ant_bootstrap_line(s.startup.ant_state.clone())
         if !ant_boot_line.is_empty() {
             let ant_box_st = v.style(ui.Style {
@@ -604,6 +736,119 @@ priv fn detail_panel(s: State, mut v: ui.View<Msg>) {
             }
         }
         v.text_box("act-status", x0x_app_store.actions.status_line(s.action_status.clone()), .Fill, .Hug, status_st)
+    }
+}
+
+priv fn launch_section(s: State, mut v: ui.View<Msg>) {
+    if s.startup.mode != .Normal { return }
+    let card_st = v.style(ui.Style {
+        pad: ui.Insets.all(10.0)
+        radius: 10.0
+        corners: .Squircle
+        bg: .Some(ink(0x0d152cu32, 1.0))
+        border_w: 1.0
+        border: .Some(ink(0x3b4d85u32, 1.0))
+    })
+    let head_st = v.style(ui.Style { color: .Some(ink(0xffffffu32, 1.0)), font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD) })
+    let val_st = v.style(ui.Style { color: .Some(ink(0xe8ecffu32, 1.0)), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
+    let dim_st = v.style(ui.Style { color: .Some(ink(0x9aa5ccu32, 1.0)), font: ui.Font.sized(10.5, ui.FACE_REGULAR) })
+    let caution_st = v.style(ui.Style { color: .Some(ink(0xffd166u32, 1.0)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    let warn_st = v.style(ui.Style { color: .Some(ink(0xff8a94u32, 1.0)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    let out_st = v.style(ui.Style {
+        pad: ui.Insets.all(8.0)
+        radius: 6.0
+        corners: .Squircle
+        bg: .Some(ink(0x070b18u32, 1.0))
+        border_w: 1.0
+        border: .Some(ink(0x27325au32, 1.0))
+        color: .Some(ink(0xcfd7f5u32, 1.0))
+        font: ui.Font.sized(10.5, ui.FACE_REGULAR)
+    })
+
+    match s.launch_ui {
+        .Idle => {}
+        .ConfirmCard { app, backend_label, denials, caution_warning, blocked_reason, can_confirm, .. } => {
+            let (wot_bg, wot_fg) = wot_colors(app.wot_tone)
+            let short_dev = x0x_base.text.short_id(x0x_base.text.clean(app.dev_agent_id, 64), 12)
+            let short_sha = x0x_base.text.short_id(x0x_base.text.clean(app.sha256, 64), 16)
+            v.col("launch-card", ui.Box { gap: 5.0, style: card_st }) { mut v =>
+                v.row("lc-head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text("h", "Sandbox Launch Summary", head_st)
+                    v.space()
+                    badge(mut v, "lc-wot", x0x_base.text.clean(app.wot_badge, 40), wot_bg, wot_fg)
+                }
+                v.text_box(
+                    "lc-meta",
+                    "App: ${x0x_base.text.clean(app.id, 48)} v${x0x_base.text.clean(app.version, 24)} (seq ${app.seq})  |  dev $short_dev...  |  sha256 $short_sha...",
+                    .Fill,
+                    .Hug,
+                    val_st,
+                )
+                v.text_box("lc-backend", "Sandbox: ${x0x_base.text.clean(backend_label, 120)}", .Fill, .Hug, val_st)
+                for i in 0..denials.len() {
+                    v.text_box("lc-deny-$i", "- ${x0x_base.text.clean(denials[i], 140)}", .Fill, .Hug, dim_st)
+                }
+                if !caution_warning.is_empty() {
+                    v.text_box("lc-caution", x0x_base.text.clean(caution_warning, 220), .Fill, .Hug, caution_st)
+                }
+                if !blocked_reason.is_empty() || !can_confirm {
+                    v.text_box("lc-blocked", x0x_base.text.clean(blocked_reason, 260), .Fill, .Hug, warn_st)
+                    v.row("lc-btns", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        action_button(mut v, "lc-close", "Close", .CancelLaunchCard, 0x262e4au32, 0x354066u32, 0xb8c4eeu32)
+                    }
+                } else {
+                    v.row("lc-btns", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        action_button(mut v, "lc-go", "Confirm Launch", .ConfirmLaunch, 0x163829u32, 0x1f4f3au32, 0x7ef0b4u32)
+                        action_button(mut v, "lc-cancel", "Cancel", .CancelLaunchCard, 0x262e4au32, 0x354066u32, 0xb8c4eeu32)
+                    }
+                }
+            }
+        }
+        .Running { app_id, backend_label, status_line, .. } => {
+            v.col("launch-run", ui.Box { gap: 6.0, style: card_st }) { mut v =>
+                v.row("lr-head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text("h", "Running ${x0x_base.text.clean(app_id, 48)}", head_st)
+                    v.space()
+                    badge(mut v, "lr-tag", "SANDBOXED", 0x163829u32, 0x7ef0b4u32)
+                }
+                v.text_box("lr-be", x0x_base.text.clean(backend_label, 120), .Fill, .Hug, dim_st)
+                v.text_box("lr-st", x0x_base.text.clean(status_line, 160), .Fill, .Hug, val_st)
+                v.row("lr-btns", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    action_button(mut v, "lr-stop", "Stop", .StopLaunchedApp, 0x451a24u32, 0x5d2431u32, 0xff8a94u32)
+                }
+            }
+        }
+        .Finished { app_id, summary, output, aborted } => {
+            let tag_lbl = if aborted { "STOPPED" } else { "EXITED" }
+            let tag_bg = if aborted { 0x423012u32 } else { 0x163829u32 }
+            let tag_fg = if aborted { 0xffd166u32 } else { 0x7ef0b4u32 }
+            v.col("launch-done", ui.Box { gap: 6.0, style: card_st }) { mut v =>
+                v.row("ld-head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text("h", "Launch: ${x0x_base.text.clean(app_id, 48)}", head_st)
+                    v.space()
+                    badge(mut v, "ld-tag", tag_lbl, tag_bg, tag_fg)
+                }
+                v.text_box("ld-sum", x0x_base.text.clean(summary, 180), .Fill, .Hug, val_st)
+                let shown_out = if output.is_empty() {
+                    "(no output)"
+                } else {
+                    x0x_app_store.launch.clean_output_text(output, 1024)
+                }
+                v.text_box("ld-out", shown_out, .Fill, .Hug, out_st)
+                v.row("ld-btns", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    action_button(mut v, "ld-dismiss", "Dismiss", .CancelLaunchCard, 0x262e4au32, 0x354066u32, 0xb8c4eeu32)
+                }
+            }
+        }
+        .Failed { app_id, reason } => {
+            v.col("launch-fail", ui.Box { gap: 6.0, style: card_st }) { mut v =>
+                v.text("h", "Launch Refused: ${x0x_base.text.clean(app_id, 48)}", head_st)
+                v.text_box("lf-why", x0x_base.text.clean(reason, 260), .Fill, .Hug, warn_st)
+                v.row("lf-btns", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    action_button(mut v, "lf-dismiss", "Dismiss", .CancelLaunchCard, 0x262e4au32, 0x354066u32, 0xb8c4eeu32)
+                }
+            }
+        }
     }
 }
 
@@ -682,8 +927,15 @@ priv fn publish_panel(s: State, mut v: ui.View<Msg>) {
                 if !s.publish.preview_error.is_empty() {
                     v.text_box("pub-err", x0x_base.text.clean(s.publish.preview_error, 160), .Fill, .Hug, warn_st)
                 }
-                if s.publish.preview_manifest is .Some(_) {
-                    v.text_box("pub-json", x0x_base.text.clean(s.publish.preview_json, 220), .Fill, .Hug, ok_st)
+                if s.publish.preview_manifest is .Some(m) {
+                    let fields = format_publish_preview_fields(m.clone())
+                    v.col("pub-fields", ui.Box { gap: 2.0 }) { mut v =>
+                        for i in 0..fields.len() {
+                            v.text_box("pf-$i", fields[i], .Fill, .Hug, ok_st)
+                        }
+                    }
+                    let full_json_cap = x0x_app_store.live.MAX_SIGNED_MANIFEST_PAYLOAD_BYTES
+                    v.text_box("pub-json", x0x_base.text.clean(s.publish.preview_json, full_json_cap), .Fill, .Hug, dim_st)
                     v.text_box("pub-notice", x0x_app_store.publish.POC_PAYMENT_NOTICE, .Fill, .Hug, dim_st)
                     if is_running {
                         action_button(mut v, "pub-confirm", "Confirm & Sign/Publish Listing", .ConfirmPublishListing, 0x163829u32, 0x1f4f3au32, 0x7ef0b4u32)
@@ -775,11 +1027,22 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if i < s.apps.len() {
                 s.selected = i
                 s.selection_cleared = false
+                if s.launch_ui is .ConfirmCard { .. } {
+                    s.launch_ui = .Idle
+                }
             }
         }
         .ClearSelection => {
             s.selected = s.apps.len()
             s.selection_cleared = true
+            if s.launch_ui is .ConfirmCard { .. } {
+                s.launch_ui = .Idle
+            }
+        }
+        .CancelLaunchCard => {
+            if !(s.launch_ui is .Running { .. }) {
+                s.launch_ui = .Idle
+            }
         }
         .TogglePublishPanel => {
             if s.startup.mode == .Normal {
@@ -798,6 +1061,9 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Tick
         | .DownloadSelected
         | .InstallSelected
+        | .OpenLaunchCard
+        | .ConfirmLaunch
+        | .StopLaunchedApp
         | .CheckUpdates
         | .RetryX0xBootstrap
         | .CancelX0xBootstrap

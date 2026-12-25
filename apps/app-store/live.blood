@@ -65,6 +65,7 @@ pub struct LiveCatalogResult {
     pub trust_complete: bool = true
     pub catalog_truncated: bool = false
     pub transient_error: bool = false
+    pub revoked_ids: Vec<str> = []
 }
 
 priv struct VerifiedListingCandidate {
@@ -76,14 +77,14 @@ priv struct VerifiedListingCandidate {
 }
 
 /// Cache of verified store entries (and negative-cached rejected Tier-1 entries)
-/// keyed by `(topic, key, content_hash)` so unchanged keys are not re-fetched or
-/// re-verified on every poll cycle.
+/// keyed by `(topic, policy, key, content_hash)` so unchanged keys are not re-fetched or
+/// re-verified on every poll cycle and policy changes invalidate prior cache entries.
 pub struct CatalogCache {
     priv manifests: std.BTreeMap<str, VerifiedListingCandidate> = std.BTreeMap.new<str, VerifiedListingCandidate>()
     priv attestations: std.BTreeMap<str, x0x_base.wot.Attestation> = std.BTreeMap.new<str, x0x_base.wot.Attestation>()
     priv heartbeats: std.BTreeMap<str, (str, u64)> = std.BTreeMap.new<str, (str, u64)>()
-    /// Maps rejected `(topic, key, content_hash)` -> `true` if rejected for non-UTF-8
-    /// (which marks `trust_complete = false`), `false` for other parse/writer rejections.
+    /// Maps rejected `(topic, policy, key, content_hash)` -> `true` if rejected for non-UTF-8
+    /// (which marks `trust_complete = false`), `false` for other parse/content rejections.
     priv rejected_tier1: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
 }
 
@@ -95,11 +96,11 @@ pub fn CatalogCache.len(c: CatalogCache) -> u64 {
     c.manifests.len() + c.attestations.len() + c.heartbeats.len() + c.rejected_tier1.len()
 }
 
-priv fn cache_key_for(topic: str, key: str, content_hash: Option<str>) -> Option<str> {
+priv fn cache_key_for(topic: str, policy: str, key: str, content_hash: Option<str>) -> Option<str> {
     match content_hash {
         .Some(h) => {
             let trimmed = h.trim()
-            if trimmed.is_empty() { .None } else { .Some("$topic\u{0000}$key\u{0000}$trimmed") }
+            if trimmed.is_empty() { .None } else { .Some("$topic\u{0000}$policy\u{0000}$key\u{0000}$trimmed") }
         }
         .None => .None
     }
@@ -205,6 +206,7 @@ priv fn decode_utf8(bytes: [u8]) -> Option<str> {
 
 priv fn try_parse_signed_manifest(
     ep: x0x_base.daemon.Endpoint,
+    entry_writer_verified: bool,
     json_text: str,
     revoked_set: std.BTreeSet<str>,
     key_prefix: str,
@@ -212,6 +214,11 @@ priv fn try_parse_signed_manifest(
     key_target: str,
     is_self_keyed: bool,
 ) -> Option<VerifiedListingCandidate> needs { http.Client } {
+    // Require either a `self_keyed` store (daemon-enforced key-prefix sender auth) or a verified
+    // per-entry writer mark so a non-self_keyed writer cannot replay/downgrade an older envelope.
+    if !is_self_keyed && !entry_writer_verified {
+        return .None
+    }
     let env = match try std.json.decode<SignedManifestEnvelope>(json_text) {
         .Ok(v) => v
         .Err(_) => return .None
@@ -457,6 +464,7 @@ pub fn evaluate_listing_wot(
 
 priv struct Tier1KeyTask {
     topic: str
+    policy: str
     is_self_keyed: bool
     key: str
     content_hash: Option<str>
@@ -468,6 +476,7 @@ priv struct Tier1KeyTask {
 
 priv struct Tier2ManifestTask {
     topic: str
+    policy: str
     is_self_keyed: bool
     key: str
     content_hash: Option<str>
@@ -569,11 +578,16 @@ pub fn load_live_catalog_cached(
             match parse_store_key(km.key) {
                 .Unknown => continue
                 .Heartbeat { agent } => {
+                    // Fable 3: never enqueue Tier-1 tasks from non-self_keyed app-store topics
+                    // (x0xd omits x0x.writer.* outside x0x/group/, so they cannot validate and
+                    // would otherwise burn the Tier-1 GET budget every scan).
+                    if !is_self_keyed { continue }
                     if km.size > MAX_HEARTBEAT_BYTES { continue }
                     if revoked_set.contains(agent) { continue }
                     if !trusted_set.contains(agent) { continue }
                     tier1_tasks.push(Tier1KeyTask {
                         topic: st.topic.clone()
+                        policy: st.policy.clone()
                         is_self_keyed
                         key: km.key.clone()
                         content_hash: km.content_hash.clone()
@@ -584,11 +598,13 @@ pub fn load_live_catalog_cached(
                     })
                 }
                 .Attestation { agent, ant_id, sha256 } => {
+                    if !is_self_keyed { continue }
                     if km.size > MAX_ATTESTATION_BYTES { continue }
                     if revoked_set.contains(agent) { continue }
                     if !trusted_set.contains(agent) { continue }
                     tier1_tasks.push(Tier1KeyTask {
                         topic: st.topic.clone()
+                        policy: st.policy.clone()
                         is_self_keyed
                         key: km.key.clone()
                         content_hash: km.content_hash.clone()
@@ -609,6 +625,7 @@ pub fn load_live_catalog_cached(
                     }
                     let task = Tier2ManifestTask {
                         topic: st.topic.clone()
+                        policy: st.policy.clone()
                         is_self_keyed
                         key: km.key.clone()
                         content_hash: km.content_hash.clone()
@@ -634,7 +651,7 @@ pub fn load_live_catalog_cached(
     let t1_network_gets: u64 = 0
 
     for t1 in tier1_tasks {
-        let ckey = cache_key_for(t1.topic, t1.key, t1.content_hash)
+        let ckey = cache_key_for(t1.topic, t1.policy, t1.key, t1.content_hash)
         if ckey is .Some(ck) {
             if cache.rejected_tier1.get_cloned(ck) is .Some(was_non_utf8) {
                 if was_non_utf8 {
@@ -845,7 +862,7 @@ pub fn load_live_catalog_cached(
 
     let candidates: Vec<VerifiedListingCandidate> = []
     for t2 in selected_t2 {
-        let ckey = cache_key_for(t2.topic, t2.key, t2.content_hash)
+        let ckey = cache_key_for(t2.topic, t2.policy, t2.key, t2.content_hash)
         let cached_cand: Option<VerifiedListingCandidate> = match ckey.clone() {
             .Some(ck) => cache.manifests.get_cloned(ck)
             .None => .None
@@ -861,10 +878,9 @@ pub fn load_live_catalog_cached(
                     continue
                 }
                 // If x0xd attached a verified per-entry writer mark, it MUST agree with t2.agent.
-                // On `x0x/app-store/...` stores x0xd leaves `writer: {"verified": false}`; signed
-                // manifests are authenticated by their self-contained ML-DSA-65 SignedManifestEnvelope
-                // (verified via `POST /agent/verify` + `agent_id_from_public_key == dev_agent_id == t2.agent`),
-                // while raw unsigned manifests still strictly require `entry.writer_verified == true`.
+                // On `self_keyed` stores x0xd enforces key-prefix sender auth even when `writer.verified`
+                // is false; on non-`self_keyed` stores both signed and raw manifests require
+                // `entry.writer_verified == true` (closes non-self_keyed replay/downgrade).
                 if entry.writer_verified {
                     let writer_agent = match entry.writer_agent {
                         .Some(a) => a.clone()
@@ -873,6 +889,8 @@ pub fn load_live_catalog_cached(
                     if writer_agent != t2.agent {
                         continue
                     }
+                } else if !t2.is_self_keyed {
+                    continue
                 }
                 let json_text = match decode_utf8(entry.value_bytes.view_of()) {
                     .Some(s) => s
@@ -880,6 +898,7 @@ pub fn load_live_catalog_cached(
                 }
                 let got: Option<VerifiedListingCandidate> = match try_parse_signed_manifest(
                     ep.clone(),
+                    entry.writer_verified,
                     json_text.clone(),
                     revoked_set.clone(),
                     t2.agent,
@@ -968,6 +987,7 @@ pub fn load_live_catalog_cached(
         live_mode
         trust_complete
         catalog_truncated
+        revoked_ids: move revoked_ids
     }
 }
 

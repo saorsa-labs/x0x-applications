@@ -1,0 +1,638 @@
+namespace x0x_app_store.launch
+
+const L_DEV_A: str = "e54550f72c4b50715cb5ab9d008a3d361408bf11cbfbba7906826cfa953662d2"
+const L_DEV_B: str = "4444444444444444444444444444444444444444444444444444444444444444"
+const L_ANT: str = "11a4f9c02b7e83d14056a9e2b3c4d5e67890ab12cd34ef560123456789abcdef"
+
+priv fn l_str_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.into_vec()
+}
+
+priv fn build_toy_archive_bytes(move bin_bytes: Vec<u8>, entry_path: str = "bin/toy.hello", mode: u32 = 0x01EDu32) -> (Vec<u8>, str) {
+    let sz = bin_bytes.len()
+    let tgz = x0x_base.archive.build_ustar_gzip([
+        (x0x_base.archive.ArchiveEntry { path: entry_path.clone(), kind: .RegularFile, mode, size: sz }, move bin_bytes)
+    ])
+    let sha = std.enc.hex_32(std.crypto.sha256(tgz.view_of()))
+    (move tgz, move sha)
+}
+
+priv fn make_live_listing(
+    app_id: str,
+    dev: str,
+    target: str,
+    seq: u64,
+    sha256: str,
+    byte_size: u64,
+    tone: x0x_app_store.catalog.WotTone = .Good,
+) -> x0x_app_store.catalog.AppListing {
+    x0x_app_store.catalog.AppListing {
+        id: app_id.clone()
+        name: "Toy Hello"
+        version: "0.1.0"
+        seq
+        price: "Free"
+        ant_id: L_ANT
+        sha256: sha256.clone()
+        byte_size
+        dev_agent_id: dev.clone()
+        target: target.clone()
+        wot_badge: match tone {
+            .Good => "1 friend says good"
+            .Caution => "1 friend says caution"
+            .Unranked => "unranked (new version)"
+            .Flagged => "1 friend flagged scam"
+        }
+        wot_tone: tone
+        publisher: "dev e54550..."
+        summary: "Test toy"
+        source: .LiveStore
+    }
+}
+
+priv fn write_mode_file(path: str, content: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, mode)?
+    let w = try std.sys.Fs.write_all(fd, l_str_bytes(content).view_of())
+    let c = try std.sys.Fs.close(move fd)
+    w?
+    c?
+}
+
+priv fn unwrap_str_res(r: Result<str, str>) -> str {
+    match r {
+        .Ok(s) => s.clone()
+        .Err(_) => { assert false; "" }
+    }
+}
+
+priv fn stage_installed_app(
+    data_dir: str,
+    app: x0x_app_store.catalog.AppListing,
+    archive_bytes: [u8],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dl_path = match x0x_app_store.actions.namespaced_download_path(data_dir, app.clone()) {
+        .Ok(p) => p
+        .Err(_) => fail std.sys.io(.Invalid, "dl path")
+    }
+    let dl_parent = std.path.parent(dl_path) ?? ""
+    std.sys.Fs.make_dir_all(dl_parent)?
+    let dl_vec = std.bytes.Bytes.with_capacity(archive_bytes.len)
+    dl_vec.push_bytes(archive_bytes)
+    std.sys.Fs.write(dl_path.clone(), dl_vec.into_vec())?
+
+    let status = x0x_app_store.actions.execute_install_verified_for_host(
+        app.clone(),
+        dl_path,
+        data_dir,
+        true,
+        app.target,
+    )
+    assert status is .Installed { .. }
+}
+
+test "default first-party allowlist ships EMPTY and fails closed" {
+    assert FIRST_PARTY_DEV_AGENTS_COUNT == 0u64
+    let pol = default_launch_policy()
+    assert pol.first_party_dev_agents.is_empty()
+    assert !is_first_party_developer(pol.clone(), L_DEV_A)
+    assert !is_first_party_developer(pol, L_DEV_B)
+
+    let test_pol = LaunchPolicy { first_party_dev_agents: [L_DEV_A] }
+    assert is_first_party_developer(test_pol.clone(), L_DEV_A)
+    assert !is_first_party_developer(test_pol.clone(), L_DEV_B)
+    assert !is_first_party_developer(test_pol, "not-64-hex")
+}
+
+test "entrypoint validation enforces bin/<app_id>, rejects missing, symlinks, non-files, non-exec, and setuid" {
+    assert entrypoint_rel_for_os("toy.hello", .MacOs)? == "bin/toy.hello"
+    assert entrypoint_rel_for_os("toy.hello", .Linux)? == "bin/toy.hello"
+    assert entrypoint_rel_for_os("toy.hello", .Windows)? == "bin/toy.hello.exe"
+    assert (try entrypoint_rel_for_os("../escape", .MacOs)) is .Err(.InvalidAppId(_))
+
+    // 1. Valid executable bin/toy.hello passes on macOS/Linux; bin/toy.hello.exe passes on Windows.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/inst/ok/bin")?
+        write_mode_file("/inst/ok/bin/toy.hello", "#!/bin/sh", 0x01EDu32)?
+        assert validate_entrypoint("/inst/ok", "toy.hello", .MacOs)? == "bin/toy.hello"
+        assert validate_entrypoint("/inst/ok", "toy.hello", .Linux)? == "bin/toy.hello"
+
+        std.sys.write_text("/inst/ok/bin/toy.hello.exe", "MZ")?
+        assert validate_entrypoint("/inst/ok", "toy.hello", .Windows)? == "bin/toy.hello.exe"
+
+        // Missing install dir.
+        assert (try validate_entrypoint("/inst/nonexistent", "toy.hello", .MacOs)) is .Err(.MissingInstallDir)
+        // Missing entrypoint.
+        assert (try validate_entrypoint("/inst/ok", "other.app", .MacOs)) is .Err(.MissingEntrypoint(_))
+    }
+
+    // 2. POSIX mode checks: 0755 ok; 0000 and 0644 -> NotExecutable; setuid/setgid -> UnsafePermissions; nlink > 1 -> HardLinkNotAllowed.
+    check_posix_entrypoint_mode(0x01EDu16, 1u64, "bin/toy.hello")?
+    assert (try check_posix_entrypoint_mode(0x0000u16, 1u64, "bin/toy.hello")) is .Err(.NotExecutable(_))
+    assert (try check_posix_entrypoint_mode(0x01A4u16, 1u64, "bin/toy.hello")) is .Err(.NotExecutable(_))
+    assert (try check_posix_entrypoint_mode(0x09EDu16, 1u64, "bin/toy.hello")) is .Err(.UnsafePermissions(_))
+    assert (try check_posix_entrypoint_mode(0x05EDu16, 1u64, "bin/toy.hello")) is .Err(.UnsafePermissions(_))
+    assert (try check_posix_entrypoint_mode(0x01EDu16, 2u64, "bin/toy.hello")) is .Err(.HardLinkNotAllowed(_))
+
+    // 3. Real POSIX filesystem check (on macOS/Linux): 0644 file MUST fail with NotExecutable.
+    if !(std.os.target() is .Windows) {
+        provide { std.sys.SystemFs, std.sys.SystemEnv } {
+            let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            let (pid_i, seed) = std.sys.Fs.temp_seed("ep-mode")
+            let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+            let root = std.path.join(tmp_base, "x0x-ep-mode-$pid_u-$seed")
+            std.sys.Fs.make_dir_all(std.path.join(root, "bin"))?
+            defer { let _ = try std.sys.Fs.remove_tree(root) }
+            write_mode_file(std.path.join(std.path.join(root, "bin"), "toy.hello"), "not-exec", 0x01A4u32)?
+            assert (try validate_entrypoint(root, "toy.hello", std.os.target())) is .Err(.NotExecutable(_))
+        }
+    }
+
+    // 4. Symlink at entrypoint, symlink at bin/, and directory at entrypoint all rejected.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/inst/symfile/bin")?
+        std.sys.write_text("/inst/outside", "evil")?
+        std.sys.Fs.symlink("/inst/outside", "/inst/symfile/bin/toy.hello")?
+        assert (try validate_entrypoint("/inst/symfile", "toy.hello", .MacOs)) is .Err(.SymlinkComponent(_))
+
+        std.sys.Fs.make_dir_all("/inst/symbin")?
+        std.sys.Fs.make_dir_all("/inst/realbin")?
+        std.sys.Fs.symlink("/inst/realbin", "/inst/symbin/bin")?
+        assert (try validate_entrypoint("/inst/symbin", "toy.hello", .MacOs)) is .Err(.SymlinkComponent(_))
+
+        std.sys.Fs.make_dir_all("/inst/dirbin/bin/toy.hello")?
+        assert (try validate_entrypoint("/inst/dirbin", "toy.hello", .MacOs)) is .Err(.UnexpectedFileKind(_))
+    }
+}
+
+test "pre-launch tamper check verifies intact tree and rejects missing archive, archive tamper, modified, extra, missing, or symlinked files" {
+    let (tgz, sha) = build_toy_archive_bytes(l_str_bytes("toy-binary-payload"))
+    let app = make_live_listing("toy.hello", L_DEV_A, "macos-aarch64", 1, sha.clone(), tgz.len())
+
+    provide { std.sys.MemFs } {
+        let data_dir = "/x0x-data"
+        stage_installed_app(data_dir, app.clone(), tgz.view_of())?
+        let inst_dir = unwrap_str_res(x0x_app_store.actions.namespaced_install_dir(data_dir, app.clone()))
+        let arch_path = unwrap_str_res(x0x_app_store.actions.namespaced_download_path(data_dir, app.clone()))
+
+        // 1. Intact archive + tree passes.
+        assert verify_pre_launch_integrity(app.clone(), arch_path.clone(), inst_dir.clone())? == 1u64
+
+        // 2. Tampered file in installed tree -> TreeTampered.
+        std.sys.write_text("$inst_dir/bin/toy.hello", "TAMPERED-PAYLOAD!!")?
+        assert (try verify_pre_launch_integrity(app.clone(), arch_path.clone(), inst_dir.clone())) is .Err(.TreeTampered(_))
+
+        // Restore original bytes, then plant an extra file -> TreeTampered(ExtraEntry).
+        std.sys.write_text("$inst_dir/bin/toy.hello", "toy-binary-payload")?
+        std.sys.write_text("$inst_dir/bin/extra.bin", "sneaky")?
+        assert (try verify_pre_launch_integrity(app.clone(), arch_path.clone(), inst_dir.clone())) is .Err(.TreeTampered(.ExtraEntry(_)))
+        std.sys.Fs.remove("$inst_dir/bin/extra.bin")?
+
+        // 3. Plant a symlink in installed tree -> TreeTampered(SymlinkFound).
+        std.sys.Fs.symlink("/etc/hosts", "$inst_dir/bin/link")?
+        assert (try verify_pre_launch_integrity(app.clone(), arch_path.clone(), inst_dir.clone())) is .Err(.TreeTampered(.SymlinkFound(_)))
+        std.sys.Fs.remove("$inst_dir/bin/link")?
+
+        // 4. Tampered archive -> ArchiveTampered.
+        let bad_arch = std.bytes.Bytes.with_capacity(tgz.len())
+        bad_arch.push_bytes(tgz.view_of())
+        bad_arch.set(0, bad_arch.byte(0) ^ 0xFFu8)
+        std.sys.Fs.write(arch_path.clone(), bad_arch.into_vec())?
+        assert (try verify_pre_launch_integrity(app.clone(), arch_path.clone(), inst_dir.clone())) is .Err(.ArchiveTampered(_))
+
+        // 5. Missing archive -> MissingArchive.
+        std.sys.Fs.remove(arch_path.clone())?
+        assert (try verify_pre_launch_integrity(app, arch_path, inst_dir)) is .Err(.MissingArchive(_))
+    }
+}
+
+test "strict launch gate enforces every policy, trust, WoT, revocation, seq-presence, entrypoint, and OS rule" {
+    let (tgz, sha) = build_toy_archive_bytes(l_str_bytes("toy-binary-payload"))
+    let good_app = make_live_listing("toy.hello", L_DEV_A, "macos-aarch64", 2, sha.clone(), tgz.len(), .Good)
+    let caution_app = make_live_listing("toy.hello", L_DEV_A, "macos-aarch64", 2, sha.clone(), tgz.len(), .Caution)
+    let unranked_app = make_live_listing("toy.hello", L_DEV_A, "macos-aarch64", 2, sha.clone(), tgz.len(), .Unranked)
+    let flagged_app = make_live_listing("toy.hello", L_DEV_A, "macos-aarch64", 2, sha.clone(), tgz.len(), .Flagged)
+    let seq1_app = make_live_listing("toy.hello", L_DEV_A, "macos-aarch64", 1, sha.clone(), tgz.len(), .Good)
+    let policy = LaunchPolicy { first_party_dev_agents: [L_DEV_A] }
+    let empty_policy = default_launch_policy()
+    let data_dir = "/x0x-gate"
+
+    provide { std.sys.MemFs } {
+        stage_installed_app(data_dir, good_app.clone(), tgz.view_of())?
+
+        // 1. Default empty first-party allowlist blocks launch!
+        assert check_launch_gate(good_app.clone(), true, true, [good_app.clone()], [], data_dir, "macos-aarch64", .MacOs, empty_policy) is .Blocked(_)
+
+        // 2. Windows always blocked (AppContainer pending).
+        assert check_launch_gate(good_app.clone(), true, true, [good_app.clone()], [], data_dir, "windows-x86_64", .Windows, policy.clone()) is .Blocked(_)
+
+        // 3. Seeded fixture never launchable.
+        let seeded = x0x_app_store.catalog.seeded_apps()[0].clone()
+        assert check_launch_gate(seeded.clone(), true, true, [seeded], [], data_dir, "macos-aarch64", .MacOs, policy.clone()) is .Blocked(_)
+
+        // 4. Non-live mode or incomplete trust blocked.
+        assert check_launch_gate(good_app.clone(), false, true, [good_app.clone()], [], data_dir, "macos-aarch64", .MacOs, policy.clone()) is .Blocked(_)
+        assert check_launch_gate(good_app.clone(), true, false, [good_app.clone()], [], data_dir, "macos-aarch64", .MacOs, policy.clone()) is .Blocked(_)
+
+        // 5. Flagged (Scam) blocked (both on app and when current scan flags it).
+        assert check_launch_gate(flagged_app.clone(), true, true, [flagged_app.clone()], [], data_dir, "macos-aarch64", .MacOs, policy.clone()) is .Blocked(_)
+        assert check_launch_gate(good_app.clone(), true, true, [flagged_app], [], data_dir, "macos-aarch64", .MacOs, policy.clone()) is .Blocked(_)
+
+        // 6. Revoked developer blocked.
+        assert check_launch_gate(good_app.clone(), true, true, [good_app.clone()], [L_DEV_A], data_dir, "macos-aarch64", .MacOs, policy.clone()) is .Blocked(_)
+
+        // 7. Withdrawn (empty current scan) or seq mismatch (only seq 1 in scan) blocked.
+        assert check_launch_gate(good_app.clone(), true, true, [], [], data_dir, "macos-aarch64", .MacOs, policy.clone()) is .Blocked(_)
+        assert check_launch_gate(good_app.clone(), true, true, [seq1_app], [], data_dir, "macos-aarch64", .MacOs, policy.clone()) is .Blocked(_)
+
+        // 8. Good listing passes with NO caution warning.
+        match check_launch_gate(good_app.clone(), true, true, [good_app.clone()], [], data_dir, "macos-aarch64", .MacOs, policy.clone()) {
+            .Allowed(plan) => {
+                assert !plan.needs_caution_warning
+                assert plan.entrypoint_rel == "bin/toy.hello"
+                assert plan.backend == .MacOsSeatbelt
+            }
+            .Blocked(_) => assert false
+        }
+
+        // 9. Caution & Unranked pass ONLY with explicit warning flag set.
+        match check_launch_gate(caution_app.clone(), true, true, [caution_app], [], data_dir, "macos-aarch64", .MacOs, policy.clone()) {
+            .Allowed(plan) => {
+                assert plan.needs_caution_warning
+                assert plan.caution_warning.contains("CAUTION")
+            }
+            .Blocked(_) => assert false
+        }
+        match check_launch_gate(unranked_app.clone(), true, true, [unranked_app], [], data_dir, "macos-aarch64", .MacOs, policy.clone()) {
+            .Allowed(plan) => {
+                assert plan.needs_caution_warning
+                assert plan.caution_warning.contains("UNRANKED")
+            }
+            .Blocked(_) => assert false
+        }
+    }
+
+    // 10. Archive with missing fixed entrypoint (packed at root instead of bin/toy.hello) -> Blocked ("Not launchable").
+    let (bad_ep_tgz, bad_ep_sha) = build_toy_archive_bytes(l_str_bytes("toy"), "toy-hello", 0x01EDu32)
+    let bad_ep_app = make_live_listing("toy.hello", L_DEV_A, "macos-aarch64", 3, bad_ep_sha, bad_ep_tgz.len(), .Good)
+    provide { std.sys.MemFs } {
+        stage_installed_app(data_dir, bad_ep_app.clone(), bad_ep_tgz.view_of())?
+        match check_launch_gate(bad_ep_app.clone(), true, true, [bad_ep_app], [], data_dir, "macos-aarch64", .MacOs, policy) {
+            .Blocked(msg) => assert msg.contains("bin/toy.hello")
+            .Allowed(_) => assert false
+        }
+    }
+}
+
+test "launch records stay bounded JSONL and never store output, env, host paths, or tokens" {
+    provide { std.sys.MemFs } {
+        let data_dir = "/x0x-rec"
+        for i in 1..=7u64 {
+            append_launch_record(
+                data_dir,
+                LaunchRecord {
+                    app_id: "toy.hello"
+                    dev_agent_id: L_DEV_A
+                    seq: i
+                    target: "macos-aarch64"
+                    ant_id: L_ANT
+                    sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    backend: "macos-seatbelt"
+                    started_at_ms: 1000 * i
+                    finished_at_ms: 1000 * i + 25
+                    duration_ms: 25
+                    exit_kind: "code"
+                    exit_value: 0i32
+                },
+                3u64,
+            )?
+        }
+        let recs = read_launch_records(data_dir)
+        assert recs.len() == 3
+        assert recs[0].seq == 5
+        assert recs[1].seq == 6
+        assert recs[2].seq == 7
+
+        let raw = std.sys.Fs.read_text(launch_records_path(data_dir))?
+        assert !raw.contains("/x0x-rec")
+        assert !raw.contains("api-token")
+        assert !raw.contains("SECRET_KEY")
+        assert !raw.contains("stdout")
+        assert !raw.contains("stderr")
+        assert !raw.contains("env")
+    }
+}
+
+priv fn locate_toy_fixture(build_out: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    for cand in ["dist/fixtures/toy.hello", "../../dist/fixtures/toy.hello"] {
+        if (std.sys.Fs.exists(cand) ?? false) {
+            return std.sys.Fs.resolve(cand) ?? cand.clone()
+        }
+    }
+    let fix_dir = ""
+    for d in ["fixtures/toy-hello", "../../fixtures/toy-hello"] {
+        if (std.sys.Fs.exists(d) ?? false) {
+            fix_dir = std.sys.Fs.resolve(d) ?? d.clone()
+            break
+        }
+    }
+    assert !fix_dir.is_empty()
+    let blood_prog = "blood"
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        let pinned = "$home/.blood/toolchains/v0.0.22/blood"
+        if (std.sys.Fs.exists(pinned) ?? false) {
+            blood_prog = pinned
+        }
+    }
+    let cmd = std.sys.Command {
+        program: blood_prog
+        args: ["build", "toy_hello.main", "-o", build_out.clone()]
+        cwd: fix_dir
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 60_000_000_000u64
+        raw_win_args: .None
+    }
+    let out = try std.sys.Process.run_status(cmd)
+    match out {
+        .Ok(o) => assert o.status is std.sys.Exit.Code { code: 0u8 }
+        .Err(_) => assert false
+    }
+    std.sys.Fs.resolve(build_out) ?? build_out.clone()
+}
+
+priv layer LaunchCountingProcess(move calls: std.sync.Shared<std.sync.Mutex<u64>>, probe_succeeds: bool): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        calls.with_mutex({ mut c => c += 1 })
+        if !probe_succeeds {
+            fail std.sys.io(.Denied, cmd.program)
+        }
+        let is_cat = false
+        for a in cmd.args {
+            if a == "/bin/cat" || a == "/usr/bin/cat" { is_cat = true }
+        }
+        if is_cat {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 1u8 }
+                stdout: ""
+                stderr: "Operation not permitted"
+            }
+        }
+        std.sys.Output {
+            status: std.sys.Exit.Code { code: 0u8 }
+            stdout: ""
+            stderr: ""
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/test" }
+    fn pid() -> u32 { 1u32 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+test "stale ConfirmCard is refused when listing degrades Good -> Caution or Unranked before confirm" {
+    let (tgz, sha) = build_toy_archive_bytes(l_str_bytes("toy-binary-payload"))
+    let good_app = make_live_listing("toy.hello", L_DEV_A, "macos-aarch64", 2, sha.clone(), tgz.len(), .Good)
+    let caution_app = make_live_listing("toy.hello", L_DEV_A, "macos-aarch64", 2, sha.clone(), tgz.len(), .Caution)
+    let unranked_app = make_live_listing("toy.hello", L_DEV_A, "macos-aarch64", 2, sha.clone(), tgz.len(), .Unranked)
+    let policy = LaunchPolicy { first_party_dev_agents: [L_DEV_A] }
+    let data_dir = "/x0x-stale-card"
+    let calls = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex(move calls)
+    let pcalls = calls.share()
+
+    provide { std.sys.MemFs, LaunchCountingProcess(move pcalls, false), std.sys.Clock.Live } {
+        stage_installed_app(data_dir, good_app.clone(), tgz.view_of())?
+
+        // 1. User opened card while listing was Good (no caution warning shown).
+        let good_ack = LaunchAcknowledgement { confirmed_tone: .Good, caution_acknowledged: false }
+
+        // 2. Listing changed to Caution before Confirm -> worker MUST refuse with GateBlocked and ZERO spawns!
+        match try execute_sandboxed_launch(
+            good_app.clone(),
+            true,
+            true,
+            [caution_app.clone()],
+            [],
+            data_dir,
+            "macos-aarch64",
+            .MacOs,
+            policy.clone(),
+            good_ack,
+            [],
+            || -> bool { false },
+        ) {
+            .Err(.GateBlocked(msg)) => assert msg.contains("Reopen") || msg.contains("reopen")
+            other => std.test.fail_msg("expected GateBlocked for Good->Caution stale card, got: ${std.text.show(other)}")
+        }
+
+        // 3. Listing changed to Unranked before Confirm -> worker MUST refuse with GateBlocked and ZERO spawns!
+        match try execute_sandboxed_launch(
+            good_app.clone(),
+            true,
+            true,
+            [unranked_app.clone()],
+            [],
+            data_dir,
+            "macos-aarch64",
+            .MacOs,
+            policy.clone(),
+            good_ack,
+            [],
+            || -> bool { false },
+        ) {
+            .Err(.GateBlocked(msg)) => assert msg.contains("Reopen") || msg.contains("reopen")
+            other => std.test.fail_msg("expected GateBlocked for Good->Unranked stale card, got: ${std.text.show(other)}")
+        }
+
+        // 4. Listing changed Caution -> Unranked (tone mismatch) -> MUST also refuse with GateBlocked!
+        let caution_ack = LaunchAcknowledgement { confirmed_tone: .Caution, caution_acknowledged: true }
+        match try execute_sandboxed_launch(
+            caution_app.clone(),
+            true,
+            true,
+            [unranked_app],
+            [],
+            data_dir,
+            "macos-aarch64",
+            .MacOs,
+            policy.clone(),
+            caution_ack,
+            [],
+            || -> bool { false },
+        ) {
+            .Err(.GateBlocked(msg)) => assert msg.contains("changed")
+            other => std.test.fail_msg("expected GateBlocked for Caution->Unranked tone change, got: ${std.text.show(other)}")
+        }
+
+        // 5. Verify zero process calls occurred across all three stale-card refusals.
+        assert calls.with_mutex({ mut c => c }) == 0u64
+
+        // 6. Matching Caution-at-card + Caution-at-confirm passes verify_launch_acknowledgement.
+        match check_launch_gate(caution_app.clone(), true, true, [caution_app], [], data_dir, "macos-aarch64", .MacOs, policy) {
+            .Allowed(plan) => verify_launch_acknowledgement(plan, caution_ack)?
+            .Blocked(why) => std.test.fail_msg("expected Caution plan allowed, got Blocked: $why")
+        }
+    }
+}
+
+test "should_stop cancels execute_sandboxed_launch before probe_backend and before spawn_io without spawning" {
+    let (tgz, sha) = build_toy_archive_bytes(l_str_bytes("toy-binary-payload"))
+    let app = make_live_listing("toy.hello", L_DEV_A, "macos-aarch64", 1, sha, tgz.len(), .Good)
+    let policy = LaunchPolicy { first_party_dev_agents: [L_DEV_A] }
+    let good_ack = LaunchAcknowledgement { confirmed_tone: .Good, caution_acknowledged: false }
+    let data_dir = "/x0x-stop-cancel"
+
+    // 1. Stop already asserted before probe_backend -> zero probe calls, zero spawns, aborted == true.
+    let calls1 = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex(move calls1)
+    let pcalls1 = calls1.share()
+    provide { std.sys.MemFs, LaunchCountingProcess(move pcalls1, true), std.sys.Clock.Live } {
+        stage_installed_app(data_dir, app.clone(), tgz.view_of())?
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/sandbox-exec", "bin")?
+
+        let res = execute_sandboxed_launch(
+            app.clone(),
+            true,
+            true,
+            [app.clone()],
+            [],
+            data_dir,
+            "macos-aarch64",
+            .MacOs,
+            policy.clone(),
+            good_ack,
+            [],
+            || -> bool { true },
+        )?
+        assert res.aborted
+        assert res.summary == "Launch cancelled before start."
+        assert res.output.is_empty()
+        assert calls1.with_mutex({ mut c => c }) == 0u64
+        assert read_launch_records(data_dir).is_empty()
+    }
+
+    // 2. Stop asserted right after probe_backend (2 probe run_status calls) -> cancels BEFORE tamper/spawn!
+    let calls2 = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex(move calls2)
+    let pcalls2 = calls2.share()
+    let check_calls2 = calls2.share()
+    defer std.sync.Shared.release_mutex(move check_calls2)
+    provide { std.sys.MemFs, LaunchCountingProcess(move pcalls2, true), std.sys.Clock.Live } {
+        stage_installed_app(data_dir, app.clone(), tgz.view_of())?
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/sandbox-exec", "bin")?
+
+        let res = execute_sandboxed_launch(
+            app.clone(),
+            true,
+            true,
+            [app],
+            [],
+            data_dir,
+            "macos-aarch64",
+            .MacOs,
+            policy,
+            good_ack,
+            [],
+            || -> bool { check_calls2.with_mutex({ mut c => c }) >= 2u64 },
+        )?
+        assert res.aborted
+        assert res.summary == "Launch cancelled before start."
+        assert calls2.with_mutex({ mut c => c }) == 2u64
+        assert read_launch_records(data_dir).is_empty()
+    }
+}
+
+test "execute_sandboxed_launch runs installed bin/toy.hello sandboxed, records bounded JSONL, and refuses post-install tampering" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let os = std.os.target()
+        let good_ack = LaunchAcknowledgement { confirmed_tone: .Good, caution_acknowledged: false }
+        if os is .Windows {
+            let (tgz, sha) = build_toy_archive_bytes(l_str_bytes("MZ"), "bin/toy.hello.exe", 0x01EDu32)
+            let app = make_live_listing("toy.hello", L_DEV_A, "windows-x86_64", 1, sha, tgz.len(), .Good)
+            let policy = LaunchPolicy { first_party_dev_agents: [L_DEV_A] }
+            let r = try execute_sandboxed_launch(app.clone(), true, true, [app], [], "C:\\tmp", "windows-x86_64", .Windows, policy, good_ack, [], || -> bool { false })
+            assert r is .Err(.GateBlocked(_))
+            return
+        }
+
+        let host_target = match os {
+            .MacOs => x0x_app_store.manifest.TARGET_MACOS_AARCH64
+            _ => x0x_app_store.manifest.TARGET_LINUX_X86_64
+        }
+        let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let (pid_i, seed) = std.sys.Fs.temp_seed("launch-e2e")
+        let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+        let root = std.path.join(tmp_base, "x0x-launch-e2e-$pid_u-$seed")
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let data_dir = std.path.join(root, "x0x-data")
+        let toy_bin = locate_toy_fixture(std.path.join(root, "built-toy.hello"))
+        let toy_bytes = std.sys.Fs.read(toy_bin)?
+        let (tgz, sha) = build_toy_archive_bytes(move toy_bytes, "bin/toy.hello", 0x01EDu32)
+        let app = make_live_listing("toy.hello", L_DEV_A, host_target.clone(), 1, sha, tgz.len(), .Good)
+        stage_installed_app(data_dir, app.clone(), tgz.view_of())?
+
+        let policy = LaunchPolicy { first_party_dev_agents: [L_DEV_A] }
+        let res = match try execute_sandboxed_launch(
+            app.clone(),
+            true,
+            true,
+            [app.clone()],
+            [],
+            data_dir,
+            host_target.clone(),
+            os,
+            policy.clone(),
+            good_ack,
+            [],
+            || -> bool { false },
+        ) {
+            .Ok(r) => r
+            .Err(err) => {
+                std.test.fail_msg("execute_sandboxed_launch failed on ${std.text.show(os)}: ${std.text.show(err)}")
+                return
+            }
+        }
+        assert !res.aborted
+        assert res.record.exit_kind == "code"
+        assert res.record.exit_value == 0i32
+        assert res.record.app_id == "toy.hello"
+        assert res.record.backend == x0x_base.sandbox.backend_id(x0x_base.sandbox.backend_for_os(os))
+        assert res.output.contains("toy.hello v0.1.0")
+
+        // Verify local launch-records.jsonl was written without output or host paths.
+        let recs = read_launch_records(data_dir)
+        assert recs.len() == 1
+        assert recs[0].exit_value == 0i32
+        let raw_jsonl = std.sys.Fs.read_text(launch_records_path(data_dir))?
+        assert !raw_jsonl.contains("first-party fixture")
+        assert !raw_jsonl.contains(root)
+
+        // Post-install tamper: adding an extra file inside install_dir MUST refuse launch BEFORE spawning!
+        let inst_dir = unwrap_str_res(x0x_app_store.actions.namespaced_install_dir(data_dir, app.clone()))
+        std.sys.write_text(std.path.join(inst_dir, "tamper.txt"), "evil")?
+        let r_tamper = try execute_sandboxed_launch(
+            app.clone(),
+            true,
+            true,
+            [app],
+            [],
+            data_dir,
+            host_target,
+            os,
+            policy,
+            good_ack,
+            [],
+            || -> bool { false },
+        )
+        assert r_tamper is .Err(.TreeTampered(.ExtraEntry(_)))
+    }
+}
