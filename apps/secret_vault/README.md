@@ -1,3 +1,11 @@
+<p align="center">
+  <img src="assets/header.jpg" alt="Secret Vault banner" width="100%" />
+</p>
+
+<p align="center">
+  <img src="bundle/icon.png" width="76" alt="Secret Vault icon" />
+</p>
+
 # Zero-Server Secret Vault
 
 End-to-end encrypted family vault and time capsule replicated across owner-enrolled `x0x` devices with zero server trust.

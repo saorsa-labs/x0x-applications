@@ -1,3 +1,11 @@
+<p align="center">
+  <img src="assets/header.jpg" alt="Mesh DJ banner" width="100%" />
+</p>
+
+<p align="center">
+  <img src="bundle/icon.png" width="76" alt="Mesh DJ icon" />
+</p>
+
 # Mesh DJ
 
 Synchronized peer-to-peer listening rooms on `x0x` where friends hear the same track and vote on what plays next.
