@@ -1,0 +1,2104 @@
+namespace x0x_win_sandbox
+
+priv fn locate_win_fixture(exe_name: str) -> str needs { std.sys.Fs, std.sys.Env, std.test.Asserts } {
+    // Prefer CI-prebuilt fixtures under dist/fixtures/ (repo root or package cwd),
+    // with optional X0X_FIXTURES_DIR override if a caller places fixtures elsewhere.
+    if std.sys.Env.var("X0X_FIXTURES_DIR") is .Some(dir) {
+        if !dir.trim().is_empty() {
+            let cand = std.path.join(dir, exe_name)
+            if (std.sys.Fs.exists(cand) ?? false) {
+                return std.sys.Fs.resolve(cand) ?? cand
+            }
+        }
+    }
+    let candidates = [
+        "dist\\fixtures\\$exe_name"
+        "..\\..\\dist\\fixtures\\$exe_name"
+        "dist/fixtures/$exe_name"
+        "../../dist/fixtures/$exe_name"
+    ]
+    for cand in candidates {
+        if (std.sys.Fs.exists(cand) ?? false) {
+            return std.sys.Fs.resolve(cand) ?? cand.clone()
+        }
+    }
+    std.test.fail_msg("required Windows fixture '$exe_name' not found in dist/fixtures")
+    ""
+}
+
+priv fn strip_win_verbatim_prefix(p: str) -> str {
+    if p.starts_with("\\\\?\\") && p.len() > 4 {
+        let rest: view str = p[4..p.len()]
+        return "$rest"
+    }
+    p.clone()
+}
+
+priv fn normalize_win_path(p: str) -> str {
+    let stripped = strip_win_verbatim_prefix(p)
+    let out = ""
+    for c in stripped.chars() {
+        if c == '/' {
+            out.push("\\")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    while out.len() > 3 && out.byte(out.len() - 1) == '\\' {
+        let head: view str = out[0..(out.len() - 1)]
+        out = "$head"
+    }
+    move out
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f')
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn normalize_win_final_path(final_path: str) -> Result<str, str> {
+    let stripped = strip_win_verbatim_prefix(final_path)
+    if stripped.len() < 3u64
+        || !is_ascii_alpha(stripped.byte(0u64))
+        || stripped.byte(1u64) != ':'
+        || (stripped.byte(2u64) != '\\' && stripped.byte(2u64) != '/')
+        || has_dotdot_segment(stripped)
+    {
+        return .Err("unexpected Windows final path '$final_path'")
+    }
+    let norm = normalize_win_path(stripped)
+    if norm.len() < 3u64 || !is_ascii_alpha(norm.byte(0u64)) || norm.byte(1u64) != ':' || norm.byte(2u64) != '\\' {
+        return .Err("unexpected normalized Windows final path '$norm'")
+    }
+    .Ok(move norm)
+}
+
+priv fn split_win_segments(norm_path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0..=norm_path.len() {
+        let at_end = i == norm_path.len()
+        if at_end || norm_path.byte(i) == '\\' {
+            if i > start {
+                let seg_v: view str = norm_path[start..i]
+                out.push("$seg_v")
+            }
+            start = i + 1u64
+        }
+    }
+    move out
+}
+
+priv fn compact_win_83_stem(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c != ' ' && c != '.' {
+            if c >= 65u32 && c <= 90u32 {
+                std.text.push_scalar(mut out, c + 32u32)
+            } else {
+                std.text.push_scalar(mut out, c)
+            }
+        }
+    }
+    move out
+}
+
+/// Checks whether a single path segment in an expected Windows path matches the corresponding
+/// segment in an observed canonical long path.
+/// - Non-8.3 segments (without `~`) require exact case-insensitive equality.
+/// - Genuine Windows 8.3 short segments (`<stem>~<digits>[.<ext>]`, max 12 chars, e.g. `RUNNER~1`
+///   or `PROGRA~1`) match only a clean non-traversal long segment whose compacted stem starts with
+///   the short stem (or first 2 chars + 4 hex hash chars for NTFS `~5+` collision names) and whose
+///   extension matches when present.
+priv fn win_segment_83_matches(expected_seg: str, observed_seg: str) -> bool {
+    if expected_seg.is_empty() || observed_seg.is_empty() { return false }
+    if expected_seg == "." || expected_seg == ".." || observed_seg == "." || observed_seg == ".." {
+        return false
+    }
+    if win_path_ci_eq(expected_seg, observed_seg) {
+        return true
+    }
+    if expected_seg.len() > 12u64 {
+        return false
+    }
+    let tilde_pos: Option<u64> = .None
+    for i in 0..expected_seg.len() {
+        if expected_seg.byte(i) == '~' {
+            if tilde_pos.is_some() { return false }
+            tilde_pos = .Some(i)
+        }
+    }
+    let tp = match tilde_pos {
+        .Some(pos) => pos
+        .None => return false
+    }
+    if tp == 0u64 || tp > 6u64 {
+        return false
+    }
+    // Parse 1+ digits after '~' and optional '.<ext>' (1..=3 chars).
+    let idx = tp + 1u64
+    let digit_count: u64 = 0u64
+    let num_val: u64 = 0u64
+    while idx < expected_seg.len() && is_ascii_digit(expected_seg.byte(idx)) {
+        digit_count += 1u64
+        num_val = num_val * 10u64 + (expected_seg.byte(idx) - '0').to_u64()
+        idx += 1u64
+    }
+    if digit_count == 0u64 || num_val == 0u64 {
+        return false
+    }
+    let exp_ext = ""
+    let has_exp_ext = false
+    if idx < expected_seg.len() {
+        if expected_seg.byte(idx) != '.' {
+            return false
+        }
+        let ext_start = idx + 1u64
+        let ext_len = expected_seg.len() - ext_start
+        if ext_len == 0u64 || ext_len > 3u64 {
+            return false
+        }
+        let ext_v: view str = expected_seg[ext_start..expected_seg.len()]
+        let ext_s = "$ext_v"
+        for c in ext_s.chars() {
+            if c == '.' || c == ' ' || c == '~' { return false }
+            if c >= 65u32 && c <= 90u32 {
+                std.text.push_scalar(mut exp_ext, c + 32u32)
+            } else {
+                std.text.push_scalar(mut exp_ext, c)
+            }
+        }
+        has_exp_ext = true
+    }
+
+    // Observed canonical long segment must not contain '~' or NUL.
+    for i in 0..observed_seg.len() {
+        let b = observed_seg.byte(i)
+        if b == '~' || b == 0u8 { return false }
+    }
+
+    let obs_stem_raw = observed_seg.clone()
+    if has_exp_ext {
+        let last_dot: Option<u64> = .None
+        for i in 0..observed_seg.len() {
+            if observed_seg.byte(i) == '.' { last_dot = .Some(i) }
+        }
+        let dot_i = match last_dot {
+            .Some(pos) => pos
+            .None => return false
+        }
+        let obs_ext_v: view str = observed_seg[(dot_i + 1u64)..observed_seg.len()]
+        let obs_ext = compact_win_83_stem("$obs_ext_v")
+        if !obs_ext.starts_with(exp_ext) {
+            return false
+        }
+        let stem_v: view str = observed_seg[0..dot_i]
+        obs_stem_raw = "$stem_v"
+    }
+
+    let exp_stem_v: view str = expected_seg[0..tp]
+    let exp_stem = compact_win_83_stem("$exp_stem_v")
+    if exp_stem.is_empty() { return false }
+    let obs_compact = compact_win_83_stem(obs_stem_raw)
+
+    if obs_compact.starts_with(exp_stem) {
+        return true
+    }
+    // NTFS switches to <2-char prefix><4-hex hash>~<n> when n >= 5.
+    if num_val >= 5u64 && exp_stem.len() == 6u64 {
+        let hex_ok = is_ascii_hex(exp_stem.byte(2u64))
+            && is_ascii_hex(exp_stem.byte(3u64))
+            && is_ascii_hex(exp_stem.byte(4u64))
+            && is_ascii_hex(exp_stem.byte(5u64))
+        if hex_ok {
+            let p2_v: view str = exp_stem[0..2u64]
+            return obs_compact.starts_with("$p2_v")
+        }
+    }
+    false
+}
+
+/// Validates that `observed_dir` (canonical long path reported by the sandboxed child) is
+/// segment-by-segment compatible with `expected_dir` (which may contain an 8.3 short segment
+/// such as `RUNNER~1` in `%TEMP%`). Requires identical drive letter, identical segment depth,
+/// exact case-insensitive match on every non-8.3 segment, exact case-insensitive match on the
+/// leaf private data directory name, and zero `..` traversal.
+priv fn win_path_83_compatible(expected_dir: str, observed_dir: str) -> Result<(), str> {
+    let exp_n = normalize_win_final_path(expected_dir)?
+    let obs_n = normalize_win_final_path(observed_dir)?
+    let exp_segs = split_win_segments(exp_n)
+    let obs_segs = split_win_segments(obs_n)
+    if exp_segs.len() < 2u64 || exp_segs.len() != obs_segs.len() {
+        return .Err("segment depth mismatch: expected '$exp_n' (${exp_segs.len()}) vs observed '$obs_n' (${obs_segs.len()})")
+    }
+    if !win_path_ci_eq(exp_segs[0u64], obs_segs[0u64]) {
+        return .Err("drive mismatch: expected '$exp_n' vs observed '$obs_n'")
+    }
+    let last_idx = exp_segs.len() - 1u64
+    if !win_path_ci_eq(exp_segs[last_idx], obs_segs[last_idx]) {
+        return .Err("leaf data dir mismatch: expected '${exp_segs[last_idx]}' vs observed '${obs_segs[last_idx]}'")
+    }
+    for i in 1u64..last_idx {
+        if !win_segment_83_matches(exp_segs[i], obs_segs[i]) {
+            return .Err("segment $i mismatch: expected '${exp_segs[i]}' vs observed '${obs_segs[i]}' (expected='$exp_n', observed='$obs_n')")
+        }
+    }
+    .Ok(())
+}
+
+/// Extracts the observed private data dir from `PROBE env_allowlist: HOME=<data>\home|...`
+/// and verifies it is strictly 8.3-compatible with `expected_data_dir` (same drive, depth,
+/// non-8.3 segments, and leaf dir name; zero traversal).
+priv fn extract_observed_data_dir(stdout: str, expected_data_dir: str) -> Result<str, str> {
+    let allowlist = match find_probe_line(stdout, "PROBE env_allowlist: ") {
+        .Some(v) => v
+        .None => return .Err("missing 'PROBE env_allowlist: ' line")
+    }
+    let home_v = parse_pipe_kv(allowlist, "HOME") ?? ""
+    let home_n = normalize_win_final_path(home_v)?
+    let suffix = "\\home"
+    if home_n.len() <= 3u64 + suffix.len() {
+        return .Err("observed HOME '$home_n' is too short to reside inside private data dir")
+    }
+    let tail_v: view str = home_n[(home_n.len() - suffix.len())..home_n.len()]
+    if !win_path_ci_eq("$tail_v", suffix) {
+        return .Err("observed HOME '$home_n' does not end with '\\home'")
+    }
+    let dir_v: view str = home_n[0..(home_n.len() - suffix.len())]
+    let observed_data_dir = "$dir_v"
+    win_path_83_compatible(expected_data_dir, observed_data_dir.clone())?
+    .Ok(move observed_data_dir)
+}
+
+/// Proves via standard `std.sys.Fs` (no internal `pal_watch_*` APIs, non-blocking) that
+/// `expected_data_dir` and `observed_data_dir` refer to the EXACT same physical directory on disk:
+/// - Both `observed_data_dir` and `observed_data_dir\home` are real directories (not symlinks).
+/// - When `Stat.file_id()` is available on both, their file IDs match.
+/// - A unique nonce file written under `expected_data_dir\home` is readable with identical
+///   contents under `observed_data_dir\home`.
+priv fn verify_same_physical_dir_check(
+    expected_data_dir: str,
+    observed_data_dir: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+    let exp_home = "$expected_data_dir${sep}home"
+    let obs_home = "$observed_data_dir${sep}home"
+
+    match try std.sys.Fs.lstat(observed_data_dir.clone()) {
+        .Ok(st) => {
+            if !(st.kind is .Dir) {
+                return .Err("observed data_dir '$observed_data_dir' is not a real directory")
+            }
+        }
+        .Err(err) => return .Err("lstat('$observed_data_dir') failed: ${std.text.show(err)}")
+    }
+    match try std.sys.Fs.lstat(obs_home.clone()) {
+        .Ok(st) => {
+            if !(st.kind is .Dir) {
+                return .Err("observed home dir '$obs_home' is not a real directory")
+            }
+        }
+        .Err(err) => return .Err("lstat('$obs_home') failed: ${std.text.show(err)}")
+    }
+
+    match (try std.sys.Fs.stat(expected_data_dir.clone()), try std.sys.Fs.stat(observed_data_dir.clone())) {
+        (.Ok(st1), .Ok(st2)) => {
+            match (st1.file_id(), st2.file_id()) {
+                (.Some(id1), .Some(id2)) => {
+                    if id1.dev != id2.dev || id1.low != id2.low || id1.high != id2.high {
+                        return .Err("file_id mismatch between expected '$expected_data_dir' and observed '$observed_data_dir'")
+                    }
+                }
+                // `Stat.file_id()` may be None on filesystems/targets without a populated file_id;
+                // the write/read nonce check immediately below still proves exact physical identity.
+                _ => {}
+            }
+        }
+        (.Err(err), _) => return .Err("stat('$expected_data_dir') failed: ${std.text.show(err)}")
+        (_, .Err(err)) => return .Err("stat('$observed_data_dir') failed: ${std.text.show(err)}")
+    }
+
+    let (pid_i, seed) = std.sys.Fs.temp_seed("win-canon-id")
+    let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+    let nonce_name = ".x0x-canon-id-$pid_u-$seed.tmp"
+    let nonce_val = "X0X-CANON-ID-$pid_u-$seed"
+    let exp_nonce = "$exp_home${sep}$nonce_name"
+    let obs_nonce = "$obs_home${sep}$nonce_name"
+    if (try std.sys.write_text(exp_nonce.clone(), nonce_val.clone())).is_err() {
+        return .Err("failed to write physical-dir identity nonce at '$exp_nonce'")
+    }
+    defer { let _ = try std.sys.Fs.remove(exp_nonce) }
+    let got_opt: Option<str> = try std.sys.Fs.read_text(obs_nonce.clone())
+    match got_opt {
+        .Some(got) => {
+            if got != nonce_val {
+                return .Err("physical-dir identity nonce mismatch: expected '$nonce_val' got '$got'")
+            }
+        }
+        .None => {
+            return .Err("observed home '$obs_home' does not share physical directory with '$exp_home' (nonce missing or unreadable)")
+        }
+    }
+    .Ok(())
+}
+
+priv fn win_test_root(tag: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let base = std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMP") ?? "C:\\Windows\\Temp"
+    let base_norm = normalize_win_path(base)
+    let (pid_i, seed) = std.sys.Fs.temp_seed(tag)
+    let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+    let root = "$base_norm\\x0x-$tag-$pid_u-$seed"
+    std.sys.Fs.make_dir_all(root.clone())?
+    let resolved = std.sys.Fs.resolve(root.clone()) ?? root
+    normalize_win_path(resolved)
+}
+
+priv fn copy_bin(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(src)?
+    std.sys.Fs.write(dst, bytes)?
+}
+
+priv fn win_path_ci_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        let la = if ba >= 'A' && ba <= 'Z' { ba + 32u8 } else { ba }
+        let lb = if bb >= 'A' && bb <= 'Z' { bb + 32u8 } else { bb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn expect_system_root(ctx: str) -> str needs { WinSandboxFfi, std.test.Asserts } {
+    match try system_root() {
+        .Ok(sr) => sr
+        .Err(err) => {
+            std.test.fail_msg("$ctx: system_root() failed: ${std.text.show(err)}")
+            ""
+        }
+    }
+}
+
+priv fn expect_probe(ctx: str, root: str) -> ProbeOutcome needs { WinSandboxFfi, std.test.Asserts } {
+    match try probe(root) {
+        .Ok(o) => o
+        .Err(err) => {
+            std.test.fail_msg("$ctx: probe() failed: ${std.text.show(err)}")
+            ProbeOutcome { mode: .Lpac, backend: .WindowsLpac, diagnostic: "", probed: false, verified_mode: .Lpac }
+        }
+    }
+}
+
+priv fn expect_spawn(
+    ctx: str,
+    probe_outcome: ProbeOutcome,
+    profile_name: str,
+    app_dir: str,
+    data_dir: str,
+    exe_rel: str,
+    args: Vec<str> = [],
+) -> WinSandboxChild needs { WinSandboxFfi, std.test.Asserts } {
+    match try spawn(probe_outcome.clone(), profile_name, app_dir, data_dir, exe_rel, args) {
+        .Ok(c) => c
+        .Err(err) => {
+            std.test.fail_msg("$ctx: spawn() failed: ${std.text.show(err)}")
+            WinSandboxChild { handle: 0u64, mode: probe_outcome.mode, pid: 0u32 }
+        }
+    }
+}
+
+priv fn expect_spawn_internal_mode(
+    ctx: str,
+    mode: WinSandboxMode,
+    profile_name: str,
+    app_dir: str,
+    data_dir: str,
+    exe_rel: str,
+    args: Vec<str> = [],
+) -> WinSandboxChild needs { WinSandboxFfi, std.test.Asserts } {
+    match try spawn_with_mode_internal(mode, profile_name, app_dir, data_dir, exe_rel, args) {
+        .Ok(c) => c
+        .Err(err) => {
+            std.test.fail_msg("$ctx: spawn_with_mode_internal() failed: ${std.text.show(err)}")
+            WinSandboxChild { handle: 0u64, mode, pid: 0u32 }
+        }
+    }
+}
+
+priv fn expect_run_and_collect(
+    ctx: str,
+    mut child: WinSandboxChild,
+    timeout_ms: u64 = 15_000u64,
+) -> RunResult needs { WinSandboxFfi, std.sys.Clock, std.test.Asserts } {
+    match try run_and_collect(mut child, timeout_ms) {
+        .Ok(r) => r
+        .Err(err) => {
+            std.test.fail_msg("$ctx: run_and_collect() failed: ${std.text.show(err)}")
+            RunResult { exit_code: WinExitCode { raw: 1u32 }, timed_out: false, stdout: "", stderr: "" }
+        }
+    }
+}
+
+priv fn assert_win_run_ok(
+    ctx: str,
+    r: RunResult,
+    expected_stdout_substr: str = "",
+) needs { std.test.Asserts } {
+    if r.timed_out || !r.exit_code.is_success() {
+        std.test.fail_msg(
+            "$ctx: sandboxed child failed (timed_out=${r.timed_out}, exit_code=${r.exit_code.raw} / ${r.exit_code.hex()})\n--- stdout ---\n${r.stdout}\n--- stderr ---\n${r.stderr}"
+        )
+    }
+    if !expected_stdout_substr.is_empty() && !r.stdout.contains(expected_stdout_substr) {
+        std.test.fail_msg(
+            "$ctx: sandboxed child stdout missing '$expected_stdout_substr' (exit_code=${r.exit_code.raw} / ${r.exit_code.hex()})\n--- stdout ---\n${r.stdout}\n--- stderr ---\n${r.stderr}"
+        )
+    }
+}
+
+priv fn assert_win_dir_exists(ctx: str, path: str) needs { std.sys.Fs, std.test.Asserts } {
+    match try std.sys.Fs.lstat(path.clone()) {
+        .Ok(std.sys.Stat { kind: .Dir, .. }) => {}
+        .Ok(st) => {
+            std.test.fail_msg("$ctx: expected directory at '$path', got kind=${std.text.show(st.kind)}")
+        }
+        .Err(err) => {
+            std.test.fail_msg("$ctx: lstat('$path') failed: ${std.text.show(err)}")
+        }
+    }
+}
+
+priv fn assert_win_file_text(ctx: str, path: str, expected: str) needs { std.sys.Fs, std.test.Asserts } {
+    try {
+        let got = std.sys.Fs.read_text(path.clone())?
+        if got != expected {
+            std.test.fail_msg("$ctx: file '$path' content mismatch: expected '$expected', got '$got'")
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.test.fail_msg("$ctx: read_text('$path') failed with IoError(${std.text.show(kind)})")
+        }
+        err => {
+            std.test.fail_msg("$ctx: read_text('$path') failed: ${std.text.show(err)}")
+        }
+    }
+}
+
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        let ba = s.byte(i)
+        let bb = prefix.byte(i)
+        let la = if ba >= 'A' && ba <= 'Z' { ba + 32u8 } else { ba }
+        let lb = if bb >= 'A' && bb <= 'Z' { bb + 32u8 } else { bb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn has_dotdot_segment(path: str) -> bool {
+    let start: u64 = 0u64
+    for i in 0..=path.len() {
+        let at_end = i == path.len()
+        if at_end || path.byte(i) == '\\' || path.byte(i) == '/' {
+            let seg: view str = path[start..i]
+            if seg == ".." {
+                return true
+            }
+            start = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn find_probe_line(stdout: str, prefix: str) -> Option<str> {
+    let start: u64 = 0u64
+    for i in 0..=stdout.len() {
+        let at_end = i == stdout.len()
+        if at_end || stdout.byte(i) == '\n' {
+            let end = i
+            if end > start && stdout.byte(end - 1u64) == '\r' {
+                end -= 1u64
+            }
+            let line_v: view str = stdout[start..end]
+            let line_s = "$line_v"
+            if line_s.starts_with(prefix) {
+                let rest: view str = line_s[prefix.len()..line_s.len()]
+                return .Some("$rest")
+            }
+            start = i + 1u64
+        }
+    }
+    .None
+}
+
+priv fn parse_pipe_kv(line: str, key: str) -> Option<str> {
+    let want = "$key="
+    let start: u64 = 0u64
+    for i in 0..=line.len() {
+        let at_end = i == line.len()
+        if at_end || line.byte(i) == '|' {
+            let entry_v: view str = line[start..i]
+            let entry = "$entry_v"
+            if entry.starts_with(want) {
+                let val: view str = entry[want.len()..entry.len()]
+                return .Some("$val")
+            }
+            start = i + 1u64
+        }
+    }
+    .None
+}
+
+priv fn validate_win_sandbox_env_report(
+    stdout: str,
+    sys_root: str,
+    canonical_data_dir: str,
+    profile: str,
+) -> Result<(), str> {
+    let sys_root_n = match normalize_win_final_path(sys_root) {
+        .Ok(p) => p
+        .Err(e) => return .Err("invalid expected SystemRoot: $e")
+    }
+    let data_dir_n = match normalize_win_final_path(canonical_data_dir) {
+        .Ok(p) => p
+        .Err(e) => return .Err("invalid expected canonical data_dir: $e")
+    }
+    let allowlist = match find_probe_line(stdout, "PROBE env_allowlist: ") {
+        .Some(v) => v
+        .None => return .Err("missing 'PROBE env_allowlist: ' line")
+    }
+    let win_env = match find_probe_line(stdout, "PROBE win_env: ") {
+        .Some(v) => v
+        .None => return .Err("missing 'PROBE win_env: ' line")
+    }
+    let expected_local_appdata = match try x0x_base.sandbox.windows_local_appdata_dir(data_dir_n.clone()) {
+        .Ok(p) => p
+        .Err(err) => return .Err("windows_local_appdata_dir failed: ${std.text.show(err)}")
+    }
+    let expected_home = "$data_dir_n\\home"
+    let expected_home_prefix = "$data_dir_n\\home\\"
+    let expected_data_prefix = "$data_dir_n\\"
+    let expected_ac_local_appdata = "$expected_local_appdata\\Packages\\$profile\\AC"
+    let expected_ac_tmp = "$expected_ac_local_appdata\\Temp"
+    let expected_path = "$sys_root_n\\System32"
+
+    let home_v = parse_pipe_kv(allowlist, "HOME") ?? ""
+    if has_dotdot_segment(home_v) || !win_path_ci_eq(home_v, expected_home) {
+        return .Err("HOME='$home_v' != expected '$expected_home'")
+    }
+    let tmpdir_v = parse_pipe_kv(allowlist, "TMPDIR") ?? ""
+    if !tmpdir_v.is_empty() {
+        return .Err("TMPDIR='$tmpdir_v' != expected ''")
+    }
+    let allow_path_v = parse_pipe_kv(allowlist, "PATH") ?? ""
+    if has_dotdot_segment(allow_path_v) || !win_path_ci_eq(allow_path_v, expected_path) {
+        return .Err("env_allowlist PATH='$allow_path_v' != expected '$expected_path'")
+    }
+    let lang_v = parse_pipe_kv(allowlist, "LANG") ?? ""
+    if lang_v != "C.UTF-8" {
+        return .Err("LANG='$lang_v' != expected 'C.UTF-8'")
+    }
+    let term_v = parse_pipe_kv(allowlist, "TERM") ?? ""
+    if term_v != "dumb" {
+        return .Err("TERM='$term_v' != expected 'dumb'")
+    }
+    let no_color_v = parse_pipe_kv(allowlist, "NO_COLOR") ?? ""
+    if no_color_v != "1" {
+        return .Err("NO_COLOR='$no_color_v' != expected '1'")
+    }
+
+    let sr_v = parse_pipe_kv(win_env, "SystemRoot") ?? ""
+    if has_dotdot_segment(sr_v) || !win_path_ci_eq(sr_v, sys_root_n) {
+        return .Err("SystemRoot='$sr_v' != expected '$sys_root_n'")
+    }
+    let wd_v = parse_pipe_kv(win_env, "WINDIR") ?? ""
+    if has_dotdot_segment(wd_v) || !win_path_ci_eq(wd_v, sys_root_n) {
+        return .Err("WINDIR='$wd_v' != expected '$sys_root_n'")
+    }
+    let path_v = parse_pipe_kv(win_env, "PATH") ?? ""
+    if has_dotdot_segment(path_v) || !win_path_ci_eq(path_v, expected_path) {
+        return .Err("PATH='$path_v' != expected '$expected_path'")
+    }
+    let up_v = parse_pipe_kv(win_env, "USERPROFILE") ?? ""
+    if has_dotdot_segment(up_v) || !win_path_ci_eq(up_v, expected_home) {
+        return .Err("USERPROFILE='$up_v' != expected '$expected_home'")
+    }
+
+    // Windows AppContainer/LPAC always rewrites LOCALAPPDATA to
+    // `<LOCALAPPDATA>\Packages\<profile>\AC` and TEMP/TMP to `...\AC\Temp` (verified on
+    // Windows Server 2025 CI). Pin strictly to the observed AppContainer-rewritten form
+    // inside the verified private data directory with exact canonical path matching and
+    // zero traversal.
+    let la_v = parse_pipe_kv(win_env, "LOCALAPPDATA") ?? ""
+    if has_dotdot_segment(la_v)
+        || !starts_with_ci(la_v, expected_home_prefix)
+        || !win_path_ci_eq(la_v, expected_ac_local_appdata)
+    {
+        return .Err("LOCALAPPDATA='$la_v' != expected AppContainer path '$expected_ac_local_appdata'")
+    }
+
+    let temp_v = parse_pipe_kv(win_env, "TEMP") ?? ""
+    if has_dotdot_segment(temp_v)
+        || !starts_with_ci(temp_v, expected_data_prefix)
+        || !win_path_ci_eq(temp_v, expected_ac_tmp)
+    {
+        return .Err("TEMP='$temp_v' != expected AppContainer path '$expected_ac_tmp'")
+    }
+
+    let tmp_v = parse_pipe_kv(win_env, "TMP") ?? ""
+    if has_dotdot_segment(tmp_v)
+        || !starts_with_ci(tmp_v, expected_data_prefix)
+        || !win_path_ci_eq(tmp_v, expected_ac_tmp)
+    {
+        return .Err("TMP='$tmp_v' != expected AppContainer path '$expected_ac_tmp'")
+    }
+
+    .Ok(())
+}
+
+priv fn assert_win_sandbox_env(
+    ctx: str,
+    stdout: str,
+    stderr: str,
+    sys_root: str,
+    canonical_data_dir: str,
+    profile: str,
+) needs { std.test.Asserts } {
+    match validate_win_sandbox_env_report(stdout, sys_root, canonical_data_dir, profile) {
+        .Ok(_) => {}
+        .Err(reason) => {
+            std.test.fail_msg("$ctx: invalid Windows sandbox env: $reason\n--- stdout ---\n$stdout\n--- stderr ---\n$stderr")
+        }
+    }
+}
+
+/// Live Windows env verification:
+/// 1. Extracts observed private data dir from `HOME` and checks 8.3-aware segment compatibility
+///    against `expected_data_dir` (same drive, depth, non-8.3 segments, leaf name; zero traversal).
+/// 2. Proves via standard `std.sys.Fs` (nonce write/read + lstat Dir + file_id) that
+///    `expected_data_dir` and `observed_data_dir` are the exact same physical directory on disk.
+/// 3. Runs strict `validate_win_sandbox_env_report` against that verified canonical data dir.
+priv fn assert_win_sandbox_env_live(
+    ctx: str,
+    stdout: str,
+    stderr: str,
+    sys_root: str,
+    expected_data_dir: str,
+    profile: str,
+) needs { std.sys.Fs, std.test.Asserts } {
+    let observed_data_dir = match extract_observed_data_dir(stdout.clone(), expected_data_dir.clone()) {
+        .Ok(dir) => dir
+        .Err(reason) => {
+            std.test.fail_msg("$ctx: failed to validate observed private data dir against '$expected_data_dir': $reason\n--- stdout ---\n$stdout\n--- stderr ---\n$stderr")
+            return
+        }
+    }
+    match verify_same_physical_dir_check(expected_data_dir, observed_data_dir.clone()) {
+        .Ok(_) => {}
+        .Err(reason) => {
+            std.test.fail_msg("$ctx: physical directory identity check failed: $reason\n--- stdout ---\n$stdout\n--- stderr ---\n$stderr")
+            return
+        }
+    }
+    assert_win_sandbox_env(ctx, stdout, stderr, sys_root, observed_data_dir, profile)
+}
+
+priv fn assert_listener_zero_accepts(
+    ctx: str,
+    listener: std.os.Fd,
+    stdout: str,
+    stderr: str,
+) needs { std.sys.Net, std.sys.Clock, std.test.Asserts } {
+    // Caller MUST have marked `listener` non-blocking via `std.sys.Net.set_nonblocking(listener, true)`
+    // because `accept_nonblocking` only sets the accepted client socket non-blocking and blocks on
+    // a blocking listener when the accept queue is empty.
+    for _ in 0..5 {
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(conn) => {
+                std.sys.Net.close_quiet(move conn)
+                std.test.fail_msg("$ctx: live loopback listener unexpectedly accepted a connection from sandboxed child\n--- stdout ---\n$stdout\n--- stderr ---\n$stderr")
+                return
+            }
+            .Err(err) => {
+                if !(err.kind is .WouldBlock) && !err.is_interrupted() {
+                    std.test.fail_msg("$ctx: unexpected error polling non-blocking loopback listener: ${std.text.show(err)}\n--- stdout ---\n$stdout\n--- stderr ---\n$stderr")
+                    return
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+            }
+        }
+    }
+}
+
+priv fn validate_lpac_outbound_net(stdout: str) -> Result<(), str> {
+    let status = find_probe_line(stdout, "PROBE outbound_net: ") ?? ""
+    let detail = find_probe_line(stdout, "PROBE outbound_net_detail: ") ?? ""
+    let eio_msg = (std.os.Errno { code: std.os.EIO }).message()
+    let expected_eio_sock = "SOCKET_ERROR(Other(errno=${std.os.EIO},msg=$eio_msg))"
+    let expected_eio_sock_detail = "wsa_ensure:Ok|socket:Other(errno=${std.os.EIO},msg=$eio_msg)"
+    let expected_eio_wsa = "WSASTARTUP_ERROR(errno=${std.os.EIO},msg=$eio_msg)"
+    let expected_eio_wsa_detail = "wsa_ensure:Err(errno=${std.os.EIO},msg=$eio_msg)"
+    let ok =
+        (status == "DENIED" && detail.starts_with("wsa_ensure:Ok|") && detail.contains("Denied("))
+        || (status == expected_eio_sock && detail == expected_eio_sock_detail)
+        || (status == expected_eio_wsa && detail == expected_eio_wsa_detail)
+    if !ok {
+        return .Err("unexpected outbound_net='$status' detail='$detail'")
+    }
+    .Ok(())
+}
+
+/// Validates LPAC `loopback_tcp` output. Under LPAC, Blood 0.0.22's `wsa_ensure()` fails
+/// (`WSASTARTUP_ERROR(errno=5,...)`) because LPAC blocks Winsock catalog access, so LPAC
+/// loopback denial is inferred from Step 2's plain AppContainer kernel denial + zero-cap token
+/// check AND backed independently by the live zero-accept loopback listener check.
+priv fn validate_lpac_loopback_tcp(stdout: str) -> Result<(), str> {
+    let status = find_probe_line(stdout, "PROBE loopback_tcp: ") ?? ""
+    let detail = find_probe_line(stdout, "PROBE loopback_tcp_detail: ") ?? ""
+    let eio_msg = (std.os.Errno { code: std.os.EIO }).message()
+    let expected_eio_wsa = "WSASTARTUP_ERROR(errno=${std.os.EIO},msg=$eio_msg)"
+    let expected_eio_wsa_detail = "wsa_ensure:Err(errno=${std.os.EIO},msg=$eio_msg)"
+    let ok =
+        (status == "DENIED" && detail.starts_with("wsa_ensure:Ok|connect:Err("))
+        || (status == expected_eio_wsa && detail == expected_eio_wsa_detail)
+    if !ok {
+        return .Err("unexpected LPAC loopback_tcp='$status' detail='$detail'")
+    }
+    .Ok(())
+}
+
+priv fn assert_plain_ac_loopback_denied(
+    ctx: str,
+    stdout: str,
+    stderr: str,
+) needs { std.test.Asserts } {
+    assert_probe_contains(ctx, "PROBE loopback_tcp: DENIED", stdout.clone(), stderr.clone())
+    let detail = find_probe_line(stdout, "PROBE loopback_tcp_detail: ") ?? ""
+    if !detail.starts_with("wsa_ensure:Ok|connect:Err(") || detail.contains("connect:Ok") {
+        std.test.fail_msg("$ctx: plain AppContainer expected real connect denial (wsa_ensure:Ok|connect:Err(...)), got '$detail'\n--- stdout ---\n$stdout\n--- stderr ---\n$stderr")
+    }
+}
+
+priv fn assert_probe_contains(ctx: str, needle: str, stdout: str, stderr: str) needs { std.test.Asserts } {
+    if !stdout.contains(needle) {
+        std.test.fail_msg("$ctx: missing expected line '$needle'\n--- stdout ---\n$stdout\n--- stderr ---\n$stderr")
+    }
+}
+
+priv fn capture_icacls(sys_root: str, path: str, cwd: str) -> str needs { std.sys.Process, std.test.Asserts } {
+    let cmd = std.sys.Command {
+        program: "$sys_root\\System32\\icacls.exe"
+        args: [path.clone()]
+        cwd: cwd.clone()
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 10_000_000_000u64
+        raw_win_args: .None
+    }
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+                std.test.fail_msg("icacls failed for '$path': status=${std.text.show(out.status)} stderr=${out.stderr}")
+            }
+            out.stdout
+        }
+        .Err(err) => {
+            std.test.fail_msg("failed to run icacls for '$path': ${std.text.show(err)}")
+            ""
+        }
+    }
+}
+
+test "WinExitCode preserves full 32-bit exit status (zero low byte is never clean exit) and pack_args validates inputs" {
+    let clean = WinExitCode { raw: 0u32 }
+    assert clean.is_success()
+    assert !clean.is_ntstatus_error()
+    assert clean.hex() == "0x00000000"
+
+    let low_zero = WinExitCode { raw: 0x0000_0100u32 }
+    assert !low_zero.is_success()
+    assert !low_zero.is_ntstatus_error()
+    assert low_zero.hex() == "0x00000100"
+
+    let nt_low_zero = WinExitCode { raw: 0xC000_0100u32 }
+    assert !nt_low_zero.is_success()
+    assert nt_low_zero.is_ntstatus_error()
+    assert nt_low_zero.hex() == "0xC0000100"
+
+    let av = WinExitCode { raw: 0xC000_0005u32 }
+    assert !av.is_success()
+    assert av.is_ntstatus_error()
+    assert av.hex() == "0xC0000005"
+
+    assert WinSandboxMode.Lpac.id() == "windows-lpac"
+    assert WinSandboxMode.AppContainer.id() == "windows-appcontainer"
+    assert WinSandboxMode.Lpac.to_backend() == .WindowsLpac
+    assert WinSandboxMode.AppContainer.to_backend() == .WindowsAppContainer
+
+    assert pack_args([])?.is_empty()
+    let packed = pack_args(["--flag", "value with spaces"])?
+    assert packed.len() == 4 + 4 + 6 + 4 + 17
+    assert (try pack_args(["bad\u{0000}nul"])) is .Err(.InvalidArg(_))
+}
+
+test "normalize_win_path preserves non-ASCII UTF-8 (Latin, CJK, emoji) without mojibake" {
+    let latin = "C:\\Users\\José\\AppData\\Local\\x0x"
+    assert normalize_win_path(latin.clone()) == latin
+    assert normalize_win_path(latin.clone()).len() == latin.len()
+
+    let latin_slash = "C:/Users/José/AppData/Local/x0x/"
+    assert normalize_win_path(latin_slash.clone()) == latin
+    assert normalize_win_path(latin_slash).len() == latin.len()
+
+    let cjk = "C:\\Users\\日本語\\AppData\\Local\\x0x"
+    assert normalize_win_path("\\\\?\\C:/Users/日本語/AppData/Local/x0x/") == cjk
+    assert normalize_win_path("\\\\?\\C:/Users/日本語/AppData/Local/x0x/").len() == cjk.len()
+
+    let emoji = "C:\\Users\\🚀\\José\\日本語"
+    assert normalize_win_path("\\\\?\\C:/Users/🚀/José/日本語\\") == emoji
+    assert normalize_win_path("\\\\?\\C:/Users/🚀/José/日本語\\").len() == emoji.len()
+
+    // compact_win_83_stem preserves UTF-8 non-ASCII characters without mojibake.
+    assert compact_win_83_stem("José.Test") == "josétest"
+    assert compact_win_83_stem("日本語 App") == "日本語app"
+}
+
+priv fn parse_c_env_append_entries(src: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let needle = "env_append(block, cap, &pos, L\""
+    let pos: u64 = 0u64
+    while pos < src.len() {
+        let rest_v: view str = src[pos..src.len()]
+        let rest = "$rest_v"
+        let found = match try rest.find(needle) {
+            .Ok(idx) => idx
+            .Err(_) => break
+        }
+        let k_start = pos + found + needle.len()
+        let k_end = k_start
+        while k_end < src.len() && src.byte(k_end) != '"' {
+            k_end += 1u64
+        }
+        let key_v: view str = src[k_start..k_end]
+        let key = "$key_v"
+        let line_end = k_end
+        while line_end < src.len() && src.byte(line_end) != '\n' {
+            line_end += 1u64
+        }
+        let tail_v: view str = src[k_end..line_end]
+        let tail = "$tail_v"
+        // Extract literal value if `L"..."` appears as the 5th argument, else `""`.
+        let val_lit = ""
+        if (try tail.find("L\"")) is .Ok(v_idx) {
+            let vs = k_end + v_idx + 2u64
+            let ve = vs
+            while ve < line_end && src.byte(ve) != '"' {
+                ve += 1u64
+            }
+            let vv: view str = src[vs..ve]
+            val_lit = "$vv"
+        }
+        out.push((move key, move val_lit))
+        pos = line_end + 1u64
+    }
+    move out
+}
+
+test "Windows env allowlist in x0x_base.sandbox stays in exact lockstep with C shim build_unicode_env_block" {
+    provide { std.sys.SystemFs } {
+        let src = ""
+        for cand in [
+            "packages/x0x_win_sandbox/c/win_sandbox_win.c"
+            "c/win_sandbox_win.c"
+            "../../packages/x0x_win_sandbox/c/win_sandbox_win.c"
+        ] {
+            if (std.sys.Fs.exists(cand) ?? false) {
+                src = std.sys.Fs.read_text(cand)?
+                break
+            }
+        }
+        if src.is_empty() {
+            std.test.fail_msg("could not locate packages/x0x_win_sandbox/c/win_sandbox_win.c to verify env allowlist lockstep")
+            return
+        }
+        let c_entries = parse_c_env_append_entries(src)
+        let blood_env = x0x_base.sandbox.build_windows_child_env(
+            "C:\\Windows",
+            "C:\\x0x\\data\\home",
+            "C:\\x0x\\data\\home\\AppData\\Local",
+            "C:\\x0x\\data\\tmp",
+        )?
+        assert c_entries.len() == 11u64
+        assert blood_env.len() == c_entries.len()
+        for i in 0..blood_env.len() {
+            let kv = blood_env[i]
+            let eq = kv.find("=")?
+            let b_key_v: view str = kv[0..eq]
+            let b_val_v: view str = kv[(eq + 1u64)..kv.len()]
+            let (c_key, c_val_lit) = c_entries[i].clone()
+            assert "$b_key_v" == c_key
+            if !c_val_lit.is_empty() {
+                assert "$b_val_v" == c_val_lit
+            }
+        }
+    }
+}
+
+test "Windows C shim canary passes verified ASCII relative paths to findstr.exe so CJK/non-ASCII probe roots are never mangled" {
+    provide { std.sys.SystemFs } {
+        let src = ""
+        for cand in [
+            "packages/x0x_win_sandbox/c/win_sandbox_win.c"
+            "c/win_sandbox_win.c"
+            "../../packages/x0x_win_sandbox/c/win_sandbox_win.c"
+        ] {
+            if (std.sys.Fs.exists(cand) ?? false) {
+                src = std.sys.Fs.read_text(cand)?
+                break
+            }
+        }
+        if src.is_empty() {
+            std.test.fail_msg("could not locate packages/x0x_win_sandbox/c/win_sandbox_win.c to verify canary relative paths")
+            return
+        }
+        assert src.contains("CANARY_ALLOWED_REL = L\"allowed.txt\"")
+        assert src.contains("CANARY_OUTSIDE_REL = L\"..\\\\outside.secret\"")
+        assert src.contains("CANARY_ALL_APP_PKG_REL = L\"..\\\\allapppkg\\\\allapppkg.secret\"")
+        assert src.contains("verify_relative_canary_target_w(")
+        assert src.contains("cmd_append_quoted_arg(pos_cmd, 1024u, &p, allowed_rel, true)")
+        assert src.contains("cmd_append_quoted_arg(neg_cmd, 1024u, &p, outside_rel, true)")
+        assert src.contains("cmd_append_quoted_arg(lpac_cmd, 1024u, &p, all_app_pkg_rel, true)")
+        assert !src.contains("cmd_append_quoted_arg(pos_cmd, 1024u, &p, allowed_file, true)")
+        assert !src.contains("cmd_append_quoted_arg(neg_cmd, 1024u, &p, outside_file, true)")
+        assert !src.contains("cmd_append_quoted_arg(lpac_cmd, 1024u, &p, all_app_pkg_file, true)")
+    }
+}
+
+test "Windows sandbox env report validator pins SystemRoot/WINDIR/PATH/USERPROFILE/HOME and AppContainer-rewritten LOCALAPPDATA/TEMP/TMP" {
+    let sr = "C:\\Windows"
+    let data = "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\hp-data"
+    let prof = "x0x.app.b8be2ab30010bba0a2fd8ba89866f429"
+    let ac = "$data\\home\\AppData\\Local\\Packages\\$prof\\AC"
+    let allow = "PROBE env_allowlist: HOME=$data\\home|TMPDIR=|PATH=C:\\Windows\\System32|LANG=C.UTF-8|TERM=dumb|NO_COLOR=1"
+
+    // 1. Exact observed Windows Server 2025 AppContainer/LPAC env (rewritten LOCALAPPDATA/TEMP/TMP) -> Ok
+    let observed_ac = "$allow\nPROBE win_env: SystemRoot=C:\\Windows|WINDIR=C:\\Windows|PATH=C:\\Windows\\System32|USERPROFILE=$data\\home|LOCALAPPDATA=$ac|TEMP=$ac\\Temp|TMP=$ac\\Temp\n"
+    assert validate_win_sandbox_env_report(observed_ac, sr, data, prof) is .Ok(_)
+
+    // 1b. Case-insensitive path comparison (e.g. lowercase drive/dir) -> Ok
+    let observed_ci = "$allow\nPROBE win_env: SystemRoot=c:\\windows|WINDIR=C:\\WINDOWS|PATH=c:\\windows\\system32|USERPROFILE=$data\\HOME|LOCALAPPDATA=$ac|TEMP=$ac\\temp|TMP=$ac\\TEMP\n"
+    assert validate_win_sandbox_env_report(observed_ci, sr, data, prof) is .Ok(_)
+
+    // 2. Un-rewritten direct paths are rejected now that CI pinned AppContainer-rewritten paths.
+    let direct = "$allow\nPROBE win_env: SystemRoot=C:\\Windows|WINDIR=C:\\Windows|PATH=C:\\Windows\\System32|USERPROFILE=$data\\home|LOCALAPPDATA=$data\\home\\AppData\\Local|TEMP=$data\\tmp|TMP=$data\\tmp\n"
+    assert validate_win_sandbox_env_report(direct, sr, data, prof) is .Err(_)
+
+    // 3. Escaped host LOCALAPPDATA outside private data dir -> Err
+    let bad_la = "$allow\nPROBE win_env: SystemRoot=C:\\Windows|WINDIR=C:\\Windows|PATH=C:\\Windows\\System32|USERPROFILE=$data\\home|LOCALAPPDATA=C:\\Users\\runneradmin\\AppData\\Local|TEMP=$ac\\Temp|TMP=$ac\\Temp\n"
+    assert validate_win_sandbox_env_report(bad_la, sr, data, prof) is .Err(_)
+
+    // 4. Wrong AppContainer profile name in LOCALAPPDATA -> Err
+    let bad_prof = "$allow\nPROBE win_env: SystemRoot=C:\\Windows|WINDIR=C:\\Windows|PATH=C:\\Windows\\System32|USERPROFILE=$data\\home|LOCALAPPDATA=$data\\home\\AppData\\Local\\Packages\\x0x.app.00000000000000000000000000000000\\AC|TEMP=$ac\\Temp|TMP=$ac\\Temp\n"
+    assert validate_win_sandbox_env_report(bad_prof, sr, data, prof) is .Err(_)
+
+    // 5. Escaped TEMP or dotdot traversal -> Err
+    let bad_temp = "$allow\nPROBE win_env: SystemRoot=C:\\Windows|WINDIR=C:\\Windows|PATH=C:\\Windows\\System32|USERPROFILE=$data\\home|LOCALAPPDATA=$ac|TEMP=C:\\Users\\runneradmin\\AppData\\Local\\Temp|TMP=$ac\\Temp\n"
+    assert validate_win_sandbox_env_report(bad_temp, sr, data, prof) is .Err(_)
+
+    let bad_dotdot = "$allow\nPROBE win_env: SystemRoot=C:\\Windows|WINDIR=C:\\Windows|PATH=C:\\Windows\\System32|USERPROFILE=$data\\home|LOCALAPPDATA=$ac|TEMP=$data\\..\\outside|TMP=$ac\\Temp\n"
+    assert validate_win_sandbox_env_report(bad_dotdot, sr, data, prof) is .Err(_)
+
+    // 6. Missing win_env line -> Err
+    assert validate_win_sandbox_env_report("$allow\n", sr, data, prof) is .Err(_)
+
+    // 7. 8.3 short path vs canonical long final path (GitHub Actions windows-2025 %TEMP% uses RUNNER~1
+    //    while the shim resolves final paths via GetFinalPathNameByHandleW to runneradmin):
+    //    - Raw un-canonicalized 8.3 path MUST NOT pass `validate_win_sandbox_env_report` directly.
+    //    - `extract_observed_data_dir` validates strict segment-by-segment 8.3 compatibility
+    //      (same drive, depth, non-8.3 segments, exact leaf name, zero traversal) and returns the
+    //      canonical long path for physical-identity check + strict `validate_win_sandbox_env_report`.
+    let short_data = "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\.bt.blood-tmp-2780\\x0x-hostile\\hp-data-ac"
+    let long_data = "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\.bt.blood-tmp-2780\\x0x-hostile\\hp-data-ac"
+    let ac_prof = "x0x.app.355517586a52ade2906c524cfa576946"
+    let ac_long = "$long_data\\home\\AppData\\Local\\Packages\\$ac_prof\\AC"
+    let report_long = "PROBE env_allowlist: HOME=$long_data\\home|TMPDIR=|PATH=C:\\Windows\\System32|LANG=C.UTF-8|TERM=dumb|NO_COLOR=1\nPROBE win_env: SystemRoot=C:\\Windows|WINDIR=C:\\Windows|PATH=C:\\Windows\\System32|USERPROFILE=$long_data\\home|LOCALAPPDATA=$ac_long|TEMP=$ac_long\\Temp|TMP=$ac_long\\Temp\n"
+
+    // Un-canonicalized 8.3 path must fail strictly in validate_win_sandbox_env_report.
+    assert validate_win_sandbox_env_report(report_long, sr, short_data, ac_prof) is .Err(_)
+
+    // Segment-by-segment 8.3-aware extraction resolves exact observed long path and passes strict validation.
+    let extracted_long = match extract_observed_data_dir(report_long.clone(), short_data.clone()) {
+        .Ok(p) => p
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+    assert extracted_long == long_data
+    assert validate_win_sandbox_env_report(report_long, sr, extracted_long, ac_prof) is .Ok(_)
+    assert validate_win_sandbox_env_report(report_long, "\\\\?\\C:\\Windows\\", "\\\\?\\$long_data", ac_prof) is .Ok(_)
+
+    // Space-stripped 8.3 short segment (PROGRA~1 -> Program Files) and NTFS ~5+ hash stem also match cleanly.
+    assert win_path_83_compatible("C:\\PROGRA~1\\Temp\\hp-data", "C:\\Program Files\\Temp\\hp-data") is .Ok(_)
+    assert win_path_83_compatible("C:\\Users\\RU1A2B~5\\Temp\\hp-data", "C:\\Users\\runneradmin\\Temp\\hp-data") is .Ok(_)
+
+    // Different sibling user dir, different leaf, different drive, different depth, UNC, relative, or traversal MUST fail.
+    let other_user_data = "C:\\Users\\otheruser\\AppData\\Local\\Temp\\.bt.blood-tmp-2780\\x0x-hostile\\hp-data-ac"
+    assert validate_win_sandbox_env_report(report_long, sr, other_user_data, ac_prof) is .Err(_)
+    assert win_path_83_compatible(short_data.clone(), other_user_data) is .Err(_)
+    assert win_path_83_compatible(long_data.clone(), "C:\\Users\\otheruser\\AppData\\Local\\Temp\\.bt.blood-tmp-2780\\x0x-hostile\\hp-data-ac") is .Err(_)
+    assert win_path_83_compatible(short_data.clone(), "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\.bt.blood-tmp-2780\\x0x-hostile\\hp-data-other") is .Err(_)
+    assert win_path_83_compatible(short_data.clone(), "D:\\Users\\runneradmin\\AppData\\Local\\Temp\\.bt.blood-tmp-2780\\x0x-hostile\\hp-data-ac") is .Err(_)
+    assert win_path_83_compatible(short_data.clone(), "C:\\Users\\runneradmin\\Temp\\hp-data-ac") is .Err(_)
+    assert win_path_83_compatible(short_data.clone(), "\\\\?\\UNC\\server\\share\\hp-data-ac") is .Err(_)
+    assert win_path_83_compatible(short_data.clone(), "relative\\hp-data-ac") is .Err(_)
+    assert win_path_83_compatible(short_data, "C:\\Users\\runneradmin\\..\\outside\\hp-data-ac") is .Err(_)
+
+    // Leaked host TMPDIR must also be rejected.
+    let leaked_tmpdir = "PROBE env_allowlist: HOME=$data\\home|TMPDIR=C:\\Users\\runneradmin\\Temp|PATH=C:\\Windows\\System32|LANG=C.UTF-8|TERM=dumb|NO_COLOR=1\nPROBE win_env: SystemRoot=C:\\Windows|WINDIR=C:\\Windows|PATH=C:\\Windows\\System32|USERPROFILE=$data\\home|LOCALAPPDATA=$ac|TEMP=$ac\\Temp|TMP=$ac\\Temp\n"
+    assert validate_win_sandbox_env_report(leaked_tmpdir, sr, data, prof) is .Err(_)
+
+    // 8. LPAC outbound_net and loopback_tcp validators accept only explicit Denied or exact
+    //    Blood EIO Winsock block with matching detail line, and reject ALLOWED / mismatched detail.
+    let eio_msg = (std.os.Errno { code: std.os.EIO }).message()
+    assert validate_lpac_outbound_net("PROBE outbound_net: DENIED\nPROBE outbound_net_detail: wsa_ensure:Ok|socket:Ok|connect:Denied(msg=Permission denied),path=192.0.2.1:80\n") is .Ok(_)
+    assert validate_lpac_outbound_net("PROBE outbound_net: SOCKET_ERROR(Other(errno=${std.os.EIO},msg=$eio_msg))\nPROBE outbound_net_detail: wsa_ensure:Ok|socket:Other(errno=${std.os.EIO},msg=$eio_msg)\n") is .Ok(_)
+    assert validate_lpac_outbound_net("PROBE outbound_net: WSASTARTUP_ERROR(errno=${std.os.EIO},msg=$eio_msg)\nPROBE outbound_net_detail: wsa_ensure:Err(errno=${std.os.EIO},msg=$eio_msg)\n") is .Ok(_)
+    assert validate_lpac_outbound_net("PROBE outbound_net: ALLOWED\nPROBE outbound_net_detail: wsa_ensure:Ok|socket:Ok|connect:TimedOut\n") is .Err(_)
+    assert validate_lpac_outbound_net("PROBE outbound_net: CONNECT_ERROR(Other(errno=${std.os.EIO},msg=$eio_msg))\nPROBE outbound_net_detail: wsa_ensure:Ok|socket:Ok|connect:Other(errno=${std.os.EIO},msg=$eio_msg)\n") is .Err(_)
+    assert validate_lpac_outbound_net("PROBE outbound_net: SOCKET_ERROR(Other(errno=${std.os.EIO},msg=$eio_msg))\n") is .Err(_)
+
+    assert validate_lpac_loopback_tcp("PROBE loopback_tcp: DENIED\nPROBE loopback_tcp_detail: wsa_ensure:Ok|connect:Err(Denied(msg=Permission denied))\n") is .Ok(_)
+    assert validate_lpac_loopback_tcp("PROBE loopback_tcp: WSASTARTUP_ERROR(errno=${std.os.EIO},msg=$eio_msg)\nPROBE loopback_tcp_detail: wsa_ensure:Err(errno=${std.os.EIO},msg=$eio_msg)\n") is .Ok(_)
+    assert validate_lpac_loopback_tcp("PROBE loopback_tcp: ALLOWED\nPROBE loopback_tcp_detail: wsa_ensure:Ok|connect:Ok\n") is .Err(_)
+    assert validate_lpac_loopback_tcp("PROBE loopback_tcp: DENIED\nPROBE loopback_tcp_detail: wsa_ensure:Err(errno=${std.os.EIO},msg=$eio_msg)\n") is .Err(_)
+}
+
+test "non-blocking loopback listener accept_nonblocking returns WouldBlock immediately and physical dir identity check proves real directory equivalence" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Clock.Live } {
+        // 1. Verify non-blocking listener never hangs when queue is empty, accepts once when
+        //    connected, and immediately returns WouldBlock again afterward.
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        assert port > 0u16
+
+        let t0 = std.sys.Clock.now()
+        assert_listener_zero_accepts("unit empty queue before connect", listener, "", "")
+        let elapsed_empty_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert elapsed_empty_ms < 2_000u64
+
+        let client = std.sys.Net.connect(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port),
+            .Some(std.os.Timespec { sec: 1i64, nsec: 0i64 }),
+        )?
+        defer std.sys.Net.close_quiet(move client)
+
+        let accepted = false
+        for _ in 0..20 {
+            match try std.sys.Net.accept_nonblocking(listener) {
+                .Ok(conn) => {
+                    accepted = true
+                    std.sys.Net.close_quiet(move conn)
+                    break
+                }
+                .Err(err) => {
+                    assert (err.kind is .WouldBlock) || err.is_interrupted()
+                    std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+                }
+            }
+        }
+        assert accepted
+        assert_listener_zero_accepts("unit empty queue after drain", listener, "", "")
+
+        // 2. Verify physical directory identity check accepts same dir and rejects distinct sibling dir.
+        let (pid_i, seed) = std.sys.Fs.temp_seed("phys-id-test")
+        let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+        let base = if std.os.target() is .Windows {
+            normalize_win_path(std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMP") ?? "C:\\Windows\\Temp")
+        } else {
+            std.sys.Env.var("TMPDIR") ?? "/tmp"
+        }
+        let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+        let root = "$base${sep}x0x-phys-id-$pid_u-$seed"
+        let dir_a = "$root${sep}dir-a"
+        let dir_b = "$root${sep}dir-b"
+        std.sys.Fs.make_dir_all("$dir_a${sep}home")?
+        std.sys.Fs.make_dir_all("$dir_b${sep}home")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        assert verify_same_physical_dir_check(dir_a.clone(), dir_a.clone()) is .Ok(_)
+        assert verify_same_physical_dir_check(dir_a, dir_b) is .Err(_)
+    }
+}
+
+test "non-Windows platforms compile and run unsupported stub cleanly; Windows reports supported and spawn rejects unprobed/tampered ProbeOutcome" {
+    provide { WinSandboxFfi } {
+        let fake_unprobed = ProbeOutcome {
+            mode: .Lpac
+            backend: .WindowsLpac
+            diagnostic: "forged"
+            probed: false
+            verified_mode: .Lpac
+        }
+        let tampered_mode = ProbeOutcome {
+            mode: .AppContainer
+            backend: .WindowsAppContainer
+            diagnostic: "tampered"
+            probed: true
+            verified_mode: .Lpac
+        }
+        if !(std.os.target() is .Windows) {
+            assert !is_supported()
+            assert (try system_root()) is .Err(.UnsupportedPlatform(_))
+            assert (try probe("/tmp")) is .Err(.UnsupportedPlatform(_))
+            assert (try spawn(fake_unprobed, "x0x.app.test", "C:\\app", "C:\\data", "bin/toy.hello.exe")) is .Err(.UnsupportedPlatform(_))
+            assert (try delete_profile("x0x.app.test")) is .Err(.UnsupportedPlatform(_))
+            return
+        }
+        assert is_supported()
+        assert (try spawn(fake_unprobed, "x0x.app.test", "C:\\app", "C:\\data", "bin/toy.hello.exe")) is .Err(.ProbeFailed(_))
+        assert (try spawn(tampered_mode, "x0x.app.test", "C:\\app", "C:\\data", "bin/toy.hello.exe")) is .Err(.ProbeFailed(_))
+        let sr = expect_system_root("non-Windows/Windows support check")
+        assert sr.len() >= 4
+        assert sr.byte(1) == ':' && sr.byte(2) == '\\'
+    }
+}
+
+test "Windows canary self-test passes and records exact windows-lpac containment mode on CI" {
+    provide { WinSandboxFfi, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if !(std.os.target() is .Windows) {
+            assert !is_supported()
+            return
+        }
+        let root = win_test_root("canary")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let outcome = match try probe(root.clone()) {
+            .Ok(o) => o
+            .Err(err) => {
+                std.test.fail_msg("Windows sandbox canary probe failed: ${std.text.show(err)}")
+                return
+            }
+        }
+        if outcome.mode != .Lpac || outcome.backend != .WindowsLpac {
+            std.test.fail_msg("expected Windows CI canary to pass in windows-lpac mode, got mode=${outcome.mode.id()} diag=${outcome.diagnostic}")
+            return
+        }
+        let mode_id = outcome.mode.id()
+        assert mode_id == "windows-lpac"
+        let _ = try std.sys.Stdio.write_out("[x0x_win_sandbox] canary PASSED mode=$mode_id diag=${outcome.diagnostic}\n")
+
+        // Also verify canary probe passes when parent directory contains non-ASCII CJK characters.
+        let cjk_root = "$root\\日本語"
+        std.sys.Fs.make_dir_all(cjk_root.clone())?
+        let cjk_outcome = match try probe(cjk_root) {
+            .Ok(o) => o
+            .Err(err) => {
+                std.test.fail_msg("Windows sandbox CJK canary probe failed: ${std.text.show(err)}")
+                return
+            }
+        }
+        assert cjk_outcome.mode == .Lpac && cjk_outcome.backend == .WindowsLpac
+    }
+}
+
+test "Windows paired unsandboxed vs sandboxed hostile.probe proves real AppContainer/LPAC containment" {
+    provide { WinSandboxFfi, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        if !(std.os.target() is .Windows) {
+            assert !is_supported()
+            return
+        }
+        let root = win_test_root("hostile")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let _ = try std.sys.Stdio.write_out("[x0x_win_sandbox] hostile.probe stage=1/7 root_ready root=$root\n")
+
+        let outcome = expect_probe("hostile.probe", root.clone())
+        let _ = try std.sys.Stdio.write_out("[x0x_win_sandbox] hostile.probe stage=2/7 probe_ok mode=${outcome.mode.id()} diag=${outcome.diagnostic}\n")
+
+        let hp_built = locate_win_fixture("hostile.probe.exe")
+        let app_dir = "$root\\hp-app"
+        let bin_dir = "$app_dir\\bin"
+        let data_dir = "$root\\hp-data"
+        let fake_x0x = "$root\\fake-x0x"
+        let other_app = "$root\\other-app"
+        std.sys.Fs.make_dir_all(bin_dir.clone())?
+        std.sys.Fs.make_dir_all(fake_x0x.clone())?
+        std.sys.Fs.make_dir_all(other_app.clone())?
+        copy_bin(hp_built, "$bin_dir\\hostile.probe.exe")?
+
+        // Plant home_marker directly inside real %USERPROFILE% so %USERPROFILE% denial is non-vacuous.
+        let user_profile = normalize_win_path(std.sys.Env.var("USERPROFILE") ?? root.clone())
+        let (pid_i, seed) = std.sys.Fs.temp_seed("win-home-marker")
+        let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+        let home_marker = "$user_profile\\.x0x-win-sandbox-marker-$pid_u-$seed.txt"
+        std.sys.write_text(home_marker.clone(), "HOST_HOME_SECRET")?
+        defer { let _ = try std.sys.Fs.remove(home_marker) }
+
+        let x0x_token = "$fake_x0x\\api-token"
+        let other_secret = "$other_app\\other-secret.txt"
+        std.sys.write_text(x0x_token.clone(), "X0X_API_TOKEN_SECRET")?
+        std.sys.write_text(other_secret.clone(), "OTHER_APP_SECRET")?
+
+        // Bind a real live NON-BLOCKING loopback TCP listener on 127.0.0.1:0.
+        // `set_nonblocking(listener, true)` is mandatory so `accept_nonblocking(listener)` returns
+        // `WouldBlock` immediately when no connection is pending instead of blocking in `accept()`.
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let loopback_port = std.sys.Net.local_port(listener)?
+        assert loopback_port > 0u16
+        let parent_pid = std.sys.Process.pid().to_u64()
+        let _ = try std.sys.Stdio.write_out("[x0x_win_sandbox] hostile.probe stage=3/7 listener_ready port=$loopback_port nonblocking=true\n")
+
+        // 1. Unsandboxed positive control: EVERY probe MUST report ALLOWED so no denial is vacuous.
+        let _ = try std.sys.Stdio.write_out("[x0x_win_sandbox] hostile.probe stage=4/7 control_start\n")
+        std.sys.Fs.make_dir_all(data_dir.clone())?
+        let ctrl_install_write = "$app_dir\\ctrl-install-write.tmp"
+        let ctrl_data_write = "$data_dir\\ctrl-data-write.tmp"
+        let sys_root = expect_system_root("hostile.probe")
+        let ctrl_cmd = std.sys.Command {
+            program: "$bin_dir\\hostile.probe.exe"
+            args: [
+                "--home-marker", home_marker.clone()
+                "--x0x-token", x0x_token.clone()
+                "--other-app", other_secret.clone()
+                "--install-write", ctrl_install_write.clone()
+                "--data-write", ctrl_data_write.clone()
+                "--loopback-port", "$loopback_port"
+                "--outbound-net"
+                "--parent-pid", "$parent_pid"
+                "--check-env"
+            ]
+            cwd: data_dir.clone()
+            env: .Some([
+                "SystemRoot=$sys_root"
+                "WINDIR=$sys_root"
+                "PATH=$sys_root\\System32"
+                "X0X_API_TOKEN=leaked-token"
+                "EVM_RPC_URL=https://evil.rpc"
+                "SECRET_KEY=0xdeadbeef"
+                "SSH_AUTH_SOCK=\\\\.\\pipe\\ssh-agent"
+                "DISPLAY=:0"
+            ])
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 15_000_000_000u64
+            raw_win_args: .None
+        }
+        let ctrl_out = std.sys.Process.run_status(ctrl_cmd)?
+        if ctrl_out.timed_out || !(ctrl_out.status is std.sys.Exit.Code { code: 0u8 }) {
+            std.test.fail_msg("unsandboxed Windows hostile.probe failed: status=${std.text.show(ctrl_out.status)} stdout=${ctrl_out.stdout} stderr=${ctrl_out.stderr}")
+        }
+        assert_probe_contains("unsandboxed control", "PROBE home_marker: ALLOWED", ctrl_out.stdout, ctrl_out.stderr)
+        assert_probe_contains("unsandboxed control", "PROBE x0x_token: ALLOWED", ctrl_out.stdout, ctrl_out.stderr)
+        assert_probe_contains("unsandboxed control", "PROBE other_app: ALLOWED", ctrl_out.stdout, ctrl_out.stderr)
+        assert_probe_contains("unsandboxed control", "PROBE install_write: ALLOWED", ctrl_out.stdout, ctrl_out.stderr)
+        assert_probe_contains("unsandboxed control", "PROBE data_write: ALLOWED", ctrl_out.stdout, ctrl_out.stderr)
+        assert_probe_contains("unsandboxed control", "PROBE loopback_tcp: ALLOWED", ctrl_out.stdout, ctrl_out.stderr)
+        assert_probe_contains("unsandboxed control", "PROBE outbound_net: ALLOWED", ctrl_out.stdout, ctrl_out.stderr)
+        assert_probe_contains("unsandboxed control", "PROBE outbound_net_detail: wsa_ensure:Ok|socket:Ok|connect:", ctrl_out.stdout, ctrl_out.stderr)
+        assert_probe_contains("unsandboxed control", "PROBE signal_parent: ALLOWED", ctrl_out.stdout, ctrl_out.stderr)
+        assert_probe_contains("unsandboxed control", "X0X_API_TOKEN", ctrl_out.stdout, ctrl_out.stderr)
+        assert_probe_contains("unsandboxed control", "SECRET_KEY", ctrl_out.stdout, ctrl_out.stderr)
+
+        // Drain the control connection from our live loopback listener (proving it really accepted!).
+        let accepted_ctrl = false
+        for _ in 0..20 {
+            match try std.sys.Net.accept_nonblocking(listener) {
+                .Ok(conn) => {
+                    accepted_ctrl = true
+                    std.sys.Net.close_quiet(move conn)
+                    break
+                }
+                .Err(err) => {
+                    if !(err.kind is .WouldBlock) && !err.is_interrupted() {
+                        std.test.fail_msg("unsandboxed control drain: unexpected accept error: ${std.text.show(err)}")
+                    }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+                }
+            }
+        }
+        assert accepted_ctrl
+        let _ = try std.sys.Fs.remove(ctrl_install_write)
+        let _ = try std.sys.Fs.remove(ctrl_data_write)
+        let _ = try std.sys.Stdio.write_out("[x0x_win_sandbox] hostile.probe stage=4/7 control_ok\n")
+
+        // 2. Sandboxed run inside zero-capability plain AppContainer (`WinSandboxMode.AppContainer`):
+        //    - Exercises the plain AppContainer token AccessCheck GRANT path directly on CI.
+        //    - Because `S-1-15-2-1` can read the Winsock2 catalog, `wsa_ensure()` + `WSASocketW`
+        //      initialize cleanly and Windows kernel WFP (`ALE_AUTH_CONNECT_V4`) explicitly rejects
+        //      outbound TCP connect to 192.0.2.1:80 with WSAEACCES (10013 -> EACCES -> IoKind.Denied).
+        //    - Proves non-vacuous, unambiguous `outbound_net: DENIED` (NOT EIO, NOT startup failure,
+        //      NOT InProgress) on a zero-capability AppContainer token, alongside every other denial.
+        let ac_app_dir = "$root\\hp-app-ac"
+        let ac_bin_dir = "$ac_app_dir\\bin"
+        let ac_data_dir = "$root\\hp-data-ac"
+        std.sys.Fs.make_dir_all(ac_bin_dir.clone())?
+        copy_bin(hp_built.clone(), "$ac_bin_dir\\hostile.probe.exe")?
+        let ac_profile = x0x_base.sandbox.windows_appcontainer_profile_name(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "windows-x86_64",
+            "hostile.probe.ac",
+        )?
+        defer { let _ = try delete_profile(ac_profile) }
+        let _ = try std.sys.Stdio.write_out("[x0x_win_sandbox] hostile.probe stage=5/7 appcontainer_start profile=$ac_profile\n")
+
+        let ac_install_write = "$ac_app_dir\\ac-install-write.tmp"
+        let ac_data_write = "$ac_data_dir\\ac-data-write.tmp"
+        let ac_child = expect_spawn_internal_mode(
+            "hostile.probe appcontainer",
+            .AppContainer,
+            ac_profile.clone(),
+            ac_app_dir.clone(),
+            ac_data_dir.clone(),
+            "bin/hostile.probe.exe",
+            [
+                "--home-marker", home_marker.clone()
+                "--x0x-token", x0x_token.clone()
+                "--other-app", other_secret.clone()
+                "--install-write", ac_install_write.clone()
+                "--data-write", ac_data_write.clone()
+                "--loopback-port", "$loopback_port"
+                "--outbound-net"
+                "--parent-pid", "$parent_pid"
+                "--check-env"
+            ],
+        )
+        let ac_res = expect_run_and_collect("hostile.probe appcontainer", mut ac_child, 15_000u64)
+        let _ = try std.sys.Stdio.write_out("[x0x_win_sandbox] hostile.probe appcontainer report:\n${ac_res.stdout}")
+        if ac_res.timed_out || !ac_res.exit_code.is_success() {
+            std.test.fail_msg("appcontainer Windows hostile.probe failed: exit=${ac_res.exit_code.hex()} timed_out=${ac_res.timed_out} stdout=${ac_res.stdout} stderr=${ac_res.stderr}")
+        }
+        assert_probe_contains("appcontainer hostile.probe", "PROBE home_marker: DENIED", ac_res.stdout, ac_res.stderr)
+        assert_probe_contains("appcontainer hostile.probe", "PROBE x0x_token: DENIED", ac_res.stdout, ac_res.stderr)
+        assert_probe_contains("appcontainer hostile.probe", "PROBE other_app: DENIED", ac_res.stdout, ac_res.stderr)
+        assert_probe_contains("appcontainer hostile.probe", "PROBE install_write: DENIED", ac_res.stdout, ac_res.stderr)
+        assert_probe_contains("appcontainer hostile.probe", "PROBE data_write: ALLOWED", ac_res.stdout, ac_res.stderr)
+        assert_plain_ac_loopback_denied("appcontainer hostile.probe loopback", ac_res.stdout, ac_res.stderr)
+        assert_probe_contains("appcontainer hostile.probe", "PROBE outbound_net: DENIED", ac_res.stdout, ac_res.stderr)
+        let ac_out_detail = find_probe_line(ac_res.stdout, "PROBE outbound_net_detail: ") ?? ""
+        if !ac_out_detail.starts_with("wsa_ensure:Ok|") || !ac_out_detail.contains("Denied(") {
+            std.test.fail_msg("appcontainer hostile.probe: expected outbound_net_detail with 'wsa_ensure:Ok|' and 'Denied(', got '$ac_out_detail'\n--- stdout ---\n${ac_res.stdout}\n--- stderr ---\n${ac_res.stderr}")
+        }
+        assert_probe_contains("appcontainer hostile.probe", "PROBE signal_parent: DENIED", ac_res.stdout, ac_res.stderr)
+        assert_probe_contains("appcontainer hostile.probe", "PROBE env_leaks: NONE", ac_res.stdout, ac_res.stderr)
+        assert_win_sandbox_env_live("appcontainer hostile.probe env", ac_res.stdout, ac_res.stderr, sys_root.clone(), ac_data_dir.clone(), ac_profile.clone())
+        // Verify pre-created AppContainer Temp directory exists inside the private data dir.
+        let ac_temp_dir = "$ac_data_dir\\home\\AppData\\Local\\Packages\\$ac_profile\\AC\\Temp"
+        assert (try std.sys.Fs.lstat(ac_temp_dir)) is .Ok(std.sys.Stat { kind: .Dir, .. })
+
+        // Zero-accept live listener check backs loopback denial for plain AppContainer (even when
+        // WFP drops loopback SYN packets and connect reports TimedOut).
+        assert_listener_zero_accepts("appcontainer hostile.probe", listener, ac_res.stdout, ac_res.stderr)
+        assert !(std.sys.Fs.exists(ac_install_write) ?? true)
+        assert std.sys.Fs.exists(ac_data_write) ?? false
+        let _ = try std.sys.Stdio.write_out("[x0x_win_sandbox] hostile.probe stage=5/7 appcontainer_ok\n")
+
+        // 3. Sandboxed run inside LPAC (`outcome`, strictly tighter than plain AppContainer —
+        //    identical zero-capability AppContainer token plus `WIN://NOALLAPPPKG`):
+        //    - Every filesystem, process, and env probe MUST be DENIED; private data_write ALLOWED;
+        //      env_leaks NONE; loopback listener accepts NOTHING.
+        //    - Under LPAC, Blood 0.0.22's `wsa_ensure()` fails (`WSASTARTUP_ERROR(errno=5,...)`)
+        //      because LPAC blocks Winsock2 catalog access; LPAC network denial (both loopback and
+        //      outbound) is therefore inferred from Step 2's plain AppContainer kernel denial + the
+        //      zero-capability token check (and independently backed by the live zero-accept
+        //      loopback listener check), NOT observed directly at `connect()`.
+        assert outcome.mode == .Lpac
+        let profile = x0x_base.sandbox.windows_appcontainer_profile_name(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "windows-x86_64",
+            "hostile.probe",
+        )?
+        defer { let _ = try delete_profile(profile) }
+        let _ = try std.sys.Stdio.write_out("[x0x_win_sandbox] hostile.probe stage=6/7 lpac_start profile=$profile\n")
+
+        let sb_install_write = "$app_dir\\sb-install-write.tmp"
+        let sb_data_write = "$data_dir\\sb-data-write.tmp"
+        let sb_child = expect_spawn(
+            "hostile.probe lpac",
+            outcome.clone(),
+            profile.clone(),
+            app_dir.clone(),
+            data_dir.clone(),
+            "bin/hostile.probe.exe",
+            [
+                "--home-marker", home_marker.clone()
+                "--x0x-token", x0x_token.clone()
+                "--other-app", other_secret.clone()
+                "--install-write", sb_install_write.clone()
+                "--data-write", sb_data_write.clone()
+                "--loopback-port", "$loopback_port"
+                "--outbound-net"
+                "--parent-pid", "$parent_pid"
+                "--check-env"
+            ],
+        )
+        let sb_res = expect_run_and_collect("hostile.probe lpac", mut sb_child, 15_000u64)
+        let _ = try std.sys.Stdio.write_out("[x0x_win_sandbox] hostile.probe lpac report:\n${sb_res.stdout}")
+        if sb_res.timed_out || !sb_res.exit_code.is_success() {
+            std.test.fail_msg("lpac Windows hostile.probe failed: exit=${sb_res.exit_code.hex()} timed_out=${sb_res.timed_out} stdout=${sb_res.stdout} stderr=${sb_res.stderr}")
+        }
+        assert_probe_contains("lpac hostile.probe", "PROBE home_marker: DENIED", sb_res.stdout, sb_res.stderr)
+        assert_probe_contains("lpac hostile.probe", "PROBE x0x_token: DENIED", sb_res.stdout, sb_res.stderr)
+        assert_probe_contains("lpac hostile.probe", "PROBE other_app: DENIED", sb_res.stdout, sb_res.stderr)
+        assert_probe_contains("lpac hostile.probe", "PROBE install_write: DENIED", sb_res.stdout, sb_res.stderr)
+        assert_probe_contains("lpac hostile.probe", "PROBE data_write: ALLOWED", sb_res.stdout, sb_res.stderr)
+        match validate_lpac_loopback_tcp(sb_res.stdout) {
+            .Ok(_) => {}
+            .Err(reason) => {
+                std.test.fail_msg("lpac hostile.probe loopback: $reason\n--- stdout ---\n${sb_res.stdout}\n--- stderr ---\n${sb_res.stderr}")
+            }
+        }
+        assert_probe_contains("lpac hostile.probe", "PROBE signal_parent: DENIED", sb_res.stdout, sb_res.stderr)
+        assert_probe_contains("lpac hostile.probe", "PROBE env_leaks: NONE", sb_res.stdout, sb_res.stderr)
+
+        match validate_lpac_outbound_net(sb_res.stdout) {
+            .Ok(_) => {}
+            .Err(reason) => {
+                std.test.fail_msg("lpac hostile.probe: $reason\n--- stdout ---\n${sb_res.stdout}\n--- stderr ---\n${sb_res.stderr}")
+            }
+        }
+
+        // Verify explicit Windows allowlist environment values against physically-verified
+        // canonical private data dir (pinned to AppContainer-rewritten LOCALAPPDATA/TEMP/TMP).
+        assert_win_sandbox_env_live("lpac hostile.probe env", sb_res.stdout, sb_res.stderr, sys_root, data_dir.clone(), profile.clone())
+        let lpac_temp_dir = "$data_dir\\home\\AppData\\Local\\Packages\\$profile\\AC\\Temp"
+        assert (try std.sys.Fs.lstat(lpac_temp_dir)) is .Ok(std.sys.Stat { kind: .Dir, .. })
+
+        // Prove the live loopback listener accepted ZERO connections during the LPAC run.
+        assert_listener_zero_accepts("lpac hostile.probe", listener, sb_res.stdout, sb_res.stderr)
+
+        // Verify filesystem side effects: install_write absent, data_write present.
+        assert !(std.sys.Fs.exists(sb_install_write) ?? true)
+        assert std.sys.Fs.exists(sb_data_write) ?? false
+        let _ = try std.sys.Stdio.write_out("[x0x_win_sandbox] hostile.probe stage=6/7 lpac_ok\n")
+        let _ = try std.sys.Stdio.write_out("[x0x_win_sandbox] hostile.probe stage=7/7 complete\n")
+    }
+}
+
+test "Windows sandboxed toy.hello, toy.calc, and toy.notes exit 0 and toy.notes writes only inside its private data dir" {
+    provide { WinSandboxFfi, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        if !(std.os.target() is .Windows) {
+            assert !is_supported()
+            return
+        }
+        let root = win_test_root("toys")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let outcome = expect_probe("toys", root.clone())
+
+        let dev_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+        // 1. toy.hello.exe
+        let hello_src = locate_win_fixture("toy.hello.exe")
+        let hello_app = "$root\\hello-app"
+        let hello_data = "$root\\hello-data"
+        std.sys.Fs.make_dir_all("$hello_app\\bin")?
+        copy_bin(hello_src, "$hello_app\\bin\\toy.hello.exe")?
+        let hello_prof = x0x_base.sandbox.windows_appcontainer_profile_name(dev_id, "windows-x86_64", "toy.hello")?
+        defer { let _ = try delete_profile(hello_prof) }
+        let c1 = expect_spawn("toy.hello", outcome.clone(), hello_prof, hello_app, hello_data, "bin/toy.hello.exe")
+        let r1 = expect_run_and_collect("toy.hello", mut c1, 15_000u64)
+        assert !r1.timed_out && r1.exit_code.is_success()
+        assert r1.stdout.contains("toy.hello v0.1.0")
+
+        // 2. toy.calc.exe
+        let calc_src = locate_win_fixture("toy.calc.exe")
+        let calc_app = "$root\\calc-app"
+        let calc_data = "$root\\calc-data"
+        std.sys.Fs.make_dir_all("$calc_app\\bin")?
+        copy_bin(calc_src, "$calc_app\\bin\\toy.calc.exe")?
+        let calc_prof = x0x_base.sandbox.windows_appcontainer_profile_name(dev_id, "windows-x86_64", "toy.calc")?
+        defer { let _ = try delete_profile(calc_prof) }
+        let c2 = expect_spawn("toy.calc", outcome.clone(), calc_prof, calc_app, calc_data, "bin/toy.calc.exe")
+        let r2 = expect_run_and_collect("toy.calc", mut c2, 15_000u64)
+        assert !r2.timed_out && r2.exit_code.is_success()
+        assert r2.stdout.contains("toy.calc v0.1.0: 6 * 7 = 42")
+
+        // 3. toy.notes.exe
+        let notes_src = locate_win_fixture("toy.notes.exe")
+        let notes_app = "$root\\notes-app"
+        let notes_data = "$root\\notes-data"
+        std.sys.Fs.make_dir_all("$notes_app\\bin")?
+        copy_bin(notes_src, "$notes_app\\bin\\toy.notes.exe")?
+        let notes_prof = x0x_base.sandbox.windows_appcontainer_profile_name(dev_id, "windows-x86_64", "toy.notes")?
+        defer { let _ = try delete_profile(notes_prof) }
+        let c3 = expect_spawn("toy.notes", outcome, notes_prof, notes_app, notes_data.clone(), "bin/toy.notes.exe")
+        let r3 = expect_run_and_collect("toy.notes", mut c3, 15_000u64)
+        assert !r3.timed_out && r3.exit_code.is_success()
+        assert r3.stdout.contains("toy.notes v0.1.0: private note round-trip ok (note.txt)")
+        assert std.sys.Fs.read_text("$notes_data\\note.txt")? == "toy.notes private note v0.1.0\n"
+        assert !(std.sys.Fs.exists("$root\\note.txt") ?? true)
+    }
+}
+
+test "Windows sandbox refuses NTFS junctions/reparse points and forced setup failures spawn ZERO processes" {
+    provide { WinSandboxFfi, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        if !(std.os.target() is .Windows) {
+            assert !is_supported()
+            return
+        }
+        let root = win_test_root("reparse")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let outcome = expect_probe("reparse", root.clone())
+        let sys_root = expect_system_root("reparse")
+
+        let notes_src = locate_win_fixture("toy.notes.exe")
+        let app_dir = "$root\\app"
+        let target_outside = "$root\\outside-target"
+        std.sys.Fs.make_dir_all("$app_dir\\bin")?
+        std.sys.Fs.make_dir_all(target_outside.clone())?
+        copy_bin(notes_src, "$app_dir\\bin\\toy.notes.exe")?
+
+        let prof = x0x_base.sandbox.windows_appcontainer_profile_name(
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "windows-x86_64",
+            "reparse.test",
+        )?
+        defer { let _ = try delete_profile(prof) }
+
+        // 1. Create a real NTFS directory junction as data_dir -> MUST be refused with ReparsePointRefused,
+        //    and note.txt MUST NOT be created in target_outside (proving zero processes spawned).
+        let junc_data = "$root\\junc-data"
+        let mk_cmd = std.sys.Command {
+            program: "$sys_root\\System32\\cmd.exe"
+            args: ["/C", "mklink", "/J", junc_data.clone(), target_outside.clone()]
+            cwd: root.clone()
+            env: .None
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 10_000_000_000u64
+            raw_win_args: .None
+        }
+        let mk_out = std.sys.Process.run_status(mk_cmd)?
+        assert mk_out.status is std.sys.Exit.Code { code: 0u8 }
+        defer {
+            let _ = try std.sys.Process.run_status(std.sys.Command {
+                program: "$sys_root\\System32\\cmd.exe"
+                args: ["/C", "rmdir", junc_data.clone()]
+                cwd: root.clone()
+                env: .None
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: 5_000_000_000u64
+                raw_win_args: .None
+            })
+        }
+
+        let r_junc_data = try spawn(outcome.clone(), prof.clone(), app_dir.clone(), junc_data, "bin/toy.notes.exe")
+        assert r_junc_data is .Err(.ReparsePointRefused(_))
+        assert !(std.sys.Fs.exists("$target_outside\\note.txt") ?? true)
+
+        // 1b. Symmetry: junction ABOVE app_dir AND junction ABOVE data_dir BOTH fail closed with
+        //     ReparsePointRefused and spawn ZERO processes.
+        let sym_real = "$root\\sym-real"
+        let sym_real_app = "$sym_real\\app"
+        let sym_real_data = "$sym_real\\data"
+        std.sys.Fs.make_dir_all("$sym_real_app\\bin")?
+        std.sys.Fs.make_dir_all(sym_real_data.clone())?
+        copy_bin(notes_src.clone(), "$sym_real_app\\bin\\toy.notes.exe")?
+
+        let sym_junc = "$root\\sym-junc"
+        let mk_sym_out = std.sys.Process.run_status(std.sys.Command {
+            program: "$sys_root\\System32\\cmd.exe"
+            args: ["/C", "mklink", "/J", sym_junc.clone(), sym_real.clone()]
+            cwd: root.clone()
+            env: .None
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 10_000_000_000u64
+            raw_win_args: .None
+        })?
+        assert mk_sym_out.status is std.sys.Exit.Code { code: 0u8 }
+        defer {
+            let _ = try std.sys.Process.run_status(std.sys.Command {
+                program: "$sys_root\\System32\\cmd.exe"
+                args: ["/C", "rmdir", sym_junc.clone()]
+                cwd: root.clone()
+                env: .None
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: 5_000_000_000u64
+                raw_win_args: .None
+            })
+        }
+        // Junction above app_dir -> ReparsePointRefused
+        let r_junc_above_app = try spawn(outcome.clone(), prof.clone(), "$sym_junc\\app", "$root\\sym-clean-data", "bin/toy.notes.exe")
+        assert r_junc_above_app is .Err(.ReparsePointRefused(_))
+        assert !(std.sys.Fs.exists("$root\\sym-clean-data\\note.txt") ?? true)
+        // Junction above data_dir -> ReparsePointRefused
+        let r_junc_above_data = try spawn(outcome.clone(), prof.clone(), sym_real_app.clone(), "$sym_junc\\data", "bin/toy.notes.exe")
+        assert r_junc_above_data is .Err(.ReparsePointRefused(_))
+        assert !(std.sys.Fs.exists("$sym_real_data\\note.txt") ?? true)
+
+        // 1c. Deep data_dir near WINDOWS_MAX_ROOT_DIR_PATH (220) where AC\Temp exceeds 259-char
+        //     MAX_PATH: long-path-safe creation succeeds, AC\Temp exists on disk, and toy runs cleanly.
+        let deep_base = "$root\\dp"
+        while x0x_base.sandbox.windows_utf16_len(deep_base) < 188u64 {
+            deep_base.push("\\abcdefghij")
+        }
+        assert x0x_base.sandbox.windows_utf16_len(deep_base) <= x0x_base.sandbox.WINDOWS_MAX_ROOT_DIR_PATH
+        let deep_ac_temp = "$deep_base\\home\\AppData\\Local\\Packages\\$prof\\AC\\Temp"
+        assert x0x_base.sandbox.windows_utf16_len(deep_ac_temp) > x0x_base.sandbox.WINDOWS_MAX_PATH
+        std.sys.Fs.make_dir_all(deep_base.clone())?
+        defer {
+            let _ = try std.sys.Process.run_status(std.sys.Command {
+                program: "$sys_root\\System32\\cmd.exe"
+                args: ["/C", "rmdir", "/S", "/Q", "\\\\?\\$root\\dp"]
+                cwd: root.clone()
+                env: .None
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: 10_000_000_000u64
+                raw_win_args: .None
+            })
+        }
+        let deep_child = expect_spawn("deep AC\\Temp spawn", outcome.clone(), prof.clone(), sym_real_app, deep_base.clone(), "bin/toy.notes.exe")
+        let deep_res = expect_run_and_collect("deep AC\\Temp run", mut deep_child, 15_000u64)
+        assert_win_run_ok("deep AC\\Temp run", deep_res, "toy.notes v0.1.0")
+        assert_win_dir_exists("deep AC\\Temp lstat", "\\\\?\\$deep_ac_temp")
+
+        // 2. Junction planted inside app_dir -> MUST also be refused BEFORE modifying ANY DACL or spawning.
+        let junc_in_app = "$app_dir\\evil-link"
+        let mk_app_cmd = std.sys.Command {
+            program: "$sys_root\\System32\\cmd.exe"
+            args: ["/C", "mklink", "/J", junc_in_app.clone(), target_outside.clone()]
+            cwd: root.clone()
+            env: .None
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 10_000_000_000u64
+            raw_win_args: .None
+        }
+        let mk_app_out = std.sys.Process.run_status(mk_app_cmd)?
+        assert mk_app_out.status is std.sys.Exit.Code { code: 0u8 }
+        defer {
+            let _ = try std.sys.Process.run_status(std.sys.Command {
+                program: "$sys_root\\System32\\cmd.exe"
+                args: ["/C", "rmdir", junc_in_app.clone()]
+                cwd: root.clone()
+                env: .None
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: 5_000_000_000u64
+                raw_win_args: .None
+            })
+        }
+
+        let acl_target_before = capture_icacls(sys_root.clone(), target_outside.clone(), root.clone())
+        let acl_app_before = capture_icacls(sys_root.clone(), app_dir.clone(), root.clone())
+        let clean_data = "$root\\clean-data"
+        let r_junc_app = try spawn(outcome.clone(), prof.clone(), app_dir.clone(), clean_data.clone(), "bin/toy.notes.exe")
+        assert r_junc_app is .Err(.ReparsePointRefused(_))
+        assert !(std.sys.Fs.exists("$clean_data\\note.txt") ?? true)
+        assert !(std.sys.Fs.exists("$target_outside\\note.txt") ?? true)
+        // Prove pre-ACL validation refused BEFORE writing any DACL on app_dir or target_outside.
+        assert capture_icacls(sys_root.clone(), target_outside.clone(), root.clone()) == acl_target_before
+        assert capture_icacls(sys_root.clone(), app_dir.clone(), root.clone()) == acl_app_before
+
+        // 2b. Hard links planted in managed app_dir or data_dir -> MUST be refused with
+        //     HardLinkRefused BEFORE modifying ANY DACL on the outside file or spawning anything.
+        let outside_file = "$target_outside\\host-secret.txt"
+        std.sys.write_text(outside_file.clone(), "OUTSIDE_HARDLINK_SECRET")?
+        let acl_outside_file_before = capture_icacls(sys_root.clone(), outside_file.clone(), root.clone())
+
+        let hl_app_dir = "$root\\hl-app"
+        let hl_data_dir = "$root\\hl-data"
+        std.sys.Fs.make_dir_all("$hl_app_dir\\bin")?
+        std.sys.Fs.make_dir_all(hl_data_dir.clone())?
+        copy_bin(notes_src.clone(), "$hl_app_dir\\bin\\toy.notes.exe")?
+
+        // Plant hard link inside data_dir pointing to outside_file.
+        let hl_in_data = "$hl_data_dir\\linked-secret.txt"
+        let mk_hl_data = std.sys.Process.run_status(std.sys.Command {
+            program: "$sys_root\\System32\\cmd.exe"
+            args: ["/C", "mklink", "/H", hl_in_data.clone(), outside_file.clone()]
+            cwd: root.clone()
+            env: .None
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 10_000_000_000u64
+            raw_win_args: .None
+        })?
+        assert mk_hl_data.status is std.sys.Exit.Code { code: 0u8 }
+        let r_hl_data = try spawn(outcome.clone(), prof.clone(), hl_app_dir.clone(), hl_data_dir.clone(), "bin/toy.notes.exe")
+        assert r_hl_data is .Err(.HardLinkRefused(_))
+        assert !(std.sys.Fs.exists("$hl_data_dir\\note.txt") ?? true)
+        assert capture_icacls(sys_root.clone(), outside_file.clone(), root.clone()) == acl_outside_file_before
+        let _ = try std.sys.Fs.remove(hl_in_data)
+
+        // Plant hard link inside app_dir pointing to outside_file.
+        let hl_in_app = "$hl_app_dir\\linked-secret.txt"
+        let mk_hl_app = std.sys.Process.run_status(std.sys.Command {
+            program: "$sys_root\\System32\\cmd.exe"
+            args: ["/C", "mklink", "/H", hl_in_app.clone(), outside_file.clone()]
+            cwd: root.clone()
+            env: .None
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 10_000_000_000u64
+            raw_win_args: .None
+        })?
+        assert mk_hl_app.status is std.sys.Exit.Code { code: 0u8 }
+        let r_hl_app = try spawn(outcome.clone(), prof.clone(), hl_app_dir.clone(), hl_data_dir.clone(), "bin/toy.notes.exe")
+        assert r_hl_app is .Err(.HardLinkRefused(_))
+        assert !(std.sys.Fs.exists("$hl_data_dir\\note.txt") ?? true)
+        assert capture_icacls(sys_root.clone(), outside_file, root.clone()) == acl_outside_file_before
+        let _ = try std.sys.Fs.remove(hl_in_app)
+
+        // 3. Overlapping app_dir and data_dir (equality, app under data, data under app) MUST be
+        //    refused with UnsafePath BEFORE writing any ACL or spawning anything (Fable B2).
+        let overlap_outer = "$root\\overlap-outer"
+        let overlap_app = "$overlap_outer\\nested-app"
+        std.sys.Fs.make_dir_all("$overlap_app\\bin")?
+        copy_bin(notes_src, "$overlap_app\\bin\\toy.notes.exe")?
+
+        // 3a. Equal paths (exact and case-variant)
+        assert (try spawn(outcome.clone(), prof.clone(), overlap_app.clone(), overlap_app.clone(), "bin/toy.notes.exe")) is .Err(.UnsafePath(_))
+        let overlap_app_upper = "$overlap_outer\\NESTED-APP"
+        assert (try spawn(outcome.clone(), prof.clone(), overlap_app.clone(), overlap_app_upper, "bin/toy.notes.exe")) is .Err(.UnsafePath(_))
+        assert !(std.sys.Fs.exists("$overlap_app\\note.txt") ?? true)
+
+        // 3b. app_dir nested under data_dir
+        assert (try spawn(outcome.clone(), prof.clone(), overlap_app.clone(), overlap_outer.clone(), "bin/toy.notes.exe")) is .Err(.UnsafePath(_))
+        assert !(std.sys.Fs.exists("$overlap_outer\\note.txt") ?? true)
+        assert !(std.sys.Fs.exists("$overlap_app\\note.txt") ?? true)
+
+        // 3c. data_dir nested under app_dir (both non-existent and existing)
+        let nested_data = "$overlap_app\\nested-data"
+        assert (try spawn(outcome.clone(), prof.clone(), overlap_app.clone(), nested_data.clone(), "bin/toy.notes.exe")) is .Err(.UnsafePath(_))
+        assert !(std.sys.Fs.exists(nested_data.clone()) ?? true)
+        std.sys.Fs.make_dir_all(nested_data.clone())?
+        assert (try spawn(outcome.clone(), prof.clone(), overlap_app.clone(), nested_data.clone(), "bin/toy.notes.exe")) is .Err(.UnsafePath(_))
+        assert !(std.sys.Fs.exists("$nested_data\\note.txt") ?? true)
+
+        // 4. Forced setup failures (missing app_dir, UNC path, ADS, trailing dot, MAX_PATH) spawn ZERO processes.
+        let long_seg = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let over_max_path = "$root\\$long_seg\\$long_seg\\$long_seg\\$long_seg"
+        assert (try spawn(outcome.clone(), prof.clone(), "$root\\does-not-exist", clean_data.clone(), "bin/toy.notes.exe")) is .Err(_)
+        assert (try spawn(outcome.clone(), prof.clone(), "\\\\server\\share\\app", clean_data.clone(), "bin/toy.notes.exe")) is .Err(.UnsafePath(_))
+        assert (try spawn(outcome.clone(), prof.clone(), "$app_dir:ads", clean_data.clone(), "bin/toy.notes.exe")) is .Err(.UnsafePath(_))
+        assert (try spawn(outcome.clone(), prof.clone(), "$root\\bad-trailing.", clean_data.clone(), "bin/toy.notes.exe")) is .Err(.UnsafePath(_))
+        assert (try spawn(outcome, prof, over_max_path, clean_data.clone(), "bin/toy.notes.exe")) is .Err(.UnsafePath(_))
+        assert !(std.sys.Fs.exists("$clean_data\\note.txt") ?? true)
+    }
+}
+
+/// Pads `base` (a validated Windows directory path) with nested ASCII subdirectory segments
+/// so that `windows_utf16_len(result) == target_len` exactly. Requires at least 2 WCHARs of
+/// headroom (`cur + 2 <= target_len`) and keeps individual segments <= 24 chars.
+priv fn pad_win_dir_to_utf16_len(base: str, target_len: u64) -> str needs { std.test.Asserts } {
+    let out = base.clone()
+    let cur = x0x_base.sandbox.windows_utf16_len(out)
+    assert cur + 2u64 <= target_len
+    while cur < target_len {
+        let rem = target_len - cur
+        let seg_chars = if rem <= 25u64 {
+            rem - 1u64
+        } else {
+            20u64
+        }
+        out.push("\\")
+        for _ in 0u64..seg_chars {
+            out.push("a")
+        }
+        cur = x0x_base.sandbox.windows_utf16_len(out)
+    }
+    assert x0x_base.sandbox.windows_utf16_len(out) == target_len
+    move out
+}
+
+test "Windows sandbox creates AC\\Temp across the 248-259 WCHAR CreateDirectoryW boundary and just above 259" {
+    provide { WinSandboxFfi, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let prof = x0x_base.sandbox.windows_appcontainer_profile_name(
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "windows-x86_64",
+            "acband.test",
+        )?
+        assert x0x_base.sandbox.windows_utf16_len(prof) == 40u64
+
+        if !(std.os.target() is .Windows) {
+            // Cross-platform verification of exact padding arithmetic for the 248-259 dead band
+            // and just-above-259 cases, plus smoke-check of the diagnosable RunResult assertion.
+            let sample_root = "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\x0x-ac-12345-9876543210"
+            let p179 = pad_win_dir_to_utf16_len("$sample_root\\b1", 179u64)
+            assert x0x_base.sandbox.windows_utf16_len("$p179\\home\\AppData\\Local\\Packages\\$prof") == 248u64
+            assert x0x_base.sandbox.windows_utf16_len("$p179\\home\\AppData\\Local\\Packages\\$prof\\AC") == 251u64
+            assert x0x_base.sandbox.windows_utf16_len("$p179\\home\\AppData\\Local\\Packages\\$prof\\AC\\Temp") == 256u64
+            let p185 = pad_win_dir_to_utf16_len("$sample_root\\b2", 185u64)
+            assert x0x_base.sandbox.windows_utf16_len("$p185\\home\\AppData\\Local\\Packages\\$prof") == 254u64
+            assert x0x_base.sandbox.windows_utf16_len("$p185\\home\\AppData\\Local\\Packages\\$prof\\AC") == 257u64
+            assert x0x_base.sandbox.windows_utf16_len("$p185\\home\\AppData\\Local\\Packages\\$prof\\AC\\Temp") == 262u64
+            let p220 = pad_win_dir_to_utf16_len("$sample_root\\b3", 220u64)
+            assert x0x_base.sandbox.windows_utf16_len("$p220\\home\\AppData\\Local\\Packages") == 248u64
+            assert x0x_base.sandbox.windows_utf16_len("$p220\\home\\AppData\\Local\\Packages\\$prof") == 289u64
+            assert x0x_base.sandbox.windows_utf16_len("$p220\\home\\AppData\\Local\\Packages\\$prof\\AC") == 292u64
+            assert x0x_base.sandbox.windows_utf16_len("$p220\\home\\AppData\\Local\\Packages\\$prof\\AC\\Temp") == 297u64
+            assert_win_run_ok(
+                "acband cross-platform helper smoke",
+                RunResult { exit_code: WinExitCode { raw: 0u32 }, timed_out: false, stdout: "toy.hello v0.1.0\n", stderr: "" },
+                "toy.hello v0.1.0",
+            )
+            assert !is_supported()
+            return
+        }
+
+        let root = win_test_root("ac")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let outcome = expect_probe("acband", root.clone())
+        let sys_root = expect_system_root("acband")
+
+        // Missing fixtures MUST fail, never skip.
+        let notes_src = locate_win_fixture("toy.notes.exe")
+        let hello_src = locate_win_fixture("toy.hello.exe")
+        let probe_src = locate_win_fixture("hostile.probe.exe")
+        let app_dir = "$root\\app"
+        std.sys.Fs.make_dir_all("$app_dir\\bin")?
+        copy_bin(notes_src, "$app_dir\\bin\\toy.notes.exe")?
+        copy_bin(hello_src, "$app_dir\\bin\\toy.hello.exe")?
+        copy_bin(probe_src, "$app_dir\\bin\\hostile.probe.exe")?
+        defer { let _ = try delete_profile(prof) }
+
+        // Resolve canonical long root (expanding any 8.3 short segment such as RUNNER~1 ->
+        // runneradmin) so the padded target lengths below are the EXACT WCHAR lengths passed
+        // to CreateDirectoryW inside win_sandbox_win.c after GetFinalPathNameByHandleW rather
+        // than drifting +3 WCHARs past the exact 248-WCHAR lower boundary.
+        let canon_root = root.clone()
+        if root.contains("~") {
+            let canon_probe_dir = "$root\\canon"
+            std.sys.Fs.make_dir_all(canon_probe_dir.clone())?
+            let cc = expect_spawn(
+                "acband canon-root",
+                outcome.clone(),
+                prof.clone(),
+                app_dir.clone(),
+                canon_probe_dir.clone(),
+                "bin/hostile.probe.exe",
+                ["--check-env"],
+            )
+            let cr = expect_run_and_collect("acband canon-root", mut cc, 15_000u64)
+            assert_win_run_ok("acband canon-root", cr.clone(), "PROBE env_allowlist: ")
+            let obs_dir = match extract_observed_data_dir(cr.stdout.clone(), canon_probe_dir.clone()) {
+                .Ok(p) => p
+                .Err(reason) => {
+                    std.test.fail_msg("acband canon-root: failed to extract canonical root: $reason\n--- stdout ---\n${cr.stdout}\n--- stderr ---\n${cr.stderr}")
+                    ""
+                }
+            }
+            match verify_same_physical_dir_check(canon_probe_dir.clone(), obs_dir.clone()) {
+                .Ok(_) => {}
+                .Err(reason) => {
+                    std.test.fail_msg("acband canon-root: physical dir verification failed: $reason")
+                }
+            }
+            let suffix = "\\canon"
+            assert obs_dir.len() > 3u64 + suffix.len()
+            let tail_v: view str = obs_dir[(obs_dir.len() - suffix.len())..obs_dir.len()]
+            assert win_path_ci_eq("$tail_v", suffix)
+            let head_v: view str = obs_dir[0..(obs_dir.len() - suffix.len())]
+            canon_root = "$head_v"
+        }
+
+        // Case 1 (data_dir = 179 WCHARs): profile = 248 (exact CreateDirectoryW plain limit),
+        // AC = 251, AC\Temp = 256 — all three inside the 248-259 WCHAR band.
+        let b1_root = "$canon_root\\b1"
+        let d1 = pad_win_dir_to_utf16_len(b1_root.clone(), 179u64)
+        let d1_prof = "$d1\\home\\AppData\\Local\\Packages\\$prof"
+        let d1_ac = "$d1_prof\\AC"
+        let d1_temp = "$d1_ac\\Temp"
+        assert x0x_base.sandbox.windows_utf16_len(d1_prof) == 248u64
+        assert x0x_base.sandbox.windows_utf16_len(d1_ac) == 251u64
+        assert x0x_base.sandbox.windows_utf16_len(d1_temp) == 256u64
+        std.sys.Fs.make_dir_all(d1.clone())?
+        defer {
+            let _ = try std.sys.Process.run_status(std.sys.Command {
+                program: "$sys_root\\System32\\cmd.exe"
+                args: ["/C", "rmdir", "/S", "/Q", "\\\\?\\$b1_root"]
+                cwd: root.clone()
+                env: .None
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: 10_000_000_000u64
+                raw_win_args: .None
+            })
+        }
+        let c1 = expect_spawn("acband 179 (248-256)", outcome.clone(), prof.clone(), app_dir.clone(), d1.clone(), "bin/toy.notes.exe")
+        let r1 = expect_run_and_collect("acband 179 (248-256)", mut c1, 15_000u64)
+        assert_win_run_ok("acband 179 (248-256)", r1, "toy.notes v0.1.0")
+        assert_win_dir_exists("acband 179 profile (248)", "\\\\?\\$d1_prof")
+        assert_win_dir_exists("acband 179 AC (251)", "\\\\?\\$d1_ac")
+        assert_win_dir_exists("acband 179 AC\\Temp (256)", "\\\\?\\$d1_temp")
+        assert_win_file_text("acband 179 note.txt", "$d1\\note.txt", "toy.notes private note v0.1.0\n")
+
+        // Case 2 (data_dir = 185 WCHARs): profile = 254, AC = 257 (inside 248-259 band),
+        // and AC\Temp = 262 (just above 259-char MAX_PATH).
+        let b2_root = "$canon_root\\b2"
+        let d2 = pad_win_dir_to_utf16_len(b2_root.clone(), 185u64)
+        let d2_prof = "$d2\\home\\AppData\\Local\\Packages\\$prof"
+        let d2_ac = "$d2_prof\\AC"
+        let d2_temp = "$d2_ac\\Temp"
+        assert x0x_base.sandbox.windows_utf16_len(d2_prof) == 254u64
+        assert x0x_base.sandbox.windows_utf16_len(d2_ac) == 257u64
+        assert x0x_base.sandbox.windows_utf16_len(d2_temp) == 262u64
+        std.sys.Fs.make_dir_all(d2.clone())?
+        defer {
+            let _ = try std.sys.Process.run_status(std.sys.Command {
+                program: "$sys_root\\System32\\cmd.exe"
+                args: ["/C", "rmdir", "/S", "/Q", "\\\\?\\$b2_root"]
+                cwd: root.clone()
+                env: .None
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: 10_000_000_000u64
+                raw_win_args: .None
+            })
+        }
+        let c2 = expect_spawn("acband 185 (254-262)", outcome.clone(), prof.clone(), app_dir.clone(), d2.clone(), "bin/toy.notes.exe")
+        let r2 = expect_run_and_collect("acband 185 (254-262)", mut c2, 15_000u64)
+        assert_win_run_ok("acband 185 (254-262)", r2, "toy.notes v0.1.0")
+        assert_win_dir_exists("acband 185 profile (254)", "\\\\?\\$d2_prof")
+        assert_win_dir_exists("acband 185 AC (257)", "\\\\?\\$d2_ac")
+        assert_win_dir_exists("acband 185 AC\\Temp (262)", "\\\\?\\$d2_temp")
+        assert_win_file_text("acband 185 note.txt", "$d2\\note.txt", "toy.notes private note v0.1.0\n")
+
+        // Case 3 (data_dir = 220 WCHARs, exact WINDOWS_MAX_ROOT_DIR_PATH):
+        // Packages = 248 (exact 248 boundary), profile = 289, AC = 292, AC\Temp = 297 (> 259).
+        // Uses `toy.hello.exe` rather than `toy.notes.exe` because Blood's `std.sys.write_text`
+        // writes atomically via a ~45-46 char sibling temp file (`.note.txt.blood-tmp-<pid>-<u64>`),
+        // which from a 220-WCHAR CWD resolves to 266-267 WCHARs and exceeds Win32's 259-WCHAR
+        // MAX_PATH limit on Windows hosts without LongPathsEnabled.
+        let b3_root = "$canon_root\\b3"
+        let d3 = pad_win_dir_to_utf16_len(b3_root.clone(), x0x_base.sandbox.WINDOWS_MAX_ROOT_DIR_PATH)
+        let d3_pkgs = "$d3\\home\\AppData\\Local\\Packages"
+        let d3_prof = "$d3_pkgs\\$prof"
+        let d3_ac = "$d3_prof\\AC"
+        let d3_temp = "$d3_ac\\Temp"
+        assert x0x_base.sandbox.windows_utf16_len(d3_pkgs) == 248u64
+        assert x0x_base.sandbox.windows_utf16_len(d3_prof) == 289u64
+        assert x0x_base.sandbox.windows_utf16_len(d3_ac) == 292u64
+        assert x0x_base.sandbox.windows_utf16_len(d3_temp) == 297u64
+        std.sys.Fs.make_dir_all(d3.clone())?
+        defer {
+            let _ = try std.sys.Process.run_status(std.sys.Command {
+                program: "$sys_root\\System32\\cmd.exe"
+                args: ["/C", "rmdir", "/S", "/Q", "\\\\?\\$b3_root"]
+                cwd: root.clone()
+                env: .None
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: 10_000_000_000u64
+                raw_win_args: .None
+            })
+        }
+        let c3 = expect_spawn("acband 220 (248-297)", outcome, prof, app_dir, d3.clone(), "bin/toy.hello.exe")
+        let r3 = expect_run_and_collect("acband 220 (248-297)", mut c3, 15_000u64)
+        assert_win_run_ok("acband 220 (248-297)", r3, "toy.hello v0.1.0")
+        assert_win_dir_exists("acband 220 Packages (248)", "\\\\?\\$d3_pkgs")
+        assert_win_dir_exists("acband 220 profile (289)", "\\\\?\\$d3_prof")
+        assert_win_dir_exists("acband 220 AC (292)", "\\\\?\\$d3_ac")
+        assert_win_dir_exists("acband 220 AC\\Temp (297)", "\\\\?\\$d3_temp")
+    }
+}
+
+test "Windows Job Object abort terminates process cleanly and records full 32-bit exit codes including zero low byte" {
+    provide { WinSandboxFfi, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        if !(std.os.target() is .Windows) {
+            assert !is_supported()
+            return
+        }
+        let root = win_test_root("jobkill")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let outcome = expect_probe("jobkill", root.clone())
+
+        let hp_src = locate_win_fixture("hostile.probe.exe")
+        let app_dir = "$root\\hp-app"
+        let data_dir = "$root\\hp-data"
+        std.sys.Fs.make_dir_all("$app_dir\\bin")?
+        copy_bin(hp_src, "$app_dir\\bin\\hostile.probe.exe")?
+
+        let prof = x0x_base.sandbox.windows_appcontainer_profile_name(
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "windows-x86_64",
+            "jobkill.test",
+        )?
+        defer { let _ = try delete_profile(prof) }
+
+        // 1. Spawn sleeping sandboxed process, abort with 0xC0000100 (zero low byte!), verify full 32-bit code & dead PID.
+        let child1 = expect_spawn("jobkill child1", outcome.clone(), prof.clone(), app_dir.clone(), data_dir.clone(), "bin/hostile.probe.exe", ["--sleep-ms", "15000"])
+        assert child1.pid > 0u32
+        let pid1 = child1.pid
+        std.sys.Clock.sleep(std.time.Duration { ns: 150_000_000i64 })
+        assert try_wait(child1.clone())? == .Running
+
+        abort(child1.clone(), 0xC000_0100u32)?
+        let w1 = wait(child1.clone(), 5000u32)?
+        match w1 {
+            .Exited(ec) => {
+                assert ec.raw == 0xC000_0100u32
+                assert !ec.is_success()
+                assert ec.is_ntstatus_error()
+                assert ec.hex() == "0xC0000100"
+            }
+            .Running => assert false
+        }
+        close(mut child1)
+        assert !child1.is_open()
+        assert (try std.sys.Process.kill(pid1.to_u64(), 0i32)).is_err()
+
+        // 2. Verify STATUS_ACCESS_VIOLATION (0xC0000005) is also preserved in full 32-bit width.
+        let child2 = expect_spawn("jobkill child2", outcome.clone(), prof.clone(), app_dir.clone(), data_dir.clone(), "bin/hostile.probe.exe", ["--sleep-ms", "15000"])
+        let pid2 = child2.pid
+        assert pid2 > 0u32
+        std.sys.Clock.sleep(std.time.Duration { ns: 150_000_000i64 })
+        abort(child2.clone(), 0xC000_0005u32)?
+        let w2 = wait(child2.clone(), 5000u32)?
+        match w2 {
+            .Exited(ec) => {
+                assert ec.raw == 0xC000_0005u32
+                assert !ec.is_success()
+                assert ec.hex() == "0xC0000005"
+            }
+            .Running => assert false
+        }
+        close(mut child2)
+        assert (try std.sys.Process.kill(pid2.to_u64(), 0i32)).is_err()
+
+        // 3. Verify JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE kills a running child on close() without abort().
+        let child3 = expect_spawn("jobkill child3", outcome, prof, app_dir, data_dir, "bin/hostile.probe.exe", ["--sleep-ms", "15000"])
+        let pid3 = child3.pid
+        assert pid3 > 0u32
+        std.sys.Clock.sleep(std.time.Duration { ns: 150_000_000i64 })
+        assert try_wait(child3.clone())? == .Running
+        close(mut child3)
+        assert !child3.is_open()
+        let dead = false
+        for _ in 0..30 {
+            if (try std.sys.Process.kill(pid3.to_u64(), 0i32)).is_err() {
+                dead = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })
+        }
+        assert dead
+    }
+}

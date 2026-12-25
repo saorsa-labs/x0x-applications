@@ -1,13 +1,46 @@
 # x0x-applications
 
-Blood apps that talk to a local `x0xd` over HTTP. One package per folder in `apps/`.
+Blood apps that talk to a local `x0xd` over HTTP. One package per folder in `apps/`; shared
+Blood library packages live in `packages/` (`packages/x0x_base`, which stays 100% FFI-free, and
+`packages/x0x_win_sandbox`, which statically links the C11 Win32 AppContainer/LPAC sandbox shim on
+Windows with a no-op stub on macOS/Linux).
 
 - Blood syntax: `blood guide`, `blood guide std`, `blood guide list`.
 - After an edit: `blood check && blood test`. For a UI change, also `scripts/build.sh APP`,
   `scripts/package.sh APP` and `scripts/smoke.sh APP`, then look at `dist/pictures/`.
+- Every app in this repository MUST implement safe, verified auto-upgrade and MUST auto-install
+  `x0x`/`x0xd` on startup if missing (building on `packages/x0x_base`). Constellation's
+  auto-upgrade and `x0x` auto-install are a tracked follow-up; in App Store, startup journal
+  recovery, post-render startup health confirmation (`upgrade.confirm_startup_health`),
+  once-per-launch `x0x` auto-install / stopped-daemon startup, on-demand `ant` bootstrap
+  (`x0x_base.ant_bootstrap`), and the App Store self-upgrade engine + UI panel
+  (`apps/app-store/self_upgrade.blood`, `view.blood`, `main.blood`: automatic background
+  check/download/verify/stage, explicit two-step preview + "Apply & Restart" confirmation,
+  pre-apply trust re-verification, post-close swap + 60 s v1 watchdog, rollback/`bad_seq`
+  surfacing across `macos-aarch64`, `linux-x86_64`, `linux-aarch64`, and `windows-x86_64`) are
+  wired end-to-end into normal launches — staying inactive in shipped builds
+  while `ReleaseKeyPin.UnsetPreAlpha` and `ChecksumPin.UnsetPreAlpha` remain active with zero
+  network calls (`--picture` and `--help` remain strictly passive and offline), waiting only on
+  the real launch release-key pin for unattended auto-apply. App Store also provides signed
+  manifest publishing (`apps/app-store/publish.blood` + pre-alpha POC Publish panel with zero
+  Autonomi upload capability), confirmed `self_keyed` store joining, reviewer attestation and
+  manual heartbeat publishing, a Developer DM panel with held-request Accept Once / Drop and
+  opt-in crash incident reports (`apps/app-store/incident.blood`), fail-closed OS-sandboxed CLI
+  launching (`packages/x0x_base/sandbox.blood` on macOS Seatbelt / Linux `bwrap`,
+  `packages/x0x_win_sandbox` AppContainer/LPAC on Windows, `apps/app-store/launch.blood`, empty
+  shipped first-party allowlist `FIRST_PARTY_DEV_AGENTS_COUNT = 0`), payments core + UI
+  (`apps/app-store/payments.blood`,
+  `apps/app-store/payments_tests.blood`: Publish panel optional `payout_addr`/`recovery_key`
+  inputs, off-UI-thread local archive inspect, 5-minute bound read-only ANT/ETH cost estimates,
+  display-only external upload notice; Tip Developer POC simulation replacing the Donations stub
+  with pair-bound changed-payout acknowledgement, fail-closed `payout-pins.json`, 0% cut, hidden
+  totals, zero copy/QR/wallet/upload affordances), and a non-shipping local devnet proof harness
+  (`fixtures/toy-hello/`, `fixtures/toy-calc/`, `fixtures/toy-notes/`, `fixtures/hostile-probe/`,
+  `fixtures/upgrade-probe/`, `apps/app-store/devnet_runner.blood`, `scripts/devnet-proof.sh`).
 - The Blood version is pinned in `workspace.blood` and `scripts/toolchain.env`; change both, then
   run `blood pkg update`.
 - Pictures committed here come from `smoke.py`, never from a live network: real agent and space
   names are private.
-- Names from the network are untrusted. Pass them through `sky.clean` before drawing them.
+- Names from the network are untrusted. Pass them through `sky.clean` (or `x0x_base.text.clean`)
+  before drawing them.
 - Secrets are used only by jobs in the `release` environment in `release.yml`.

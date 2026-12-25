@@ -1,0 +1,390 @@
+/// On-demand, pin-gated bootstrapper for the Autonomi `ant` CLI.
+///
+/// Mirrors `x0x_base.bootstrap` with `ant`-specific security invariants:
+/// - `pinned_release()` remains `ChecksumPin.UnsetPreAlpha` in pre-alpha and fails closed
+///   BEFORE any network socket or HTTP request is opened.
+/// - Production entry points (`auto_install`, `auto_install_cancellable`) take NO URL, pin,
+///   or HTTP fetch-config overrides; no CLI flag, env var, or config file can bypass the pin.
+/// - Remote downloads always use a dedicated HTTPS-only `http.ClientFetchConfig`
+///   (`allow_http: false, allow_private_ips: false`).
+/// - The compiled-in SHA-256 pin is the sole authenticity gate (`ant` has no release-manifest
+///   verifier). Archives are SHA-256 verified BEFORE decompression, extracted in pure Blood
+///   via `x0x_base.archive`, verified executable via `ant --version` (scrubbed env, 2s timeout),
+///   and atomically installed into `user_bin_dir` without overwriting an existing binary.
+/// - Triggered ONLY on demand after explicit user confirmation — never automatically at startup.
+namespace x0x_base.ant_bootstrap
+
+pub const PRODUCTION_RELEASE_BASE_URL: str = "https://github.com/maidsafe/autonomi/releases/download"
+pub const MAX_ARCHIVE_DOWNLOAD_BYTES: u64 = 100_663_296 // 96 MiB
+pub const PRE_ALPHA_DISABLED_MESSAGE: str = "ant auto-install disabled in pre-alpha: release checksum not pinned"
+
+@derive(Eq, Show)
+pub struct AntReleaseSpec {
+    pub version: str
+    pub repository: str
+    pub assets: Vec<x0x_base.bootstrap.AssetSpec>
+}
+
+@derive(Eq, Show)
+pub enum AntBootstrapError {
+    PinUnsetPreAlpha
+    UnsupportedPlatform
+    AlreadyInstalled(str)
+    UnsafeUrl(str)
+    DownloadFailed(str)
+    HashMismatch
+    ArchiveInvalid(x0x_base.archive.ArchiveError)
+    MissingBinary(str)
+    VerifyFailed(str)
+    InstallFailed(str)
+    Cancelled
+}
+
+@derive(Eq, Show)
+pub struct AntInstallResult {
+    pub version: str
+    pub ant_path: str
+    pub sha256: str
+    pub detected_version: str
+}
+
+/// Pinned pre-alpha `ant` CLI release description.
+/// Checksums remain `UnsetPreAlpha` until release artifacts are pinned.
+pub fn pinned_release() -> AntReleaseSpec {
+    AntReleaseSpec {
+        version: "0.3.4-beta.2"
+        repository: "maidsafe/autonomi"
+        assets: [
+            x0x_base.bootstrap.AssetSpec { os: .MacOs, arch: .Arm64, filename: "ant-0.3.4-beta.2-aarch64-apple-darwin.tar.gz", sha256: .UnsetPreAlpha }
+            x0x_base.bootstrap.AssetSpec { os: .MacOs, arch: .X64, filename: "ant-0.3.4-beta.2-x86_64-apple-darwin.tar.gz", sha256: .UnsetPreAlpha }
+            x0x_base.bootstrap.AssetSpec { os: .Linux, arch: .X64, filename: "ant-0.3.4-beta.2-x86_64-unknown-linux-musl.tar.gz", sha256: .UnsetPreAlpha }
+            x0x_base.bootstrap.AssetSpec { os: .Linux, arch: .Arm64, filename: "ant-0.3.4-beta.2-aarch64-unknown-linux-musl.tar.gz", sha256: .UnsetPreAlpha }
+            x0x_base.bootstrap.AssetSpec { os: .Windows, arch: .X64, filename: "ant-0.3.4-beta.2-x86_64-pc-windows-msvc.zip", sha256: .UnsetPreAlpha }
+        ]
+    }
+}
+
+pub fn asset_for(spec: AntReleaseSpec, os: std.os.Os, arch: x0x_base.bootstrap.Arch) -> Option<x0x_base.bootstrap.AssetSpec> {
+    for a in spec.assets {
+        if a.os == os && a.arch == arch { return .Some(a.clone()) }
+    }
+    .None
+}
+
+pub fn binary_name(os: std.os.Os) -> str {
+    match os {
+        .Windows => "ant.exe"
+        _ => "ant"
+    }
+}
+
+pub fn install_path(os: std.os.Os, homes: x0x_base.places.Homes) -> str {
+    let dir = x0x_base.places.user_bin_dir(os, homes)
+    if dir.is_empty() { return "" }
+    let name = binary_name(os)
+    match os {
+        .Windows => std.path.join_in(.Windows, dir, name)
+        _ => std.path.join_in(.Posix, dir, name)
+    }
+}
+
+/// Human-readable status summary for the compiled-in `ant` pin on the current host.
+pub fn pin_status_summary(os: std.os.Os, arch: Option<x0x_base.bootstrap.Arch>) -> str {
+    let a = match arch {
+        .Some(v) => v
+        .None => return "ant auto-install unavailable: unsupported host architecture"
+    }
+    let spec = pinned_release()
+    match asset_for(spec, os, a) {
+        .None => "ant auto-install unavailable: unsupported host platform"
+        .Some(asset) => match asset.sha256 {
+            .UnsetPreAlpha => PRE_ALPHA_DISABLED_MESSAGE
+            .Pinned(hex) => "ant v${spec.version} pinned (${x0x_base.text.short_id(hex, 12)}...)"
+        }
+    }
+}
+
+// ============================================================================
+// Runtime execution pipeline (production entry point hardcodes pinned_release
+// + HTTPS; loopback test seam is strictly `priv` inside `x0x_base.ant_bootstrap`)
+// ============================================================================
+
+priv enum DownloadPolicy {
+    ProductionHttps
+    LoopbackTestOnly
+}
+
+priv fn parse_port_str(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 5 { return .None }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let n = std.num.parse_u64(s) ?? 0
+    if n == 0 || n > 65535 { return .None }
+    .Some(n)
+}
+
+priv fn is_strict_loopback_test_url(url: str) -> bool {
+    let prefix = "http://127.0.0.1:"
+    if !url.starts_with(prefix) { return false }
+    let rest_v: view str = url[prefix.len()..url.len()]
+    let rest = "$rest_v"
+    if rest.is_empty() { return false }
+    let slash_pos: Option<u64> = .None
+    for i in 0..rest.len() {
+        if rest.byte(i) == '/' {
+            slash_pos = .Some(i)
+            break
+        }
+    }
+    let sp = match slash_pos {
+        .Some(idx) => idx
+        .None => return false
+    }
+    let port_v: view str = rest[0..sp]
+    if parse_port_str("$port_v").is_none() { return false }
+    let path_v: view str = rest[sp..rest.len()]
+    let path = "$path_v"
+    if path.len() < 2 { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b <= 0x20u8 || b >= 0x7Fu8 || b == '@' || b == '?' || b == '#' || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_download_url(url: str, policy: DownloadPolicy) fails { AntBootstrapError } {
+    match policy {
+        .ProductionHttps => {
+            if !url.starts_with("https://") {
+                fail AntBootstrapError.UnsafeUrl("production ant release downloads require https://")
+            }
+        }
+        .LoopbackTestOnly => {
+            if !is_strict_loopback_test_url(url) {
+                fail AntBootstrapError.UnsafeUrl("test fixture downloads must target http://127.0.0.1:<port>/<path>")
+            }
+        }
+    }
+}
+
+priv fn download_bytes(
+    url: str,
+    policy: DownloadPolicy,
+    max_bytes: u64,
+) -> Vec<u8> needs { http.Client } fails { AntBootstrapError } {
+    validate_download_url(url, policy)?
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 600_000, idle_ms: 30_000 })
+        .with_max_response_bytes(max_bytes)
+    let rcfg = http.RedirectConfig {
+        max_redirects: 5u32
+        strip_sensitive_cross_origin: true
+        allow_https_downgrade: false
+    }
+    let resp = try { http.execute_with_redirects(req, rcfg)? } catch {
+        _ => fail AntBootstrapError.DownloadFailed("failed to download $url")
+    }
+    if resp.status != 200u16 {
+        fail AntBootstrapError.DownloadFailed("unexpected HTTP status ${resp.status} for $url")
+    }
+    if resp.body.len() > max_bytes {
+        fail AntBootstrapError.DownloadFailed("downloaded payload exceeds limit")
+    }
+    move resp.body
+}
+
+priv fn ends_with_path_name(entry_path: str, filename: str) -> bool {
+    if entry_path == filename { return true }
+    let suffix = "/$filename"
+    entry_path.ends_with(suffix)
+}
+
+priv fn find_extracted_file(entries: Vec<x0x_base.archive.ArchiveEntry>, tree_dir: str, filename: str) -> Option<str> {
+    for e in entries {
+        if e.kind == .RegularFile && ends_with_path_name(e.path, filename) {
+            return .Some(std.path.join(tree_dir, e.path))
+        }
+    }
+    .None
+}
+
+priv fn cleanup_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+/// Internal runtime pipeline. Reachable ONLY from `namespace x0x_base.ant_bootstrap`
+/// (production `auto_install` + `ant_bootstrap_tests.blood`).
+priv fn run_install_pipeline(
+    spec: AntReleaseSpec,
+    os: std.os.Os,
+    arch: x0x_base.bootstrap.Arch,
+    homes: x0x_base.places.Homes,
+    base_url: str,
+    fetch_cfg: http.ClientFetchConfig,
+    policy: DownloadPolicy,
+    env_vars: Vec<(str, str)>,
+    nonce: str,
+    is_cancelled: () -> bool,
+) -> AntInstallResult needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { AntBootstrapError } {
+    let asset = match asset_for(spec.clone(), os, arch) {
+        .Some(a) => a
+        .None => fail AntBootstrapError.UnsupportedPlatform
+    }
+    // Check ChecksumPin BEFORE any network request or filesystem mutation.
+    let expected_hex = match asset.sha256.clone() {
+        .UnsetPreAlpha => fail AntBootstrapError.PinUnsetPreAlpha
+        .Pinned(h) => h
+    }
+    if expected_hex.len() != 64 || !std.enc.is_lower_hex(expected_hex) {
+        fail AntBootstrapError.HashMismatch
+    }
+    if is_cancelled() {
+        fail AntBootstrapError.Cancelled
+    }
+
+    let bin_dir = x0x_base.places.user_bin_dir(os, homes.clone())
+    let ant_dest = install_path(os, homes)
+    if bin_dir.is_empty() || ant_dest.is_empty() {
+        fail AntBootstrapError.InstallFailed("cannot determine user bin directory")
+    }
+    // Never overwrite an existing ant install.
+    if std.sys.Fs.exists(ant_dest) ?? false {
+        fail AntBootstrapError.AlreadyInstalled("ant already exists at $ant_dest")
+    }
+
+    let format = match x0x_base.archive.detect_format(asset.filename) {
+        .Some(f) => f
+        .None => fail AntBootstrapError.ArchiveInvalid(x0x_base.archive.ArchiveError.UnsupportedArchiveFormat)
+    }
+
+    let archive_url = "$base_url/ant-v${spec.version}/${asset.filename}"
+    let archive_bytes = provide { http.ClientFetch(fetch_cfg) } {
+        download_bytes(archive_url, policy, MAX_ARCHIVE_DOWNLOAD_BYTES)?
+    }
+
+    if is_cancelled() {
+        fail AntBootstrapError.Cancelled
+    }
+
+    // Compiled-in SHA-256 pin is the sole authenticity gate for ant; check BEFORE staging/extract.
+    if !x0x_base.bootstrap.verify_pin(archive_bytes.view_of(), asset.sha256) {
+        fail AntBootstrapError.HashMismatch
+    }
+
+    try { std.sys.Fs.make_dir_all(bin_dir)? } catch {
+        _ => fail AntBootstrapError.InstallFailed("failed to create user bin directory $bin_dir")
+    }
+    let flavor: std.path.PathFlavor = match os {
+        .Windows => .Windows
+        _ => .Posix
+    }
+    let raw_nonce = x0x_base.bootstrap.sanitize_stage_nonce(nonce, 24)
+    let clean_nonce = if raw_nonce.is_empty() {
+        x0x_base.bootstrap.sanitize_stage_nonce(x0x_base.bootstrap.generate_stage_nonce(bin_dir), 24)
+    } else {
+        move raw_nonce
+    }
+    let stage_dir = std.path.join_in(flavor, bin_dir, ".ant-stage-$clean_nonce")
+    try { std.sys.Fs.create_dir_mode(stage_dir, 0x01C0u32)? } catch {
+        _ => fail AntBootstrapError.InstallFailed("failed to create unique staging directory")
+    }
+
+    let tree_dir = std.path.join_in(flavor, stage_dir, "tree")
+    let extracted = match try x0x_base.archive.extract_archive_bytes(format, archive_bytes.view_of(), tree_dir) {
+        .Ok(entries) => entries
+        .Err(err) => {
+            cleanup_dir_quiet(stage_dir)
+            fail AntBootstrapError.ArchiveInvalid(err)
+        }
+    }
+
+    if is_cancelled() {
+        cleanup_dir_quiet(stage_dir)
+        fail AntBootstrapError.Cancelled
+    }
+
+    let bin_name = binary_name(os)
+    let staged_ant = match find_extracted_file(extracted, tree_dir, bin_name) {
+        .Some(p) => p
+        .None => {
+            cleanup_dir_quiet(stage_dir)
+            fail AntBootstrapError.MissingBinary("archive missing $bin_name")
+        }
+    }
+
+    // Verify the extracted ant binary executes cleanly with scrubbed env (`ant --version`).
+    let detected_version = match x0x_base.ant.probe_program_with_env(staged_ant, env_vars) {
+        .Available(ver) => ver
+        .NotInstalled(why) | .Trouble(why) => {
+            cleanup_dir_quiet(stage_dir)
+            fail AntBootstrapError.VerifyFailed("extracted ant failed --version verification: $why")
+        }
+    }
+
+    if is_cancelled() {
+        cleanup_dir_quiet(stage_dir)
+        fail AntBootstrapError.Cancelled
+    }
+
+    if std.sys.Fs.exists(ant_dest) ?? false {
+        cleanup_dir_quiet(stage_dir)
+        fail AntBootstrapError.AlreadyInstalled("ant appeared before install swap")
+    }
+
+    try { std.sys.Fs.rename(staged_ant, ant_dest)? } catch {
+        _ => {
+            cleanup_dir_quiet(stage_dir)
+            fail AntBootstrapError.InstallFailed("failed to atomically install $bin_name")
+        }
+    }
+
+    cleanup_dir_quiet(stage_dir)
+
+    AntInstallResult {
+        version: spec.version.clone()
+        ant_path: move ant_dest
+        sha256: move expected_hex
+        detected_version: move detected_version
+    }
+}
+
+/// Production entry point for cancellable on-demand `ant` bootstrap.
+/// Hardcodes `pinned_release()`, `PRODUCTION_RELEASE_BASE_URL`, and HTTPS-only
+/// `x0x_base.bootstrap.production_fetch_config()`. Takes NO URL, pin, or HTTP config overrides.
+/// In pre-alpha (`UnsetPreAlpha`), fails closed immediately before any network call.
+pub fn auto_install_cancellable(
+    os: std.os.Os,
+    arch: x0x_base.bootstrap.Arch,
+    homes: x0x_base.places.Homes,
+    env_vars: Vec<(str, str)>,
+    is_cancelled: () -> bool,
+) -> AntInstallResult needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { AntBootstrapError } {
+    let bin_dir = x0x_base.places.user_bin_dir(os, homes.clone())
+    let nonce = x0x_base.bootstrap.generate_stage_nonce(bin_dir)
+    run_install_pipeline(
+        pinned_release(),
+        os,
+        arch,
+        homes,
+        PRODUCTION_RELEASE_BASE_URL,
+        x0x_base.bootstrap.production_fetch_config(),
+        DownloadPolicy.ProductionHttps,
+        env_vars,
+        nonce,
+        is_cancelled,
+    )?
+}
+
+/// Production entry point for on-demand `ant` bootstrap.
+pub fn auto_install(
+    os: std.os.Os,
+    arch: x0x_base.bootstrap.Arch,
+    homes: x0x_base.places.Homes,
+    env_vars: Vec<(str, str)>,
+) -> AntInstallResult needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { AntBootstrapError } {
+    auto_install_cancellable(os, arch, homes, env_vars, || -> bool { false })?
+}

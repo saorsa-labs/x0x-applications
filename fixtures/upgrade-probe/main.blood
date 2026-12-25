@@ -1,0 +1,244 @@
+/// Non-shipping cross-OS test fixture for proving real-process self-upgrade swap,
+/// detached child survival after parent exit, cross-process lock exclusivity,
+/// startup health confirmation, early-crash rollback, and timeout rollback on all
+/// four CI legs (macos-arm64, linux-x64, linux-arm64, windows-x64).
+namespace upgrade_probe
+
+@derive(std.Json, Eq, Show)
+struct JournalWire {
+    pub status: str
+    pub seq: u64
+    pub previous_seq: u64
+    pub live_path: str
+    pub previous_path: str
+    pub staged_path: str
+    pub sha256_hex: str
+    pub started_at: u64
+    pub deadline: u64
+    pub bad_seq: Option<u64> = .None
+    pub bad_seqs: Vec<u64> = []
+    pub reason: Option<str> = .None
+    pub rollback_notice_seen: bool = false
+}
+
+priv fn write_marker_atomic(path: str, text: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let bytes = std.bytes.Bytes.with_capacity(text.len())
+    bytes.push_str(text)
+    let _ = try std.sys.Fs.write_atomic(path, bytes.view_of())
+}
+
+priv fn parse_u64_default(s: str, def: u64) -> u64 {
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    parsed ?? def
+}
+
+priv fn sleep_bounded_until_stop(stop_file: str, max_ms: u64) needs { std.sys.Clock, std.sys.Fs } {
+    let slept: u64 = 0
+    while slept < max_ms {
+        if !stop_file.is_empty() {
+            if (std.sys.Fs.exists(stop_file) ?? false) {
+                return
+            }
+        }
+        let step = std.num.min(50u64, max_ms - slept)
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        slept += step
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let mode = ""
+    let marker = ""
+    let ready_file = ""
+    let stop_file = ""
+    let pid_file = ""
+    let journal_path = ""
+    let lock_path = ""
+    let staged_path = ""
+    let prev_path = ""
+    let expected_seq: u64 = 0
+    let delay_ms: u64 = 400
+    let hold_ms: u64 = 1500
+    let crash_code: u8 = 42u8
+
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) {
+        if a == "--spawn-detached-and-exit"
+            || a == "--detached-worker"
+            || a == "--hold-lock"
+            || a == "--v2-confirm"
+            || a == "--crash-exit"
+            || a == "--hang"
+            || a == "--relaunch-marker"
+            || a == "--self-rename-swap"
+        {
+            mode = a.clone()
+        } else if a == "--marker" {
+            if std.sys.Env.arg(i + 1) is .Some(v) { marker = v.clone(); i += 1 }
+        } else if a == "--ready-file" {
+            if std.sys.Env.arg(i + 1) is .Some(v) { ready_file = v.clone(); i += 1 }
+        } else if a == "--stop-file" {
+            if std.sys.Env.arg(i + 1) is .Some(v) { stop_file = v.clone(); i += 1 }
+        } else if a == "--pid-file" {
+            if std.sys.Env.arg(i + 1) is .Some(v) { pid_file = v.clone(); i += 1 }
+        } else if a == "--journal" {
+            if std.sys.Env.arg(i + 1) is .Some(v) { journal_path = v.clone(); i += 1 }
+        } else if a == "--lock-path" {
+            if std.sys.Env.arg(i + 1) is .Some(v) { lock_path = v.clone(); i += 1 }
+        } else if a == "--staged" {
+            if std.sys.Env.arg(i + 1) is .Some(v) { staged_path = v.clone(); i += 1 }
+        } else if a == "--prev" {
+            if std.sys.Env.arg(i + 1) is .Some(v) { prev_path = v.clone(); i += 1 }
+        } else if a == "--seq" {
+            if std.sys.Env.arg(i + 1) is .Some(v) { expected_seq = parse_u64_default(v, 0u64); i += 1 }
+        } else if a == "--delay-ms" {
+            if std.sys.Env.arg(i + 1) is .Some(v) { delay_ms = parse_u64_default(v, 400u64); i += 1 }
+        } else if a == "--hold-ms" {
+            if std.sys.Env.arg(i + 1) is .Some(v) { hold_ms = parse_u64_default(v, 1500u64); i += 1 }
+        } else if a == "--exit-code" {
+            if std.sys.Env.arg(i + 1) is .Some(v) {
+                let c = parse_u64_default(v, 42u64)
+                if c <= 255 { crash_code = c.to_u8() }
+                i += 1
+            }
+        }
+        i += 1
+    }
+
+    let my_pid = std.sys.Process.pid()
+    let my_path = try { std.sys.Process.self_path()? } catch { _ => "" }
+
+    // 1. Parent spawns a detached child, records child's PID, and immediately exits 0.
+    if mode == "--spawn-detached-and-exit" {
+        if my_path.is_empty() || marker.is_empty() {
+            return 2u8
+        }
+        let cmd = std.sys.command(my_path)
+        std.sys.arg(mut cmd, "--detached-worker")
+        std.sys.arg(mut cmd, "--marker")
+        std.sys.arg(mut cmd, marker)
+        std.sys.arg(mut cmd, "--delay-ms")
+        std.sys.arg(mut cmd, "$delay_ms")
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null
+            stdout: .Null
+            stderr: .Null
+            own_group: true
+            reset_sigpipe: true
+            detached: true
+        }
+        let child = match try std.sys.spawn_io(cmd, opts) {
+            .Ok(c) => c
+            .Err(_) => return 3u8
+        }
+        match (move child).detach() {
+            .Ok(child_pid) => {
+                write_marker_atomic(pid_file, "$child_pid")
+                return 0u8
+            }
+            .Err(std.sys.IoDetachError { child: c, .. }) => {
+                (move c).abort()
+                return 4u8
+            }
+        }
+    }
+
+    // 2. Detached child waits past parent exit, writes survival marker, exits 0.
+    if mode == "--detached-worker" {
+        let capped_delay = std.num.min(delay_ms, 5000u64)
+        std.sys.Clock.sleep(std.time.millis(capped_delay.to_i64()))
+        write_marker_atomic(marker, "SURVIVED_PARENT_EXIT:$my_pid")
+        return 0u8
+    }
+
+    // 3. Cross-process exclusive lock holder (bounded by hold_ms or stop_file).
+    if mode == "--hold-lock" {
+        if lock_path.is_empty() { return 2u8 }
+        let fd = match try std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreate) {
+            .Ok(f) => f
+            .Err(_) => return 3u8
+        }
+        if (try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)).is_err() {
+            let _ = try std.sys.Fs.close(move fd)
+            return 4u8
+        }
+        write_marker_atomic(ready_file, "LOCKED:$my_pid")
+        let capped = std.num.min(hold_ms, 10_000u64)
+        sleep_bounded_until_stop(stop_file, capped)
+        let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)
+        let _ = try std.sys.Fs.close(move fd)
+        return 0u8
+    }
+
+    // 4. Upgraded v2 process confirms startup health in journal, writes marker, stays alive briefly.
+    if mode == "--v2-confirm" {
+        if journal_path.is_empty() || expected_seq == 0 {
+            return 2u8
+        }
+        let text_opt: Option<str> = try std.sys.Fs.read_text(journal_path.clone())
+        let text = match text_opt {
+            .Some(t) => t
+            .None => return 3u8
+        }
+        let j = match try std.json.decode<JournalWire>(text) {
+            .Ok(v) => v
+            .Err(_) => return 4u8
+        }
+        if j.status != "pending_health" || j.seq != expected_seq {
+            return 5u8
+        }
+        j.status = "applied"
+        j.reason = .None
+        let enc = std.json.encode<JournalWire>(j)
+        let buf = std.bytes.Bytes.with_capacity(enc.len())
+        buf.push_str(enc)
+        if (try std.sys.Fs.write_atomic(journal_path, buf.view_of())).is_err() {
+            return 6u8
+        }
+        write_marker_atomic(marker, "V2_CONFIRMED:$my_pid:$my_path")
+        let capped = std.num.min(hold_ms, 5000u64)
+        sleep_bounded_until_stop(stop_file, capped)
+        return 0u8
+    }
+
+    // 5. Crashing v2 exits immediately without confirming health.
+    if mode == "--crash-exit" {
+        write_marker_atomic(marker, "V2_CRASHING:$my_pid")
+        return crash_code
+    }
+
+    // 6. Hanging v2 stays alive without confirming health (bounded so it can never orphan CI).
+    if mode == "--hang" {
+        write_marker_atomic(ready_file, "V2_HANGING:$my_pid")
+        let capped = std.num.min(hold_ms, 15_000u64)
+        sleep_bounded_until_stop(stop_file, capped)
+        return 0u8
+    }
+
+    // 7. Relaunched restored v1 writes confirmation marker and exits cleanly.
+    if mode == "--relaunch-marker" {
+        write_marker_atomic(marker, "RELAUNCHED_V1:$my_pid:$my_path")
+        return 0u8
+    }
+
+    // 8. Self-rename swap: THIS running executable renames its OWN self_path() -> prev_path
+    //    and renames staged_path -> self_path(), proving in-place running-exe swap on Windows.
+    if mode == "--self-rename-swap" {
+        if my_path.is_empty() || staged_path.is_empty() || prev_path.is_empty() {
+            return 2u8
+        }
+        if (try std.sys.Fs.rename(my_path.clone(), prev_path)).is_err() {
+            return 10u8
+        }
+        if (try std.sys.Fs.rename(staged_path, my_path.clone())).is_err() {
+            let _ = try std.sys.Fs.rename(prev_path, my_path)
+            return 11u8
+        }
+        write_marker_atomic(marker, "SELF_RENAMED_OK:$my_pid:$my_path")
+        return 0u8
+    }
+
+    let _ = try std.sys.Stdio.write_out("upgrade.probe v0.1.0\n")
+    0u8
+}

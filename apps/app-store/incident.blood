@@ -1,0 +1,507 @@
+/// Opt-in crash/incident report builder, fail-closed sensitive-content detector, and
+/// strict parser (`deny_unknown_fields`) for `apps/app-store`.
+///
+/// Safety invariants:
+/// - Transport is strictly a confirmed DM (via `x0x_base.dm` preview/confirm flow).
+///   NEVER published to a store key, NEVER sent over gossip, NEVER uploaded to Autonomi,
+///   and has ZERO Web-of-Trust rank effect.
+/// - Builder takes explicit allowed fields, NEVER a serialized `LaunchRecord`.
+/// - Excludes stdout/stderr, env, host paths, tokens, wallet keys, timestamps, `backend`,
+///   and `duration_ms`.
+/// - Note is strictly capped at `<= 256` scalar characters (`x0x_base.text.clean_capped`).
+/// - Encoded JSON is strictly bounded at `<= 2048` UTF-8 bytes and round-trip verified
+///   through `@std.Json(deny_unknown_fields)`.
+/// - Fails closed (`IncidentError.SensitiveContentDetected`) if any secret, bearer token,
+///   wallet key, or host-path pattern is detected in the note or composed JSON.
+/// - Never auto-built, never auto-sent, and never written back to `launch-records.jsonl`.
+namespace x0x_app_store.incident
+
+pub const INCIDENT_SCHEMA: str = "x0x-app-store.incident.v1"
+pub const INCIDENT_KIND: str = "crash_report"
+pub const MAX_INCIDENT_REPORT_BYTES: u64 = 2048
+pub const MAX_INCIDENT_NOTE_CHARS: u64 = 256
+
+@derive(Eq, Show)
+pub enum IncidentError {
+    InvalidInput(str)
+    NotACrashRecord
+    SensitiveContentDetected(str)
+    PayloadTooLarge { len: u64, limit: u64 }
+    ParseFailed(str)
+}
+
+/// Wire JSON schema for an opt-in incident report sent over confirmed DM.
+/// Strictly denies unknown fields; excludes timestamps, `backend`, `duration_ms`,
+/// stdout/stderr, env, host paths, and tokens.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct IncidentReportWire {
+    pub schema: str
+    pub kind: str
+    pub app_id: str
+    pub dev_agent_id: str
+    pub seq: u64
+    pub target: str
+    pub ant_id: str
+    pub sha256: str
+    pub exit_kind: str
+    pub exit_value: i32
+    pub os: str
+    pub os_arch: str
+    pub note: Option<str> = .None
+}
+
+/// Explicit prefill fields extracted from a matching local crash record on user click.
+/// Drops `backend`, `started_at_ms`, `finished_at_ms`, and `duration_ms`.
+@derive(Eq, Show)
+pub struct CrashPrefill {
+    pub app_id: str
+    pub dev_agent_id: str
+    pub seq: u64
+    pub target: str
+    pub ant_id: str
+    pub sha256: str
+    pub exit_kind: str
+    pub exit_value: i32
+}
+
+pub fn os_name_for(os: std.os.Os) -> str {
+    match os {
+        .MacOs => "macos"
+        .Linux => "linux"
+        .Windows => "windows"
+        _ => "unknown"
+    }
+}
+
+pub fn os_arch_name_for(arch: Option<x0x_base.bootstrap.Arch>) -> str {
+    match arch {
+        .Some(.Arm64) => "aarch64"
+        .Some(.X64) => "x86_64"
+        .None => "unknown"
+    }
+}
+
+pub fn current_os_name() -> str {
+    os_name_for(std.os.target())
+}
+
+pub fn current_os_arch_name() -> str {
+    os_arch_name_for(x0x_base.bootstrap.current_arch())
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c >= 65u32 && c <= 90u32 {
+            std.text.push_scalar(mut out, c + 32u32)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_letter(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn has_windows_drive_path(s: str) -> bool {
+    if s.len() < 3 { return false }
+    for i in 0..(s.len() - 2) {
+        let b0 = s.byte(i)
+        let b1 = s.byte(i + 1)
+        let b2 = s.byte(i + 2)
+        if is_ascii_letter(b0) && b1 == ':' && (b2 == '\\' || b2 == '/') {
+            let boundary_ok = if i == 0 {
+                true
+            } else {
+                !is_ascii_alnum(s.byte(i - 1))
+            }
+            if boundary_ok {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_path_segment_byte(b: u8) -> bool {
+    if b <= 32u8 || b == 127u8 { return false }
+    if b == '/' || b == '\\' || b == '"' || b == '\'' || b == ',' || b == ';'
+        || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}'
+        || b == '<' || b == '>'
+    {
+        return false
+    }
+    true
+}
+
+priv fn has_absolute_posix_path(s: str) -> bool {
+    if s.len() < 3 { return false }
+    for i in 0..s.len() {
+        if s.byte(i) != '/' { continue }
+        let boundary_ok = if i == 0 {
+            true
+        } else {
+            let prev = s.byte(i - 1)
+            !is_ascii_alnum(prev) && prev != '.' && prev != '-' && prev != '_'
+        }
+        if !boundary_ok { continue }
+        let j = i + 1
+        while j < s.len() && is_path_segment_byte(s.byte(j)) {
+            j += 1
+        }
+        if j > i + 1 && j < s.len() && s.byte(j) == '/' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_long_bare_hex(s: str) -> bool {
+    let run: u64 = 0
+    for i in 0..s.len() {
+        if is_ascii_hex(s.byte(i)) {
+            run += 1
+            if run >= 32 {
+                return true
+            }
+        } else {
+            run = 0
+        }
+    }
+    false
+}
+
+priv fn has_long_0x_hex(s: str) -> bool {
+    if s.len() < 34 { return false }
+    let i: u64 = 0
+    while i + 2 < s.len() {
+        let b0 = s.byte(i)
+        let b1 = s.byte(i + 1)
+        if b0 == '0' && (b1 == 'x' || b1 == 'X') {
+            let run: u64 = 0
+            let j = i + 2
+            while j < s.len() && is_ascii_hex(s.byte(j)) {
+                run += 1
+                j += 1
+            }
+            if run >= 32 {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Fail-closed detector for host paths, auth headers/tokens, wallet/private keys,
+/// and environment/secret markers. Safe to run on both raw notes and composed JSON
+/// (does not flag legitimate 64-hex JSON IDs without `0x`; see `detect_sensitive_note_pattern`
+/// for note-only bare-hex screening). Returns `.Some(reason)` on any match.
+pub fn detect_sensitive_pattern(text: str) -> Option<str> {
+    for i in 0..text.len() {
+        if text.byte(i) == 0u8 {
+            return .Some("NUL byte detected")
+        }
+    }
+    if text.contains("AIza") {
+        return .Some("API key prefix detected")
+    }
+    if has_windows_drive_path(text) {
+        return .Some("Windows host path detected")
+    }
+    if text.contains("\\\\") {
+        return .Some("UNC host path detected")
+    }
+    if has_absolute_posix_path(text) {
+        return .Some("absolute POSIX host path detected")
+    }
+    if text.contains("~") {
+        return .Some("home-directory tilde ('~') detected")
+    }
+    if has_long_0x_hex(text) {
+        return .Some("hex secret / wallet key pattern (0x...) detected")
+    }
+
+    let lower = ascii_lower(text)
+    let path_needles: Vec<str> = [
+        "/users/"
+        "/home/"
+        "/var/"
+        "/tmp/"
+        "/etc/"
+        "/private/"
+        "/opt/"
+        "/root/"
+        "/volumes/"
+        "/library/"
+        "/proc/"
+        "/sys/"
+        "~/"
+        "~\\"
+        "$$home"
+        "$${home}"
+        "%userprofile%"
+        "%appdata%"
+        "%localappdata%"
+        "$$x0x_home"
+        ".x0x/"
+        ".x0x\\"
+        "api-token"
+        "api_token"
+        "api.port"
+        "launch-records.jsonl"
+        "devnet-manifest.json"
+    ]
+    for p in path_needles {
+        if lower.contains(p) {
+            return .Some("host path or local daemon file marker ('$p') detected")
+        }
+    }
+
+    let secret_needles: Vec<str> = [
+        "authorization:"
+        "bearer "
+        "secret_key"
+        "private_key"
+        "wallet_key"
+        "evm_private_key"
+        "x0x_api_token"
+        "-----begin "
+        "token="
+        "token:"
+        "secret="
+        "secret:"
+        "password="
+        "password:"
+        "ghp_"
+        "gho_"
+        "github_pat_"
+        "xoxb-"
+        "xoxp-"
+        "sk-proj-"
+        "sk-live-"
+        "sk-ant-"
+    ]
+    for s in secret_needles {
+        if lower.contains(s) {
+            return .Some("secret or credential marker ('$s') detected")
+        }
+    }
+    .None
+}
+
+/// Fail-closed note-only detector: runs all `detect_sensitive_pattern` checks PLUS refuses
+/// any contiguous run of 32+ bare hex characters (e.g. stripped EVM wallet private keys)
+/// which cannot be checked on the outer JSON because `dev_agent_id`/`ant_id`/`sha256` are 64-hex.
+pub fn detect_sensitive_note_pattern(note: str) -> Option<str> {
+    if detect_sensitive_pattern(note) is .Some(why) {
+        return .Some(move why)
+    }
+    if has_long_bare_hex(note) {
+        return .Some("bare hex secret / wallet key pattern (>= 32 contiguous hex chars) detected")
+    }
+    .None
+}
+
+/// Cleans an optional incident report note to `<= 256` scalar characters (idempotent, never 259).
+/// Fails closed if `raw` contains any sensitive path/secret/bare-hex pattern (checked BEFORE truncation).
+pub fn clean_incident_note(raw: str) -> Option<str> fails { IncidentError } {
+    if detect_sensitive_note_pattern(raw) is .Some(why) {
+        fail IncidentError.SensitiveContentDetected(move why)
+    }
+    let capped = x0x_base.text.clean_capped(raw, MAX_INCIDENT_NOTE_CHARS)
+    if capped.is_empty() {
+        return .None
+    }
+    if detect_sensitive_note_pattern(capped) is .Some(why) {
+        fail IncidentError.SensitiveContentDetected(move why)
+    }
+    .Some(move capped)
+}
+
+/// Extracts ONLY the allowed explicit fields from a local `LaunchRecord` crash entry.
+/// Refuses non-crash records (`code == 0`, `aborted`). Never carries `backend`, timestamps,
+/// or `duration_ms`.
+pub fn extract_crash_prefill(rec: x0x_app_store.launch.LaunchRecord) -> CrashPrefill fails { IncidentError } {
+    if !x0x_app_store.launch.is_crash_record(rec.clone()) {
+        fail IncidentError.NotACrashRecord
+    }
+    CrashPrefill {
+        app_id: rec.app_id.clone()
+        dev_agent_id: rec.dev_agent_id.clone()
+        seq: rec.seq
+        target: rec.target.clone()
+        ant_id: rec.ant_id.clone()
+        sha256: rec.sha256.clone()
+        exit_kind: rec.exit_kind.clone()
+        exit_value: rec.exit_value
+    }
+}
+
+/// Finds the most recent local crash record in `records` matching the selected listing's
+/// exact identity and digest (`dev_agent_id`, `app_id`, `seq`, `target`, `ant_id`, `sha256`).
+pub fn latest_crash_for_listing(
+    records: Vec<x0x_app_store.launch.LaunchRecord>,
+    app: x0x_app_store.catalog.AppListing,
+) -> Option<CrashPrefill> {
+    if app.source != .LiveStore || app.seq == 0 {
+        return .None
+    }
+    let found: Option<CrashPrefill> = .None
+    for rec in records {
+        if rec.dev_agent_id == app.dev_agent_id
+            && rec.app_id == app.id
+            && rec.seq == app.seq
+            && rec.target == app.target
+            && rec.ant_id == app.ant_id
+            && rec.sha256 == app.sha256
+        {
+            if (try extract_crash_prefill(rec)) is .Ok(prefill) {
+                found = .Some(move prefill)
+            }
+        }
+    }
+    move found
+}
+
+priv fn validate_report_fields(r: IncidentReportWire) fails { IncidentError } {
+    if r.schema != INCIDENT_SCHEMA {
+        fail IncidentError.InvalidInput("unsupported incident schema '${x0x_base.text.clean(r.schema, 48)}'")
+    }
+    if r.kind != INCIDENT_KIND {
+        fail IncidentError.InvalidInput("unsupported incident kind '${x0x_base.text.clean(r.kind, 32)}'")
+    }
+    if (try x0x_app_store.manifest.validate_app_id(r.app_id)).is_err() {
+        fail IncidentError.InvalidInput("invalid app_id")
+    }
+    if !x0x_app_store.manifest.is_64_lower_hex(r.dev_agent_id) {
+        fail IncidentError.InvalidInput("dev_agent_id must be 64 lowercase hex")
+    }
+    if r.seq == 0 {
+        fail IncidentError.InvalidInput("seq must be >= 1")
+    }
+    if !(x0x_app_store.manifest.check_target(r.target) is .Supported(_)) {
+        fail IncidentError.InvalidInput("target must be a supported v1 native target")
+    }
+    if !x0x_app_store.manifest.is_canonical_ant_id(r.ant_id) {
+        fail IncidentError.InvalidInput("ant_id must be canonical bare 64 lowercase hex")
+    }
+    if !x0x_app_store.manifest.is_64_lower_hex(r.sha256) {
+        fail IncidentError.InvalidInput("sha256 must be 64 lowercase hex")
+    }
+    if r.exit_kind == "code" {
+        if r.exit_value == 0i32 {
+            fail IncidentError.InvalidInput("exit_kind 'code' requires non-zero exit_value")
+        }
+    } else if r.exit_kind == "signal" {
+        if r.exit_value <= 0i32 {
+            fail IncidentError.InvalidInput("exit_kind 'signal' requires positive signal number")
+        }
+    } else if r.exit_kind == "ntstatus" {
+        if r.exit_value >= 0i32 {
+            fail IncidentError.InvalidInput("exit_kind 'ntstatus' requires negative i32 encoding (NTSTATUS >= 0x80000000)")
+        }
+    } else {
+        fail IncidentError.InvalidInput("exit_kind must be 'code', 'signal', or 'ntstatus'")
+    }
+    if r.os != "macos" && r.os != "linux" && r.os != "windows" && r.os != "unknown" {
+        fail IncidentError.InvalidInput("unsupported os value")
+    }
+    if r.os_arch != "aarch64" && r.os_arch != "x86_64" && r.os_arch != "unknown" {
+        fail IncidentError.InvalidInput("unsupported os_arch value")
+    }
+    if r.note is .Some(n) {
+        let count: u64 = 0
+        for _ in n.chars() { count += 1 }
+        if count > MAX_INCIDENT_NOTE_CHARS {
+            fail IncidentError.InvalidInput("note exceeds $MAX_INCIDENT_NOTE_CHARS characters")
+        }
+        if detect_sensitive_note_pattern(n) is .Some(why) {
+            fail IncidentError.SensitiveContentDetected(move why)
+        }
+    }
+}
+
+/// Parses and validates an incident report JSON payload with `@std.Json(deny_unknown_fields)`,
+/// enforcing `<= 2048` UTF-8 bytes, field invariants, and zero sensitive patterns.
+pub fn parse_incident_report(json_text: str) -> IncidentReportWire fails { IncidentError } {
+    if json_text.len() > MAX_INCIDENT_REPORT_BYTES {
+        fail IncidentError.PayloadTooLarge {
+            len: json_text.len()
+            limit: MAX_INCIDENT_REPORT_BYTES
+        }
+    }
+    if detect_sensitive_pattern(json_text) is .Some(why) {
+        fail IncidentError.SensitiveContentDetected(move why)
+    }
+    let parsed = try { std.json.decode<IncidentReportWire>(json_text)? } catch {
+        _ => fail IncidentError.ParseFailed("invalid incident report JSON (unknown or malformed fields)")
+    }
+    validate_report_fields(parsed.clone())?
+    move parsed
+}
+
+/// Builds a canonical opt-in incident report JSON string from explicit allowed fields
+/// (never from a serialized `LaunchRecord`). Fails closed on invalid fields, oversized
+/// payload (`> 2048` B), reserved daemon prefixes, or any detected secret/host-path pattern.
+pub fn build_incident_report_json(
+    app_id: str,
+    dev_agent_id: str,
+    seq: u64,
+    target: str,
+    ant_id: str,
+    sha256: str,
+    exit_kind: str,
+    exit_value: i32,
+    os_name: str,
+    os_arch: str,
+    raw_note: str = "",
+) -> (IncidentReportWire, str) fails { IncidentError } {
+    let cleaned_note = clean_incident_note(raw_note)?
+    let wire = IncidentReportWire {
+        schema: INCIDENT_SCHEMA
+        kind: INCIDENT_KIND
+        app_id: app_id.clone()
+        dev_agent_id: dev_agent_id.clone()
+        seq
+        target: target.clone()
+        ant_id: ant_id.clone()
+        sha256: sha256.clone()
+        exit_kind: exit_kind.clone()
+        exit_value
+        os: os_name.clone()
+        os_arch: os_arch.clone()
+        note: move cleaned_note
+    }
+    validate_report_fields(wire.clone())?
+    let json_text = std.json.encode<IncidentReportWire>(wire.clone())
+    if json_text.len() > MAX_INCIDENT_REPORT_BYTES {
+        fail IncidentError.PayloadTooLarge {
+            len: json_text.len()
+            limit: MAX_INCIDENT_REPORT_BYTES
+        }
+    }
+    if (try x0x_base.dm.validate_dm_message(json_text.clone())).is_err() {
+        fail IncidentError.InvalidInput("incident report failed DM payload safety validation")
+    }
+    if detect_sensitive_pattern(json_text.clone()) is .Some(why) {
+        fail IncidentError.SensitiveContentDetected(move why)
+    }
+    // Round-trip verify through deny_unknown_fields parser.
+    let reparsed = parse_incident_report(json_text.clone())?
+    if reparsed != wire {
+        fail IncidentError.ParseFailed("incident report failed round-trip equality check")
+    }
+    (move wire, move json_text)
+}

@@ -52,11 +52,21 @@ pub fn space_of(name: str) -> str {
 /// One gossip topic. `up` is bytes a second over the last minute.
 pub struct Topic { pub name: str, pub total: u64, pub up: f64, pub subscribed: bool }
 
+/// Live rate and cumulative total for one gossip message type (e.g. `eager`, `ihave`, `iwant`, `graft`, `prune`).
+pub struct MsgKind { pub kind: str, pub total: u64, pub rate: f64 }
+
 /// Bytes a second with one machine.
 @derive(Copy)
 pub struct Flow { pub down: f64 = 0.0, pub up: f64 = 0.0 }
 
-pub struct Peer { pub machine: str, pub flow: Flow }
+pub struct Peer {
+    pub machine: str
+    pub flow: Flow
+    pub rtt_ms: Option<u64> = .None
+    pub loss_rate: Option<f64> = .None
+    pub mtu: Option<u64> = .None
+    pub congestion: u64 = 0
+}
 
 struct Seen { at: u64, bytes: Map<str, u64> }
 
@@ -70,10 +80,16 @@ pub struct Traffic {
     pub topics: Vec<Topic> = []
     /// Incoming gossip by x0xd's own classes, busiest first.
     pub classes: Vec<(str, f64)> = []
+    /// Outbound gossip by message type (`eager`, `ihave`, `iwant`, `graft`, `prune`, ...), busiest first.
+    pub out_kinds: Vec<MsgKind> = []
+    /// Inbound gossip by message type, busiest first.
+    pub in_kinds: Vec<MsgKind> = []
     pub uptime: u64 = 0
     pub cap: u64 = 0
     /// True once there are two topic readings to compare.
     pub rated: bool = false
+    /// Recent combined rate per machine for star-card sparklines.
+    peer_hist: Map<str, Vec<f64>> = Map.new<str, Vec<f64>>()
     last: Map<str, x0x_constellation.daemon.Wire> = Map.new<str, x0x_constellation.daemon.Wire>()
     last_at: u64 = 0
     seen: Vec<Seen> = []
@@ -81,6 +97,8 @@ pub struct Traffic {
 
 /// Readings kept for the graph: three minutes at one every two seconds.
 pub const PAST: u64 = 90
+/// Readings kept for each peer's sparkline.
+const PEER_PAST: u64 = 24
 /// Topic readings kept: a minute at one every ten seconds.
 const WINDOW: u64 = 7
 
@@ -99,7 +117,16 @@ pub fn Traffic.wires(mut t: Traffic, wires: [x0x_constellation.daemon.Wire], now
                 let flow = Flow { down: per_second(w.udp_rx_bytes - old.udp_rx_bytes, gap), up: per_second(w.udp_tx_bytes - old.udp_tx_bytes, gap) }
                 sum.down += flow.down
                 sum.up += flow.up
-                peers.push(Peer { machine: w.peer_id.clone(), flow: blend(t.flow(w.peer_id), flow) })
+                let blended = blend(t.flow(w.peer_id), flow)
+                peers.push(Peer {
+                    machine: w.peer_id.clone(), flow: blended
+                    rtt_ms: w.rtt_ms, loss_rate: w.packet_loss_rate
+                    mtu: w.current_mtu, congestion: w.congestion_events ?? 0
+                })
+                let hist: Vec<f64> = t.peer_hist.lookup(w.peer_id) ?? []
+                hist.push(blended.down + blended.up)
+                if hist.len() > PEER_PAST { let _ = hist.remove(0) ?? 0.0 }
+                t.peer_hist.insert(w.peer_id.clone(), move hist)
             }
         }
         next.insert(w.peer_id.clone(), w.clone())
@@ -135,15 +162,53 @@ pub fn Traffic.flow(t: Traffic, machine: str) -> Flow {
     Flow {}
 }
 
+/// Latest per-peer transport stats for `machine`, if connected.
+pub fn Traffic.peer(t: Traffic, machine: str) -> Option<Peer> {
+    for p in t.peers { if p.machine == machine { return .Some(p.clone()) } }
+    .None
+}
+
+/// Recent combined rate history for `machine`.
+pub fn Traffic.history(t: Traffic, machine: str) -> Vec<f64> {
+    t.peer_hist.lookup(machine) ?? []
+}
+
+/// Highest single sample (down or up) in the graph window.
+pub fn Traffic.peak(t: Traffic) -> f64 {
+    let most: f64 = 1.0
+    for p in t.past { most = std.num.max(most, std.num.max(p.down, p.up)) }
+    most
+}
+
+/// Fraction of the upload cap currently in use, in `[0.0, 1.0]`.
+pub fn Traffic.cap_share(t: Traffic) -> f32 {
+    if t.cap == 0 { return 0.0 }
+    std.num.min(1.0, (t.now.up / t.cap.to_f64()).to_f32())
+}
+
 /// Folds in the per-topic counters.
 pub fn Traffic.gossip(mut t: Traffic, g: x0x_constellation.daemon.Gossip, now: u64) {
     let bytes = Map.new<str, u64>()
     let subs = Set.new<str>()
+    let out_acc = Map.new<str, u64>()
+    let in_acc = Map.new<str, u64>()
     for s in g.subscribed_topics { let _ = subs.insert(s.topic_id_hex8.clone()) }
-    for r in g.outbound_by_topic_named { bytes.insert("up:${r.topic_id_hex8}", total(r.outbound)) }
+    for r in g.outbound_by_topic_named {
+        bytes.insert("up:${r.topic_id_hex8}", total(r.outbound))
+        add_kinds(mut out_acc, r.outbound)
+    }
     let names = g.inbound_by_topic.keys_view()
     let sums = g.inbound_by_topic.values_view()
-    for i in 0..names.len() { bytes.insert("in:${names[i]}", total(sums[i])) }
+    for i in 0..names.len() {
+        bytes.insert("in:${names[i]}", total(sums[i]))
+        add_kinds(mut in_acc, sums[i])
+    }
+    let ok_keys = out_acc.keys_view()
+    let ok_vals = out_acc.values_view()
+    for i in 0..ok_keys.len() { bytes.insert("mk_up:${ok_keys[i]}", ok_vals[i]) }
+    let ik_keys = in_acc.keys_view()
+    let ik_vals = in_acc.values_view()
+    for i in 0..ik_keys.len() { bytes.insert("mk_in:${ik_keys[i]}", ik_vals[i]) }
     if t.seen.len() > 0 && g.uptime_secs < t.uptime { t.seen.clear() }
     t.uptime = g.uptime_secs
     t.cap = if g.upload_cap.enabled { g.upload_cap.cap_bytes_per_sec } else { 0 }
@@ -151,6 +216,8 @@ pub fn Traffic.gossip(mut t: Traffic, g: x0x_constellation.daemon.Gossip, now: u
     let shown = Set.new<str>()
     let topics: Vec<Topic> = []
     let classes: Vec<(str, f64)> = []
+    let out_kinds: Vec<MsgKind> = []
+    let in_kinds: Vec<MsgKind> = []
     {
         for r in g.outbound_by_topic_named {
             let _ = shown.insert(r.topic_id_hex8.clone())
@@ -167,14 +234,57 @@ pub fn Traffic.gossip(mut t: Traffic, g: x0x_constellation.daemon.Gossip, now: u
             let key = "in:$class"
             classes.push((class.clone(), rate(t.seen, key, bytes.lookup(key) ?? 0, now)))
         }
+        for i in 0..ok_keys.len() {
+            let k = ok_keys[i]
+            let v = ok_vals[i]
+            if v > 0 { out_kinds.push(MsgKind { kind: k.clone(), total: v, rate: rate(t.seen, "mk_up:$k", v, now) }) }
+        }
+        for i in 0..ik_keys.len() {
+            let k = ik_keys[i]
+            let v = ik_vals[i]
+            if v > 0 { in_kinds.push(MsgKind { kind: k.clone(), total: v, rate: rate(t.seen, "mk_in:$k", v, now) }) }
+        }
     }
     topics.sort_by({ a, b => busier(a.up, a.total, b.up, b.total) })
     classes.sort_by({ a, b => falling(a.1, b.1) })
+    out_kinds.sort_by({ a, b => busier(a.rate, a.total, b.rate, b.total) })
+    in_kinds.sort_by({ a, b => busier(a.rate, a.total, b.rate, b.total) })
     t.topics = move topics
     t.classes = move classes
+    t.out_kinds = move out_kinds
+    t.in_kinds = move in_kinds
     t.rated = t.seen.len() > 0
     t.seen.push(Seen { at: now, bytes: move bytes })
     if t.seen.len() > WINDOW { let _ = t.seen.remove(0) ?? Seen { at: 0, bytes: Map.new<str, u64>() } }
+}
+
+priv fn add_kinds(mut acc: Map<str, u64>, kinds: Map<str, x0x_constellation.daemon.Count>) {
+    let ks = kinds.keys_view()
+    let vs = kinds.values_view()
+    for i in 0..ks.len() {
+        let prev = acc.lookup(ks[i]) ?? 0
+        acc.insert(ks[i].clone(), prev + vs[i].bytes)
+    }
+}
+
+/// Number of peers currently reporting >2% packet loss.
+pub fn Traffic.lossy_peers(t: Traffic) -> u64 {
+    let n: u64 = 0
+    for p in t.peers {
+        if p.loss_rate is .Some(lr) { if lr > 0.02 { n += 1 } }
+    }
+    n
+}
+
+/// Fraction of outbound gossip rate spent on control/retry messages (`ihave`/`iwant`/`prune`).
+pub fn Traffic.overhead_share(t: Traffic) -> f32 {
+    let sum: f64 = 0.0
+    let ctrl: f64 = 0.0
+    for mk in t.out_kinds {
+        sum += mk.rate
+        if mk.kind == "ihave" || mk.kind == "iwant" || mk.kind == "prune" || mk.kind == "graft" { ctrl += mk.rate }
+    }
+    if sum <= 0.0 { 0.0 } else { std.num.min(1.0, (ctrl / sum).to_f32()) }
 }
 
 /// Bytes a second since the oldest kept reading. A topic that reading lacks started from zero.

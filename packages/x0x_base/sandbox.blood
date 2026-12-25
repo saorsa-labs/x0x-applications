@@ -1,0 +1,998 @@
+/// Cross-OS fail-closed CLI app sandbox backend for x0x applications.
+///
+/// Safety invariants:
+/// - Single `SandboxBackend` abstraction across macOS, Linux, and Windows.
+/// - macOS: `/usr/bin/sandbox-exec` by absolute path with a static compiled-in Seatbelt
+///   `(deny default)` profile passed via `-p`, canonical resolved paths (`Fs.resolve`) passed
+///   ONLY via `-D` argv entries (rejecting quotes/control characters), zero network (including
+///   loopback), zero Mach services, zero display, zero access to host `$HOME`, `~/.x0x`,
+///   `<data_dir>`, SSH keys, wallet files, or other apps' data, and a live self-test probe
+///   verifying that the sandbox actually denies outside file reads.
+/// - Linux: `bwrap` resolved strictly by fixed absolute paths (`/usr/bin/bwrap`, `/bin/bwrap`),
+///   never arbitrary `PATH`, with `--unshare-all --unshare-user --disable-userns
+///   --die-with-parent --new-session --cap-drop ALL --clearenv`, private `/tmp`, minimal
+///   read-only system binds, app install dir read-only at `/app`, per-app data dir read-write
+///   at `/data`, `--chdir /data`, and a live canary isolation probe so missing `bwrap` or
+///   Ubuntu 24.04 AppArmor userns restrictions fail closed.
+/// - Windows: honest fail-closed refusal (`UnsupportedPlatform`) that spawns nothing until
+///   AppContainer/LPAC lands in a separate FFI package; `x0x_base` stays FFI-free.
+/// - Exact child env allowlist ONLY (`HOME`, `TMPDIR` inside private per-app data dir,
+///   `PATH=/usr/bin:/bin`, `LANG=C.UTF-8`, `TERM=dumb`, `NO_COLOR=1`). Always explicit, never
+///   inherited.
+/// - Fail closed: missing or blocked primitive refuses with OS-specific install instructions
+///   (never suggesting disabling a system restriction). No unsandboxed fallback or override.
+namespace x0x_base.sandbox
+
+pub const MACOS_SANDBOX_EXEC: str = "/usr/bin/sandbox-exec"
+pub const LINUX_BWRAP_PRIMARY: str = "/usr/bin/bwrap"
+pub const LINUX_BWRAP_FALLBACK: str = "/bin/bwrap"
+
+pub const ENV_PATH_VALUE: str = "/usr/bin:/bin"
+pub const ENV_LANG_VALUE: str = "C.UTF-8"
+pub const ENV_TERM_VALUE: str = "dumb"
+pub const ENV_NO_COLOR_VALUE: str = "1"
+
+pub const PRIVATE_DIR_MODE: u32 = 0x01C0u32 // 0o700
+pub const PROBE_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+pub const WINDOWS_MAX_PATH: u64 = 259
+pub const WINDOWS_MAX_ROOT_DIR_PATH: u64 = 220
+pub const WINDOWS_MAX_PROBE_PARENT_PATH: u64 = 150
+pub const WINDOWS_PROFILE_PREFIX: str = "x0x.app."
+pub const WINDOWS_PROBE_PROFILE_PREFIX: str = "x0x.probe."
+
+/// Static compiled-in macOS Seatbelt profile for CLI apps.
+/// Paths are NEVER interpolated into this string; canonical resolved paths are passed
+/// exclusively via `-D APP_DIR=...`, `-D DATA_DIR=...`, `-D TMP_DIR=...` argv entries.
+/// Metadata reads are scoped strictly to the allowed subpaths (via `file-read*`) plus the
+/// fixed system ancestor directories dyld needs to resolve libraries, preventing `stat`/`lstat`
+/// probing of host paths such as `~/.x0x/api-token` or SSH keys.
+pub const MACOS_SEATBELT_PROFILE: str = "(version 1)\n(deny default)\n(allow process-exec (subpath (param \"APP_DIR\")))\n(allow process-fork)\n(allow signal (target self))\n(allow process-info-pidinfo (target self))\n(allow sysctl-read)\n(allow file-read-metadata\n    (literal \"/\")\n    (literal \"/usr\")\n    (literal \"/System\")\n    (literal \"/System/Library\")\n    (literal \"/System/Volumes\")\n    (literal \"/System/Volumes/Preboot\")\n    (literal \"/private\")\n    (literal \"/private/var\")\n    (literal \"/private/var/db\")\n    (literal \"/private/tmp\")\n    (literal \"/tmp\")\n    (literal \"/var\")\n    (literal \"/dev\")\n    (literal \"/Library\")\n    (literal \"/Users\"))\n(allow file-map-executable\n    (subpath (param \"APP_DIR\"))\n    (subpath \"/usr/lib\")\n    (subpath \"/System/Library/Frameworks\")\n    (subpath \"/System/Library/PrivateFrameworks\")\n    (subpath \"/System/Library/Dyld\")\n    (subpath \"/System/Cryptexes\")\n    (subpath \"/System/Volumes/Preboot/Cryptexes\")\n    (subpath \"/private/var/db/dyld\"))\n(allow file-read*\n    (literal \"/\")\n    (subpath (param \"APP_DIR\"))\n    (subpath (param \"DATA_DIR\"))\n    (subpath (param \"TMP_DIR\"))\n    (subpath \"/usr/lib\")\n    (subpath \"/usr/share/locale\")\n    (subpath \"/System/Library/Frameworks\")\n    (subpath \"/System/Library/PrivateFrameworks\")\n    (subpath \"/System/Library/Dyld\")\n    (subpath \"/System/Cryptexes\")\n    (subpath \"/System/Volumes/Preboot/Cryptexes\")\n    (subpath \"/private/var/db/dyld\")\n    (literal \"/dev/null\")\n    (literal \"/dev/zero\")\n    (literal \"/dev/urandom\")\n    (literal \"/dev/random\"))\n(allow file-write*\n    (subpath (param \"DATA_DIR\"))\n    (subpath (param \"TMP_DIR\"))\n    (literal \"/dev/null\"))\n(allow file-ioctl\n    (literal \"/dev/null\")\n    (literal \"/dev/urandom\")\n    (literal \"/dev/random\"))\n"
+
+@derive(Copy, Eq, Show)
+pub enum SandboxBackend {
+    MacOsSeatbelt
+    LinuxBwrap
+    WindowsLpac
+    WindowsAppContainer
+    WindowsUnsupported
+}
+
+@derive(Eq, Show)
+pub enum SandboxError {
+    UnsupportedPlatform(str)
+    MissingPrimitive { backend: SandboxBackend, instructions: str }
+    ProbeFailed { backend: SandboxBackend, reason: str, instructions: str }
+    UnsafePath(str)
+    IoError(str)
+}
+
+@derive(Eq, Show)
+pub struct SandboxInvocation {
+    pub backend: SandboxBackend
+    pub program: str
+    pub args: Vec<str>
+    pub cwd: str
+    pub env: Vec<str>
+    pub inner_home: str
+    pub inner_tmpdir: str
+    pub inner_entrypoint: str
+}
+
+/// Maps an operating system to its compiled-in sandbox backend.
+pub fn backend_for_os(os: std.os.Os) -> SandboxBackend {
+    match os {
+        .MacOs => .MacOsSeatbelt
+        .Linux => .LinuxBwrap
+        .Windows => .WindowsUnsupported
+        _ => .LinuxBwrap
+    }
+}
+
+/// Stable identifier recorded in local launch records.
+pub fn backend_id(backend: SandboxBackend) -> str {
+    match backend {
+        .MacOsSeatbelt => "macos-seatbelt"
+        .LinuxBwrap => "linux-bwrap"
+        .WindowsLpac => "windows-lpac"
+        .WindowsAppContainer => "windows-appcontainer"
+        .WindowsUnsupported => "windows-unsupported"
+    }
+}
+
+/// Human-readable backend name for the Launch confirmation card.
+pub fn backend_label(backend: SandboxBackend) -> str {
+    match backend {
+        .MacOsSeatbelt => "macOS Seatbelt (/usr/bin/sandbox-exec, deny-default)"
+        .LinuxBwrap => "Linux bubblewrap (bwrap --unshare-all, read-only /app)"
+        .WindowsLpac => "Windows Less Privileged AppContainer (LPAC, zero capabilities)"
+        .WindowsAppContainer => "Windows AppContainer (zero capabilities)"
+        .WindowsUnsupported => "Windows (unavailable: AppContainer/LPAC pending)"
+    }
+}
+
+/// Human-readable summary of default-deny containment rules shown before Confirm Launch.
+pub fn denial_summary() -> Vec<str> {
+    [
+        "Network: DENIED (all outbound and loopback 127.0.0.1)"
+        "Host files: DENIED (host $$HOME, ~/.x0x, api-token, SSH keys, wallets, other apps)"
+        "App directory: READ-ONLY (app cannot modify its own installed files)"
+        "Private data: READ-WRITE ONLY inside this app's isolated 0700 data directory"
+        "Processes & IPC: DENIED (no signalling/inspecting other processes, no D-Bus/Mach/display)"
+        "Environment: CLEAN ALLOWLIST ONLY (HOME, TMPDIR, PATH, LANG, TERM, NO_COLOR)"
+    ]
+}
+
+/// Valid multiline AppArmor profile granting `userns,` strictly to `/usr/bin/bwrap`
+/// on Ubuntu 24.04+ without disabling AppArmor or changing sysctls.
+pub const LINUX_BWRAP_APPARMOR_PROFILE: str = "abi <abi/4.0>,\ninclude <tunables/global>\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n  include if exists <local/bwrap>\n}"
+
+/// OS-specific install / troubleshooting instructions shown when a sandbox primitive is missing
+/// or blocked. Never suggests disabling a system security restriction.
+pub fn missing_primitive_instructions(backend: SandboxBackend) -> str {
+    match backend {
+        .MacOsSeatbelt => "macOS sandbox-exec was not found or failed self-test at /usr/bin/sandbox-exec. Verify macOS system integrity; unsandboxed execution is never permitted."
+        .LinuxBwrap => "bubblewrap (bwrap) is required at /usr/bin/bwrap or /bin/bwrap. Install it with your package manager (e.g. 'sudo apt install bubblewrap' on Debian/Ubuntu or 'sudo dnf install bubblewrap' on Fedora).\nOn Ubuntu 24.04+, if AppArmor restricts unprivileged user namespaces, an administrator can grant bwrap permission with a targeted AppArmor profile at /etc/apparmor.d/bwrap:\n$LINUX_BWRAP_APPARMOR_PROFILE\nLoad it with 'sudo apparmor_parser -r /etc/apparmor.d/bwrap'; do not disable AppArmor or change kernel.apparmor_restrict_unprivileged_userns."
+        .WindowsLpac | .WindowsAppContainer => "Windows AppContainer/LPAC sandboxing failed its self-test or is unavailable on this Windows host. Verify Windows security services (Firewall/Network Isolation and User Profile Service); unsandboxed execution is never permitted."
+        .WindowsUnsupported => "App launching on Windows is disabled in pre-alpha: Windows AppContainer/LPAC sandboxing is pending in a future release. Unsandboxed execution is never permitted."
+    }
+}
+
+/// OS-specific troubleshooting instructions shown when the sandbox binary exists but the
+/// isolation canary probe fails (putting the Ubuntu 24.04+ AppArmor step first on Linux).
+pub fn probe_failed_instructions(backend: SandboxBackend) -> str {
+    match backend {
+        .LinuxBwrap => "On Ubuntu 24.04+, if AppArmor restricts unprivileged user namespaces, grant /usr/bin/bwrap permission with a targeted AppArmor profile at /etc/apparmor.d/bwrap:\n$LINUX_BWRAP_APPARMOR_PROFILE\nLoad it with 'sudo apparmor_parser -r /etc/apparmor.d/bwrap'; do not disable AppArmor or change kernel.apparmor_restrict_unprivileged_userns.\nIf bubblewrap (bwrap) is missing or broken, install/reinstall it via your package manager (e.g. 'sudo apt install bubblewrap' or 'sudo dnf install bubblewrap')."
+        other => missing_primitive_instructions(other)
+    }
+}
+
+/// Validates a canonical host path passed into sandbox `-D` parameters or bind mounts.
+/// Rejects empty paths, relative paths, leading/trailing whitespace, quotes (`"`, `'`),
+/// backslashes, control chars, and `..` segments.
+pub fn validate_sandbox_path(path: str) fails { SandboxError } {
+    if path.is_empty() {
+        fail SandboxError.UnsafePath("sandbox path must not be empty")
+    }
+    if path.trim() != path {
+        fail SandboxError.UnsafePath("sandbox path must not have leading or trailing whitespace")
+    }
+    if path.byte(0) != '/' {
+        fail SandboxError.UnsafePath("sandbox path must be an absolute POSIX path")
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            fail SandboxError.UnsafePath("sandbox path contains a control character")
+        }
+        if b == '"' || b == '\'' || b == '\\' {
+            fail SandboxError.UnsafePath("sandbox path contains quote or backslash character")
+        }
+    }
+    let start: u64 = 0
+    for i in 0..=path.len() {
+        let at_end = i == path.len()
+        if at_end || path.byte(i) == '/' {
+            let seg: view str = path[start..i]
+            if seg == ".." {
+                fail SandboxError.UnsafePath("sandbox path must not contain '..'")
+            }
+            start = i + 1
+        }
+    }
+}
+
+/// Validates a relative entrypoint path inside an app directory (e.g. `bin/toy.hello`).
+pub fn validate_entrypoint_rel(rel: str) fails { SandboxError } {
+    if (try x0x_base.archive.validate_path(rel)).is_err() {
+        fail SandboxError.UnsafePath("entrypoint relative path failed archive path validation")
+    }
+    if rel.byte(0) == '-' {
+        fail SandboxError.UnsafePath("entrypoint relative path must not start with '-'")
+    }
+    for i in 0..rel.len() {
+        let b = rel.byte(i)
+        if b == '"' || b == '\'' || b == '\\' {
+            fail SandboxError.UnsafePath("entrypoint relative path contains quote or backslash")
+        }
+    }
+}
+
+/// Builds the exact 6-variable child environment allowlist.
+/// Contains ONLY `HOME`, `TMPDIR` (both inside private per-app data dir), `PATH=/usr/bin:/bin`,
+/// `LANG=C.UTF-8`, `TERM=dumb`, and `NO_COLOR=1`. Never inherits host env vars.
+pub fn build_child_env(home_dir: str, tmp_dir: str) -> Vec<str> fails { SandboxError } {
+    validate_sandbox_path(home_dir)?
+    validate_sandbox_path(tmp_dir)?
+    [
+        "HOME=$home_dir"
+        "TMPDIR=$tmp_dir"
+        "PATH=$ENV_PATH_VALUE"
+        "LANG=$ENV_LANG_VALUE"
+        "TERM=$ENV_TERM_VALUE"
+        "NO_COLOR=$ENV_NO_COLOR_VALUE"
+    ]
+}
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+/// Counts UTF-16 code units (`WCHAR` count) for `s`, matching Win32 `wcslen` after
+/// `MultiByteToWideChar(CP_UTF8, ...)`: BMP scalars (`<= U+FFFF`) count as 1 unit;
+/// supplementary-plane scalars (`> U+FFFF`, encoded as UTF-16 surrogate pairs) count as 2.
+pub fn windows_utf16_len(s: str) -> u64 {
+    let units: u64 = 0u64
+    for c in s.chars() {
+        if c > 0xFFFFu32 {
+            units += 2u64
+        } else {
+            units += 1u64
+        }
+    }
+    units
+}
+
+/// Pure Windows sandbox path validator.
+/// Requires a drive-rooted absolute path (`X:\...`), enforces `max_len` in UTF-16 code units
+/// (default `WINDOWS_MAX_PATH` = 259, matching Win32 `MAX_PATH` / C shim `wcslen`),
+/// and refuses UNC paths (`\\server\share`), device paths (`\\?\`, `\\.\`, `\??\`), forward slashes,
+/// alternate data streams (`:` after drive letter), control/quote/wildcard chars, `.` and `..` segments,
+/// empty segments (`\\`), trailing backslashes, trailing dots/spaces on any component, and reserved
+/// Windows DOS device names.
+pub fn validate_windows_sandbox_path(path: str, max_len: u64 = WINDOWS_MAX_PATH) fails { SandboxError } {
+    if path.is_empty() {
+        fail SandboxError.UnsafePath("Windows sandbox path must not be empty")
+    }
+    if path.trim() != path {
+        fail SandboxError.UnsafePath("Windows sandbox path must not have leading or trailing whitespace")
+    }
+    if windows_utf16_len(path) > max_len {
+        fail SandboxError.UnsafePath("Windows sandbox path exceeds MAX_PATH limit ($max_len chars)")
+    }
+    if path.len() < 4 || !is_ascii_letter(path.byte(0)) || path.byte(1) != ':' || path.byte(2) != '\\' {
+        fail SandboxError.UnsafePath("Windows sandbox path must be a non-root drive-rooted path (X:\\...)")
+    }
+    if path.byte(path.len() - 1) == '\\' {
+        fail SandboxError.UnsafePath("Windows sandbox path must not end with a trailing backslash")
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            fail SandboxError.UnsafePath("Windows sandbox path contains a control character")
+        }
+        if b == '/' || b == '"' || b == '\'' || b == '<' || b == '>' || b == '|' || b == '?' || b == '*' {
+            fail SandboxError.UnsafePath("Windows sandbox path contains a forbidden path character")
+        }
+        if i >= 2 && b == ':' {
+            fail SandboxError.UnsafePath("Windows sandbox path must not contain ':' (ADS refused)")
+        }
+    }
+    let start: u64 = 3
+    for i in 3..=path.len() {
+        let at_end = i == path.len()
+        if at_end || path.byte(i) == '\\' {
+            let seg_v: view str = path[start..i]
+            let seg = "$seg_v"
+            if seg.is_empty() {
+                fail SandboxError.UnsafePath("Windows sandbox path must not contain empty segments ('\\\\')")
+            }
+            if seg == "." || seg == ".." {
+                fail SandboxError.UnsafePath("Windows sandbox path must not contain '.' or '..' segments")
+            }
+            let last_b = seg.byte(seg.len() - 1)
+            if last_b == '.' || last_b == ' ' {
+                fail SandboxError.UnsafePath("Windows sandbox path component must not end with '.' or space")
+            }
+            if x0x_base.archive.is_windows_reserved_name(seg) {
+                fail SandboxError.UnsafePath("Windows sandbox path component is a reserved DOS device name")
+            }
+            start = i + 1
+        }
+    }
+}
+
+/// Validates a relative entrypoint path (forward-slash archive form, e.g. `bin/toy.hello.exe`)
+/// for Windows sandbox launch.
+pub fn validate_windows_entrypoint_rel(rel: str) fails { SandboxError } {
+    validate_entrypoint_rel(rel)?
+    if windows_utf16_len(rel) > WINDOWS_MAX_PATH {
+        fail SandboxError.UnsafePath("Windows entrypoint relative path exceeds MAX_PATH limit ($WINDOWS_MAX_PATH chars)")
+    }
+    for i in 0..rel.len() {
+        let b = rel.byte(i)
+        if b == ':' || b == '<' || b == '>' || b == '|' || b == '?' || b == '*' {
+            fail SandboxError.UnsafePath("Windows entrypoint relative path contains forbidden character")
+        }
+    }
+}
+
+/// Joins a validated Windows root directory (`base_win`) with a validated forward-slash relative
+/// entrypoint path (`rel_posix`), converting `/` to `\` and checking the combined path against
+/// `WINDOWS_MAX_PATH`. Iterates Unicode scalars so valid UTF-8 is always preserved.
+pub fn windows_join_rel(base_win: str, rel_posix: str) -> str fails { SandboxError } {
+    validate_windows_sandbox_path(base_win, WINDOWS_MAX_ROOT_DIR_PATH)?
+    validate_windows_entrypoint_rel(rel_posix)?
+    let out = base_win.clone()
+    out.push("\\")
+    for c in rel_posix.chars() {
+        if c == '/' {
+            out.push("\\")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    validate_windows_sandbox_path(out, WINDOWS_MAX_PATH)?
+    move out
+}
+
+/// Returns the isolated Windows `LOCALAPPDATA` directory `<data_dir>\home\AppData\Local`.
+pub fn windows_local_appdata_dir(data_dir: str) -> str fails { SandboxError } {
+    validate_windows_sandbox_path(data_dir, WINDOWS_MAX_ROOT_DIR_PATH)?
+    let out = "$data_dir\\home\\AppData\\Local"
+    validate_windows_sandbox_path(out, WINDOWS_MAX_PATH)?
+    move out
+}
+
+/// Builds the exact explicit Windows child environment allowlist (sorted case-insensitively
+/// by key for Win32 `CREATE_UNICODE_ENVIRONMENT` compatibility).
+/// Contains ONLY `HOME`, `LANG`, `LOCALAPPDATA`, `NO_COLOR`, `PATH` (`<SystemRoot>\System32`),
+/// `SystemRoot`, `TEMP`, `TERM`, `TMP`, `USERPROFILE`, and `WINDIR`. Never inherits host secrets.
+///
+/// Intentional lockstep mirror: `packages/x0x_win_sandbox/c/win_sandbox_win.c:build_unicode_env_block`
+/// builds the same 11-entry allowlist directly from kernel-verified final paths so `x0x_base`
+/// stays 100% FFI-free and C-internal canary probes stay self-contained. A cross-platform test
+/// in `packages/x0x_win_sandbox/win_sandbox_tests.blood` parses `win_sandbox_win.c` and pins
+/// both lists to identical ordered keys and constant values (`LANG`, `NO_COLOR`, `TERM`).
+///
+/// Note on Windows AppContainer/LPAC runtime rewriting:
+/// Even though the parent passes `LOCALAPPDATA=<data>\home\AppData\Local` and `TEMP`/`TMP=<data>\tmp`,
+/// Windows automatically rewrites those variables inside AppContainer/LPAC children to
+/// `LOCALAPPDATA=<data>\home\AppData\Local\Packages\<profile>\AC` and
+/// `TEMP`/`TMP=<data>\home\AppData\Local\Packages\<profile>\AC\Temp` (all strictly inside the
+/// private per-app data directory). `x0x_win_sandbox` pre-creates `...\AC\Temp` inside the
+/// private data directory (long-path-safe up to 512 WCHARs via `\\?\`, reparse-checked and
+/// ACL-protected, failing closed if even that limit is exceeded).
+pub fn build_windows_child_env(
+    system_root: str,
+    home_dir: str,
+    local_appdata_dir: str,
+    tmp_dir: str,
+) -> Vec<str> fails { SandboxError } {
+    validate_windows_sandbox_path(system_root, WINDOWS_MAX_ROOT_DIR_PATH)?
+    validate_windows_sandbox_path(home_dir, WINDOWS_MAX_PATH)?
+    validate_windows_sandbox_path(local_appdata_dir, WINDOWS_MAX_PATH)?
+    validate_windows_sandbox_path(tmp_dir, WINDOWS_MAX_PATH)?
+    let sys32 = "$system_root\\System32"
+    validate_windows_sandbox_path(sys32, WINDOWS_MAX_PATH)?
+    [
+        "HOME=$home_dir"
+        "LANG=$ENV_LANG_VALUE"
+        "LOCALAPPDATA=$local_appdata_dir"
+        "NO_COLOR=$ENV_NO_COLOR_VALUE"
+        "PATH=$sys32"
+        "SystemRoot=$system_root"
+        "TEMP=$tmp_dir"
+        "TERM=$ENV_TERM_VALUE"
+        "TMP=$tmp_dir"
+        "USERPROFILE=$home_dir"
+        "WINDIR=$system_root"
+    ]
+}
+
+/// Deterministically derives a fixed per-app Windows AppContainer profile name
+/// (`x0x.app.<32-hex>`, 40 ASCII chars, well under Win32's 64-char moniker limit) from
+/// SHA-256 of `(dev_agent_id, target, app_id)`.
+pub fn windows_appcontainer_profile_name(
+    dev_agent_id: str,
+    target: str,
+    app_id: str,
+) -> str fails { SandboxError } {
+    if dev_agent_id.trim().is_empty() || target.trim().is_empty() || app_id.trim().is_empty() {
+        fail SandboxError.UnsafePath("AppContainer profile inputs must not be empty")
+    }
+    let buf = std.bytes.Bytes.with_capacity(dev_agent_id.len() + target.len() + app_id.len() + 24)
+    buf.push_str("x0x-win-ac-v1")
+    buf.push_byte(0u8)
+    buf.push_str(dev_agent_id)
+    buf.push_byte(0u8)
+    buf.push_str(target)
+    buf.push_byte(0u8)
+    buf.push_str(app_id)
+    let hex = std.enc.hex_32(std.crypto.sha256(buf.view_of()))
+    let prefix32: view str = hex[0..32]
+    "${WINDOWS_PROFILE_PREFIX}$prefix32"
+}
+
+/// Validates that a private per-app directory has exact POSIX mode `0700` (no group/other bits
+/// and no setuid/setgid/sticky bits).
+pub fn check_private_dir_mode(mode: u16) fails { SandboxError } {
+    if (mode & 0x0FFFu16) != 0x01C0u16 {
+        fail SandboxError.UnsafePath("existing private directory must have exact mode 0700")
+    }
+}
+
+priv fn ensure_real_private_dir(path: str) needs { std.sys.Fs } fails { SandboxError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                fail SandboxError.UnsafePath("private directory path is a symlink")
+            }
+            if st.kind != std.sys.FileKind.Dir {
+                fail SandboxError.UnsafePath("private directory path is not a directory")
+            }
+            // On real POSIX filesystems (`allows_native_watch() == true`), verify the existing
+            // directory still has exact mode 0700 and is owned by the current user (verified via
+            // O_NOFOLLOW fd open + stat_fd identity check + fchmod(0700), which POSIX requires
+            // the effective UID to own).
+            if !(std.os.target() is .Windows) && std.sys.allows_native_watch() {
+                check_private_dir_mode(st.mode)?
+                let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)? } catch {
+                    _ => fail SandboxError.UnsafePath("cannot open existing private directory without following symlinks")
+                }
+                defer std.sys.Fs.close_quiet(move fd)
+                let fd_st = try { std.sys.Fs.stat_fd(fd)? } catch {
+                    _ => fail SandboxError.IoError("cannot stat opened private directory fd")
+                }
+                if fd_st.kind != std.sys.FileKind.Dir || fd_st.dev != st.dev || fd_st.inode != st.inode {
+                    fail SandboxError.UnsafePath("private directory changed during inspection")
+                }
+                check_private_dir_mode(fd_st.mode)?
+                try { std.sys.set_file_mode(fd, PRIVATE_DIR_MODE)? } catch {
+                    _ => fail SandboxError.UnsafePath("existing private directory is not owned by current user or cannot enforce mode 0700")
+                }
+            }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            let parent = std.path.parent(path) ?? ""
+            if !parent.is_empty() && !(std.sys.Fs.exists(parent) ?? false) {
+                try { std.sys.Fs.make_dir_all(parent)? } catch {
+                    _ => fail SandboxError.IoError("failed to create parent directory for private app data")
+                }
+            }
+            try { std.sys.Fs.create_dir_mode(path, PRIVATE_DIR_MODE)? } catch {
+                _ => fail SandboxError.IoError("failed to create private 0700 directory")
+            }
+            let st = try { std.sys.Fs.lstat(path)? } catch {
+                _ => fail SandboxError.IoError("failed to lstat newly created private directory")
+            }
+            if st.kind != std.sys.FileKind.Dir {
+                fail SandboxError.UnsafePath("private directory is not a regular directory")
+            }
+            if !(std.os.target() is .Windows) && std.sys.allows_native_watch() {
+                check_private_dir_mode(st.mode)?
+            }
+        }
+        .Err(_) => fail SandboxError.IoError("failed to inspect private directory")
+    }
+}
+
+/// Ensures the per-app private data directory (`0700`) and its `home` and `tmp` subdirectories
+/// exist as real non-symlink directories, and returns their canonical resolved paths
+/// `(resolved_data, resolved_home, resolved_tmp)`.
+pub fn ensure_private_data_dir(data_dir: str) -> (str, str, str) needs { std.sys.Fs } fails { SandboxError } {
+    if data_dir.trim().is_empty() {
+        fail SandboxError.UnsafePath("app data directory must not be empty")
+    }
+    ensure_real_private_dir(data_dir)?
+    let home_dir = std.path.join(data_dir, "home")
+    let tmp_dir = std.path.join(data_dir, "tmp")
+    ensure_real_private_dir(home_dir)?
+    ensure_real_private_dir(tmp_dir)?
+
+    let real_data = try { std.sys.Fs.resolve(data_dir)? } catch {
+        _ => fail SandboxError.IoError("failed to resolve canonical per-app data directory")
+    }
+    let real_home = try { std.sys.Fs.resolve(home_dir)? } catch {
+        _ => fail SandboxError.IoError("failed to resolve canonical per-app home directory")
+    }
+    let real_tmp = try { std.sys.Fs.resolve(tmp_dir)? } catch {
+        _ => fail SandboxError.IoError("failed to resolve canonical per-app tmp directory")
+    }
+    validate_sandbox_path(real_data)?
+    validate_sandbox_path(real_home)?
+    validate_sandbox_path(real_tmp)?
+    (move real_data, move real_home, move real_tmp)
+}
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.File { return false }
+            // Require POSIX exec bits on real OS filesystems; allow mode == 0 only under MemFs.
+            (!std.sys.allows_native_watch() && st.mode == 0u16) || (st.mode & 0x0049u16) != 0u16
+        }
+        .Err(_) => false
+    }
+}
+
+/// Resolves Linux `bwrap` strictly from fixed absolute paths (`/usr/bin/bwrap`, then
+/// `/bin/bwrap`). Never searches arbitrary `PATH`.
+pub fn locate_linux_bwrap() -> Option<str> needs { std.sys.Fs } {
+    if is_executable_file(LINUX_BWRAP_PRIMARY) {
+        return .Some(LINUX_BWRAP_PRIMARY)
+    }
+    if is_executable_file(LINUX_BWRAP_FALLBACK) {
+        return .Some(LINUX_BWRAP_FALLBACK)
+    }
+    .None
+}
+
+/// Pure builder for a macOS `/usr/bin/sandbox-exec` invocation using canonical resolved paths.
+pub fn build_macos_invocation(
+    resolved_app_dir: str,
+    resolved_data_dir: str,
+    resolved_home_dir: str,
+    resolved_tmp_dir: str,
+    entrypoint_rel: str,
+    app_args: Vec<str> = [],
+) -> SandboxInvocation fails { SandboxError } {
+    validate_sandbox_path(resolved_app_dir)?
+    validate_sandbox_path(resolved_data_dir)?
+    validate_sandbox_path(resolved_home_dir)?
+    validate_sandbox_path(resolved_tmp_dir)?
+    validate_entrypoint_rel(entrypoint_rel)?
+
+    let entry_path = std.path.join_in(.Posix, resolved_app_dir, entrypoint_rel)
+    validate_sandbox_path(entry_path)?
+    let env = build_child_env(resolved_home_dir, resolved_tmp_dir)?
+
+    let args: Vec<str> = [
+        "-D"
+        "APP_DIR=$resolved_app_dir"
+        "-D"
+        "DATA_DIR=$resolved_data_dir"
+        "-D"
+        "TMP_DIR=$resolved_tmp_dir"
+        "-p"
+        MACOS_SEATBELT_PROFILE
+        entry_path.clone()
+    ]
+    for a in app_args {
+        args.push(a.clone())
+    }
+    SandboxInvocation {
+        backend: .MacOsSeatbelt
+        program: MACOS_SANDBOX_EXEC
+        args: move args
+        cwd: resolved_data_dir.clone()
+        env: move env
+        inner_home: resolved_home_dir.clone()
+        inner_tmpdir: resolved_tmp_dir.clone()
+        inner_entrypoint: move entry_path
+    }
+}
+
+/// Pure builder for a Linux `bwrap` invocation using canonical resolved host paths.
+/// Mounts `resolved_app_dir` read-only at `/app`, `resolved_data_dir` read-write at `/data`,
+/// sets `--chdir /data`, and applies both `--clearenv` + `--setenv` AND an explicit outer env.
+pub fn build_linux_invocation(
+    bwrap_path: str,
+    resolved_app_dir: str,
+    resolved_data_dir: str,
+    entrypoint_rel: str,
+    app_args: Vec<str> = [],
+) -> SandboxInvocation fails { SandboxError } {
+    if bwrap_path != LINUX_BWRAP_PRIMARY && bwrap_path != LINUX_BWRAP_FALLBACK {
+        fail SandboxError.UnsafePath("bwrap path must be /usr/bin/bwrap or /bin/bwrap")
+    }
+    validate_sandbox_path(resolved_app_dir)?
+    validate_sandbox_path(resolved_data_dir)?
+    validate_entrypoint_rel(entrypoint_rel)?
+
+    let inner_home = "/data/home"
+    let inner_tmp = "/data/tmp"
+    let inner_entry = "/app/$entrypoint_rel"
+    let env = build_child_env(inner_home, inner_tmp)?
+
+    let args: Vec<str> = [
+        "--unshare-all"
+        "--unshare-user"
+        "--disable-userns"
+        "--die-with-parent"
+        "--new-session"
+        "--cap-drop"
+        "ALL"
+        "--clearenv"
+        "--setenv"
+        "HOME"
+        inner_home.clone()
+        "--setenv"
+        "TMPDIR"
+        inner_tmp.clone()
+        "--setenv"
+        "PATH"
+        ENV_PATH_VALUE
+        "--setenv"
+        "LANG"
+        ENV_LANG_VALUE
+        "--setenv"
+        "TERM"
+        ENV_TERM_VALUE
+        "--setenv"
+        "NO_COLOR"
+        ENV_NO_COLOR_VALUE
+        "--proc"
+        "/proc"
+        "--dev"
+        "/dev"
+        "--tmpfs"
+        "/tmp"
+        "--ro-bind"
+        "/usr"
+        "/usr"
+        "--ro-bind-try"
+        "/lib"
+        "/lib"
+        "--ro-bind-try"
+        "/lib64"
+        "/lib64"
+        "--ro-bind-try"
+        "/bin"
+        "/bin"
+        "--ro-bind-try"
+        "/etc/alternatives"
+        "/etc/alternatives"
+        "--ro-bind-try"
+        "/etc/ld.so.cache"
+        "/etc/ld.so.cache"
+        "--ro-bind"
+        resolved_app_dir.clone()
+        "/app"
+        "--bind"
+        resolved_data_dir.clone()
+        "/data"
+        "--chdir"
+        "/data"
+        "--"
+        inner_entry.clone()
+    ]
+    for a in app_args {
+        args.push(a.clone())
+    }
+    SandboxInvocation {
+        backend: .LinuxBwrap
+        program: bwrap_path.clone()
+        args: move args
+        cwd: resolved_data_dir.clone()
+        env: move env
+        inner_home
+        inner_tmpdir: inner_tmp
+        inner_entrypoint: move inner_entry
+    }
+}
+
+/// Resolves canonical paths, prepares the private `0700` per-app data directory, checks
+/// primitive availability, and builds the exact OS sandbox invocation. Fails closed on Windows
+/// without touching the filesystem or spawning anything.
+pub fn build_invocation_for_os(
+    os: std.os.Os,
+    app_dir: str,
+    data_dir: str,
+    entrypoint_rel: str,
+    app_args: Vec<str> = [],
+) -> SandboxInvocation needs { std.sys.Fs } fails { SandboxError } {
+    let backend = backend_for_os(os)
+    match backend {
+        .WindowsUnsupported | .WindowsLpac | .WindowsAppContainer => fail SandboxError.UnsupportedPlatform(missing_primitive_instructions(.WindowsUnsupported))
+        .MacOsSeatbelt => {
+            if !is_executable_file(MACOS_SANDBOX_EXEC) {
+                fail SandboxError.MissingPrimitive {
+                    backend: .MacOsSeatbelt
+                    instructions: missing_primitive_instructions(.MacOsSeatbelt)
+                }
+            }
+            let real_app = try { std.sys.Fs.resolve(app_dir)? } catch {
+                _ => fail SandboxError.IoError("failed to resolve canonical app install directory")
+            }
+            let (real_data, real_home, real_tmp) = ensure_private_data_dir(data_dir)?
+            build_macos_invocation(real_app, real_data, real_home, real_tmp, entrypoint_rel, app_args)?
+        }
+        .LinuxBwrap => {
+            let bwrap_path = match locate_linux_bwrap() {
+                .Some(p) => p
+                .None => fail SandboxError.MissingPrimitive {
+                    backend: .LinuxBwrap
+                    instructions: missing_primitive_instructions(.LinuxBwrap)
+                }
+            }
+            let real_app = try { std.sys.Fs.resolve(app_dir)? } catch {
+                _ => fail SandboxError.IoError("failed to resolve canonical app install directory")
+            }
+            let (real_data, _, _) = ensure_private_data_dir(data_dir)?
+            build_linux_invocation(bwrap_path, real_app, real_data, entrypoint_rel, app_args)?
+        }
+    }
+}
+
+/// Builds a `std.sys.Command` for direct argv execution of `inv` (never via shell/win_shell)
+/// with an explicit allowlisted child environment.
+pub fn build_command(inv: SandboxInvocation, timeout_ns: u64 = 0u64) -> std.sys.Command {
+    std.sys.Command {
+        program: inv.program.clone()
+        args: inv.args.clone()
+        cwd: inv.cwd.clone()
+        env: .Some(inv.env.clone())
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns
+        raw_win_args: .None
+    }
+}
+
+/// Standard `SpawnOptions` for launching a sandboxed CLI app via `std.sys.spawn_io`:
+/// null stdin, captured stdout/stderr, dedicated process group (`own_group: true`) so
+/// `IoChild.abort()` terminates the entire sandboxed process group cleanly.
+pub fn launch_spawn_options() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+}
+
+priv fn allocate_probe_dir(parent: str) -> str needs { std.sys.Fs } fails { SandboxError } {
+    if parent.trim().is_empty() {
+        fail SandboxError.UnsafePath("probe parent directory must not be empty")
+    }
+    try { std.sys.Fs.make_dir_all(parent)? } catch {
+        _ => fail SandboxError.IoError("failed to create probe parent directory")
+    }
+    let attempt: u64 = 0
+    while attempt < 64u64 {
+        let (pid, seed) = std.sys.Fs.temp_seed(parent)
+        let pid_abs: u64 = if pid < 0i32 { (0i64 - pid.to_i64()).to_u64() } else { pid.to_u64() }
+        let cand = std.path.join(parent, ".sandbox-probe-$pid_abs-$seed-$attempt")
+        match try std.sys.Fs.lstat(cand) {
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+                try { std.sys.Fs.create_dir_mode(cand, PRIVATE_DIR_MODE)? } catch {
+                    _ => fail SandboxError.IoError("failed to create sandbox probe directory")
+                }
+                return move cand
+            }
+            .Ok(_) => { attempt += 1 }
+            .Err(_) => fail SandboxError.IoError("failed to inspect sandbox probe directory")
+        }
+    }
+    fail SandboxError.IoError("failed to allocate unique sandbox probe directory")
+}
+
+priv fn first_existing_file(a: str, b: str) -> str needs { std.sys.Fs } {
+    if is_executable_file(a) { a.clone() } else if is_executable_file(b) { b.clone() } else { a.clone() }
+}
+
+/// Live self-test / canary isolation probe for the OS sandbox backend.
+/// - Windows: fails closed with `UnsupportedPlatform` without spawning anything.
+/// - macOS: verifies `/usr/bin/sandbox-exec` can execute `/usr/bin/true` inside our static
+///   Seatbelt profile AND actually denies `/bin/cat` from reading a canary file outside `DATA_DIR`.
+/// - Linux: verifies `bwrap` at `/usr/bin/bwrap` or `/bin/bwrap` can create an isolated
+///   user/mount/net/pid namespace (`--unshare-all --unshare-user --disable-userns --cap-drop ALL`)
+///   AND actually denies reading a canary file outside `/data`. Catches missing `bwrap` and
+///   Ubuntu 24.04 AppArmor userns blocks fail-closed.
+pub fn probe_backend(
+    os: std.os.Os,
+    probe_parent_dir: str,
+) -> SandboxBackend needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    let backend = backend_for_os(os)
+    match backend {
+        .WindowsUnsupported | .WindowsLpac | .WindowsAppContainer => fail SandboxError.UnsupportedPlatform(missing_primitive_instructions(.WindowsUnsupported))
+        .MacOsSeatbelt => {
+            if !is_executable_file(MACOS_SANDBOX_EXEC) {
+                fail SandboxError.MissingPrimitive {
+                    backend: .MacOsSeatbelt
+                    instructions: missing_primitive_instructions(.MacOsSeatbelt)
+                }
+            }
+            let probe_dir = allocate_probe_dir(probe_parent_dir)?
+            defer { let _ = try std.sys.Fs.remove_tree(probe_dir) }
+
+            let data_dir = std.path.join(probe_dir, "data")
+            let canary_path = std.path.join(probe_dir, "canary.secret")
+            let canary_secret = "x0x-sandbox-canary-secret-token"
+            try { std.sys.write_text(canary_path, canary_secret)? } catch {
+                _ => fail SandboxError.IoError("failed to write macOS sandbox probe canary")
+            }
+            let real_canary = try { std.sys.Fs.resolve(canary_path)? } catch {
+                _ => fail SandboxError.IoError("failed to resolve macOS sandbox probe canary")
+            }
+            let (real_data, real_home, real_tmp) = ensure_private_data_dir(data_dir)?
+
+            // 1. Positive probe: /usr/bin/true runs cleanly under the static Seatbelt profile.
+            let pos_env = build_child_env(real_home, real_tmp)?
+            let pos_cmd = std.sys.Command {
+                program: MACOS_SANDBOX_EXEC
+                args: [
+                    "-D", "APP_DIR=/usr/bin",
+                    "-D", "DATA_DIR=$real_data",
+                    "-D", "TMP_DIR=$real_tmp",
+                    "-p", MACOS_SEATBELT_PROFILE,
+                    "/usr/bin/true",
+                ]
+                cwd: real_data.clone()
+                env: .Some(pos_env)
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: PROBE_TIMEOUT_NS
+                raw_win_args: .None
+            }
+            let pos_out = try { std.sys.Process.run_status(pos_cmd)? } catch {
+                _ => fail SandboxError.ProbeFailed {
+                    backend: .MacOsSeatbelt
+                    reason: "failed to spawn /usr/bin/sandbox-exec positive probe"
+                    instructions: missing_primitive_instructions(.MacOsSeatbelt)
+                }
+            }
+            let pos_ok = pos_out.status is std.sys.Exit.Code { code: 0u8 }
+            if pos_out.timed_out || !pos_ok {
+                let err_hint = x0x_base.text.clean(pos_out.stderr, 160)
+                fail SandboxError.ProbeFailed {
+                    backend: .MacOsSeatbelt
+                    reason: "sandbox-exec positive probe failed (${std.text.show(pos_out.status)}: $err_hint)"
+                    instructions: missing_primitive_instructions(.MacOsSeatbelt)
+                }
+            }
+
+            // 2. Negative probe: /bin/cat MUST be denied reading the outside canary file.
+            let neg_env = build_child_env(real_home, real_tmp)?
+            let neg_cmd = std.sys.Command {
+                program: MACOS_SANDBOX_EXEC
+                args: [
+                    "-D", "APP_DIR=/bin",
+                    "-D", "DATA_DIR=$real_data",
+                    "-D", "TMP_DIR=$real_tmp",
+                    "-p", MACOS_SEATBELT_PROFILE,
+                    "/bin/cat",
+                    real_canary,
+                ]
+                cwd: real_data.clone()
+                env: .Some(neg_env)
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: PROBE_TIMEOUT_NS
+                raw_win_args: .None
+            }
+            let neg_out = try { std.sys.Process.run_status(neg_cmd)? } catch {
+                _ => fail SandboxError.ProbeFailed {
+                    backend: .MacOsSeatbelt
+                    reason: "failed to spawn /usr/bin/sandbox-exec denial probe"
+                    instructions: missing_primitive_instructions(.MacOsSeatbelt)
+                }
+            }
+            let neg_zero = neg_out.status is std.sys.Exit.Code { code: 0u8 }
+            if neg_out.timed_out || neg_zero || neg_out.stdout.contains(canary_secret) {
+                fail SandboxError.ProbeFailed {
+                    backend: .MacOsSeatbelt
+                    reason: "sandbox-exec self-test failed to deny outside file access"
+                    instructions: missing_primitive_instructions(.MacOsSeatbelt)
+                }
+            }
+            .MacOsSeatbelt
+        }
+        .LinuxBwrap => {
+            let bwrap_path = match locate_linux_bwrap() {
+                .Some(p) => p
+                .None => fail SandboxError.MissingPrimitive {
+                    backend: .LinuxBwrap
+                    instructions: missing_primitive_instructions(.LinuxBwrap)
+                }
+            }
+            let probe_dir = allocate_probe_dir(probe_parent_dir)?
+            defer { let _ = try std.sys.Fs.remove_tree(probe_dir) }
+
+            let app_dir = std.path.join(probe_dir, "app")
+            let data_dir = std.path.join(probe_dir, "data")
+            ensure_real_private_dir(app_dir)?
+            let real_app = try { std.sys.Fs.resolve(app_dir)? } catch {
+                _ => fail SandboxError.IoError("failed to resolve Linux sandbox probe app dir")
+            }
+            let (real_data, _, _) = ensure_private_data_dir(data_dir)?
+
+            let canary_path = std.path.join(probe_dir, "canary.secret")
+            let canary_secret = "x0x-sandbox-canary-secret-token"
+            try { std.sys.write_text(canary_path, canary_secret)? } catch {
+                _ => fail SandboxError.IoError("failed to write Linux sandbox probe canary")
+            }
+            let real_canary = try { std.sys.Fs.resolve(canary_path)? } catch {
+                _ => fail SandboxError.IoError("failed to resolve Linux sandbox probe canary")
+            }
+
+            let true_bin = first_existing_file("/usr/bin/true", "/bin/true")
+            let cat_bin = first_existing_file("/usr/bin/cat", "/bin/cat")
+            let probe_env = build_child_env("/data/home", "/data/tmp")?
+
+            let base_args: Vec<str> = [
+                "--unshare-all"
+                "--unshare-user"
+                "--disable-userns"
+                "--die-with-parent"
+                "--new-session"
+                "--cap-drop"
+                "ALL"
+                "--clearenv"
+                "--setenv", "HOME", "/data/home"
+                "--setenv", "TMPDIR", "/data/tmp"
+                "--setenv", "PATH", ENV_PATH_VALUE
+                "--setenv", "LANG", ENV_LANG_VALUE
+                "--setenv", "TERM", ENV_TERM_VALUE
+                "--setenv", "NO_COLOR", ENV_NO_COLOR_VALUE
+                "--proc", "/proc"
+                "--dev", "/dev"
+                "--tmpfs", "/tmp"
+                "--ro-bind", "/usr", "/usr"
+                "--ro-bind-try", "/lib", "/lib"
+                "--ro-bind-try", "/lib64", "/lib64"
+                "--ro-bind-try", "/bin", "/bin"
+                "--ro-bind-try", "/etc/alternatives", "/etc/alternatives"
+                "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache"
+                "--ro-bind", real_app.clone(), "/app"
+                "--bind", real_data.clone(), "/data"
+                "--chdir", "/data"
+                "--"
+            ]
+
+            // 1. Positive canary: verifies userns/mount/net/pid isolation succeeds (detects AppArmor userns blocks).
+            let pos_args = base_args.clone()
+            pos_args.push(true_bin)
+            let pos_cmd = std.sys.Command {
+                program: bwrap_path.clone()
+                args: move pos_args
+                cwd: real_data.clone()
+                env: .Some(probe_env.clone())
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: PROBE_TIMEOUT_NS
+                raw_win_args: .None
+            }
+            let pos_out = try { std.sys.Process.run_status(pos_cmd)? } catch {
+                _ => fail SandboxError.ProbeFailed {
+                    backend: .LinuxBwrap
+                    reason: "failed to spawn bwrap canary probe"
+                    instructions: probe_failed_instructions(.LinuxBwrap)
+                }
+            }
+            let pos_ok = pos_out.status is std.sys.Exit.Code { code: 0u8 }
+            if pos_out.timed_out || !pos_ok {
+                let err_hint = x0x_base.text.clean(pos_out.stderr, 160)
+                fail SandboxError.ProbeFailed {
+                    backend: .LinuxBwrap
+                    reason: "bwrap isolation probe failed (${std.text.show(pos_out.status)}: $err_hint)"
+                    instructions: probe_failed_instructions(.LinuxBwrap)
+                }
+            }
+
+            // 2. Negative canary: outside canary file MUST NOT be readable inside bwrap.
+            let neg_args = base_args
+            neg_args.push(cat_bin)
+            neg_args.push(real_canary)
+            let neg_cmd = std.sys.Command {
+                program: bwrap_path
+                args: move neg_args
+                cwd: real_data
+                env: .Some(probe_env)
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: PROBE_TIMEOUT_NS
+                raw_win_args: .None
+            }
+            let neg_out = try { std.sys.Process.run_status(neg_cmd)? } catch {
+                _ => fail SandboxError.ProbeFailed {
+                    backend: .LinuxBwrap
+                    reason: "failed to spawn bwrap denial probe"
+                    instructions: probe_failed_instructions(.LinuxBwrap)
+                }
+            }
+            let neg_zero = neg_out.status is std.sys.Exit.Code { code: 0u8 }
+            if neg_out.timed_out || neg_zero || neg_out.stdout.contains(canary_secret) {
+                fail SandboxError.ProbeFailed {
+                    backend: .LinuxBwrap
+                    reason: "bwrap self-test failed to deny outside file access"
+                    instructions: probe_failed_instructions(.LinuxBwrap)
+                }
+            }
+            .LinuxBwrap
+        }
+    }
+}

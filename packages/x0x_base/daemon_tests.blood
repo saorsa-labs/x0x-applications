@@ -1,0 +1,433 @@
+namespace x0x_base.daemon
+
+test "loopback_base and is_loopback_base accept only 127.0.0.1 with valid port" {
+    assert loopback_base("127.0.0.1:12700\n")? == "http://127.0.0.1:12700"
+    assert is_loopback_base("http://127.0.0.1:12700")
+    assert is_loopback_base("http://127.0.0.1:65535")
+    for bad in ["10.0.0.1:12700", "localhost:12700", "127.0.0.1:", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:1@evil.test:80", "127.0.0.1:12700/extra", ""] {
+        assert (try loopback_base(bad)).is_err()
+    }
+    for bad_base in ["https://127.0.0.1:12700", "http://localhost:12700", "http://127.0.0.1:0", "http://127.0.0.1:12700/", "http://10.0.0.1:12700", ""] {
+        assert !is_loopback_base(bad_base)
+    }
+}
+
+test "locate reads api.port and api-token and rejects empty or malformed token" {
+    provide { std.sys.MemFs } {
+        assert (try locate("x0x")).is_err()
+        std.sys.Fs.make_dir_all("x0x")?
+        std.sys.write_text("x0x/api.port", "127.0.0.1:12700\n")?
+        std.sys.write_text("x0x/api-token", "   \n")?
+        assert (try locate("x0x")).is_err()
+        std.sys.write_text("x0x/api-token", "bad\r\nHeader: 1\n")?
+        assert (try locate("x0x")).is_err()
+        std.sys.write_text("x0x/api-token", "secret-tok\n")?
+        let e = locate("x0x")?
+        assert e.base == "http://127.0.0.1:12700"
+        assert e.token == "secret-tok"
+    }
+}
+
+test "build_health_request sends no Authorization header and build_auth_request attaches bearer" {
+    let ep = Endpoint { base: "http://127.0.0.1:12700", token: "tok-123" }
+    let hreq = build_health_request(ep.base)?
+    assert hreq.method == http.Method.Get
+    assert hreq.url == "http://127.0.0.1:12700/health"
+    assert !hreq.headers.contains("Authorization")
+
+    let areq = build_auth_request(ep, .Get, "/agent")?
+    assert areq.method == http.Method.Get
+    assert areq.url == "http://127.0.0.1:12700/agent"
+    assert areq.headers.get("Authorization") == .Some("Bearer tok-123")
+
+    assert (try build_health_request("http://10.0.0.1:12700")).is_err()
+    let bad_ep = Endpoint { base: "http://10.0.0.1:12700", token: "tok-123" }
+    assert (try build_auth_request(bad_ep, .Get, "/agent")).is_err()
+}
+
+test "probe sends /health WITHOUT bearer token and /agent WITH bearer token" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        assert probe("missing-dir") is .NotInstalled(_)
+
+        // Existing data dir WITHOUT an installed binary must classify as NotInstalled, not NotRunning.
+        std.sys.Fs.make_dir_all("d")?
+        assert probe("d") is .NotInstalled(_)
+
+        // With an x0x binary present and no api.port, classify as NotRunning.
+        std.sys.Fs.make_dir_all("bin")?
+        std.sys.write_text("bin/x0x", "binary")?
+        assert probe_with_binary("d", "bin/x0x") is .NotRunning(_)
+
+        std.sys.write_text("d/api.port", "192.168.1.5:12700\n")?
+        std.sys.write_text("d/api-token", "tok\n")?
+        assert probe("d") is .Trouble(_)
+
+        std.sys.write_text("d/api.port", "127.0.0.1:12700\n")?
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+        http.ClientStubCtrl.on_get("/agent", 200, r#"{"agent_id":"e54550f7","machine_id":"m1","display_name":"Local"}"#)
+        match probe("d") {
+            .Running(info) => {
+                assert info.health.version == .Some("0.67.2")
+                assert info.agent.agent_id == "e54550f7"
+                assert info.agent.display_name == .Some("Local")
+            }
+            _ => assert false
+        }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        assert sent[0].method == http.Method.Get
+        assert sent[0].url == "http://127.0.0.1:12700/health"
+        assert !sent[0].headers.contains("Authorization")
+        assert sent[0].body.is_empty()
+
+        assert sent[1].method == http.Method.Get
+        assert sent[1].url == "http://127.0.0.1:12700/agent"
+        assert sent[1].headers.get("Authorization") == .Some("Bearer tok")
+        assert sent[1].body.is_empty()
+    }
+}
+
+test "looks_like_x0xd_health accepts healthy/degraded with non-empty version only" {
+    assert looks_like_x0xd_health(Health { ok: .Some(true), status: .Some("healthy"), version: .Some("0.67.2") })
+    assert looks_like_x0xd_health(Health { ok: .Some(true), status: .Some("degraded"), version: .Some("0.67.2") })
+    assert !looks_like_x0xd_health(Health { ok: .Some(true), status: .Some("healthy"), version: .None })
+    assert !looks_like_x0xd_health(Health { ok: .Some(true), status: .Some("healthy"), version: .Some("") })
+    assert !looks_like_x0xd_health(Health { ok: .Some(true), status: .Some("healthy"), version: .Some("   ") })
+    assert !looks_like_x0xd_health(Health { ok: .Some(true), status: .Some("starting"), version: .Some("0.67.2") })
+    assert !looks_like_x0xd_health(Health { ok: .Some(true), status: .Some("ok"), version: .Some("0.67.2") })
+    assert !looks_like_x0xd_health(Health { ok: .Some(false), status: .Some("healthy"), version: .Some("0.67.2") })
+}
+
+test "non-x0xd listener on stale port fails health check and NEVER receives bearer token" {
+    let secret = "STALE-PORT-SECRET-998877"
+    for fake_body in [
+        r#"{}"#,
+        r#"{"ok":false,"status":"healthy","version":"0.67.2"}"#,
+        r#"{"ok":true}"#,
+        r#"{"ok":true,"status":"healthy"}"#,
+        r#"{"ok":true,"status":"healthy","version":""}"#,
+        r#"{"ok":true,"status":"healthy","version":"   "}"#,
+        r#"{"ok":true,"status":"starting","version":"0.67.2"}"#,
+        r#"{"ok":true,"status":"ok","version":"0.67.2"}"#,
+        r#"{"ok":true,"status":"not-x0x","version":"0.67.2"}"#,
+        r#"{"service":"random-app","alive":true}"#,
+    ] {
+        provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+            std.sys.Fs.make_dir_all("d")?
+            std.sys.write_text("d/api.port", "127.0.0.1:12700\n")?
+            std.sys.write_text("d/api-token", "$secret\n")?
+            http.ClientStubCtrl.on_get("/health", 200, fake_body)
+            http.ClientStubCtrl.on_get("/agent", 200, r#"{"agent_id":"e54550f7","machine_id":"m1"}"#)
+
+            let st = probe("d")
+            assert st is .Trouble(_)
+            let rendered = std.text.show(st)
+            assert !rendered.contains(secret)
+
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 1
+            assert sent[0].url == "http://127.0.0.1:12700/health"
+            assert !sent[0].headers.contains("Authorization")
+        }
+    }
+}
+
+test "formatting DaemonStatus never leaks the bearer token" {
+    let secret = "DISTINCTIVE-BEARER-TOKEN-DO-NOT-LEAK-73918"
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("d")?
+        std.sys.write_text("d/api.port", "127.0.0.1:12700\n")?
+        std.sys.write_text("d/api-token", "$secret\n")?
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+        http.ClientStubCtrl.on_get("/agent", 200, r#"{"agent_id":"e54550f7","machine_id":"m1","display_name":"Local"}"#)
+        let st = probe("d")
+        assert st is .Running(_)
+        let rendered = std.text.show(st)
+        assert rendered.contains("e54550f7")
+        assert !rendered.contains(secret)
+    }
+
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("d")?
+        std.sys.write_text("d/api.port", "127.0.0.1:12700\n")?
+        std.sys.write_text("d/api-token", "$secret\n")?
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+        http.ClientStubCtrl.on_get("/agent", 401, r#"{"ok":false}"#)
+        let st_401 = probe("d")
+        assert st_401 is .Trouble(_)
+        let rendered_401 = std.text.show(st_401)
+        assert rendered_401.contains("401")
+        assert !rendered_401.contains(secret)
+    }
+
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("d")?
+        std.sys.write_text("d/api.port", "127.0.0.1:12700\n")?
+        std.sys.write_text("d/api-token", "$secret\r\nX-Injected: 1\n")?
+        let st_bad = probe("d")
+        assert st_bad is .Trouble(_)
+        let rendered_bad = std.text.show(st_bad)
+        assert rendered_bad.contains("malformed")
+        assert !rendered_bad.contains(secret)
+    }
+}
+
+test "probe refuses empty data dir from unset HOME/APPDATA instead of reading cwd" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.write_text("api.port", "127.0.0.1:12700\n")?
+        std.sys.write_text("api-token", "cwd-token\n")?
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+        http.ClientStubCtrl.on_get("/agent", 200, r#"{"agent_id":"e54550f7","machine_id":"m1"}"#)
+
+        let empty_homes = x0x_base.places.Homes {}
+        for os in [std.os.Os.MacOs, std.os.Os.Linux, std.os.Os.Windows] {
+            let dir = x0x_base.places.data_dir(os, empty_homes)
+            assert dir.is_empty()
+            assert probe(dir) is .Trouble(_)
+            assert (try locate(dir)).is_err()
+        }
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "probe returns Trouble when /agent returns 401" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("d")?
+        std.sys.write_text("d/api.port", "127.0.0.1:12700\n")?
+        std.sys.write_text("d/api-token", "tok\n")?
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+        http.ClientStubCtrl.on_get("/agent", 401, r#"{"ok":false}"#)
+        assert probe("d") is .Trouble(_)
+    }
+}
+
+test "probe_with_endpoint returns verified endpoint only after /health and /agent succeed" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("d")?
+        std.sys.write_text("d/api.port", "127.0.0.1:12700\n")?
+        std.sys.write_text("d/api-token", "tok-verified\n")?
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+        http.ClientStubCtrl.on_get("/agent", 200, r#"{"agent_id":"e54550f7","machine_id":"m1"}"#)
+
+        let res = probe_with_endpoint("d", "")
+        assert res.status is .Running(_)
+        match res.endpoint {
+            .Some(ep) => {
+                assert ep.base == "http://127.0.0.1:12700"
+                assert ep.token == "tok-verified"
+            }
+            .None => assert false
+        }
+    }
+
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("d")?
+        std.sys.write_text("d/api.port", "127.0.0.1:12700\n")?
+        std.sys.write_text("d/api-token", "tok-secret\n")?
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"service":"not-x0xd"}"#)
+        http.ClientStubCtrl.on_get("/agent", 200, r#"{"agent_id":"e54550f7","machine_id":"m1"}"#)
+
+        let res = probe_with_endpoint("d", "")
+        assert res.status is .Trouble(_)
+        assert res.endpoint.is_none()
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].url == "http://127.0.0.1:12700/health"
+        assert !sent[0].headers.contains("Authorization")
+    }
+}
+
+test "probe_with_endpoint classifies strictly by binary presence (user bin dir then PATH, host-independent)" {
+    // 1. Posix: data dir exists + binary missing => NotInstalled; user bin dir preferred over PATH; PATH fallback works.
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/tmp/x0x-data/app-store")?
+        assert probe_with_endpoint("/tmp/x0x-data", "/tmp/user-bin/x0x", "/tmp/path-bin", .Linux).status is .NotInstalled(_)
+
+        // Binary present only on PATH => NotRunning.
+        std.sys.Fs.make_dir_all("/tmp/path-bin")?
+        std.sys.write_text("/tmp/path-bin/x0x", "cli")?
+        assert locate_binary_in(.Linux, "x0x", "/tmp/user-bin", "/tmp/other:/tmp/path-bin") == .Some("/tmp/path-bin/x0x")
+        assert probe_with_endpoint("/tmp/x0x-data", "/tmp/user-bin/x0x", "/tmp/other:/tmp/path-bin", .Linux).status is .NotRunning(_)
+
+        // Binary present in user bin dir takes precedence over PATH.
+        std.sys.Fs.make_dir_all("/tmp/user-bin")?
+        std.sys.write_text("/tmp/user-bin/x0x", "user-cli")?
+        assert locate_binary_in(.Linux, "x0x", "/tmp/user-bin", "/tmp/path-bin") == .Some("/tmp/user-bin/x0x")
+        assert probe_with_endpoint("/tmp/x0x-data", "/tmp/user-bin/x0x", "", .Linux).status is .NotRunning(_)
+    }
+
+    // 2. Windows: .exe names and ';' PATH separator, explicit paths in MemFs (host-independent).
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("C:\\Users\\alice\\AppData\\Roaming\\x0x")?
+        assert probe_with_endpoint(
+            "C:\\Users\\alice\\AppData\\Roaming\\x0x",
+            "C:\\Users\\alice\\AppData\\Local\\x0x\\bin\\x0x.exe",
+            "C:\\Tools;C:\\Bin",
+            .Windows,
+        ).status is .NotInstalled(_)
+
+        std.sys.Fs.make_dir_all("C:\\Bin")?
+        std.sys.write_text("C:\\Bin\\x0x.exe", "pe-exe")?
+        assert locate_binary_in(.Windows, "x0x.exe", "C:\\Users\\alice\\AppData\\Local\\x0x\\bin", "C:\\Tools;C:\\Bin") == .Some("C:\\Bin\\x0x.exe")
+        assert probe_with_endpoint(
+            "C:\\Users\\alice\\AppData\\Roaming\\x0x",
+            "C:\\Users\\alice\\AppData\\Local\\x0x\\bin\\x0x.exe",
+            "C:\\Tools;C:\\Bin",
+            .Windows,
+        ).status is .NotRunning(_)
+    }
+
+    // 3. path_env_from_vars matches PATH case-insensitively (for Windows Path).
+    assert path_env_from_vars([("HOME", "/h"), ("Path", "C:\\A;C:\\B")]) == "C:\\A;C:\\B"
+    assert path_env_from_vars([("PATH", "/usr/bin:/bin")]) == "/usr/bin:/bin"
+}
+
+priv layer MockStartDaemonProcess(
+    dir_to_write: str,
+    token_to_write: str,
+    exit_code: u8,
+    write_files: bool,
+    move calls: std.sync.Shared<std.sync.Mutex<u64>>,
+): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        calls.with_mutex({ mut c => c += 1 })
+        if cmd.args.len() != 1 || cmd.args[0] != "start" {
+            return std.sys.Output { status: std.sys.Exit.Code { code: 9u8 }, stdout: "", stderr: "unexpected args" }
+        }
+        // Verify X0X_API_TOKEN is scrubbed from child env.
+        if cmd.env is .Some(evs) {
+            for kv in evs {
+                if kv.starts_with("X0X_API_TOKEN=") {
+                    return std.sys.Output { status: std.sys.Exit.Code { code: 8u8 }, stdout: "", stderr: "token not scrubbed" }
+                }
+            }
+        }
+        if write_files && exit_code == 0u8 {
+            let _ = try std.sys.Fs.make_dir_all(dir_to_write)
+            let _ = try std.sys.write_text(std.path.join(dir_to_write, "api.port"), "127.0.0.1:12700\n")
+            let _ = try std.sys.write_text(std.path.join(dir_to_write, "api-token"), "$token_to_write\n")
+        }
+        std.sys.Output {
+            status: std.sys.Exit.Code { code: exit_code }
+            stdout: "secret=$token_to_write"
+            stderr: "secret=$token_to_write"
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/test" }
+    fn pid() -> u32 { 1u32 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+test "start_daemon_with_poll starts stopped x0xd, refuses Trouble without spawning, and never leaks bearer token" {
+    let secret = "START-DAEMON-SECRET-TOKEN-994411"
+
+    // 1. Installed-but-stopped => runs `x0x start`, polls /health + /agent, returns Started without leaking token.
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/tmp/bin")?
+        std.sys.write_text("/tmp/bin/x0x", "bin")?
+        std.sys.Fs.make_dir_all("/tmp/data")?
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+        http.ClientStubCtrl.on_get("/agent", 200, r#"{"agent_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","machine_id":"m1"}"#)
+
+        let calls = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move calls)
+        let pc = calls.share()
+        provide { MockStartDaemonProcess("/tmp/data", secret, 0u8, true, move pc) } {
+            let out = start_daemon_with_poll(
+                "/tmp/bin/x0x",
+                "/tmp/data",
+                "",
+                .Linux,
+                [("PATH", "/usr/bin"), ("X0X_API_TOKEN", secret.clone())],
+                5,
+                || -> bool { true },
+            )
+            assert out is .Started(_)
+            assert !out.summary().contains(secret)
+            assert calls.with_mutex({ mut c => c }) == 1u64
+        }
+    }
+
+    // 2. Non-zero exit from `x0x start` => Failed without leaking token even if stderr contained it.
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/tmp/bin")?
+        std.sys.write_text("/tmp/bin/x0x", "bin")?
+        std.sys.Fs.make_dir_all("/tmp/data")?
+        let calls = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move calls)
+        let pc = calls.share()
+        provide { MockStartDaemonProcess("/tmp/data", secret, 1u8, false, move pc) } {
+            let out = start_daemon_with_poll("/tmp/bin/x0x", "/tmp/data", "", .Linux, [], 3, || -> bool { true })
+            assert out is .Failed(_)
+            assert !out.summary().contains(secret)
+        }
+    }
+
+    // 3. Trouble state (non-x0xd listener on stale port) => NEVER spawns `x0x start`!
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/tmp/bin")?
+        std.sys.write_text("/tmp/bin/x0x", "bin")?
+        std.sys.Fs.make_dir_all("/tmp/data")?
+        std.sys.write_text("/tmp/data/api.port", "127.0.0.1:12700\n")?
+        std.sys.write_text("/tmp/data/api-token", "$secret\n")?
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"service":"impostor"}"#)
+        let calls = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move calls)
+        let pc = calls.share()
+        provide { MockStartDaemonProcess("/tmp/data", secret, 0u8, false, move pc) } {
+            let out = start_daemon_with_poll("/tmp/bin/x0x", "/tmp/data", "", .Linux, [], 3, || -> bool { true })
+            assert out is .Trouble(_)
+            assert !out.summary().contains(secret)
+            assert calls.with_mutex({ mut c => c }) == 0u64
+        }
+    }
+
+    // 4. Cancellation during poll stops promptly and returns Cancelled.
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/tmp/bin")?
+        std.sys.write_text("/tmp/bin/x0x", "bin")?
+        std.sys.Fs.make_dir_all("/tmp/data")?
+        let calls = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move calls)
+        let pc = calls.share()
+        provide { MockStartDaemonProcess("/tmp/data", secret, 0u8, false, move pc) } {
+            let out = start_daemon_with_poll("/tmp/bin/x0x", "/tmp/data", "", .Linux, [], 10, || -> bool { false })
+            assert out is .Cancelled
+        }
+    }
+}
+
+test "PR5 carryover: probe_with_endpoint and locate_x0x_binary agree when only x0xd is on PATH without x0x CLI" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/tmp/data")?
+        std.sys.Fs.make_dir_all("/tmp/path-bin")?
+        std.sys.write_text("/tmp/path-bin/x0xd", "daemon-only")?
+
+        let homes = x0x_base.places.Homes { home: "/tmp/home" }
+        // locate_x0x_binary returns None because `x0x` CLI (needed for `x0x start`) is absent.
+        assert locate_x0x_binary(.Linux, homes.clone(), "/tmp/path-bin").is_none()
+        // probe_with_endpoint agrees and reports NotInstalled (not NotRunning).
+        assert probe_with_endpoint("/tmp/data", "/tmp/home/.local/bin/x0x", "/tmp/path-bin", .Linux).status is .NotInstalled(_)
+
+        // Once `x0x` CLI is present, both agree: locate returns Some and probe returns NotRunning.
+        std.sys.write_text("/tmp/path-bin/x0x", "cli")?
+        assert locate_x0x_binary(.Linux, homes, "/tmp/path-bin") == .Some("/tmp/path-bin/x0x")
+        assert probe_with_endpoint("/tmp/data", "/tmp/home/.local/bin/x0x", "/tmp/path-bin", .Linux).status is .NotRunning(_)
+    }
+
+    // Cross-platform Windows check (.exe names).
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("C:\\Data")?
+        std.sys.Fs.make_dir_all("C:\\Bin")?
+        std.sys.write_text("C:\\Bin\\x0xd.exe", "daemon-only")?
+        let win_homes = x0x_base.places.Homes { local_appdata: "C:\\Users\\a\\AppData\\Local" }
+        assert locate_x0x_binary(.Windows, win_homes.clone(), "C:\\Bin").is_none()
+        assert probe_with_endpoint("C:\\Data", "C:\\Users\\a\\AppData\\Local\\x0x\\bin\\x0x.exe", "C:\\Bin", .Windows).status is .NotInstalled(_)
+
+        std.sys.write_text("C:\\Bin\\x0x.exe", "cli")?
+        assert locate_x0x_binary(.Windows, win_homes, "C:\\Bin") == .Some("C:\\Bin\\x0x.exe")
+        assert probe_with_endpoint("C:\\Data", "C:\\Users\\a\\AppData\\Local\\x0x\\bin\\x0x.exe", "C:\\Bin", .Windows).status is .NotRunning(_)
+    }
+}

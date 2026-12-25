@@ -7,6 +7,7 @@ Desktop apps for [x0x](https://github.com/saorsa-labs/x0x), written in [Blood](h
 | App | Package | What it does | Status |
 |---|---|---|---|
 | **[Constellation](apps/constellation)** | `constellation` | Live, view-only map of your `x0x` network, traffic, fleet, and spaces | **Live** |
+| **[App Store](apps/app-store)** | `app-store` | Pre-alpha desktop catalog for `x0x` apps: live `x0xd` store discovery, WoT badges, manual read-only `ant` Download & Verify and explicit Install Verified into namespaced local paths | **Pre-alpha** |
 | **[Tight](apps/tight)** | `tight` | Zero-server `x0x` community workspace & shared CRDT project canvas | **Demo** today → **Live** on `x0x v0.69` |
 | **[Agent Guild](apps/agent_guild)** | `agent_guild` | Visual mission control for humans and AI agents collaborating in `x0x` rooms | **Demo** today → **Live** on `x0x v0.69` |
 | **[Swarm Studio](apps/swarm_studio)** | `swarm_studio` | Offline-first collaborative vector whiteboard with CRDT sync & storm bounds | **Demo** today → **Live** on `x0x v0.69` |
@@ -14,6 +15,43 @@ Desktop apps for [x0x](https://github.com/saorsa-labs/x0x), written in [Blood](h
 | **[Mesh DJ](apps/mesh_dj)** | `mesh_dj` | Synchronized peer-to-peer listening rooms with CRDT voting & reactive waveform | **Demo** today → **Live** on `x0x v0.69` |
 | **[Secret Vault](apps/secret_vault)** | `secret_vault` | End-to-end encrypted family vault & time capsule across enrolled `x0x` devices | **Demo** today → **Live** on `x0x v0.69` |
 | **[Citizen Press](apps/citizen_press)** | `citizen_press` | Censorship-resistant ML-DSA-65 micro-publishing feed with optional Autonomi pinning | **Demo** today → **Live** on `x0x v0.69` |
+
+Shared Blood packages live under `packages/`:
+
+- `packages/x0x_base` (100% FFI-free): loopback `x0xd` discovery and daemon startup, untrusted-text
+  sanitization, agent identity signing (`POST /agent/sign`) and ML-DSA-65 verification
+  (`POST /agent/verify`), typed `x0xd` store/WoT reads and `put_signed_envelope`/`put_value`,
+  read-only verified `ant` CLI downloads/cost quotes/probing, pure-Blood archive
+  validation/extraction/tree-verification, cross-OS fail-closed CLI sandboxing primitives
+  (`sandbox-exec` Seatbelt on macOS, `bwrap` on Linux, pure Windows path/env/profile helpers),
+  pin-gated `bootstrap.auto_install` and `ant_bootstrap`, and `upgrade`
+  stage/apply/recovery/health-confirmation primitives.
+- `packages/x0x_win_sandbox`: statically linked C11 Win32 AppContainer/LPAC sandbox shim
+  (`c/win_sandbox_win.c`, `userenv`/`advapi32`/`kernel32`; clean no-op stub on macOS/Linux)
+  and Blood supervision wrapper wired into `apps/app-store` for fail-closed Windows CLI launching
+  (LPAC first, falling back only to verified zero-capability plain AppContainer, never unsandboxed;
+  shipped launches remain held by the empty first-party allowlist in pre-alpha).
+
+First-class v1 native targets are `macos-aarch64`, `linux-x86_64`, `linux-aarch64`, and
+`windows-x86_64` (`wasm-web` stays refused).
+
+## Mandatory app requirements
+
+Every app in this repository must:
+
+- Implement safe, verified auto-upgrade (monotonic sequence numbers, expiry checks, and signature
+  verification before applying updates).
+- Auto-install `x0x`/`x0xd` on startup if it is missing from the user's machine.
+
+Constellation's auto-upgrade and `x0x` auto-install are a tracked follow-up. In App Store,
+startup journal recovery (`upgrade.recover_startup_journal`), post-render health confirmation
+(`upgrade.confirm_startup_health`), once-per-launch pin-gated `x0x` auto-install / stopped-daemon
+startup, on-demand `ant` bootstrap (`ant_bootstrap`), and App Store self-upgrade (automatic
+background check/download/verify/stage, explicit two-step preview + "Apply & Restart" confirm,
+post-close swap + 60 s v1 watchdog, rollback surfacing) are wired end-to-end into normal launches,
+staying inactive in shipped builds while `ChecksumPin.UnsetPreAlpha` and
+`ReleaseKeyPin.UnsetPreAlpha` remain active (`--picture` and `--help` remain strictly passive and
+offline) and waiting only on the real launch release-key pin for unattended apply.
 
 > **Demo → Live on `x0x v0.69`:** Constellation runs live against `x0xd` today. The seven showcase apps already ship full native Blood UIs, security guards, deterministic unit/scene tests, and smoke fixtures in **Demo** mode with no live daemon required, and switch to **Live** peer-to-peer sync on `x0x v0.69`.
 

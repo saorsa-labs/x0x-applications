@@ -1,0 +1,620 @@
+/// Startup mode parsing, pre-window journal recovery, post-render health confirmation,
+/// and deterministic state machines for `x0x` auto-install / stopped-daemon start
+/// and on-demand `ant` bootstrap.
+///
+/// App Store self-upgrade paths:
+/// - Journal path: `<x0x_data_dir>/app-store/self-upgrade.journal.json`
+/// - Live path: resolved running executable path (`std.sys.Process.self_path()`)
+/// If the journal does not exist, both pre-window recovery and post-render health
+/// confirmation are pure no-ops that create nothing on disk.
+namespace x0x_app_store.startup
+
+/// Compiled-in version string and monotonic sequence number for this App Store build.
+pub const APP_STORE_VERSION: str = "0.1.0"
+pub const APP_STORE_RELEASE_SEQ: u64 = 1
+
+@derive(Copy, Eq, Show)
+pub enum StartupMode {
+    Normal
+    PassivePicture
+    HelpOnly
+}
+
+@derive(Eq, Show)
+pub struct StartupOptions {
+    pub mode: StartupMode
+    pub dir: str
+    pub bin_path: str
+    pub ant_fallback: str
+    pub picture: str
+    pub custom_data_dir: bool
+}
+
+/// Parses CLI arguments `[data-dir] [--picture file.png]` or `--help` / `-h` purely
+/// (no filesystem, network, or process side effects).
+pub fn parse_options(
+    args: Vec<str>,
+    os: std.os.Os,
+    homes: x0x_base.places.Homes,
+) -> StartupOptions {
+    let out = StartupOptions {
+        mode: .Normal
+        dir: x0x_base.places.data_dir(os, homes.clone())
+        bin_path: x0x_base.bootstrap.install_path(os, homes.clone())
+        ant_fallback: x0x_base.ant.default_fallback_path(os, homes)
+        picture: ""
+        custom_data_dir: false
+    }
+    let saw_help = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            saw_help = true
+        } else if a == "--picture" {
+            if i + 1 < args.len() {
+                out.picture = args[i + 1].clone()
+                i += 1
+            }
+        } else {
+            out.dir = a.clone()
+            out.custom_data_dir = true
+        }
+        i += 1
+    }
+    if saw_help {
+        out.mode = .HelpOnly
+    } else if !out.picture.is_empty() {
+        out.mode = .PassivePicture
+    }
+    out
+}
+
+/// Returns the App Store's own self-upgrade journal path under `<data_dir>/app-store/`,
+/// or `""` if `data_dir` is empty.
+pub fn self_upgrade_journal_path(data_dir: str) -> str {
+    if data_dir.trim().is_empty() { return "" }
+    std.path.join(std.path.join(data_dir, "app-store"), "self-upgrade.journal.json")
+}
+
+/// Resolves the App Store's swap-unit `live_path` once from `self_path` + `os`:
+/// - Passive (`--picture`/`--help`): returns `""` with zero filesystem calls.
+/// - Normal: delegates to `x0x_base.upgrade.resolve_swap_unit_for_os` (macOS `.app` bundle,
+///   refusing App Translocation; Linux package dir with `lib/libwgpu_native.so` or single-binary
+///   fallback; Windows `.exe`). Returns `""` on refusal/error so missing-journal installs stay
+///   `.Clean` while an active journal fails closed with `self_upgrade_disabled = true`.
+pub fn resolve_self_live_path(
+    mode: StartupMode,
+    self_path: str,
+    os: std.os.Os,
+) -> str needs { std.sys.Fs } {
+    if mode != .Normal {
+        return ""
+    }
+    match try x0x_base.upgrade.resolve_swap_unit_for_os(self_path, os) {
+        .Ok(unit) => unit.live_path
+        .Err(_) => ""
+    }
+}
+
+@derive(Eq, Show)
+pub enum StartupRecoveryState {
+    PassiveSkipped
+    Clean
+    PendingHealthConfirm { seq: u64 }
+    HealthConfirmed { seq: u64 }
+    RolledBackRestartRequired { from_seq: u64, to_seq: u64, reason: str }
+    RecoveryError { message: str }
+}
+
+@derive(Eq, Show)
+pub struct StartupRecoveryOutcome {
+    pub state: StartupRecoveryState = .Clean
+    pub self_upgrade_disabled: bool = false
+    pub needs_health_confirm: bool = false
+    /// Non-empty summary when a previous self-upgrade rolled back (persisted in `rolled_back`
+    /// journal with `bad_seq`), surfaced honestly on the next launch of the restored build.
+    pub prior_rollback_from_seq: Option<u64> = .None
+    pub prior_rollback_to_seq: Option<u64> = .None
+    pub prior_rollback_bad_seq: Option<u64> = .None
+    pub prior_rollback_reason: str = ""
+}
+
+/// Runs startup journal recovery BEFORE opening the window.
+/// - In `PassivePicture` or `HelpOnly` modes: pure no-op (zero FS reads or writes).
+/// - If no journal exists: pure no-op (creates nothing and does NOT list `live_path`'s parent dir).
+/// - When a journal exists (a rollback always leaves one): cleans up leftover `.stale-<nonce>`
+///   files (e.g. from a prior Windows rollback) and surfaces prior `rolled_back` + `bad_seq`
+///   details honestly for the UI.
+/// - On `RolledBack`: returns `RolledBackRestartRequired` so the UI shows a restart-required banner.
+/// - On error (corrupt/tampered journal or IO failure): returns `RecoveryError` and sets
+///   `self_upgrade_disabled = true`, while still allowing the window to open.
+pub fn run_pre_window_recovery(
+    mode: StartupMode,
+    journal_path: str,
+    live_path: str,
+    now_secs: u64,
+) -> StartupRecoveryOutcome needs { std.sys.Fs } {
+    if mode != .Normal {
+        return StartupRecoveryOutcome {
+            state: .PassiveSkipped
+            self_upgrade_disabled: false
+            needs_health_confirm: false
+        }
+    }
+    if journal_path.trim().is_empty() {
+        return StartupRecoveryOutcome {
+            state: .Clean
+            self_upgrade_disabled: false
+            needs_health_confirm: false
+        }
+    }
+    // Check existence via read_journal first so a missing journal is a strict pure no-op:
+    // creates nothing on disk and does NOT list live_path's parent directory (avoiding macOS
+    // folder-access prompts if the app sits in ~/Downloads or ~/Desktop).
+    match try x0x_base.upgrade.read_journal(journal_path.clone()) {
+        .Ok(.None) => return StartupRecoveryOutcome {
+            state: .Clean
+            self_upgrade_disabled: false
+            needs_health_confirm: false
+        }
+        .Err(err) => return StartupRecoveryOutcome {
+            state: .RecoveryError { message: "Startup journal unreadable: ${x0x_base.text.clean(std.text.show(err), 120)}" }
+            self_upgrade_disabled: true
+            needs_health_confirm: false
+        }
+        .Ok(.Some(_)) => {}
+    }
+    let outcome = run_pre_window_recovery_with_journal(journal_path, live_path.clone(), now_secs)
+    // A journal exists (including any rolled_back journal from a prior Windows rollback):
+    // run best-effort cleanup of leftover `.stale-<nonce>` files.
+    if !live_path.trim().is_empty() && !outcome.self_upgrade_disabled {
+        x0x_base.upgrade.cleanup_stale_files(live_path)
+    }
+    move outcome
+}
+
+priv fn run_pre_window_recovery_with_journal(
+    journal_path: str,
+    live_path: str,
+    now_secs: u64,
+) -> StartupRecoveryOutcome needs { std.sys.Fs } {
+    if live_path.trim().is_empty() {
+        return StartupRecoveryOutcome {
+            state: .RecoveryError { message: "Cannot validate upgrade journal: running executable path unavailable." }
+            self_upgrade_disabled: true
+            needs_health_confirm: false
+        }
+    }
+    match try x0x_base.upgrade.recover_startup_journal(journal_path, live_path, now_secs) {
+        .Ok(.Some(.RolledBack { from_seq, to_seq, reason })) => StartupRecoveryOutcome {
+            state: .RolledBackRestartRequired { from_seq, to_seq, reason: x0x_base.text.clean(reason, 120) }
+            self_upgrade_disabled: false
+            needs_health_confirm: false
+            prior_rollback_from_seq: .Some(from_seq)
+            prior_rollback_to_seq: .Some(to_seq)
+            prior_rollback_bad_seq: .Some(from_seq)
+            prior_rollback_reason: x0x_base.text.clean(reason, 120)
+        }
+        .Ok(_) => {
+            match try x0x_base.upgrade.read_journal(journal_path) {
+                .Ok(.Some(j)) => {
+                    if j.status == "pending_health" {
+                        StartupRecoveryOutcome {
+                            state: .PendingHealthConfirm { seq: j.seq }
+                            self_upgrade_disabled: false
+                            needs_health_confirm: true
+                        }
+                    } else if j.status == "rolled_back" {
+                        if !j.rollback_notice_seen {
+                            // Surface the prior rollback warning on the next launch of the restored
+                            // build, then mark `rollback_notice_seen = true` so it does not repeat
+                            // on every subsequent launch while preserving `bad_seq` / `bad_seqs`.
+                            let seen_j = j.clone()
+                            seen_j.rollback_notice_seen = true
+                            let _ = try x0x_base.upgrade.write_journal_atomic(journal_path, seen_j)
+                            StartupRecoveryOutcome {
+                                state: .Clean
+                                self_upgrade_disabled: false
+                                needs_health_confirm: false
+                                prior_rollback_from_seq: .Some(j.seq)
+                                prior_rollback_to_seq: .Some(j.previous_seq)
+                                prior_rollback_bad_seq: match j.bad_seq { .Some(b) => .Some(b), .None => .Some(j.seq) }
+                                prior_rollback_reason: x0x_base.text.clean(j.reason ?? "previous self-upgrade rolled back", 120)
+                            }
+                        } else {
+                            StartupRecoveryOutcome {
+                                state: .Clean
+                                self_upgrade_disabled: false
+                                needs_health_confirm: false
+                                prior_rollback_bad_seq: j.bad_seq
+                            }
+                        }
+                    } else {
+                        StartupRecoveryOutcome {
+                            state: .Clean
+                            self_upgrade_disabled: false
+                            needs_health_confirm: false
+                            prior_rollback_bad_seq: j.bad_seq
+                        }
+                    }
+                }
+                .Ok(.None) => StartupRecoveryOutcome {
+                    state: .Clean
+                    self_upgrade_disabled: false
+                    needs_health_confirm: false
+                }
+                .Err(err) => StartupRecoveryOutcome {
+                    state: .RecoveryError { message: "Post-recovery journal check failed: ${x0x_base.text.clean(std.text.show(err), 120)}" }
+                    self_upgrade_disabled: true
+                    needs_health_confirm: false
+                }
+            }
+        }
+        .Err(err) => StartupRecoveryOutcome {
+            state: .RecoveryError { message: "Startup journal recovery failed: ${x0x_base.text.clean(std.text.show(err), 120)}" }
+            self_upgrade_disabled: true
+            needs_health_confirm: false
+        }
+    }
+}
+
+/// Runs post-render startup health confirmation after the first rendered frame
+/// (independent of `x0xd` status). No-op in passive modes or when no `pending_health`
+/// journal needs confirmation.
+pub fn run_post_render_health_confirm(
+    mode: StartupMode,
+    prior: StartupRecoveryOutcome,
+    journal_path: str,
+    live_path: str,
+    running_seq: u64,
+    now_secs: u64,
+) -> StartupRecoveryOutcome needs { std.sys.Fs } {
+    if mode != .Normal || !prior.needs_health_confirm || prior.self_upgrade_disabled {
+        return prior.clone()
+    }
+    if journal_path.trim().is_empty() || live_path.trim().is_empty() {
+        return StartupRecoveryOutcome {
+            state: .RecoveryError { message: "Cannot confirm startup health: executable or journal path unavailable." }
+            self_upgrade_disabled: true
+            needs_health_confirm: false
+        }
+    }
+    match try x0x_base.upgrade.confirm_startup_health(journal_path, live_path, running_seq, now_secs) {
+        .Ok(.Some(.Applied { seq, .. })) => {
+            x0x_base.upgrade.cleanup_stale_files(live_path.clone())
+            x0x_base.upgrade.cleanup_superseded_stage_dirs(live_path)
+            StartupRecoveryOutcome {
+                state: .HealthConfirmed { seq }
+                self_upgrade_disabled: false
+                needs_health_confirm: false
+            }
+        }
+        .Ok(_) => StartupRecoveryOutcome {
+            state: .Clean
+            self_upgrade_disabled: false
+            needs_health_confirm: false
+        }
+        .Err(err) => StartupRecoveryOutcome {
+            state: .RecoveryError { message: "Startup health confirmation refused: ${x0x_base.text.clean(std.text.show(err), 120)}" }
+            self_upgrade_disabled: true
+            needs_health_confirm: false
+        }
+    }
+}
+
+/// Formats a restored build label: uses `v$APP_STORE_VERSION (seq $to_seq)` only when
+/// `to_seq` matches the running build's sequence, avoiding a wrong version string otherwise.
+pub fn format_restored_build_label(to_seq: u64) -> str {
+    if to_seq == APP_STORE_RELEASE_SEQ {
+        "v$APP_STORE_VERSION (seq $to_seq)"
+    } else {
+        "build seq $to_seq"
+    }
+}
+
+/// Returns an honest banner message for startup recovery status, or `.None` when nothing needs display.
+/// Also surfaces a prior self-upgrade rollback (and its recorded `bad_seq` floor) on the next launch
+/// of the restored build.
+pub fn recovery_banner_text(r: StartupRecoveryOutcome) -> Option<(str, bool)> {
+    match r.state {
+        .PassiveSkipped => .None
+        .Clean => {
+            if r.prior_rollback_from_seq is .Some(from_seq) {
+                let to_seq = r.prior_rollback_to_seq ?? APP_STORE_RELEASE_SEQ
+                let bad_seq = r.prior_rollback_bad_seq ?? from_seq
+                let restored_lbl = format_restored_build_label(to_seq)
+                let why = if r.prior_rollback_reason.is_empty() {
+                    ""
+                } else {
+                    " (${x0x_base.text.clean(r.prior_rollback_reason, 80)})"
+                }
+                .Some((
+                    "Previous self-upgrade seq $from_seq rolled back to $restored_lbl$why; seq <= $bad_seq is recorded bad and refused afterwards.",
+                    true,
+                ))
+            } else {
+                .None
+            }
+        }
+        .PendingHealthConfirm { seq } => .Some(("Confirming startup health for App Store build seq $seq...", false))
+        .HealthConfirmed { seq } => .Some(("Startup health confirmed for App Store build seq $seq.", false))
+        .RolledBackRestartRequired { from_seq, to_seq, reason } => .Some((
+            "RESTART REQUIRED — Startup recovery rolled back upgrade seq $from_seq to previous build seq $to_seq (${x0x_base.text.clean(reason, 96)}); seq <= $from_seq recorded bad and refused afterwards. Restart the App Store to run the restored build.",
+            true,
+        ))
+        .RecoveryError { message } => .Some((
+            "STARTUP RECOVERY ERROR (self-upgrade disabled) — ${x0x_base.text.clean(message, 120)}",
+            true,
+        ))
+    }
+}
+
+// ============================================================================
+// Bootstrap state machines (x0x auto-install / daemon start, on-demand ant)
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum X0xBootstrapState {
+    Idle
+    Installing(str)
+    PinBlocked(str)
+    StartingDaemon
+    StartFailed(str)
+    Cancelled(str)
+    Failed(str)
+    Installed(str)
+}
+
+@derive(Eq, Show)
+pub enum AntBootstrapState {
+    Idle
+    NeedsConfirm
+    Installing
+    PinBlocked(str)
+    Cancelled(str)
+    Failed(str)
+    Installed(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum BootstrapCmd {
+    AutoInstallX0x { gen: u64 }
+    StartDaemon { gen: u64 }
+    InstallAnt { gen: u64 }
+    ConfirmStartupHealth
+}
+
+@derive(Eq, Show)
+pub struct StartupTracker {
+    pub mode: StartupMode = .Normal
+    pub custom_data_dir: bool = false
+    pub auto_install_attempted: bool = false
+    pub auto_start_attempted: bool = false
+    pub ever_saw_running: bool = false
+    pub x0x_gen: u64 = 0
+    pub ant_gen: u64 = 0
+    pub x0x_state: X0xBootstrapState = .Idle
+    pub ant_state: AntBootstrapState = .Idle
+}
+
+/// Returns true iff an in-flight bootstrap run with `run_gen` has been superseded
+/// by a Cancel or a newer Retry generation (`current_gen != run_gen`).
+/// Because generations are strictly monotonic, a subsequent Retry NEVER clears an
+/// earlier in-flight run's cancellation.
+pub fn is_gen_cancelled(current_gen: u64, run_gen: u64) -> bool {
+    current_gen != run_gen
+}
+
+pub fn x0x_in_flight(st: X0xBootstrapState) -> bool {
+    st is .Installing(_) || st is .StartingDaemon
+}
+
+pub fn ant_in_flight(st: AntBootstrapState) -> bool {
+    st is .Installing
+}
+
+/// Processes a `DaemonStatus` probe reading and returns at most one automatic startup
+/// command per launch:
+/// - In non-`Normal` modes (`--picture`, `--help`): NEVER returns a command.
+/// - On `Running`: marks `ever_saw_running = true`, clears transient start/install errors.
+/// - On `Trouble`: NEVER installs over it or starts a second daemon.
+/// - On `NotInstalled`: triggers `AutoInstallX0x` once per launch.
+/// - On `NotRunning`: triggers `StartDaemon` once per launch if `x0xd` was not previously
+///   running in this session (mid-session stops NEVER silently restart; user gets "Start x0xd").
+pub fn on_daemon_status(mut t: StartupTracker, status: x0x_base.daemon.DaemonStatus) -> Option<BootstrapCmd> {
+    match status {
+        .Running(_) => {
+            t.ever_saw_running = true
+            if !(t.x0x_state is .Installed(_)) {
+                t.x0x_state = .Idle
+            }
+            .None
+        }
+        .Trouble(_) => {
+            // Never install over a troubled daemon or start a second one.
+            .None
+        }
+        .NotInstalled(_) => {
+            if t.mode != .Normal { return .None }
+            if t.auto_install_attempted || x0x_in_flight(t.x0x_state.clone()) {
+                return .None
+            }
+            t.auto_install_attempted = true
+            t.x0x_gen += 1
+            t.x0x_state = .Installing("Checking x0x release checksum pin...")
+            .Some(.AutoInstallX0x { gen: t.x0x_gen })
+        }
+        .NotRunning(_) => {
+            if t.mode != .Normal { return .None }
+            if t.ever_saw_running {
+                // Mid-session stop: never silently restart; UI offers explicit "Start x0xd".
+                return .None
+            }
+            if t.auto_start_attempted || x0x_in_flight(t.x0x_state.clone()) {
+                return .None
+            }
+            t.auto_start_attempted = true
+            if t.custom_data_dir {
+                t.x0x_state = .StartFailed("Custom data-dir override active; start that x0xd instance manually.")
+                return .None
+            }
+            t.x0x_gen += 1
+            t.x0x_state = .StartingDaemon
+            .Some(.StartDaemon { gen: t.x0x_gen })
+        }
+    }
+}
+
+/// User clicked Retry (for failed/blocked/cancelled x0x bootstrap) or explicit "Start x0xd".
+/// Refuses when `x0xd` is already `Running`, in `Trouble`, or an operation is already in flight.
+/// Always advances `t.x0x_gen` monotonically so an earlier cancelled run stays cancelled.
+pub fn on_retry_x0x(
+    mut t: StartupTracker,
+    daemon_status: Option<x0x_base.daemon.DaemonStatus>,
+) -> Option<BootstrapCmd> {
+    if t.mode != .Normal || x0x_in_flight(t.x0x_state.clone()) {
+        return .None
+    }
+    match daemon_status {
+        .Some(.Running(_)) | .Some(.Trouble(_)) | .None => .None
+        .Some(.NotInstalled(_)) => {
+            t.auto_install_attempted = true
+            t.x0x_gen += 1
+            t.x0x_state = .Installing("Checking x0x release checksum pin...")
+            .Some(.AutoInstallX0x { gen: t.x0x_gen })
+        }
+        .Some(.NotRunning(_)) => {
+            t.auto_start_attempted = true
+            if t.custom_data_dir {
+                t.x0x_state = .StartFailed("Custom data-dir override active; start that x0xd instance manually.")
+                return .None
+            }
+            t.x0x_gen += 1
+            t.x0x_state = .StartingDaemon
+            .Some(.StartDaemon { gen: t.x0x_gen })
+        }
+    }
+}
+
+/// User clicked Cancel on an in-flight `x0x` bootstrap or daemon start.
+/// Advances `t.x0x_gen` monotonically so the in-flight run sees `current_gen != run_gen`
+/// even if the user immediately clicks Retry.
+pub fn on_cancel_x0x(mut t: StartupTracker) -> bool {
+    if x0x_in_flight(t.x0x_state.clone()) {
+        t.x0x_gen += 1
+        t.x0x_state = .Cancelled("Cancelled by user.")
+        true
+    } else {
+        false
+    }
+}
+
+/// Applies a worker `X0xBootstrapState` result ONLY if `gen` matches the current generation.
+/// Stale results from older cancelled/superseded runs are ignored and return `false`.
+pub fn apply_x0x_boot_result(mut t: StartupTracker, gen: u64, next: X0xBootstrapState) -> bool {
+    if gen != t.x0x_gen {
+        return false
+    }
+    t.x0x_state = next.clone()
+    true
+}
+
+/// Called when user clicks Download & Verify (or Quote Cost) while `ant` is missing.
+/// Surfaces the one-click "Install ant" confirmation prompt (never starts automatically).
+pub fn request_ant_confirm(mut t: StartupTracker) {
+    if t.mode != .Normal { return }
+    if !ant_in_flight(t.ant_state.clone()) {
+        t.ant_state = .NeedsConfirm
+    }
+}
+
+/// User clicked the one-click "Install ant" confirmation (or Retry) button.
+/// Advances `t.ant_gen` monotonically.
+pub fn confirm_ant_install(mut t: StartupTracker) -> Option<BootstrapCmd> {
+    if t.mode != .Normal || ant_in_flight(t.ant_state.clone()) {
+        return .None
+    }
+    t.ant_gen += 1
+    t.ant_state = .Installing
+    .Some(.InstallAnt { gen: t.ant_gen })
+}
+
+/// User clicked Cancel / Dismiss on the `ant` bootstrap prompt or in-flight install.
+/// Advances `t.ant_gen` when cancelling an in-flight install.
+pub fn cancel_ant_install(mut t: StartupTracker) -> bool {
+    if ant_in_flight(t.ant_state.clone()) {
+        t.ant_gen += 1
+        t.ant_state = .Cancelled("ant install cancelled by user.")
+        true
+    } else {
+        t.ant_state = .Idle
+        false
+    }
+}
+
+/// Applies a worker `AntBootstrapState` result ONLY if `gen` matches the current generation.
+/// Stale results from older cancelled/superseded runs are ignored and return `false`.
+pub fn apply_ant_boot_result(mut t: StartupTracker, gen: u64, next: AntBootstrapState) -> bool {
+    if gen != t.ant_gen {
+        return false
+    }
+    t.ant_state = next.clone()
+    true
+}
+
+/// Updates `ant_state` when an `ant` probe reports `Available`.
+pub fn on_ant_status(mut t: StartupTracker, status: x0x_base.ant.AntStatus) {
+    if status is .Available(_) {
+        t.ant_state = .Idle
+    }
+}
+
+/// Formats a clean human-readable line for `X0xBootstrapState`, or `""` when idle.
+pub fn x0x_bootstrap_line(st: X0xBootstrapState) -> str {
+    match st {
+        .Idle => ""
+        .Installing(phase) => "x0x bootstrap: ${x0x_base.text.clean(phase, 96)}"
+        .PinBlocked(msg) => x0x_base.text.clean(msg, 120)
+        .StartingDaemon => "Starting local x0xd and polling /health + /agent..."
+        .StartFailed(why) => "x0xd start failed: ${x0x_base.text.clean(why, 110)}"
+        .Cancelled(msg) => x0x_base.text.clean(msg, 96)
+        .Failed(why) => "x0x auto-install failed: ${x0x_base.text.clean(why, 110)}"
+        .Installed(msg) => x0x_base.text.clean(msg, 110)
+    }
+}
+
+/// Formats a clean human-readable line for `AntBootstrapState`, or `""` when idle.
+pub fn ant_bootstrap_line(st: AntBootstrapState) -> str {
+    match st {
+        .Idle => ""
+        .NeedsConfirm => "ant CLI is missing. Confirm to install ant on demand (SHA-256 pin gated)."
+        .Installing => "Installing ant CLI (checking pin / verifying SHA-256)..."
+        .PinBlocked(msg) => x0x_base.text.clean(msg, 120)
+        .Cancelled(msg) => x0x_base.text.clean(msg, 96)
+        .Failed(why) => "ant install failed: ${x0x_base.text.clean(why, 110)}"
+        .Installed(msg) => x0x_base.text.clean(msg, 110)
+    }
+}
+
+/// Maps `BootstrapError` to an honest `X0xBootstrapState`.
+pub fn state_from_x0x_error(err: x0x_base.bootstrap.BootstrapError) -> X0xBootstrapState {
+    match err {
+        .PinUnsetPreAlpha => .PinBlocked(x0x_base.bootstrap.PRE_ALPHA_DISABLED_MESSAGE)
+        .Cancelled => .Cancelled("x0x auto-install cancelled.")
+        .UnsupportedPlatform => .Failed("Unsupported host platform for x0x auto-install.")
+        .AlreadyInstalled(msg) => .Installed(x0x_base.text.clean(msg, 110))
+        other => .Failed(x0x_base.text.clean(std.text.show(other), 110))
+    }
+}
+
+/// Maps `AntBootstrapError` to an honest `AntBootstrapState`.
+pub fn state_from_ant_error(err: x0x_base.ant_bootstrap.AntBootstrapError) -> AntBootstrapState {
+    match err {
+        .PinUnsetPreAlpha => .PinBlocked(x0x_base.ant_bootstrap.PRE_ALPHA_DISABLED_MESSAGE)
+        .Cancelled => .Cancelled("ant install cancelled.")
+        .UnsupportedPlatform => .Failed("Unsupported host platform for ant auto-install.")
+        .AlreadyInstalled(msg) => .Installed(x0x_base.text.clean(msg, 110))
+        other => .Failed(x0x_base.text.clean(std.text.show(other), 110))
+    }
+}

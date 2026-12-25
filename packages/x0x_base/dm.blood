@@ -1,0 +1,1061 @@
+/// Typed loopback HTTP client for local `x0xd` Direct Messages (`/direct/*`) and
+/// DM history (`/history?scope=dm:<agent_id>`).
+///
+/// Safety invariants:
+/// - Loopback `127.0.0.1` ONLY; bearer token is never included in errors or `Show`.
+/// - Durable-by-default sends (`POST /direct/send` omitting `require_durable_app_ack`)
+///   with validated caller-supplied `logical_id` (`1..=128` chars of `[a-z0-9-_.:]`).
+/// - Message payload capped at `MAX_DM_MESSAGE_BYTES` (4096 UTF-8 bytes) and checked
+///   client-side to reject NUL bytes and reserved `x0xd` protocol payload prefixes.
+/// - Honest status reporting for 200 delivered, 202 queued (cancellable), 403
+///   `queued_pending_approval` (held; do not resend), 403 `reject_unverified_sender`,
+///   409 `idempotency_conflict`, 504 `ack_unknown`, and 503 history-disabled.
+/// - Held-request acceptance (`POST /direct/requests/:id/accept`) hardcodes
+///   `trust_sender: false, accept_all_from_sender: false` — this client NEVER escalates
+///   contact trust (in x0x, `trusted` also promotes an agent to WoT reviewer).
+/// - Held-request drop (`DELETE /direct/requests/:id`) hardcodes `block_sender: false`.
+/// - Never calls `POST /agents/connect` automatically and stores zero local DM history.
+namespace x0x_base.dm
+
+pub const MAX_DM_MESSAGE_BYTES: u64 = 4096
+pub const MAX_LOGICAL_ID_LEN: u64 = 128
+pub const MAX_HISTORY_LIMIT: u64 = 50
+pub const MAX_HISTORY_PAYLOAD_BYTES: u64 = 16_384
+pub const MAX_REQUESTS_LIMIT: u64 = 100
+pub const DM_SEND_TIMEOUT_MS: u64 = 50_000
+pub const DM_READ_TIMEOUT_MS: u64 = 10_000
+
+@derive(Eq, Show)
+pub enum DmError {
+    NonLoopbackEndpoint
+    BadToken
+    InvalidInput(str)
+    ReservedPayload(str)
+    MessageTooLarge { len: u64, limit: u64 }
+    NotFound(str)
+    Conflict { code: str, detail: str }
+    HttpError { status: u16, code: str, detail: str }
+    TransportError(str)
+    MalformedResponse(str)
+}
+
+/// Honest typed outcome of `POST /direct/send`.
+@derive(Eq, Show)
+pub enum SendOutcome {
+    /// HTTP 200: delivered to recipient's `x0xd` (durable ACK received).
+    Delivered {
+        logical_id: str
+        request_id: str
+        path: str
+        retries_used: u64
+    }
+    /// HTTP 202: queued locally for retry (NOT delivered yet; cancellable via DELETE receipt).
+    Queued {
+        logical_id: str
+        request_id: str
+        deliver_until_ms: u64
+        queued_after: Option<str>
+    }
+    /// HTTP 403 reason=`queued_pending_approval`: held by recipient for approval. Do not resend.
+    HeldPendingApproval {
+        logical_id: str
+        request_id: str
+        hint: Option<str>
+    }
+    /// HTTP 403 reason=`reject_unverified_sender`: refused by recipient's stranger gate.
+    RejectedUnverifiedSender {
+        logical_id: str
+        hint: Option<str>
+    }
+    /// HTTP 403 other policy refusal (e.g. blocked, pairing denied, machine revoked).
+    RejectedByPolicy {
+        logical_id: str
+        code: str
+        reason: Option<str>
+        detail: str
+    }
+    /// HTTP 409 error=`idempotency_conflict`: `logical_id` was reused with different bytes.
+    IdempotencyConflict {
+        logical_id: str
+        detail: str
+    }
+    /// HTTP 504: delivery outcome unknown (recipient may hold it; check receipt).
+    AckUnknown {
+        logical_id: str
+        detail: str
+    }
+}
+
+@derive(Eq, Show)
+pub struct ReceiptInfo {
+    pub logical_id: str
+    pub agent_id: str
+    pub request_id: str
+    pub status: str
+    pub error: Option<str> = .None
+    pub reason: Option<str> = .None
+    pub hint: Option<str> = .None
+    pub timed_out: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum MessageDirection {
+    Inbound
+    Outbound
+}
+
+@derive(Eq, Show)
+pub struct HistoryMessage {
+    pub id: i64
+    pub msg_id: str
+    pub scope: str
+    pub author_agent: Option<str>
+    pub sent_at_ms: i64
+    pub seen_at_ms: i64
+    pub direction: MessageDirection
+    pub content_type: str
+    pub payload_bytes: Vec<u8>
+    pub payload_text: Option<str>
+    pub delivery_state: Option<str>
+}
+
+@derive(Eq, Show)
+pub enum HistoryResult {
+    Records {
+        messages: Vec<HistoryMessage>
+        next_before_id: Option<i64>
+    }
+    /// Returned when local `x0xd` answers HTTP 503 ("history store disabled").
+    Disabled(str)
+}
+
+@derive(Eq, Show)
+pub struct HeldDirectRequest {
+    pub id: str
+    pub request_id: str
+    pub sender_agent_id: str
+    pub origin_authenticated: bool
+    pub content_type: str
+    pub payload_bytes: u64
+    pub preview: Option<str>
+    pub received_at_ms: u64
+    pub expires_at_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct AcceptOnceResult {
+    pub accepted_ids: Vec<str>
+    pub accepted_count: u64
+    pub sender_agent_id: str
+    pub trusted_sender: bool
+}
+
+@derive(Eq, Show)
+pub struct DropRequestResult {
+    pub dropped_id: str
+    pub sender_agent_id: str
+    pub blocked_sender: bool
+}
+
+// --- Wire request/response payloads ---
+
+@derive(std.Json, Eq, Show)
+priv struct DirectSendBody {
+    pub agent_id: str
+    pub payload: str
+    pub logical_id: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct DirectSendResponseWire {
+    pub ok: Option<bool> = .None
+    pub outcome: Option<str> = .None
+    pub path: Option<str> = .None
+    pub retries_used: Option<u64> = .None
+    pub request_id: Option<str> = .None
+    pub logical_id: Option<str> = .None
+    pub deliver_until_ms: Option<u64> = .None
+    pub queued_after: Option<str> = .None
+    pub error: Option<str> = .None
+    pub reason: Option<str> = .None
+    pub hint: Option<str> = .None
+    pub detail: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct DirectReceiptResponseWire {
+    pub ok: Option<bool> = .None
+    pub logical_id: Option<str> = .None
+    pub agent_id: Option<str> = .None
+    pub request_id: Option<str> = .None
+    pub status: Option<str> = .None
+    pub error: Option<str> = .None
+    pub reason: Option<str> = .None
+    pub hint: Option<str> = .None
+    pub detail: Option<str> = .None
+    pub timed_out: Option<bool> = .None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct HistoryRowWire {
+    pub id: i64 = 0
+    pub msg_id: str = ""
+    pub scope: str = ""
+    pub author_agent: Option<str> = .None
+    pub sent_at_ms: i64 = 0
+    pub seen_at_ms: i64 = 0
+    pub direction: str = ""
+    pub content_type: str = ""
+    pub payload: str = ""
+    pub delivery_state: Option<str> = .None
+    pub replace_key: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct HistoryListResponseWire {
+    pub ok: Option<bool> = .None
+    pub count: Option<u64> = .None
+    pub next_before_id: Option<i64> = .None
+    pub records: Option<Vec<HistoryRowWire>> = .None
+    pub error: Option<str> = .None
+    pub detail: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct HeldRequestWire {
+    pub id: str = ""
+    pub request_id: str = ""
+    pub sender_agent_id: str = ""
+    pub origin_authenticated: bool = false
+    pub content_type: str = ""
+    pub payload_bytes: u64 = 0
+    pub preview: Option<str> = .None
+    pub received_at_ms: u64 = 0
+    pub expires_at_ms: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+priv struct DirectRequestsListResponseWire {
+    pub ok: Option<bool> = .None
+    pub count: Option<u64> = .None
+    pub requests: Option<Vec<HeldRequestWire>> = .None
+    pub error: Option<str> = .None
+}
+
+/// Hardcoded accept-once payload: NEVER escalates contact trust.
+@derive(std.Json, Eq, Show)
+priv struct AcceptOnceBody {
+    pub trust_sender: bool
+    pub accept_all_from_sender: bool
+}
+
+@derive(std.Json, Eq, Show)
+priv struct AcceptResponseWire {
+    pub ok: Option<bool> = .None
+    pub accepted_ids: Option<Vec<str>> = .None
+    pub accepted_count: Option<u64> = .None
+    pub sender_agent_id: Option<str> = .None
+    pub trusted_sender: Option<bool> = .None
+    pub error: Option<str> = .None
+}
+
+/// Hardcoded drop-without-block payload: NEVER mutates contact trust.
+@derive(std.Json, Eq, Show)
+priv struct DropRequestBody {
+    pub block_sender: bool
+}
+
+@derive(std.Json, Eq, Show)
+priv struct DropResponseWire {
+    pub ok: Option<bool> = .None
+    pub dropped_id: Option<str> = .None
+    pub sender_agent_id: Option<str> = .None
+    pub blocked_sender: Option<bool> = .None
+    pub error: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ErrorEnvelopeWire {
+    pub ok: Option<bool> = .None
+    pub error: Option<str> = .None
+    pub detail: Option<str> = .None
+}
+
+// --- Validation helpers ---
+
+pub fn is_64_lower_hex(s: str) -> bool {
+    s.len() == 64 && std.enc.is_lower_hex(s)
+}
+
+pub fn is_32_lower_hex(s: str) -> bool {
+    s.len() == 32 && std.enc.is_lower_hex(s)
+}
+
+/// Matches `x0x::dm::DmLogicalId::parse`: 1..=128 ASCII chars of `[a-z0-9]`, `-`, `_`, `.`, `:`.
+pub fn validate_logical_id(logical_id: str) fails { DmError } {
+    if logical_id.is_empty() || logical_id.len() > MAX_LOGICAL_ID_LEN {
+        fail DmError.InvalidInput("logical_id must be 1..=128 ASCII characters")
+    }
+    for i in 0..logical_id.len() {
+        let b = logical_id.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == ':'
+        if !ok {
+            fail DmError.InvalidInput("logical_id may only contain lowercase [a-z0-9], '-', '_', '.', or ':'")
+        }
+    }
+}
+
+/// Formats a deterministic, charset-validated `logical_id` from a lowercase prefix and nonce hex.
+pub fn format_logical_id(prefix: str, nonce_hex: str) -> str fails { DmError } {
+    let candidate = "$prefix-$nonce_hex"
+    validate_logical_id(candidate.clone())?
+    move candidate
+}
+
+priv fn bytes_to_hex_lower(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..bytes.len {
+        let b = bytes[i].to_u64()
+        let hi = (b >> 4) & 0x0Fu64
+        let lo = b & 0x0Fu64
+        std.text.push_scalar(mut out, digits.byte(hi).to_u32())
+        std.text.push_scalar(mut out, digits.byte(lo).to_u32())
+    }
+    out
+}
+
+/// Generates a fresh, collision-resistant `logical_id` using `std.sys.Random` (16 lower-hex chars).
+pub fn generate_logical_id(prefix: str) -> str needs { std.sys.Random } fails { DmError } {
+    let raw = match try std.sys.Random.bytes(8) {
+        .Ok(v) => v
+        .Err(_) => fail DmError.InvalidInput("system randomness unavailable for logical_id")
+    }
+    let nonce = bytes_to_hex_lower(raw.view_of())
+    format_logical_id(prefix, nonce)?
+}
+
+priv fn bytes_start_with(bytes: [u8], prefix: str) -> bool {
+    if bytes.len < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if bytes[i] != prefix.byte(i) { return false }
+    }
+    true
+}
+
+/// Client-side check rejecting NUL bytes and reserved `x0xd` daemon protocol prefixes
+/// (every `x0x-*` lowercase prefix such as `x0x-exec-v1`, `x0x-owner-rider-dm-v1`,
+/// `x0x-gui-*`, `x0x-voice-sig-v1`, `x0x-sharegrant-*`, `x0x-group-join-outcome-*`,
+/// `x0x-grant-revocation-push-*`, `x0x-data-*`, `x0x-cert-disclosure-*`, and every
+/// uppercase `X0X*` frame prefix such as `X0X-LTC-CARD-V1`, `X0X-GROUP-*`, `X0X-KV-*`,
+/// `X0XEVH1`, `X0XKR1`, `X0XCE1`, `X0XCE2`, `X0XGRC1`, `X0XCRB1`, `X0XORC1`, `X0XORC2`,
+/// `X0XFLT`, `X0XLTP`, `X0XNS1`, `X0XV4E`, `X0XV4B`).
+pub fn reserved_payload_reason(bytes: [u8]) -> Option<str> {
+    for i in 0..bytes.len {
+        if bytes[i] == 0u8 {
+            return .Some("payload contains a NUL byte (0x00)")
+        }
+    }
+    let reserved: Vec<str> = [
+        "x0x-"
+        "X0X"
+    ]
+    for p in reserved {
+        if bytes_start_with(bytes, p) {
+            return .Some("payload starts with reserved daemon protocol prefix '$p'")
+        }
+    }
+    .None
+}
+
+/// Validates a UTF-8 DM message string before previewing or sending:
+/// - non-empty (not blank whitespace)
+/// - `<= MAX_DM_MESSAGE_BYTES` (4096 UTF-8 bytes)
+/// - contains no NUL byte and does not start with any reserved `x0xd` protocol prefix.
+pub fn validate_dm_message(text: str) fails { DmError } {
+    if text.trim().is_empty() {
+        fail DmError.InvalidInput("DM message must not be empty")
+    }
+    if text.len() > MAX_DM_MESSAGE_BYTES {
+        fail DmError.MessageTooLarge { len: text.len(), limit: MAX_DM_MESSAGE_BYTES }
+    }
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    buf.push_str(text)
+    if reserved_payload_reason(buf.view_of()) is .Some(why) {
+        fail DmError.ReservedPayload(move why)
+    }
+}
+
+/// Validates raw DM bytes before sending (non-empty, `<= 4096` bytes, no NUL or reserved prefix).
+pub fn validate_dm_bytes(bytes: [u8]) fails { DmError } {
+    if bytes.len == 0 {
+        fail DmError.InvalidInput("DM payload must not be empty")
+    }
+    if bytes.len > MAX_DM_MESSAGE_BYTES {
+        fail DmError.MessageTooLarge { len: bytes.len, limit: MAX_DM_MESSAGE_BYTES }
+    }
+    if reserved_payload_reason(bytes) is .Some(why) {
+        fail DmError.ReservedPayload(move why)
+    }
+}
+
+/// Honest, human-readable summary for a `SendOutcome`. Never leaks tokens or host paths.
+pub fn format_send_outcome(outcome: SendOutcome) -> str {
+    match outcome {
+        .Delivered { logical_id, path, .. } => {
+            let lid = x0x_base.text.clean(logical_id, 64)
+            let p = x0x_base.text.clean(path, 32)
+            "Delivered to recipient's x0xd (path: $p, logical_id: $lid)."
+        }
+        .Queued { logical_id, .. } => {
+            let lid = x0x_base.text.clean(logical_id, 64)
+            "Queued locally for retry (NOT delivered yet; cancellable, logical_id: $lid)."
+        }
+        .HeldPendingApproval { logical_id, .. } => {
+            let lid = x0x_base.text.clean(logical_id, 64)
+            "Held by recipient pending stranger approval — do not resend (logical_id: $lid)."
+        }
+        .RejectedUnverifiedSender { logical_id, .. } => {
+            let lid = x0x_base.text.clean(logical_id, 64)
+            "Refused by recipient (unverified sender policy; logical_id: $lid)."
+        }
+        .RejectedByPolicy { code, reason, detail, .. } => {
+            let why = match reason {
+                .Some(r) => x0x_base.text.clean(r, 64)
+                .None => if !detail.is_empty() { x0x_base.text.clean(detail, 96) } else { x0x_base.text.clean(code, 64) }
+            }
+            "Refused by policy ($why)."
+        }
+        .IdempotencyConflict { logical_id, .. } => {
+            let lid = x0x_base.text.clean(logical_id, 64)
+            "Idempotency conflict (HTTP 409): logical_id '$lid' was already used with different bytes. Edit or re-preview to allocate a new logical_id."
+        }
+        .AckUnknown { logical_id, .. } => {
+            let lid = x0x_base.text.clean(logical_id, 64)
+            "Delivery outcome unknown (HTTP 504): recipient may have received it. Check receipt for logical_id '$lid'."
+        }
+    }
+}
+
+// --- Pure request builders (unit-testable offline) ---
+
+priv fn send_limits() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 2000
+        headers_ms: DM_SEND_TIMEOUT_MS
+        total_ms: DM_SEND_TIMEOUT_MS + 5000
+        idle_ms: DM_SEND_TIMEOUT_MS
+    }
+}
+
+priv fn read_limits(extra_wait_secs: u64 = 0) -> http.ClientTimeout {
+    let extra_ms = if extra_wait_secs > 30 { 30_000u64 } else { extra_wait_secs * 1000u64 }
+    http.ClientTimeout {
+        connect_ms: 2000
+        headers_ms: DM_READ_TIMEOUT_MS + extra_ms
+        total_ms: DM_READ_TIMEOUT_MS + extra_ms + 2000
+        idle_ms: DM_READ_TIMEOUT_MS + extra_ms
+    }
+}
+
+priv fn build_req(
+    e: x0x_base.daemon.Endpoint,
+    method: http.Method,
+    path: str,
+    timeout: http.ClientTimeout,
+) -> http.ClientRequest fails { DmError } {
+    if !x0x_base.daemon.is_loopback_base(e.base) {
+        fail DmError.NonLoopbackEndpoint
+    }
+    if !x0x_base.daemon.is_valid_token(e.token) {
+        fail DmError.BadToken
+    }
+    let req = try { x0x_base.daemon.build_auth_request(e, method, path)? } catch {
+        _ => fail DmError.BadToken
+    }
+    (move req).with_timeout(timeout)
+}
+
+/// Builds a durable-by-default `POST /direct/send` request.
+pub fn build_send_dm_request(
+    e: x0x_base.daemon.Endpoint,
+    recipient_agent_id: str,
+    payload_bytes: [u8],
+    logical_id: str,
+) -> http.ClientRequest fails { DmError } {
+    if !is_64_lower_hex(recipient_agent_id) {
+        fail DmError.InvalidInput("recipient agent_id must be 64 lowercase hex characters")
+    }
+    validate_logical_id(logical_id.clone())?
+    validate_dm_bytes(payload_bytes)?
+    let req = build_req(e, .Post, "/direct/send", send_limits())?
+    let b64 = std.enc.base64_str(payload_bytes, .Standard)
+    let body = std.json.encode<DirectSendBody>(DirectSendBody {
+        agent_id: recipient_agent_id.clone()
+        payload: move b64
+        logical_id: logical_id.clone()
+    })
+    (move req).with_json_body(body)
+}
+
+/// Builds `GET /direct/receipts/:logical_id?agent_id=<recipient>[&wait=<secs>]`.
+pub fn build_get_receipt_request(
+    e: x0x_base.daemon.Endpoint,
+    logical_id: str,
+    recipient_agent_id: str,
+    wait_secs: Option<u64> = .None,
+) -> http.ClientRequest fails { DmError } {
+    validate_logical_id(logical_id.clone())?
+    if !is_64_lower_hex(recipient_agent_id) {
+        fail DmError.InvalidInput("recipient agent_id must be 64 lowercase hex characters")
+    }
+    let enc_lid = x0x_base.stores.encode_path_segment(logical_id)
+    let capped_wait: u64 = match wait_secs {
+        .Some(w) => if w > 30 { 30u64 } else { w }
+        .None => 0u64
+    }
+    let path = if capped_wait > 0 {
+        "/direct/receipts/$enc_lid?agent_id=$recipient_agent_id&wait=$capped_wait"
+    } else {
+        "/direct/receipts/$enc_lid?agent_id=$recipient_agent_id"
+    }
+    build_req(e, .Get, path, read_limits(capped_wait))?
+}
+
+/// Builds `DELETE /direct/receipts/:logical_id?agent_id=<recipient>` to cancel a queued send.
+pub fn build_cancel_receipt_request(
+    e: x0x_base.daemon.Endpoint,
+    logical_id: str,
+    recipient_agent_id: str,
+) -> http.ClientRequest fails { DmError } {
+    validate_logical_id(logical_id.clone())?
+    if !is_64_lower_hex(recipient_agent_id) {
+        fail DmError.InvalidInput("recipient agent_id must be 64 lowercase hex characters")
+    }
+    let enc_lid = x0x_base.stores.encode_path_segment(logical_id)
+    let path = "/direct/receipts/$enc_lid?agent_id=$recipient_agent_id"
+    build_req(e, .Delete, path, read_limits())?
+}
+
+/// Builds `GET /history?scope=dm:<agent_id>&limit=<capped_limit>`.
+pub fn build_dm_history_request(
+    e: x0x_base.daemon.Endpoint,
+    peer_agent_id: str,
+    limit: u64 = MAX_HISTORY_LIMIT,
+) -> http.ClientRequest fails { DmError } {
+    if !is_64_lower_hex(peer_agent_id) {
+        fail DmError.InvalidInput("peer agent_id must be 64 lowercase hex characters")
+    }
+    let capped = if limit == 0 || limit > MAX_HISTORY_LIMIT { MAX_HISTORY_LIMIT } else { limit }
+    let path = "/history?scope=dm:$peer_agent_id&limit=$capped"
+    build_req(e, .Get, path, read_limits())?
+}
+
+/// Builds `GET /direct/requests?sender_agent_id=<sender>&limit=<capped>`.
+pub fn build_list_direct_requests_request(
+    e: x0x_base.daemon.Endpoint,
+    sender_agent_id: str,
+    limit: u64 = 50,
+) -> http.ClientRequest fails { DmError } {
+    if !is_64_lower_hex(sender_agent_id) {
+        fail DmError.InvalidInput("sender_agent_id must be 64 lowercase hex characters")
+    }
+    let capped = if limit == 0 || limit > MAX_REQUESTS_LIMIT { MAX_REQUESTS_LIMIT } else { limit }
+    let path = "/direct/requests?sender_agent_id=$sender_agent_id&limit=$capped"
+    build_req(e, .Get, path, read_limits())?
+}
+
+/// Builds `POST /direct/requests/:id/accept` with `trust_sender: false, accept_all_from_sender: false`.
+pub fn build_accept_direct_request_once_request(
+    e: x0x_base.daemon.Endpoint,
+    request_id: str,
+) -> http.ClientRequest fails { DmError } {
+    if !is_32_lower_hex(request_id) {
+        fail DmError.InvalidInput("direct request id must be 32 lowercase hex characters")
+    }
+    let req = build_req(e, .Post, "/direct/requests/$request_id/accept", read_limits())?
+    let body = std.json.encode<AcceptOnceBody>(AcceptOnceBody {
+        trust_sender: false
+        accept_all_from_sender: false
+    })
+    (move req).with_json_body(body)
+}
+
+/// Builds `DELETE /direct/requests/:id` with `block_sender: false`.
+pub fn build_drop_direct_request_request(
+    e: x0x_base.daemon.Endpoint,
+    request_id: str,
+) -> http.ClientRequest fails { DmError } {
+    if !is_32_lower_hex(request_id) {
+        fail DmError.InvalidInput("direct request id must be 32 lowercase hex characters")
+    }
+    let req = build_req(e, .Delete, "/direct/requests/$request_id", read_limits())?
+    let body = std.json.encode<DropRequestBody>(DropRequestBody {
+        block_sender: false
+    })
+    (move req).with_json_body(body)
+}
+
+// --- Pure response parsers ---
+
+priv fn clean_opt(opt: Option<str>, max_chars: u64) -> Option<str> {
+    match opt {
+        .Some(s) => {
+            let c = x0x_base.text.clean(s, max_chars)
+            if c.is_empty() { .None } else { .Some(move c) }
+        }
+        .None => .None
+    }
+}
+
+priv fn decode_utf8_no_nul(bytes: Vec<u8>) -> Option<str> {
+    for i in 0..bytes.len() {
+        if bytes[i] == 0u8 { return .None }
+    }
+    match try std.text.from_utf8(bytes) {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+pub fn parse_send_dm_response(
+    status: u16,
+    json_text: str,
+    fallback_logical_id: str,
+) -> SendOutcome fails { DmError } {
+    let wire = try { std.json.decode<DirectSendResponseWire>(json_text)? } catch {
+        _ => fail DmError.MalformedResponse("invalid /direct/send JSON (HTTP $status)")
+    }
+    let lid = match wire.logical_id {
+        .Some(s) => if !s.is_empty() { x0x_base.text.clean(s, MAX_LOGICAL_ID_LEN) } else { fallback_logical_id.clone() }
+        .None => fallback_logical_id.clone()
+    }
+    if status == 200u16 {
+        if wire.ok != .Some(true) {
+            fail DmError.MalformedResponse("POST /direct/send 200 missing ok:true")
+        }
+        return .Delivered {
+            logical_id: move lid
+            request_id: x0x_base.text.clean(wire.request_id ?? "", 64)
+            path: x0x_base.text.clean(wire.path ?? "unknown", 32)
+            retries_used: wire.retries_used ?? 0u64
+        }
+    }
+    if status == 202u16 {
+        if wire.ok != .Some(true) || wire.outcome != .Some("queued") {
+            fail DmError.MalformedResponse("POST /direct/send 202 missing ok:true / outcome:queued")
+        }
+        return .Queued {
+            logical_id: move lid
+            request_id: x0x_base.text.clean(wire.request_id ?? "", 64)
+            deliver_until_ms: wire.deliver_until_ms ?? 0u64
+            queued_after: clean_opt(wire.queued_after, 64)
+        }
+    }
+    if status == 403u16 {
+        let reason = clean_opt(wire.reason, 64)
+        let hint = clean_opt(wire.hint, 160)
+        if reason == .Some("queued_pending_approval") {
+            return .HeldPendingApproval {
+                logical_id: move lid
+                request_id: x0x_base.text.clean(wire.request_id ?? "", 64)
+                hint: move hint
+            }
+        }
+        if reason == .Some("reject_unverified_sender") {
+            return .RejectedUnverifiedSender {
+                logical_id: move lid
+                hint: move hint
+            }
+        }
+        return .RejectedByPolicy {
+            logical_id: move lid
+            code: x0x_base.text.clean(wire.error ?? "forbidden", 64)
+            reason: move reason
+            detail: x0x_base.text.clean(wire.detail ?? "", 160)
+        }
+    }
+    if status == 409u16 {
+        let code = x0x_base.text.clean(wire.error ?? "conflict", 64)
+        let detail = x0x_base.text.clean(wire.detail ?? "", 160)
+        if code == "idempotency_conflict" {
+            return .IdempotencyConflict {
+                logical_id: move lid
+                detail: move detail
+            }
+        }
+        fail DmError.Conflict { code: move code, detail: move detail }
+    }
+    if status == 504u16 {
+        return .AckUnknown {
+            logical_id: move lid
+            detail: x0x_base.text.clean(wire.detail ?? "delivery timed out", 160)
+        }
+    }
+    fail DmError.HttpError {
+        status
+        code: x0x_base.text.clean(wire.error ?? "http_error", 64)
+        detail: x0x_base.text.clean(wire.detail ?? "unexpected HTTP status", 160)
+    }
+}
+
+pub fn parse_receipt_response(status: u16, json_text: str) -> ReceiptInfo fails { DmError } {
+    if status == 404u16 {
+        let detail = match try std.json.decode<ErrorEnvelopeWire>(json_text) {
+            .Ok(e) => x0x_base.text.clean(e.detail ?? (e.error ?? "not queued"), 140)
+            .Err(_) => "not queued"
+        }
+        fail DmError.NotFound(move detail)
+    }
+    if status == 409u16 {
+        let (code, detail) = match try std.json.decode<ErrorEnvelopeWire>(json_text) {
+            .Ok(e) => (
+                x0x_base.text.clean(e.error ?? "conflict", 64),
+                x0x_base.text.clean(e.detail ?? "send in flight", 140),
+            )
+            .Err(_) => ("conflict", "conflict")
+        }
+        fail DmError.Conflict { code: move code, detail: move detail }
+    }
+    if status != 200u16 {
+        let (code, detail) = match try std.json.decode<ErrorEnvelopeWire>(json_text) {
+            .Ok(e) => (
+                x0x_base.text.clean(e.error ?? "http_error", 64),
+                x0x_base.text.clean(e.detail ?? "receipt request failed", 140),
+            )
+            .Err(_) => ("http_error", "receipt request failed")
+        }
+        fail DmError.HttpError { status, code: move code, detail: move detail }
+    }
+    let wire = try { std.json.decode<DirectReceiptResponseWire>(json_text)? } catch {
+        _ => fail DmError.MalformedResponse("invalid /direct/receipts JSON")
+    }
+    if wire.ok != .Some(true) {
+        fail DmError.MalformedResponse("/direct/receipts reply missing ok:true")
+    }
+    let st = match wire.status {
+        .Some(s) => {
+            let clean_s = x0x_base.text.clean(s, 32)
+            if clean_s.is_empty() {
+                fail DmError.MalformedResponse("/direct/receipts reply missing status")
+            }
+            move clean_s
+        }
+        .None => fail DmError.MalformedResponse("/direct/receipts reply missing status")
+    }
+    ReceiptInfo {
+        logical_id: x0x_base.text.clean(wire.logical_id ?? "", MAX_LOGICAL_ID_LEN)
+        agent_id: x0x_base.text.clean(wire.agent_id ?? "", 64)
+        request_id: x0x_base.text.clean(wire.request_id ?? "", 64)
+        status: move st
+        error: clean_opt(wire.error, 64)
+        reason: clean_opt(wire.reason, 64)
+        hint: clean_opt(wire.hint, 160)
+        timed_out: wire.timed_out ?? false
+    }
+}
+
+pub fn parse_dm_history_response(
+    status: u16,
+    json_text: str,
+    expected_peer: str = "",
+) -> HistoryResult fails { DmError } {
+    if status == 503u16 {
+        let msg = match try std.json.decode<ErrorEnvelopeWire>(json_text) {
+            .Ok(e) => x0x_base.text.clean(e.error ?? "history store disabled", 140)
+            .Err(_) => "history store disabled"
+        }
+        return .Disabled("Local x0xd DM history is unavailable ($msg). App Store does not keep local DM copies.")
+    }
+    if status != 200u16 {
+        let (code, detail) = match try std.json.decode<ErrorEnvelopeWire>(json_text) {
+            .Ok(e) => (
+                x0x_base.text.clean(e.error ?? "http_error", 64),
+                x0x_base.text.clean(e.detail ?? "history query failed", 140),
+            )
+            .Err(_) => ("http_error", "history query failed")
+        }
+        fail DmError.HttpError { status, code: move code, detail: move detail }
+    }
+    let wire = try { std.json.decode<HistoryListResponseWire>(json_text)? } catch {
+        _ => fail DmError.MalformedResponse("invalid /history JSON")
+    }
+    if wire.ok != .Some(true) {
+        fail DmError.MalformedResponse("/history reply missing ok:true")
+    }
+    let rows = match wire.records {
+        .Some(r) => move r
+        .None => fail DmError.MalformedResponse("/history reply missing records array")
+    }
+    let expected_scope = if !expected_peer.is_empty() { "dm:$expected_peer" } else { "" }
+    let max_b64 = ((MAX_HISTORY_PAYLOAD_BYTES + 2) / 3) * 4
+    let out: Vec<HistoryMessage> = []
+    for row in rows {
+        // ADR-0023 §4: durable DM messages have replace_key = null; replaceable metadata
+        // rows (notably `agent-card:<agent_id>` written by POST /agent/card/import) carry
+        // a non-empty replace_key and are not DM messages.
+        if row.replace_key is .Some(rk) {
+            if !rk.trim().is_empty() {
+                continue
+            }
+        }
+        let clean_scope = x0x_base.text.clean(row.scope, 96)
+        if !expected_scope.is_empty() && clean_scope != expected_scope {
+            continue
+        }
+        let dir = if row.direction == "Inbound" || row.direction == "inbound" {
+            MessageDirection.Inbound
+        } else if row.direction == "Outbound" || row.direction == "outbound" {
+            MessageDirection.Outbound
+        } else {
+            continue
+        }
+        let decoded: Vec<u8> = if row.payload.len() <= max_b64 {
+            match try std.enc.base64_decode_vec_with(row.payload, .Standard, .Strict) {
+                .Ok(b) => if b.len() <= MAX_HISTORY_PAYLOAD_BYTES { move b } else { [] }
+                .Err(_) => []
+            }
+        } else {
+            []
+        }
+        let text_opt: Option<str> = if !decoded.is_empty() {
+            decode_utf8_no_nul(decoded.clone())
+        } else {
+            .None
+        }
+        out.push(HistoryMessage {
+            id: row.id
+            msg_id: x0x_base.text.clean(row.msg_id, 64)
+            scope: move clean_scope
+            author_agent: clean_opt(row.author_agent, 64)
+            sent_at_ms: row.sent_at_ms
+            seen_at_ms: row.seen_at_ms
+            direction: dir
+            content_type: x0x_base.text.clean(row.content_type, 64)
+            payload_bytes: move decoded
+            payload_text: move text_opt
+            delivery_state: clean_opt(row.delivery_state, 32)
+        })
+    }
+    .Records {
+        messages: move out
+        next_before_id: wire.next_before_id
+    }
+}
+
+pub fn parse_direct_requests_response(
+    status: u16,
+    json_text: str,
+    expected_sender: str = "",
+) -> Vec<HeldDirectRequest> fails { DmError } {
+    if status != 200u16 {
+        let (code, detail) = match try std.json.decode<ErrorEnvelopeWire>(json_text) {
+            .Ok(e) => (
+                x0x_base.text.clean(e.error ?? "http_error", 64),
+                x0x_base.text.clean(e.detail ?? "direct requests lookup failed", 140),
+            )
+            .Err(_) => ("http_error", "direct requests lookup failed")
+        }
+        fail DmError.HttpError { status, code: move code, detail: move detail }
+    }
+    let wire = try { std.json.decode<DirectRequestsListResponseWire>(json_text)? } catch {
+        _ => fail DmError.MalformedResponse("invalid /direct/requests JSON")
+    }
+    if wire.ok != .Some(true) {
+        fail DmError.MalformedResponse("/direct/requests reply missing ok:true")
+    }
+    let raw = match wire.requests {
+        .Some(list) => move list
+        .None => fail DmError.MalformedResponse("/direct/requests reply missing requests array")
+    }
+    let out: Vec<HeldDirectRequest> = []
+    for r in raw {
+        if !is_32_lower_hex(r.id) || !is_64_lower_hex(r.sender_agent_id) {
+            continue
+        }
+        if !expected_sender.is_empty() && r.sender_agent_id != expected_sender {
+            continue
+        }
+        out.push(HeldDirectRequest {
+            id: r.id.clone()
+            request_id: x0x_base.text.clean(r.request_id, 64)
+            sender_agent_id: r.sender_agent_id.clone()
+            origin_authenticated: r.origin_authenticated
+            content_type: x0x_base.text.clean(r.content_type, 64)
+            payload_bytes: r.payload_bytes
+            preview: clean_opt(r.preview, 200)
+            received_at_ms: r.received_at_ms
+            expires_at_ms: r.expires_at_ms
+        })
+    }
+    move out
+}
+
+pub fn parse_accept_once_response(status: u16, json_text: str) -> AcceptOnceResult fails { DmError } {
+    if status == 404u16 {
+        fail DmError.NotFound("held direct request not found (may have expired or already been handled)")
+    }
+    if status != 200u16 {
+        let (code, detail) = match try std.json.decode<ErrorEnvelopeWire>(json_text) {
+            .Ok(e) => (
+                x0x_base.text.clean(e.error ?? "http_error", 64),
+                x0x_base.text.clean(e.detail ?? "accept request failed", 140),
+            )
+            .Err(_) => ("http_error", "accept request failed")
+        }
+        fail DmError.HttpError { status, code: move code, detail: move detail }
+    }
+    let wire = try { std.json.decode<AcceptResponseWire>(json_text)? } catch {
+        _ => fail DmError.MalformedResponse("invalid /direct/requests/:id/accept JSON")
+    }
+    if wire.ok != .Some(true) {
+        fail DmError.MalformedResponse("accept request reply missing ok:true")
+    }
+    let trusted = wire.trusted_sender ?? false
+    if trusted {
+        fail DmError.MalformedResponse("accept-once unexpectedly reported trusted_sender=true")
+    }
+    AcceptOnceResult {
+        accepted_ids: wire.accepted_ids ?? []
+        accepted_count: wire.accepted_count ?? 0u64
+        sender_agent_id: x0x_base.text.clean(wire.sender_agent_id ?? "", 64)
+        trusted_sender: false
+    }
+}
+
+pub fn parse_drop_request_response(status: u16, json_text: str) -> DropRequestResult fails { DmError } {
+    if status == 404u16 {
+        fail DmError.NotFound("held direct request not found")
+    }
+    if status != 200u16 {
+        let (code, detail) = match try std.json.decode<ErrorEnvelopeWire>(json_text) {
+            .Ok(e) => (
+                x0x_base.text.clean(e.error ?? "http_error", 64),
+                x0x_base.text.clean(e.detail ?? "drop request failed", 140),
+            )
+            .Err(_) => ("http_error", "drop request failed")
+        }
+        fail DmError.HttpError { status, code: move code, detail: move detail }
+    }
+    let wire = try { std.json.decode<DropResponseWire>(json_text)? } catch {
+        _ => fail DmError.MalformedResponse("invalid DELETE /direct/requests/:id JSON")
+    }
+    if wire.ok != .Some(true) {
+        fail DmError.MalformedResponse("drop request reply missing ok:true")
+    }
+    DropRequestResult {
+        dropped_id: x0x_base.text.clean(wire.dropped_id ?? "", 64)
+        sender_agent_id: x0x_base.text.clean(wire.sender_agent_id ?? "", 64)
+        blocked_sender: wire.blocked_sender ?? false
+    }
+}
+
+// --- Live loopback HTTP execution helpers ---
+
+priv fn execute_raw(req: http.ClientRequest) -> (u16, str) needs { http.Client } fails { DmError } {
+    let resp = try { http.Client.execute(req)? } catch {
+        http.ClientError.Request { .. } => fail DmError.TransportError("x0xd loopback request failed")
+        http.ClientError.Response { status, .. } => fail DmError.HttpError {
+            status
+            code: "http_error"
+            detail: "unexpected HTTP status"
+        }
+    }
+    let status = resp.status
+    let text = try { resp.text()? } catch {
+        _ => fail DmError.MalformedResponse("non-UTF-8 response body")
+    }
+    (status, move text)
+}
+
+/// Sends a validated UTF-8 DM via `POST /direct/send` (durable default).
+pub fn send_dm_text(
+    e: x0x_base.daemon.Endpoint,
+    recipient_agent_id: str,
+    message_text: str,
+    logical_id: str,
+) -> SendOutcome needs { http.Client } fails { DmError } {
+    validate_dm_message(message_text.clone())?
+    let buf = std.bytes.Bytes.with_capacity(message_text.len())
+    buf.push_str(message_text)
+    let req = build_send_dm_request(e, recipient_agent_id, buf.view_of(), logical_id.clone())?
+    let (status, text) = execute_raw(req)?
+    parse_send_dm_response(status, text, logical_id)?
+}
+
+/// Checks delivery receipt via `GET /direct/receipts/:logical_id?agent_id=<recipient>`.
+pub fn get_receipt(
+    e: x0x_base.daemon.Endpoint,
+    logical_id: str,
+    recipient_agent_id: str,
+    wait_secs: Option<u64> = .None,
+) -> ReceiptInfo needs { http.Client } fails { DmError } {
+    let req = build_get_receipt_request(e, logical_id, recipient_agent_id, wait_secs)?
+    let (status, text) = execute_raw(req)?
+    parse_receipt_response(status, text)?
+}
+
+/// Cancels a queued send via `DELETE /direct/receipts/:logical_id?agent_id=<recipient>`.
+pub fn cancel_queued_dm(
+    e: x0x_base.daemon.Endpoint,
+    logical_id: str,
+    recipient_agent_id: str,
+) -> ReceiptInfo needs { http.Client } fails { DmError } {
+    let req = build_cancel_receipt_request(e, logical_id, recipient_agent_id)?
+    let (status, text) = execute_raw(req)?
+    let info = parse_receipt_response(status, text)?
+    if info.status != "cancelled" {
+        fail DmError.MalformedResponse("DELETE /direct/receipts returned status '${info.status}', expected 'cancelled'")
+    }
+    move info
+}
+
+/// Fetches DM history for `peer_agent_id` via `GET /history?scope=dm:<peer>&limit=<limit>`.
+/// Returns `HistoryResult.Disabled` honestly when local `x0xd` history is disabled (HTTP 503).
+pub fn get_dm_history(
+    e: x0x_base.daemon.Endpoint,
+    peer_agent_id: str,
+    limit: u64 = MAX_HISTORY_LIMIT,
+) -> HistoryResult needs { http.Client } fails { DmError } {
+    let req = build_dm_history_request(e, peer_agent_id.clone(), limit)?
+    let (status, text) = execute_raw(req)?
+    parse_dm_history_response(status, text, peer_agent_id)?
+}
+
+/// Lists held inbound DM requests from `sender_agent_id` via `GET /direct/requests`,
+/// filtering out any row whose `sender_agent_id` does not match the requested peer.
+pub fn list_held_requests(
+    e: x0x_base.daemon.Endpoint,
+    sender_agent_id: str,
+    limit: u64 = 50,
+) -> Vec<HeldDirectRequest> needs { http.Client } fails { DmError } {
+    let req = build_list_direct_requests_request(e, sender_agent_id.clone(), limit)?
+    let (status, text) = execute_raw(req)?
+    parse_direct_requests_response(status, text, sender_agent_id)?
+}
+
+/// Accepts one held inbound DM request via `POST /direct/requests/:id/accept` with
+/// `trust_sender: false, accept_all_from_sender: false` (never promotes contact trust).
+pub fn accept_held_request_once(
+    e: x0x_base.daemon.Endpoint,
+    request_id: str,
+) -> AcceptOnceResult needs { http.Client } fails { DmError } {
+    let req = build_accept_direct_request_once_request(e, request_id)?
+    let (status, text) = execute_raw(req)?
+    parse_accept_once_response(status, text)?
+}
+
+/// Drops one held inbound DM request via `DELETE /direct/requests/:id` (`block_sender: false`).
+pub fn drop_held_request(
+    e: x0x_base.daemon.Endpoint,
+    request_id: str,
+) -> DropRequestResult needs { http.Client } fails { DmError } {
+    let req = build_drop_direct_request_request(e, request_id)?
+    let (status, text) = execute_raw(req)?
+    parse_drop_request_response(status, text)?
+}

@@ -1,0 +1,1857 @@
+/// Pre-alpha x0x App Store desktop shell.
+/// - `--help` / `-h`: prints usage and exits with zero FS, network, journal, window, or daemon work.
+/// - `--picture <png>`: strictly passive & offline CI smoke mode (no journal writes/recovery, no
+///   auto-install, no daemon start, no ant bootstrap; loopback GET-only probes only).
+/// - Normal launch: runs pre-window startup journal recovery (`x0x_base.upgrade.recover_startup_journal`),
+///   confirms startup health after the first rendered frame (`confirm_startup_health`, independent of
+///   `x0xd` availability), automatically triggers pin-gated `x0x` auto-install once per launch when
+///   missing (failing closed on `ChecksumPin.UnsetPreAlpha` before any network request), auto-starts
+///   installed-but-stopped `x0xd` once per launch off the UI thread (offering explicit "Start x0xd"
+///   if it stops mid-session), and offers one-click on-demand `ant` bootstrap when Download & Verify
+///   is requested while `ant` is missing.
+namespace x0x_app_store
+
+pub enum Reading {
+    Status(x0x_base.daemon.DaemonStatus)
+    Ant(x0x_base.ant.AntStatus)
+    Catalog(x0x_app_store.live.LiveCatalogResult)
+    Action(x0x_app_store.actions.ActionStatus)
+    DmThread(x0x_app_store.actions.DmThreadSnapshot)
+    Launch {
+        gen: u64
+        state: x0x_app_store.view.LaunchUiState
+        records: Option<Vec<x0x_app_store.launch.LaunchRecord>>
+    }
+    X0xBoot { gen: u64, state: x0x_app_store.startup.X0xBootstrapState }
+    AntBoot { gen: u64, state: x0x_app_store.startup.AntBootstrapState }
+    Recovery(x0x_app_store.startup.StartupRecoveryOutcome)
+    SelfUpgrade(x0x_app_store.self_upgrade.SelfUpgradeCheckResult)
+    SelfUpgradePreviewWritable {
+        staged: x0x_app_store.self_upgrade.StagedSelfUpgrade
+        writable: bool
+        summary: str
+    }
+    SelfUpgradeApplyVerified(Result<x0x_app_store.self_upgrade.StagedSelfUpgrade, x0x_app_store.self_upgrade.SelfUpgradeCheckResult>)
+    PayoutPins(x0x_app_store.payments.PayoutPinLoadResult)
+}
+
+priv enum SelfUpgradeCmd {
+    CheckNow
+    ProbePreviewWritable(x0x_app_store.self_upgrade.StagedSelfUpgrade)
+    VerifyBeforeApply(x0x_app_store.self_upgrade.StagedSelfUpgrade)
+}
+
+priv struct LaunchRequest {
+    gen: u64
+    app: x0x_app_store.catalog.AppListing
+    live_mode: bool
+    trust_complete: bool
+    current_apps: Vec<x0x_app_store.catalog.AppListing>
+    revoked_ids: Vec<str>
+    ack: x0x_app_store.launch.LaunchAcknowledgement
+}
+
+const PROBE_INTERVAL_MS: u64 = 2000
+const CATALOG_BASE_INTERVAL_MS: u64 = 20_000
+const CATALOG_MAX_BACKOFF_MS: u64 = 60_000
+const DM_POLL_INTERVAL_MS: u64 = 6_000
+const SELF_UPGRADE_POLL_INTERVAL_MS: u64 = 60_000
+
+/// Background self-upgrade worker (automatic check / download / verify / stage and
+/// pre-quit apply re-verification off the UI thread).
+/// - Immediately exits in `--picture` / `--help` passive modes (ZERO network, ZERO FS).
+/// - While `PRODUCTION_RELEASE_KEY_PIN` is `UnsetPreAlpha`: emits `UnpinnedPreAlpha` immediately
+///   with ZERO joins, ZERO network calls, ZERO downloads, ZERO staging, and ZERO disk writes.
+/// - Reuses an already-staged release on consecutive polls (without re-downloading or churning
+///   stage dirs) while still re-running discovery/trust checks every poll.
+/// - Never swaps or restarts; explicit user confirmation runs pre-quit verification here first,
+///   then closes the window and runs the final re-check + swap afterwards.
+priv fn self_upgrade_worker(
+    mode: x0x_app_store.startup.StartupMode,
+    recovery_disabled: bool,
+    data_dir: str,
+    ant_fallback: str,
+    env_vars: Vec<(str, str)>,
+    host_target: str,
+    os: std.os.Os,
+    swap_unit_opt: Option<x0x_base.upgrade.SwapUnit>,
+    triggers: std.sync.Channel<SelfUpgradeCmd>,
+    feed: std.sync.Channel<Reading>,
+    shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } {
+    if mode != .Normal || recovery_disabled {
+        return
+    }
+    if x0x_app_store.self_upgrade.PRODUCTION_RELEASE_KEY_PIN is .UnsetPreAlpha {
+        let _ = send_guaranteed(
+            feed,
+            Reading.SelfUpgrade(.UnpinnedPreAlpha(x0x_app_store.self_upgrade.PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE)),
+        )
+        loop {
+            match triggers.try_recv() {
+                .Ok(.CheckNow) => {
+                    if !send_guaranteed(
+                        feed,
+                        Reading.SelfUpgrade(.UnpinnedPreAlpha(x0x_app_store.self_upgrade.PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE)),
+                    ) {
+                        break
+                    }
+                }
+                .Ok(.ProbePreviewWritable(staged)) => {
+                    if !send_guaranteed(
+                        feed,
+                        Reading.SelfUpgradePreviewWritable {
+                            staged
+                            writable: false
+                            summary: x0x_app_store.self_upgrade.PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE
+                        },
+                    ) {
+                        break
+                    }
+                }
+                .Ok(.VerifyBeforeApply(_)) => {
+                    if !send_guaranteed(
+                        feed,
+                        Reading.SelfUpgradeApplyVerified(.Err(.UnpinnedPreAlpha(x0x_app_store.self_upgrade.PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE))),
+                    ) {
+                        break
+                    }
+                }
+                .Err(_) => {
+                    let stop = try { std.tasks.sleep(std.time.millis(250))?; false } catch { std.tasks.Cancelled {} => true }
+                    if stop { break }
+                }
+            }
+        }
+        return
+    }
+
+    let current_staged: Option<x0x_app_store.self_upgrade.StagedSelfUpgrade> = .None
+    loop {
+        let (ep_opt, blocked, ep_gen) = shared_ep.with_mutex({ mut st =>
+            let cloned: Option<x0x_base.daemon.Endpoint> = match st.endpoint {
+                .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                .None => Option.None
+            }
+            (move cloned, st.blocked_topics.clone(), st.generation)
+        })
+        let ant_prog = x0x_app_store.actions.resolve_ant_program(ant_fallback.clone(), env_vars.clone())
+        let res = x0x_app_store.self_upgrade.check_and_stage_shipped(
+            ep_opt,
+            ant_prog,
+            swap_unit_opt.clone(),
+            x0x_app_store.startup.APP_STORE_RELEASE_SEQ,
+            host_target.clone(),
+            data_dir.clone(),
+            "",
+            now_unix_secs(),
+            os,
+            env_vars.clone(),
+            blocked,
+            current_staged.clone(),
+        )
+        match res.clone() {
+            .Staged { staged, .. } => { current_staged = .Some(move staged) }
+            .UpToDate { .. }
+            | .ScamBlocked { .. }
+            | .Expired { .. }
+            | .BadSeqBlocked { .. }
+            | .ReleaseKeyRevoked => { current_staged = .None }
+            _ => {}
+        }
+        if !send_guaranteed(feed, Reading.SelfUpgrade(move res)) { break }
+
+        let slept: u64 = 0
+        let cancelled = false
+        while slept < SELF_UPGRADE_POLL_INTERVAL_MS {
+            if shared_ep.with_mutex({ mut st => st.generation }) != ep_gen {
+                break
+            }
+            match triggers.try_recv() {
+                .Ok(.CheckNow) => break
+                .Ok(.ProbePreviewWritable(staged)) => {
+                    let (writable, summary) = match try x0x_base.upgrade.check_parent_writable(staged.swap_unit.parent_dir.clone()) {
+                        .Ok(()) => (true, "Install folder: writable (no administrator elevation)")
+                        .Err(err) => (false, "Install folder NOT writable (refused; never elevates): ${x0x_base.text.clean(std.text.show(err), 120)}")
+                    }
+                    if !send_guaranteed(feed, Reading.SelfUpgradePreviewWritable { staged, writable, summary }) {
+                        cancelled = true
+                        break
+                    }
+                }
+                .Ok(.VerifyBeforeApply(staged)) => {
+                    let (v_ep, v_blocked) = shared_ep.with_mutex({ mut st =>
+                        let cloned: Option<x0x_base.daemon.Endpoint> = match st.endpoint {
+                            .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                            .None => Option.None
+                        }
+                        (move cloned, st.blocked_topics.clone())
+                    })
+                    let v_res = x0x_app_store.self_upgrade.preverify_staged_for_ui_apply_shipped(
+                        v_ep,
+                        staged,
+                        x0x_app_store.startup.APP_STORE_RELEASE_SEQ,
+                        host_target.clone(),
+                        data_dir.clone(),
+                        now_unix_secs(),
+                        os,
+                        v_blocked,
+                    )
+                    match v_res.clone() {
+                        .Err(.UpToDate { .. })
+                        | .Err(.ScamBlocked { .. })
+                        | .Err(.Expired { .. })
+                        | .Err(.BadSeqBlocked { .. })
+                        | .Err(.ReleaseKeyRevoked)
+                        | .Err(.UnsupportedHost(_))
+                        | .Err(.UnpinnedPreAlpha(_)) => {
+                            current_staged = .None
+                        }
+                        _ => {}
+                    }
+                    if !send_guaranteed(feed, Reading.SelfUpgradeApplyVerified(move v_res)) {
+                        cancelled = true
+                        break
+                    }
+                }
+                .Err(_) => {
+                    let stop = try { std.tasks.sleep(std.time.millis(100))?; false } catch { std.tasks.Cancelled {} => true }
+                    if stop {
+                        cancelled = true
+                        break
+                    }
+                    slept += 100
+                }
+            }
+        }
+        if cancelled { break }
+    }
+}
+
+pub struct DmPollTarget {
+    pub open: bool = false
+    pub peer_agent_id: str = ""
+    pub refresh_gen: u64 = 0
+}
+
+pub fn update_dm_poll_target(
+    dm_poll: std.sync.Shared<std.sync.Mutex<DmPollTarget>>,
+    open: bool,
+    peer_agent_id: str,
+    bump_refresh: bool,
+) {
+    dm_poll.with_mutex({ mut st =>
+        let changed = st.open != open || st.peer_agent_id != peer_agent_id
+        st.open = open
+        st.peer_agent_id = peer_agent_id.clone()
+        if bump_refresh || (open && changed) {
+            st.refresh_gen += 1
+        }
+    })
+}
+
+pub fn bump_dm_poll_refresh(dm_poll: std.sync.Shared<std.sync.Mutex<DmPollTarget>>) {
+    dm_poll.with_mutex({ mut st =>
+        if st.open {
+            st.refresh_gen += 1
+        }
+    })
+}
+
+/// Bounded DM history & held-request poller.
+/// - Immediately exits in `--picture` / `--help` passive modes (ZERO `/history` or `/direct/*` calls).
+/// - Issues ZERO requests while the DM panel is closed (`open == false`).
+/// - Refreshes immediately on open, peer switch, after send/accept/drop, or on Refresh click,
+///   and polls every 6 s while open, stopping immediately when closed.
+priv fn dm_poll_worker(
+    mode: x0x_app_store.startup.StartupMode,
+    feed: std.sync.Channel<Reading>,
+    shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
+    dm_poll: std.sync.Shared<std.sync.Mutex<DmPollTarget>>,
+) needs { http.Client, std.tasks.Tasks } {
+    if mode != .Normal {
+        return
+    }
+    let last_gen: u64 = 0
+    let last_peer: str = ""
+    loop {
+        let (is_open, peer, req_gen) = dm_poll.with_mutex({ mut st =>
+            (st.open, st.peer_agent_id.clone(), st.refresh_gen)
+        })
+        if !is_open || !x0x_base.dm.is_64_lower_hex(peer) {
+            last_peer = ""
+            let stop = try { std.tasks.sleep(std.time.millis(250))?; false } catch { std.tasks.Cancelled {} => true }
+            if stop { break }
+            continue
+        }
+        let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+            match st.endpoint {
+                .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                .None => Option.None
+            }
+        })
+        let snap = x0x_app_store.actions.execute_refresh_dm_thread(ep_opt, peer.clone())
+        let _ = feed.try_send(Reading.DmThread(move snap))
+        last_gen = req_gen
+        last_peer = peer.clone()
+
+        let slept: u64 = 0
+        let cancelled = false
+        while slept < DM_POLL_INTERVAL_MS {
+            let (cur_open, cur_peer, cur_gen) = dm_poll.with_mutex({ mut st =>
+                (st.open, st.peer_agent_id.clone(), st.refresh_gen)
+            })
+            if !cur_open || cur_peer != last_peer || cur_gen != last_gen {
+                break
+            }
+            let stop = try { std.tasks.sleep(std.time.millis(250))?; false } catch { std.tasks.Cancelled {} => true }
+            if stop {
+                cancelled = true
+                break
+            }
+            slept += 250
+        }
+        if cancelled { break }
+    }
+}
+
+priv fn now_unix_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
+}
+
+pub struct SharedEndpointState {
+    pub endpoint: Option<x0x_base.daemon.Endpoint> = .None
+    pub generation: u64 = 0
+    pub blocked_topics: Vec<str> = []
+}
+
+priv fn update_shared_endpoint(
+    shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
+    move ep_opt: Option<x0x_base.daemon.Endpoint>,
+) {
+    let had_ep = ep_opt.is_some()
+    shared_ep.with_mutex({ mut st =>
+        let was_some = st.endpoint.is_some()
+        st.endpoint = move ep_opt
+        if had_ep != was_some {
+            st.generation += 1
+        }
+    })
+}
+
+pub fn mark_topic_blocked(
+    shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
+    topic: str,
+) {
+    if topic.is_empty() { return }
+    shared_ep.with_mutex({ mut st =>
+        let found = false
+        for t in st.blocked_topics.clone() {
+            if t == topic { found = true; break }
+        }
+        if !found {
+            st.blocked_topics.push(topic.clone())
+            st.generation += 1
+        }
+    })
+}
+
+pub fn unblock_topic_and_refresh(
+    shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
+    topic: str,
+) {
+    shared_ep.with_mutex({ mut st =>
+        let kept: Vec<str> = []
+        for t in st.blocked_topics.clone() {
+            if t != topic { kept.push(t.clone()) }
+        }
+        st.blocked_topics = move kept
+        st.generation += 1
+    })
+}
+
+pub fn bump_catalog_generation(
+    shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
+) {
+    shared_ep.with_mutex({ mut st =>
+        st.generation += 1
+    })
+}
+
+/// Runs `actions.execute_join_store_outcome` and updates session-only `blocked_topics`
+/// and catalog `generation`: blocks `topic` ONLY on `InvalidJoinPolicy` or after `POST /join`
+/// was attempted (NOT on transient pre-POST `/health` failures).
+pub fn run_join_store_and_update_blocked(
+    shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    topic: str,
+    user_confirmed: bool,
+) -> x0x_app_store.actions.ActionStatus needs { http.Client } {
+    let outcome = x0x_app_store.actions.execute_join_store_outcome(ep_opt, topic.clone(), user_confirmed)
+    match outcome.status.clone() {
+        .StoreJoined { topic: joined_topic, .. } => {
+            unblock_topic_and_refresh(shared_ep, joined_topic)
+        }
+        .Failed(_) => {
+            if outcome.should_block_topic {
+                mark_topic_blocked(shared_ep, topic.trim())
+            }
+        }
+        _ => {}
+    }
+    move outcome.status
+}
+
+/// Cancellation-aware guaranteed delivery for terminal worker outcomes so a full channel
+/// can never drop an Action or Bootstrap result and strand the UI in Working (Fable #10).
+priv fn send_guaranteed(
+    feed: std.sync.Channel<Reading>,
+    move msg: Reading,
+) -> bool needs { std.tasks.Tasks } {
+    let cur = move msg
+    loop {
+        match feed.try_send(move cur) {
+            .Ok(()) => return true
+            .Err(std.sync.SendError.Full { item }) => {
+                cur = move item
+                let stop = try { std.tasks.sleep(std.time.millis(25))?; false } catch { std.tasks.Cancelled {} => true }
+                if stop { return false }
+            }
+            .Err(std.sync.SendError.Closed { .. }) => return false
+        }
+    }
+}
+
+/// Fast daemon + `ant` probe worker (runs every 2s; never delayed by catalog scans).
+priv fn probe_watch(
+    dir: str,
+    bin_path: str,
+    path_env: str,
+    os: std.os.Os,
+    ant_fallback: str,
+    env_vars: Vec<(str, str)>,
+    feed: std.sync.Channel<Reading>,
+    shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks } {
+    let cycle: u64 = 0
+    loop {
+        let probed = x0x_base.daemon.probe_with_endpoint(dir, bin_path, path_env, os)
+        let _ = feed.try_send(Reading.Status(move probed.status))
+        update_shared_endpoint(shared_ep, move probed.endpoint)
+
+        if cycle == 0 || (cycle % 15) == 0 {
+            let _ = feed.try_send(Reading.Ant(x0x_base.ant.probe_with_env(ant_fallback, env_vars.clone())))
+        }
+
+        cycle += 1
+        let done = try { std.tasks.sleep(std.time.millis(PROBE_INTERVAL_MS.to_i64()))?; false } catch { std.tasks.Cancelled {} => true }
+        if done { break }
+    }
+}
+
+/// Decoupled live catalog worker: re-verifies bare `/health` before each scan (Fable #9)
+/// and scans on a 20s cadence with exponential backoff (up to 60s) using `(topic, key, content_hash)` caching.
+priv fn catalog_watch(
+    host_target: str,
+    feed: std.sync.Channel<Reading>,
+    shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
+) needs { std.sys.Clock, http.Client, std.tasks.Tasks } {
+    let cache = x0x_app_store.live.CatalogCache.new()
+    let backoff_ms = CATALOG_BASE_INTERVAL_MS
+    let last_gen: u64 = 0
+    let have_scanned = false
+
+    loop {
+        let (ep_opt, gen, blocked) = shared_ep.with_mutex({ mut st =>
+            let cloned: Option<x0x_base.daemon.Endpoint> = match st.endpoint {
+                .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                .None => Option.None
+            }
+            (move cloned, st.generation, st.blocked_topics.clone())
+        })
+
+        match ep_opt {
+            .Some(ep) => {
+                // Fable #9: re-verify bare unauthenticated `/health` before sending the bearer token.
+                let live = if (try x0x_base.daemon.health(ep.clone())).is_err() {
+                    x0x_app_store.live.LiveCatalogResult {
+                        apps: []
+                        stores_scanned: 0
+                        live_mode: false
+                        trust_complete: false
+                        catalog_truncated: false
+                        transient_error: true
+                    }
+                } else {
+                    x0x_app_store.live.load_live_catalog_cached(ep, now_unix_secs(), host_target, mut cache, blocked)
+                }
+                let ok = live.trust_complete && !live.transient_error
+                let _ = feed.try_send(Reading.Catalog(move live))
+                have_scanned = true
+                last_gen = gen
+                if ok {
+                    backoff_ms = CATALOG_BASE_INTERVAL_MS
+                } else {
+                    backoff_ms = std.num.min(backoff_ms * 2, CATALOG_MAX_BACKOFF_MS)
+                }
+                // Sleep in 500ms slices so cancellation or endpoint changes wake promptly.
+                let slept: u64 = 0
+                let cancelled = false
+                while slept < backoff_ms {
+                    let cur_gen = shared_ep.with_mutex({ mut st => st.generation })
+                    if cur_gen != last_gen { break }
+                    let stop = try { std.tasks.sleep(std.time.millis(500))?; false } catch { std.tasks.Cancelled {} => true }
+                    if stop {
+                        cancelled = true
+                        break
+                    }
+                    slept += 500
+                }
+                if cancelled { break }
+            }
+            .None => {
+                if have_scanned || gen != last_gen {
+                    let _ = feed.try_send(Reading.Catalog(x0x_app_store.live.LiveCatalogResult {
+                        apps: []
+                        stores_scanned: 0
+                        live_mode: false
+                    }))
+                    have_scanned = false
+                    last_gen = gen
+                    backoff_ms = CATALOG_BASE_INTERVAL_MS
+                }
+                let stop = try { std.tasks.sleep(std.time.millis(250))?; false } catch { std.tasks.Cancelled {} => true }
+                if stop { break }
+            }
+        }
+    }
+}
+
+/// Off-UI-thread worker executing user-triggered pre-alpha actions (`Download & Verify`,
+/// `Install Verified`, `Check Updates / Auto-Install x0x`, read-only `Quote Cost`, and
+/// explicitly confirmed `Publish POC`). Uses guaranteed delivery so terminal action results
+/// are never dropped on a full channel (Fable #10).
+priv fn action_worker(
+    mode: x0x_app_store.startup.StartupMode,
+    data_dir: str,
+    ant_fallback: str,
+    env_vars: Vec<(str, str)>,
+    os: std.os.Os,
+    arch: Option<x0x_base.bootstrap.Arch>,
+    requests: std.sync.Channel<x0x_app_store.actions.ActionRequest>,
+    feed: std.sync.Channel<Reading>,
+    shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
+    dm_poll: std.sync.Shared<std.sync.Mutex<DmPollTarget>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } {
+    if mode == .Normal {
+        let initial_pins = x0x_app_store.payments.load_payout_pins(data_dir.clone())
+        if !send_guaranteed(feed, Reading.PayoutPins(move initial_pins)) {
+            return
+        }
+    }
+    loop {
+        match requests.try_recv() {
+            .Ok(req) => {
+                let res = match move req {
+                    .InspectLocalArchive { archive_path } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.Blocked("Inspect archive is disabled in passive mode.")
+                        } else {
+                            x0x_app_store.actions.execute_inspect_local_archive(archive_path)
+                        }
+                    }
+                    .QuoteArchiveCost { archive_path, quoted_at } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.Blocked("Cost quote is disabled in passive mode.")
+                        } else {
+                            let prog = x0x_app_store.actions.resolve_ant_program(ant_fallback.clone(), env_vars.clone())
+                            let ts = if quoted_at > 0u64 { quoted_at } else { now_unix_secs() }
+                            x0x_app_store.actions.execute_quote_archive_cost_bound(archive_path, prog, env_vars.clone(), ts)
+                        }
+                    }
+                    .RecordSeenPayoutAddr { dev_agent_id, app_id, payout_addr, seen_at } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.Blocked("Recording payout pins is disabled in passive mode.")
+                        } else {
+                            x0x_app_store.actions.execute_record_seen_payout_addr(data_dir.clone(), dev_agent_id, app_id, payout_addr, seen_at)
+                        }
+                    }
+                    .PublishListingPoc { topic, manifest, user_confirmed } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.Blocked("Publish POC is disabled in passive mode.")
+                        } else {
+                            let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+                                match st.endpoint {
+                                    .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                                    .None => Option.None
+                                }
+                            })
+                            x0x_app_store.actions.execute_publish_listing_poc(ep_opt, topic, manifest, user_confirmed)
+                        }
+                    }
+                    .JoinStore { topic, user_confirmed } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.Blocked("Join store is disabled in passive mode.")
+                        } else {
+                            let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+                                match st.endpoint {
+                                    .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                                    .None => Option.None
+                                }
+                            })
+                            run_join_store_and_update_blocked(shared_ep, ep_opt, topic, user_confirmed)
+                        }
+                    }
+                    .PublishAttestation { app, preview, user_confirmed } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.Blocked("Attestation publishing is disabled in passive mode.")
+                        } else {
+                            let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+                                match st.endpoint {
+                                    .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                                    .None => Option.None
+                                }
+                            })
+                            let res = x0x_app_store.actions.execute_publish_attestation(ep_opt, app, preview, user_confirmed, now_unix_secs())
+                            if res is .AttestationPublished { .. } {
+                                bump_catalog_generation(shared_ep)
+                            }
+                            move res
+                        }
+                    }
+                    .PublishHeartbeat { app, preview, user_confirmed } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.Blocked("Heartbeat publishing is disabled in passive mode.")
+                        } else {
+                            let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+                                match st.endpoint {
+                                    .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                                    .None => Option.None
+                                }
+                            })
+                            let res = x0x_app_store.actions.execute_publish_heartbeat(ep_opt, app, preview, user_confirmed, now_unix_secs())
+                            if res is .HeartbeatPublished { .. } {
+                                bump_catalog_generation(shared_ep)
+                            }
+                            move res
+                        }
+                    }
+                    .SendDm { app, preview, trusted_contacts, revoked_ids, user_confirmed } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.DmAction(.Blocked("Direct messaging is disabled in passive mode."))
+                        } else {
+                            let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+                                match st.endpoint {
+                                    .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                                    .None => Option.None
+                                }
+                            })
+                            let dm_res = x0x_app_store.actions.execute_send_dm(ep_opt, app, preview, trusted_contacts, revoked_ids, user_confirmed, now_unix_secs())
+                            if dm_res is .Sent { .. } {
+                                bump_dm_poll_refresh(dm_poll)
+                            }
+                            x0x_app_store.actions.ActionStatus.DmAction(move dm_res)
+                        }
+                    }
+                    .CheckDmReceipt { logical_id, recipient_agent_id } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.DmAction(.Blocked("DM receipt lookup is disabled in passive mode."))
+                        } else {
+                            let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+                                match st.endpoint {
+                                    .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                                    .None => Option.None
+                                }
+                            })
+                            x0x_app_store.actions.ActionStatus.DmAction(
+                                x0x_app_store.actions.execute_check_dm_receipt(ep_opt, logical_id, recipient_agent_id)
+                            )
+                        }
+                    }
+                    .CancelQueuedDm { logical_id, recipient_agent_id } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.DmAction(.Blocked("Cancel queued DM is disabled in passive mode."))
+                        } else {
+                            let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+                                match st.endpoint {
+                                    .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                                    .None => Option.None
+                                }
+                            })
+                            let dm_res = x0x_app_store.actions.execute_cancel_queued_dm(ep_opt, logical_id, recipient_agent_id)
+                            if dm_res is .QueuedCancelled { .. } {
+                                bump_dm_poll_refresh(dm_poll)
+                            }
+                            x0x_app_store.actions.ActionStatus.DmAction(move dm_res)
+                        }
+                    }
+                    .AcceptHeldDmOnce { request_id, peer_agent_id } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.DmAction(.Blocked("Accepting held DMs is disabled in passive mode."))
+                        } else {
+                            let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+                                match st.endpoint {
+                                    .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                                    .None => Option.None
+                                }
+                            })
+                            let dm_res = x0x_app_store.actions.execute_accept_held_dm_once(ep_opt, request_id, peer_agent_id)
+                            if dm_res is .RequestAcceptedOnce { .. } {
+                                bump_dm_poll_refresh(dm_poll)
+                            }
+                            x0x_app_store.actions.ActionStatus.DmAction(move dm_res)
+                        }
+                    }
+                    .DropHeldDm { request_id, peer_agent_id } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.DmAction(.Blocked("Dropping held DMs is disabled in passive mode."))
+                        } else {
+                            let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+                                match st.endpoint {
+                                    .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                                    .None => Option.None
+                                }
+                            })
+                            let dm_res = x0x_app_store.actions.execute_drop_held_dm(ep_opt, request_id, peer_agent_id)
+                            if dm_res is .RequestDropped { .. } {
+                                bump_dm_poll_refresh(dm_poll)
+                            }
+                            x0x_app_store.actions.ActionStatus.DmAction(move dm_res)
+                        }
+                    }
+                    other => x0x_app_store.actions.run_action(other, data_dir, ant_fallback, env_vars.clone(), os, arch)
+                }
+                if !send_guaranteed(feed, Reading.Action(move res)) { break }
+            }
+            .Err(_) => {
+                let stop = try { std.tasks.sleep(std.time.millis(100))?; false } catch { std.tasks.Cancelled {} => true }
+                if stop { break }
+            }
+        }
+    }
+}
+
+/// Separate off-UI-thread launch worker (independent of the serial `action_worker`).
+/// Re-checks the strict launch gate, verifies archive + installed tree integrity, runs the
+/// live OS sandbox self-test probe, spawns the sandbox wrapper via `std.sys.spawn_io` with
+/// `own_group: true`, supports Stop abort via `launch_gen`, and writes local bounded JSONL
+/// launch records. Strictly disabled in `--picture`/`--help` passive modes.
+priv fn launch_worker(
+    mode: x0x_app_store.startup.StartupMode,
+    data_dir: str,
+    host_target: str,
+    os: std.os.Os,
+    requests: std.sync.Channel<LaunchRequest>,
+    feed: std.sync.Channel<Reading>,
+    launch_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, x0x_win_sandbox.WinSandboxFfi, std.tasks.Tasks } {
+    loop {
+        match requests.try_recv() {
+            .Ok(req) => {
+                let app_id = req.app.id.clone()
+                if mode != .Normal {
+                    let passive_ui = x0x_app_store.view.LaunchUiState.Finished {
+                        app_id: app_id.clone()
+                        summary: "Launch cancelled: disabled in passive mode."
+                        output: ""
+                        aborted: true
+                    }
+                    if !send_guaranteed(feed, Reading.Launch { gen: req.gen, state: move passive_ui, records: .None }) { break }
+                    continue
+                }
+                if load_gen(launch_gen) != req.gen {
+                    let cancelled_ui = x0x_app_store.view.LaunchUiState.Finished {
+                        app_id: app_id.clone()
+                        summary: "Launch cancelled before start."
+                        output: ""
+                        aborted: true
+                    }
+                    if !send_guaranteed(feed, Reading.Launch { gen: req.gen, state: move cancelled_ui, records: .None }) { break }
+                    continue
+                }
+                let next_ui: x0x_app_store.view.LaunchUiState = match try x0x_app_store.launch.execute_sandboxed_launch(
+                    req.app,
+                    req.live_mode,
+                    req.trust_complete,
+                    req.current_apps,
+                    req.revoked_ids,
+                    data_dir,
+                    host_target,
+                    os,
+                    x0x_app_store.launch.default_launch_policy(),
+                    req.ack,
+                    [],
+                    || -> bool { load_gen(launch_gen) != req.gen },
+                ) {
+                    .Ok(res) => x0x_app_store.view.LaunchUiState.Finished {
+                        app_id: app_id.clone()
+                        summary: move res.summary
+                        output: move res.output
+                        aborted: res.aborted
+                    }
+                    .Err(err) => {
+                        let (reason, instructions) = match err {
+                            .GateBlocked(msg) => (msg, "")
+                            .SandboxUnavailable(.MissingPrimitive { instructions, .. }) => ("Sandbox primitive missing.", instructions)
+                            .SandboxUnavailable(.ProbeFailed { reason, instructions, .. }) => (reason, instructions)
+                            .SandboxUnavailable(.UnsupportedPlatform(msg)) => (msg, "")
+                            .SandboxUnavailable(.UnsafePath(msg)) => (msg, "")
+                            .SandboxUnavailable(.IoError(msg)) => (msg, "")
+                            .SpawnFailed(msg) => (msg, "")
+                            other => ("Sandboxed launch refused: ${std.text.show(other)}", "")
+                        }
+                        x0x_app_store.view.LaunchUiState.Failed {
+                            app_id: app_id.clone()
+                            reason: move reason
+                            instructions: move instructions
+                        }
+                    }
+                }
+                let updated_records = x0x_app_store.launch.read_launch_records(data_dir)
+                if !send_guaranteed(feed, Reading.Launch { gen: req.gen, state: move next_ui, records: .Some(move updated_records) }) { break }
+            }
+            .Err(_) => {
+                let stop = try { std.tasks.sleep(std.time.millis(50))?; false } catch { std.tasks.Cancelled {} => true }
+                if stop { break }
+            }
+        }
+    }
+}
+
+priv fn load_gen(counter: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    counter.with({ a => a.load(std.sync.Ordering.Acquire) })
+}
+
+priv fn store_gen(counter: std.sync.Shared<std.sync.Atomic<u64>>, val: u64) {
+    counter.with({ a => a.store(val, std.sync.Ordering.Release) })
+}
+
+priv fn wait_poll_slice_gen(
+    gen_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    run_gen: u64,
+    total_ms: u64,
+) -> bool needs { std.tasks.Tasks } {
+    let slept: u64 = 0
+    while slept < total_ms {
+        if x0x_app_store.startup.is_gen_cancelled(load_gen(gen_counter), run_gen) {
+            return false
+        }
+        let step = std.num.min(100u64, total_ms - slept)
+        let stop = try { std.tasks.sleep(std.time.millis(step.to_i64()))?; false } catch { std.tasks.Cancelled {} => true }
+        if stop { return false }
+        slept += step
+    }
+    !x0x_app_store.startup.is_gen_cancelled(load_gen(gen_counter), run_gen)
+}
+
+/// Dedicated off-UI-thread bootstrap worker handling:
+/// - Pin-gated `x0x` auto-install (fails closed on `UnsetPreAlpha` before any network call)
+/// - Installed-but-stopped `x0xd` startup with bounded `/health` + `/agent` poll
+/// - One-click on-demand `ant` bootstrap (fails closed on `UnsetPreAlpha` before any network call)
+/// - Post-render startup health confirmation (`confirm_startup_health`)
+/// Uses monotonic generation counters (`x0x_gen`, `ant_gen`) so Cancel + Retry never clears
+/// an in-flight operation's cancel state and stale results cannot overwrite newer UI state.
+priv fn bootstrap_worker(
+    mode: x0x_app_store.startup.StartupMode,
+    data_dir: str,
+    journal_path: str,
+    live_path: str,
+    initial_recovery: x0x_app_store.startup.StartupRecoveryOutcome,
+    os: std.os.Os,
+    arch: Option<x0x_base.bootstrap.Arch>,
+    homes: x0x_base.places.Homes,
+    ant_fallback: str,
+    env_vars: Vec<(str, str)>,
+    requests: std.sync.Channel<x0x_app_store.startup.BootstrapCmd>,
+    feed: std.sync.Channel<Reading>,
+    shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
+    x0x_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+    ant_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
+    let path_env = x0x_base.daemon.path_env_from_vars(env_vars.clone())
+    let recovery_state = initial_recovery.clone()
+    loop {
+        match requests.try_recv() {
+            .Ok(cmd) => {
+                if mode != .Normal { continue }
+                match cmd {
+                    .ConfirmStartupHealth => {
+                        recovery_state = x0x_app_store.startup.run_post_render_health_confirm(
+                            mode,
+                            recovery_state.clone(),
+                            journal_path,
+                            live_path,
+                            x0x_app_store.startup.APP_STORE_RELEASE_SEQ,
+                            now_unix_secs(),
+                        )
+                        if recovery_state.state is .HealthConfirmed { .. } {
+                            x0x_app_store.self_upgrade.cleanup_self_upgrade_downloads(data_dir.clone())
+                        }
+                        if !send_guaranteed(feed, Reading.Recovery(recovery_state.clone())) { break }
+                    }
+                    .AutoInstallX0x { gen } => {
+                        if x0x_app_store.startup.is_gen_cancelled(load_gen(x0x_gen), gen) {
+                            continue
+                        }
+                        let next_st: x0x_app_store.startup.X0xBootstrapState = match arch {
+                            .None => .Failed("Unsupported host architecture for x0x auto-install.")
+                            .Some(a) => {
+                                match try x0x_base.bootstrap.auto_install_cancellable(
+                                    os,
+                                    a,
+                                    homes.clone(),
+                                    data_dir,
+                                    env_vars.clone(),
+                                    || -> bool { x0x_app_store.startup.is_gen_cancelled(load_gen(x0x_gen), gen) },
+                                ) {
+                                    .Ok(res) => {
+                                        if res.daemon_healthy {
+                                            .Installed("Installed x0x v${res.version} and verified x0xd.")
+                                        } else {
+                                            .Installed("Installed x0x v${res.version} to ${res.x0x_path}.")
+                                        }
+                                    }
+                                    .Err(err) => x0x_app_store.startup.state_from_x0x_error(err)
+                                }
+                            }
+                        }
+                        if !send_guaranteed(feed, Reading.X0xBoot { gen, state: move next_st }) { break }
+                    }
+                    .StartDaemon { gen } => {
+                        if x0x_app_store.startup.is_gen_cancelled(load_gen(x0x_gen), gen) {
+                            continue
+                        }
+                        let bin_opt = x0x_base.daemon.locate_x0x_binary(os, homes.clone(), path_env)
+                        let outcome = match bin_opt {
+                            .None => x0x_base.daemon.StartDaemonOutcome.Failed("x0x binary not found in user bin dir or PATH")
+                            .Some(x0x_bin) => x0x_base.daemon.start_daemon_with_poll(
+                                x0x_bin,
+                                data_dir,
+                                path_env,
+                                os,
+                                env_vars.clone(),
+                                x0x_base.daemon.DAEMON_START_POLL_ATTEMPTS,
+                                || -> bool { wait_poll_slice_gen(x0x_gen, gen, x0x_base.daemon.DAEMON_START_POLL_INTERVAL_MS) },
+                            )
+                        }
+                        match outcome {
+                            .Started(probed) => {
+                                let status_msg = move probed.status
+                                update_shared_endpoint(shared_ep, move probed.endpoint)
+                                if !send_guaranteed(feed, Reading.Status(move status_msg)) { break }
+                                if !send_guaranteed(feed, Reading.X0xBoot { gen, state: .Idle }) { break }
+                            }
+                            .Trouble(why) => {
+                                if !send_guaranteed(feed, Reading.Status(.Trouble(why))) { break }
+                                if !send_guaranteed(feed, Reading.X0xBoot { gen, state: .Idle }) { break }
+                            }
+                            .Cancelled => {
+                                if !send_guaranteed(feed, Reading.X0xBoot { gen, state: .Cancelled("x0xd startup cancelled.") }) { break }
+                            }
+                            .Failed(why) => {
+                                if !send_guaranteed(feed, Reading.X0xBoot { gen, state: .StartFailed(why) }) { break }
+                            }
+                        }
+                    }
+                    .InstallAnt { gen } => {
+                        if x0x_app_store.startup.is_gen_cancelled(load_gen(ant_gen), gen) {
+                            continue
+                        }
+                        let next_st: x0x_app_store.startup.AntBootstrapState = match arch {
+                            .None => .Failed("Unsupported host architecture for ant auto-install.")
+                            .Some(a) => {
+                                match try x0x_base.ant_bootstrap.auto_install_cancellable(
+                                    os,
+                                    a,
+                                    homes.clone(),
+                                    env_vars.clone(),
+                                    || -> bool { x0x_app_store.startup.is_gen_cancelled(load_gen(ant_gen), gen) },
+                                ) {
+                                    .Ok(res) => {
+                                        let probed_ant = x0x_base.ant.probe_with_env(ant_fallback, env_vars.clone())
+                                        let _ = send_guaranteed(feed, Reading.Ant(move probed_ant))
+                                        .Installed("Installed ant v${res.detected_version} at ${res.ant_path}.")
+                                    }
+                                    .Err(err) => x0x_app_store.startup.state_from_ant_error(err)
+                                }
+                            }
+                        }
+                        if !send_guaranteed(feed, Reading.AntBoot { gen, state: move next_st }) { break }
+                    }
+                }
+            }
+            .Err(_) => {
+                let stop = try { std.tasks.sleep(std.time.millis(100))?; false } catch { std.tasks.Cancelled {} => true }
+                if stop { break }
+            }
+        }
+    }
+}
+
+pub fn help_text() -> str {
+    "PRE-ALPHA / PRE-LAUNCH TEST\n\nx0x App Store desktop client (live x0xd store discovery + subjective WoT, startup journal recovery + health confirmation, pin-gated x0x/ant bootstrap, manual download/verify/install pre-alpha actions, seeded toy fallback; no automatic app installs, launches, uploads, or payments).\n\nUsage:\n  app-store [data-dir] [--picture file.png]\n  app-store --help | -h\n\nOptions:\n  data-dir            Override the default x0xd data directory (loopback read-only)\n  --picture file.png  Passive offline mode: render window, save PNG screenshot, and exit\n  -h, --help          Show this usage text and exit\n"
+}
+
+priv fn collect_args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) {
+        out.push(a.clone())
+        i += 1
+    }
+    out
+}
+
+/// Minimum ticks before saving a screenshot on macOS (after first probe arrives).
+const SNAP_READY: u64 = 8
+/// Fallback ticks before saving a screenshot if probe is slow.
+const SNAP_FALLBACK: u64 = 20
+/// Longer hold on non-macOS (~40s) so external smoke capture's 30s retry loop never races an early exit.
+const SNAP_EXTERNAL: u64 = 160
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots } {
+    let os = std.os.target()
+    let homes = x0x_base.places.homes()
+    let opts = x0x_app_store.startup.parse_options(collect_args(), os, homes.clone())
+    if opts.mode == .HelpOnly {
+        return try { std.sys.Stdio.write_out(help_text())?; 0 } catch {
+            std.sys.IoError { .. } => 1
+        }
+    }
+
+    let journal_path = x0x_app_store.startup.self_upgrade_journal_path(opts.dir)
+    let swap_unit_opt: Option<x0x_base.upgrade.SwapUnit> = if opts.mode == .Normal {
+        let raw_self = try { std.sys.Process.self_path()? } catch { _ => "" }
+        match try x0x_base.upgrade.resolve_swap_unit_for_os(raw_self, os) {
+            .Ok(unit) => .Some(move unit)
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    let live_path = match swap_unit_opt.clone() {
+        .Some(unit) => unit.live_path
+        .None => ""
+    }
+    // Normal launch ONLY: run startup journal recovery BEFORE opening the window.
+    // PassivePicture (--picture) performs zero journal reads or writes.
+    let initial_recovery = x0x_app_store.startup.run_pre_window_recovery(
+        opts.mode,
+        journal_path,
+        live_path,
+        now_unix_secs(),
+    )
+    let initial_apply_error: Option<str> = if opts.mode == .Normal {
+        x0x_app_store.self_upgrade.consume_post_close_apply_error(opts.dir.clone())
+    } else {
+        .None
+    }
+
+    let arch = x0x_base.bootstrap.current_arch()
+    let env_snapshot = std.sys.Env.vars()
+    let path_env = x0x_base.daemon.path_env_from_vars(env_snapshot.clone())
+    let host_target = x0x_app_store.manifest.current_host_target()
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+    provide { ui.WindowHost, http.DnsLookup, std.tasks.PoolTasks, http.ClientFetch(cfg), x0x_win_sandbox.WinSandboxFfi } {
+        let feed = std.sync.Channel.new<Reading>(64)
+        defer std.sync.Channel.release(move feed)
+        let action_tx = std.sync.Channel.new<x0x_app_store.actions.ActionRequest>(8)
+        defer std.sync.Channel.release(move action_tx)
+        let launch_tx = std.sync.Channel.new<LaunchRequest>(4)
+        defer std.sync.Channel.release(move launch_tx)
+        let boot_tx = std.sync.Channel.new<x0x_app_store.startup.BootstrapCmd>(16)
+        defer std.sync.Channel.release(move boot_tx)
+        let self_upgrade_tx = std.sync.Channel.new<SelfUpgradeCmd>(4)
+        defer std.sync.Channel.release(move self_upgrade_tx)
+        let shared_ep = std.sync.Shared.new_mutex<SharedEndpointState>(SharedEndpointState {})
+        defer std.sync.Shared.release_mutex(move shared_ep)
+        let dm_poll = std.sync.Shared.new_mutex<DmPollTarget>(DmPollTarget {})
+        defer std.sync.Shared.release_mutex(move dm_poll)
+        let x0x_gen = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move x0x_gen)
+        let ant_gen = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move ant_gen)
+        let launch_gen = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move launch_gen)
+
+        let pending_self_upgrade: Option<x0x_app_store.self_upgrade.StagedSelfUpgrade> = .None
+        let post_close_ep: Option<x0x_base.daemon.Endpoint> = .None
+        let post_close_blocked: Vec<str> = []
+
+        scope {
+            let probe_task = fork {
+                probe_watch(opts.dir, opts.bin_path, path_env, os, opts.ant_fallback, env_snapshot, feed, shared_ep)
+            }
+            let catalog_task = fork {
+                catalog_watch(host_target, feed, shared_ep)
+            }
+            let dm_poll_task = fork {
+                dm_poll_worker(opts.mode, feed, shared_ep, dm_poll)
+            }
+            let action_task = fork {
+                action_worker(opts.mode, opts.dir, opts.ant_fallback, env_snapshot, os, arch, action_tx, feed, shared_ep, dm_poll)
+            }
+            let launch_task = fork {
+                launch_worker(opts.mode, opts.dir, host_target, os, launch_tx, feed, launch_gen)
+            }
+            let boot_task = fork {
+                bootstrap_worker(
+                    opts.mode,
+                    opts.dir,
+                    journal_path,
+                    live_path,
+                    initial_recovery.clone(),
+                    os,
+                    arch,
+                    homes,
+                    opts.ant_fallback,
+                    env_snapshot,
+                    boot_tx,
+                    feed,
+                    shared_ep,
+                    x0x_gen,
+                    ant_gen,
+                )
+            }
+            let self_upgrade_task = fork {
+                self_upgrade_worker(
+                    opts.mode,
+                    initial_recovery.self_upgrade_disabled,
+                    opts.dir,
+                    opts.ant_fallback,
+                    env_snapshot,
+                    host_target,
+                    os,
+                    swap_unit_opt.clone(),
+                    self_upgrade_tx,
+                    feed,
+                    shared_ep,
+                )
+            }
+            let initial_launch_records = if opts.mode == .Normal {
+                x0x_app_store.launch.read_launch_records(opts.dir)
+            } else {
+                []
+            }
+            let r = ui.app.Runner.open<ui.app.Main, x0x_app_store.view.Msg>()
+            defer r.close()
+            let s = x0x_app_store.view.State {
+                data_dir: opts.dir.clone()
+                launch_records: move initial_launch_records
+                recovery: initial_recovery.clone()
+                startup: x0x_app_store.startup.StartupTracker {
+                    mode: opts.mode
+                    custom_data_dir: opts.custom_data_dir
+                }
+                self_upgrade: x0x_app_store.view.init_self_upgrade_draft(
+                    opts.mode,
+                    initial_recovery.clone(),
+                    host_target.clone(),
+                    x0x_app_store.self_upgrade.PRODUCTION_RELEASE_KEY_PIN,
+                    initial_apply_error.clone(),
+                )
+            }
+            let health_confirm_dispatched = false
+            let is_mac = std.os.target() is .MacOs
+            while r.next(
+                mut s,
+                { _, mut sh =>
+                    sh.window(ui.app.MAIN, "x0x App Store (Pre-Alpha)", 1180.0, 780.0)
+                    sh.every("tick", std.time.millis(250), .Tick)
+                },
+                { _, s, mut v => x0x_app_store.view.draw(s, mut v) },
+                { mut s, move msg, mut cmds =>
+                    match move msg {
+                        .Tick => {
+                            s.ticks += 1
+                            if opts.mode == .Normal {
+                                x0x_app_store.view.refresh_publish_bound_quote(mut s.publish, now_unix_secs())
+                            }
+                            // After the first rendered frame (independent of x0xd health),
+                            // confirm startup health once if a pending_health journal is active.
+                            if !health_confirm_dispatched && s.ticks >= 1 && s.recovery.needs_health_confirm && opts.mode == .Normal {
+                                health_confirm_dispatched = true
+                                let _ = boot_tx.try_send(.ConfirmStartupHealth)
+                            }
+                            while feed.try_recv() is .Ok(got) {
+                                match move got {
+                                    .Status(st) => {
+                                        let prev_agent = match s.status {
+                                            .Some(.Running(info)) => info.agent.agent_id.clone()
+                                            _ => ""
+                                        }
+                                        let next_agent = match st {
+                                            .Running(info) => info.agent.agent_id.clone()
+                                            _ => ""
+                                        }
+                                        if prev_agent != next_agent {
+                                            x0x_app_store.view.clear_review_previews(mut s.review)
+                                            x0x_app_store.view.reset_dm_on_agent_change(mut s.dm)
+                                            x0x_app_store.view.clear_tip_preview(mut s.tip)
+                                            x0x_app_store.view.clear_self_upgrade_preview(mut s.self_upgrade)
+                                        }
+                                        let next_cmd = x0x_app_store.startup.on_daemon_status(mut s.startup, st.clone())
+                                        s.status = .Some(move st)
+                                        s.probed = true
+                                        if prev_agent != next_agent {
+                                            let peer = x0x_app_store.view.active_dm_poll_peer(s)
+                                            update_dm_poll_target(dm_poll, s.dm.open && !peer.is_empty(), peer, false)
+                                        }
+                                        if next_cmd is .Some(cmd) {
+                                            store_gen(x0x_gen, s.startup.x0x_gen)
+                                            if boot_tx.try_send(cmd).is_err() {
+                                                s.startup.x0x_state = .Failed("Bootstrap queue busy; please retry.")
+                                            }
+                                        }
+                                    }
+                                    .Ant(ast) => {
+                                        x0x_app_store.startup.on_ant_status(mut s.startup, ast.clone())
+                                        s.ant_status = .Some(move ast)
+                                    }
+                                    .Catalog(cat) => {
+                                        x0x_app_store.view.apply_catalog_update(mut s, cat)
+                                        let peer = x0x_app_store.view.active_dm_poll_peer(s)
+                                        update_dm_poll_target(dm_poll, s.dm.open && !peer.is_empty(), peer, false)
+                                    }
+                                    .Action(act) => {
+                                        match act.clone() {
+                                            .DmAction(dm_res) => {
+                                                x0x_app_store.view.apply_dm_action_result(mut s.dm, dm_res)
+                                            }
+                                            .ArchiveInspected { inspection, .. } => {
+                                                x0x_app_store.view.apply_publish_archive_inspection(mut s.publish, inspection, now_unix_secs())
+                                            }
+                                            .CostQuoted { bound, .. } => {
+                                                x0x_app_store.view.apply_publish_cost_quote(mut s.publish, bound, now_unix_secs())
+                                            }
+                                            .PayoutPinRecorded { store, status, .. } => {
+                                                x0x_app_store.view.apply_payout_pin_recorded(mut s.tip, store, status)
+                                            }
+                                            .PayoutPinRecordFailed { status, summary } => {
+                                                x0x_app_store.view.apply_payout_pin_record_failed(mut s.tip, status, summary)
+                                            }
+                                            .Failed(msg) => {
+                                                if s.publish.inspect_in_flight {
+                                                    x0x_app_store.view.apply_publish_inspect_failure(mut s.publish, msg)
+                                                }
+                                            }
+                                            .Blocked(msg) => {
+                                                if s.publish.inspect_in_flight {
+                                                    x0x_app_store.view.apply_publish_inspect_failure(mut s.publish, msg)
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                        s.action_status = move act
+                                    }
+                                    .DmThread(snap) => {
+                                        let active_peer = x0x_app_store.view.active_dm_poll_peer(s)
+                                        x0x_app_store.view.apply_dm_thread_snapshot(mut s.dm, active_peer, snap)
+                                    }
+                                    .Launch { gen, state, records } => {
+                                        if records is .Some(recs) {
+                                            s.launch_records = move recs
+                                        }
+                                        x0x_app_store.view.apply_launch_reading(mut s, gen, move state)
+                                    }
+                                    .X0xBoot { gen, state } => {
+                                        let _ = x0x_app_store.startup.apply_x0x_boot_result(mut s.startup, gen, state)
+                                    }
+                                    .AntBoot { gen, state } => {
+                                        let _ = x0x_app_store.startup.apply_ant_boot_result(mut s.startup, gen, state)
+                                    }
+                                    .Recovery(rec) => {
+                                        if rec.self_upgrade_disabled {
+                                            x0x_app_store.view.clear_self_upgrade_preview(mut s.self_upgrade)
+                                            let msg = match rec.state {
+                                                .RecoveryError { message } => x0x_base.text.clean(message, 160)
+                                                _ => "startup health confirmation refused"
+                                            }
+                                            s.self_upgrade.status = .DisabledRecoveryError(move msg)
+                                        }
+                                        s.recovery = move rec
+                                    }
+                                    .SelfUpgrade(su_res) => {
+                                        x0x_app_store.view.apply_self_upgrade_check_result(
+                                            mut s.self_upgrade,
+                                            su_res,
+                                            s.recovery.clone(),
+                                        )
+                                    }
+                                    .SelfUpgradePreviewWritable { staged, writable, summary } => {
+                                        if s.self_upgrade.probing_preview {
+                                            let _ = x0x_app_store.view.prepare_self_upgrade_preview_with_writability(
+                                                mut s.self_upgrade,
+                                                opts.mode,
+                                                s.recovery.clone(),
+                                                s.trust_complete,
+                                                writable,
+                                                summary,
+                                                staged.staged_path,
+                                            )
+                                        }
+                                    }
+                                    .PayoutPins(pin_res) => {
+                                        x0x_app_store.view.apply_payout_pins_loaded(mut s.tip, pin_res)
+                                    }
+                                    .SelfUpgradeApplyVerified(v_res) => {
+                                        if x0x_app_store.view.complete_self_upgrade_apply_verify(
+                                            mut s.self_upgrade,
+                                            v_res,
+                                            opts.mode,
+                                            s.recovery.clone(),
+                                            s.trust_complete,
+                                        ) is .Some(verified_staged) {
+                                            pending_self_upgrade = .Some(move verified_staged)
+                                            cmds.quit()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .DownloadSelected => {
+                            if s.action_status is .Working(_) {
+                                // Ignore duplicate click while an action is already in flight.
+                            } else if !s.selection_cleared && s.selected < s.apps.len() {
+                                let app = s.apps[s.selected].clone()
+                                match x0x_app_store.actions.check_listing_installable(app.clone(), s.trust_complete) {
+                                    .Err(reason) => {
+                                        s.action_status = .Blocked(reason)
+                                    }
+                                    .Ok(()) => {
+                                        if s.ant_status is .Some(.NotInstalled(_)) {
+                                            // On-demand one-click confirm ONLY when user tries Download & Verify while ant is missing.
+                                            x0x_app_store.startup.request_ant_confirm(mut s.startup)
+                                            s.action_status = .Info("ant CLI is not installed. Confirm 'Install ant' to bootstrap it on demand.")
+                                        } else {
+                                            if action_tx.try_send(.DownloadAndVerify { app: app.clone(), trust_complete: s.trust_complete }).is_ok() {
+                                                s.action_status = .Working("Downloading & verifying ${x0x_base.text.clean(app.name, 32)} via ant (PRE-ALPHA)...")
+                                            } else {
+                                                s.action_status = .Failed("Action queue busy; please retry.")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .InstallSelected => {
+                            if s.action_status is .Working(_) {
+                                // Ignore duplicate click while an action is already in flight.
+                            } else if !s.selection_cleared && s.selected < s.apps.len() {
+                                let app = s.apps[s.selected].clone()
+                                match x0x_app_store.actions.check_listing_installable(app.clone(), s.trust_complete) {
+                                    .Err(reason) => {
+                                        s.action_status = .Blocked(reason)
+                                    }
+                                    .Ok(()) => {
+                                        if x0x_app_store.actions.is_verified_for_app(s.action_status.clone(), app.clone()) is .Some(arch_path) {
+                                            if action_tx.try_send(.InstallVerified { app: app.clone(), archive_path: move arch_path, trust_complete: s.trust_complete }).is_ok() {
+                                                s.action_status = .Working("Installing verified ${x0x_base.text.clean(app.name, 32)} (PRE-ALPHA, will not launch)...")
+                                            } else {
+                                                s.action_status = .Failed("Action queue busy; please retry.")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .OpenLaunchCard => {
+                            if opts.mode == .Normal && !(s.launch_ui is .Running { .. }) {
+                                if !s.selection_cleared && s.selected < s.apps.len() {
+                                    let app = s.apps[s.selected].clone()
+                                    s.launch_ui = x0x_app_store.view.build_launch_confirm_card(
+                                        s,
+                                        app,
+                                        host_target,
+                                        os,
+                                        x0x_app_store.launch.default_launch_policy(),
+                                    )
+                                }
+                            }
+                        }
+                        .ConfirmLaunch => {
+                            if opts.mode == .Normal {
+                                if s.launch_ui is .ConfirmCard { app, backend_label, confirmed_tone, caution_acknowledged, can_confirm: true, .. } {
+                                    s.launch_gen += 1
+                                    let run_gen = s.launch_gen
+                                    store_gen(launch_gen, run_gen)
+                                    let req = LaunchRequest {
+                                        gen: run_gen
+                                        app: app.clone()
+                                        live_mode: s.live_mode
+                                        trust_complete: s.trust_complete
+                                        current_apps: s.apps.clone()
+                                        revoked_ids: s.revoked_ids.clone()
+                                        ack: x0x_app_store.launch.LaunchAcknowledgement {
+                                            confirmed_tone
+                                            caution_acknowledged
+                                        }
+                                    }
+                                    if launch_tx.try_send(move req).is_ok() {
+                                        s.launch_ui = .Running {
+                                            gen: run_gen
+                                            app_id: app.id.clone()
+                                            backend_label: backend_label.clone()
+                                            status_line: "Verifying integrity, probing sandbox, and launching..."
+                                        }
+                                    } else {
+                                        s.launch_ui = .Failed {
+                                            app_id: app.id.clone()
+                                            reason: "Launch worker busy; please wait for the current launch to finish."
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .StopLaunchedApp => {
+                            if opts.mode == .Normal && (s.launch_ui is .Running { .. }) {
+                                s.launch_gen += 1
+                                store_gen(launch_gen, s.launch_gen)
+                            }
+                        }
+                        .CheckUpdates => {
+                            if !(s.action_status is .Working(_)) {
+                                if action_tx.try_send(.CheckUpdatesAndAutoInstallX0x).is_ok() {
+                                    s.action_status = .Working("Checking pre-alpha x0x / App Store update pin state...")
+                                } else {
+                                    s.action_status = .Failed("Action queue busy; please retry.")
+                                }
+                            }
+                        }
+                        .InspectPublishArchive => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                s.publish.inspect_error = ""
+                                if action_tx.try_send(.InspectLocalArchive { archive_path: s.publish.archive_path.clone() }).is_ok() {
+                                    s.publish.inspect_in_flight = true
+                                    s.action_status = .Working("Inspecting local archive off UI thread (sha256 & byte size)...")
+                                } else {
+                                    x0x_app_store.view.apply_publish_inspect_failure(mut s.publish, "Action queue busy; please retry.")
+                                    s.action_status = .Failed("Action queue busy; please retry.")
+                                }
+                            }
+                        }
+                        .PreviewPublishManifest => {
+                            if opts.mode == .Normal {
+                                let dev_id = match s.status {
+                                    .Some(.Running(info)) => info.agent.agent_id.clone()
+                                    _ => ""
+                                }
+                                if dev_id.is_empty() {
+                                    s.publish.preview_error = "Start local x0xd first so dev_agent_id can be bound to your agent."
+                                } else {
+                                    let _ = x0x_app_store.view.build_publish_preview(mut s.publish, dev_id, host_target, now_unix_secs())
+                                }
+                            }
+                        }
+                        .QuotePublishCost => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                if s.ant_status is .Some(.NotInstalled(_)) {
+                                    x0x_app_store.startup.request_ant_confirm(mut s.startup)
+                                    s.action_status = .Info("ant CLI is not installed. Confirm 'Install ant' to quote archive cost.")
+                                } else if action_tx.try_send(.QuoteArchiveCost { archive_path: s.publish.archive_path.clone(), quoted_at: now_unix_secs() }).is_ok() {
+                                    s.action_status = .Working("Running read-only ant file cost quote (zero spend)...")
+                                } else {
+                                    s.action_status = .Failed("Action queue busy; please retry.")
+                                }
+                            }
+                        }
+                        .ConfirmSimulatedTip => {
+                            if opts.mode == .Normal && !s.selection_cleared && s.selected < s.apps.len() {
+                                let app = s.apps[s.selected].clone()
+                                if x0x_app_store.view.confirm_tip_poc(
+                                    mut s.tip,
+                                    app,
+                                    opts.mode,
+                                    s.trust_complete,
+                                    s.revoked_ids.clone(),
+                                ) is .Some(rcpt) {
+                                    // Record seen payout address ONLY on explicit confirmed simulated tip (off UI thread).
+                                    if action_tx.try_send(.RecordSeenPayoutAddr {
+                                        dev_agent_id: rcpt.dev_agent_id.clone()
+                                        app_id: rcpt.app_id.clone()
+                                        payout_addr: rcpt.payout_addr.clone()
+                                        seen_at: now_unix_secs()
+                                    }).is_err() {
+                                        x0x_app_store.view.apply_payout_pin_enqueue_dropped(mut s.tip)
+                                        s.action_status = .Failed(s.tip.pin_warning.clone())
+                                    }
+                                }
+                            }
+                        }
+                        .ConfirmPublishListing => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                if s.publish.preview_manifest is .Some(m) {
+                                    let topic = s.publish.topic.trim()
+                                    if action_tx.try_send(.PublishListingPoc { topic: move topic, manifest: m.clone(), user_confirmed: true }).is_ok() {
+                                        s.action_status = .Working("Signing & publishing manifest POC to local x0xd store...")
+                                        x0x_app_store.view.clear_publish_preview(mut s.publish)
+                                    } else {
+                                        s.action_status = .Failed("Action queue busy; please retry.")
+                                    }
+                                } else {
+                                    s.action_status = .Blocked("Preview the manifest before confirming publish.")
+                                }
+                            }
+                        }
+                        .ConfirmJoinStore => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                if s.join_store.pending_confirm_topic is .Some(topic) {
+                                    if action_tx.try_send(.JoinStore { topic: topic.clone(), user_confirmed: true }).is_ok() {
+                                        s.action_status = .Working("Joining self_keyed store ${x0x_base.text.clean(topic, 48)} & verifying via GET /stores...")
+                                        x0x_app_store.view.clear_join_store_confirm(mut s.join_store)
+                                    } else {
+                                        s.action_status = .Failed("Action queue busy; please retry.")
+                                    }
+                                } else {
+                                    s.action_status = .Blocked("Validate and review the store topic before confirming join.")
+                                }
+                            }
+                        }
+                        .PreviewAttestation => {
+                            if opts.mode == .Normal && !s.selection_cleared && s.selected < s.apps.len() {
+                                let app = s.apps[s.selected].clone()
+                                let writer_id = match s.status {
+                                    .Some(.Running(info)) => info.agent.agent_id.clone()
+                                    _ => ""
+                                }
+                                let _ = x0x_app_store.view.prepare_attestation_preview(mut s.review, app, writer_id, now_unix_secs())
+                            }
+                        }
+                        .ConfirmPublishAttestation => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                if s.review.pending_attestation is .Some(prev) {
+                                    if s.review.pending_attestation_target is .Some(app) {
+                                        if action_tx.try_send(.PublishAttestation {
+                                            app: app.clone()
+                                            preview: prev.clone()
+                                            user_confirmed: true
+                                        }).is_ok() {
+                                            s.action_status = .Working("Publishing attestation under your agent ID...")
+                                            x0x_app_store.view.clear_review_previews(mut s.review)
+                                        } else {
+                                            s.action_status = .Failed("Action queue busy; please retry.")
+                                        }
+                                    } else {
+                                        s.action_status = .Blocked("Preview the attestation before confirming.")
+                                    }
+                                } else {
+                                    s.action_status = .Blocked("Preview the attestation before confirming.")
+                                }
+                            }
+                        }
+                        .PreviewHeartbeat => {
+                            if opts.mode == .Normal && !s.selection_cleared && s.selected < s.apps.len() {
+                                let app = s.apps[s.selected].clone()
+                                let writer_id = match s.status {
+                                    .Some(.Running(info)) => info.agent.agent_id.clone()
+                                    _ => ""
+                                }
+                                let _ = x0x_app_store.view.prepare_heartbeat_preview(mut s.review, app, writer_id, now_unix_secs())
+                            }
+                        }
+                        .ConfirmPublishHeartbeat => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                if s.review.pending_heartbeat is .Some(prev) {
+                                    if s.review.pending_heartbeat_target is .Some(app) {
+                                        if action_tx.try_send(.PublishHeartbeat {
+                                            app: app.clone()
+                                            preview: prev.clone()
+                                            user_confirmed: true
+                                        }).is_ok() {
+                                            s.action_status = .Working("Publishing manual heartbeat under your agent ID...")
+                                            x0x_app_store.view.clear_review_previews(mut s.review)
+                                        } else {
+                                            s.action_status = .Failed("Action queue busy; please retry.")
+                                        }
+                                    } else {
+                                        s.action_status = .Blocked("Preview the heartbeat before confirming.")
+                                    }
+                                } else {
+                                    s.action_status = .Blocked("Preview the heartbeat before confirming.")
+                                }
+                            }
+                        }
+                        .RetryX0xBootstrap => {
+                            if x0x_app_store.startup.on_retry_x0x(mut s.startup, s.status.clone()) is .Some(cmd) {
+                                store_gen(x0x_gen, s.startup.x0x_gen)
+                                if boot_tx.try_send(cmd).is_err() {
+                                    s.startup.x0x_state = .Failed("Bootstrap queue busy; please retry.")
+                                }
+                            }
+                        }
+                        .CancelX0xBootstrap => {
+                            if x0x_app_store.startup.on_cancel_x0x(mut s.startup) {
+                                store_gen(x0x_gen, s.startup.x0x_gen)
+                            }
+                        }
+                        .ConfirmInstallAnt => {
+                            if x0x_app_store.startup.confirm_ant_install(mut s.startup) is .Some(cmd) {
+                                store_gen(ant_gen, s.startup.ant_gen)
+                                if boot_tx.try_send(cmd).is_err() {
+                                    s.startup.ant_state = .Failed("Bootstrap queue busy; please retry.")
+                                }
+                            }
+                        }
+                        .CancelAntInstall => {
+                            if x0x_app_store.startup.cancel_ant_install(mut s.startup) {
+                                store_gen(ant_gen, s.startup.ant_gen)
+                            }
+                        }
+                        .ToggleDmPanel => {
+                            x0x_app_store.view.on(mut s, .ToggleDmPanel, mut cmds)
+                            let peer = x0x_app_store.view.active_dm_poll_peer(s)
+                            update_dm_poll_target(dm_poll, s.dm.open && !peer.is_empty(), peer, s.dm.open)
+                        }
+                        .RefreshDmThread => {
+                            if opts.mode == .Normal && s.dm.open {
+                                let peer = x0x_app_store.view.active_dm_poll_peer(s)
+                                update_dm_poll_target(dm_poll, !peer.is_empty(), peer, true)
+                            }
+                        }
+                        .PreviewDeveloperDm => {
+                            if opts.mode == .Normal && !s.selection_cleared && s.selected < s.apps.len() {
+                                let app = s.apps[s.selected].clone()
+                                let local_agent = match s.status {
+                                    .Some(.Running(info)) => info.agent.agent_id.clone()
+                                    _ => ""
+                                }
+                                let lid = try { x0x_base.dm.generate_logical_id("appstore-dm")? } catch { _ => "" }
+                                let _ = x0x_app_store.view.prepare_developer_dm_preview(
+                                    mut s.dm,
+                                    app,
+                                    lid,
+                                    now_unix_secs(),
+                                    local_agent,
+                                    s.revoked_ids.clone(),
+                                )
+                            }
+                        }
+                        .PreviewIncidentReport => {
+                            if opts.mode == .Normal && !s.selection_cleared && s.selected < s.apps.len() {
+                                let app = s.apps[s.selected].clone()
+                                let local_agent = match s.status {
+                                    .Some(.Running(info)) => info.agent.agent_id.clone()
+                                    _ => ""
+                                }
+                                let lid = try { x0x_base.dm.generate_logical_id("appstore-inc")? } catch { _ => "" }
+                                let _ = x0x_app_store.view.prepare_incident_dm_preview(
+                                    mut s.dm,
+                                    app,
+                                    lid,
+                                    now_unix_secs(),
+                                    x0x_app_store.incident.os_name_for(os),
+                                    x0x_app_store.incident.os_arch_name_for(arch),
+                                    local_agent,
+                                    s.trusted_contacts.clone(),
+                                    s.revoked_ids.clone(),
+                                )
+                            }
+                        }
+                        .ConfirmSendDm | .RetryLastDm => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                if s.dm.pending_preview is .Some(prev) {
+                                    if s.dm.pending_target is .Some(app) {
+                                        if action_tx.try_send(.SendDm {
+                                            app: app.clone()
+                                            preview: prev.clone()
+                                            trusted_contacts: s.trusted_contacts.clone()
+                                            revoked_ids: s.revoked_ids.clone()
+                                            user_confirmed: true
+                                        }).is_ok() {
+                                            s.action_status = .Working("Sending confirmed DM (logical_id: ${x0x_base.text.clean(prev.logical_id, 48)})...")
+                                        } else {
+                                            s.action_status = .Failed("Action queue busy; please retry.")
+                                        }
+                                    } else {
+                                        s.action_status = .Blocked("Preview the DM before confirming.")
+                                    }
+                                } else {
+                                    s.action_status = .Blocked("Preview the DM before confirming.")
+                                }
+                            }
+                        }
+                        .CheckDmReceipt => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                if !s.dm.last_logical_id.is_empty() && !s.dm.last_recipient_id.is_empty() {
+                                    if action_tx.try_send(.CheckDmReceipt {
+                                        logical_id: s.dm.last_logical_id.clone()
+                                        recipient_agent_id: s.dm.last_recipient_id.clone()
+                                    }).is_ok() {
+                                        s.action_status = .Working("Checking DM receipt...")
+                                    } else {
+                                        s.action_status = .Failed("Action queue busy; please retry.")
+                                    }
+                                }
+                            }
+                        }
+                        .CancelQueuedDm => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                if s.dm.last_can_cancel && !s.dm.last_logical_id.is_empty() && !s.dm.last_recipient_id.is_empty() {
+                                    if action_tx.try_send(.CancelQueuedDm {
+                                        logical_id: s.dm.last_logical_id.clone()
+                                        recipient_agent_id: s.dm.last_recipient_id.clone()
+                                    }).is_ok() {
+                                        s.action_status = .Working("Cancelling queued DM...")
+                                    } else {
+                                        s.action_status = .Failed("Action queue busy; please retry.")
+                                    }
+                                }
+                            }
+                        }
+                        .AcceptHeldDmOnce(req_id) => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                let peer = x0x_app_store.view.active_dm_poll_peer(s)
+                                if !peer.is_empty() && s.dm.thread_peer_id == peer {
+                                    if action_tx.try_send(.AcceptHeldDmOnce {
+                                        request_id: req_id
+                                        peer_agent_id: peer
+                                    }).is_ok() {
+                                        s.action_status = .Working("Accepting held DM reply once (no trust change)...")
+                                    } else {
+                                        s.action_status = .Failed("Action queue busy; please retry.")
+                                    }
+                                }
+                            }
+                        }
+                        .DropHeldDm(req_id) => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                let peer = x0x_app_store.view.active_dm_poll_peer(s)
+                                if !peer.is_empty() && s.dm.thread_peer_id == peer {
+                                    if action_tx.try_send(.DropHeldDm {
+                                        request_id: req_id
+                                        peer_agent_id: peer
+                                    }).is_ok() {
+                                        s.action_status = .Working("Dropping held DM reply...")
+                                    } else {
+                                        s.action_status = .Failed("Action queue busy; please retry.")
+                                    }
+                                }
+                            }
+                        }
+                        .CheckSelfUpgrade => {
+                            if opts.mode == .Normal && !s.recovery.self_upgrade_disabled {
+                                s.self_upgrade.last_apply_error = ""
+                                if x0x_app_store.self_upgrade.PRODUCTION_RELEASE_KEY_PIN is .UnsetPreAlpha {
+                                    x0x_app_store.view.apply_self_upgrade_check_result(
+                                        mut s.self_upgrade,
+                                        .UnpinnedPreAlpha(x0x_app_store.self_upgrade.PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE),
+                                        s.recovery.clone(),
+                                    )
+                                } else {
+                                    s.self_upgrade.status = .Checking
+                                    x0x_app_store.view.clear_self_upgrade_preview(mut s.self_upgrade)
+                                    let _ = self_upgrade_tx.try_send(.CheckNow)
+                                }
+                            }
+                        }
+                        .PreviewSelfUpgrade => {
+                            if opts.mode == .Normal {
+                                s.self_upgrade.last_apply_error = ""
+                                if x0x_app_store.view.begin_self_upgrade_preview_probe(
+                                    mut s.self_upgrade,
+                                    opts.mode,
+                                    s.recovery.clone(),
+                                    s.trust_complete,
+                                ) is .Some(staged) {
+                                    if self_upgrade_tx.try_send(.ProbePreviewWritable(move staged)).is_err() {
+                                        s.self_upgrade.probing_preview = false
+                                        s.self_upgrade.preview_error = "Self-upgrade worker busy; please retry Preview Self-Upgrade."
+                                    }
+                                }
+                            }
+                        }
+                        .ConfirmApplySelfUpgrade => {
+                            if opts.mode == .Normal {
+                                if x0x_app_store.view.begin_self_upgrade_apply_verify(
+                                    mut s.self_upgrade,
+                                    opts.mode,
+                                    s.recovery.clone(),
+                                    s.trust_complete,
+                                ) is .Some(staged) {
+                                    if self_upgrade_tx.try_send(.VerifyBeforeApply(move staged)).is_err() {
+                                        s.self_upgrade.verifying_apply = false
+                                        s.self_upgrade.pending_apply_staged = .None
+                                        s.self_upgrade.preview_error = "Self-upgrade worker busy; please retry Apply & Restart."
+                                    }
+                                }
+                            }
+                        }
+                        .SelectApp(i) => {
+                            x0x_app_store.view.on(mut s, .SelectApp(i), mut cmds)
+                            let peer = x0x_app_store.view.active_dm_poll_peer(s)
+                            update_dm_poll_target(dm_poll, s.dm.open && !peer.is_empty(), peer, false)
+                        }
+                        .ClearSelection => {
+                            x0x_app_store.view.on(mut s, .ClearSelection, mut cmds)
+                            update_dm_poll_target(dm_poll, false, "", false)
+                        }
+                        other => x0x_app_store.view.on(mut s, move other, mut cmds)
+                    }
+                },
+            ) {
+                if opts.picture.is_empty() { continue }
+                if is_mac {
+                    if (s.probed && s.ticks >= SNAP_READY) || s.ticks >= SNAP_FALLBACK {
+                        let _ = r.with_window(ui.app.MAIN, { mut win => let _ = win.screenshot(opts.picture) })
+                        break
+                    }
+                } else if s.ticks >= SNAP_EXTERNAL {
+                    break
+                }
+            }
+            store_gen(x0x_gen, s.startup.x0x_gen + 1)
+            store_gen(ant_gen, s.startup.ant_gen + 1)
+            store_gen(launch_gen, s.launch_gen + 1)
+            shared_ep.with_mutex({ mut st =>
+                post_close_ep = match st.endpoint {
+                    .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                    .None => Option.None
+                }
+                post_close_blocked = st.blocked_topics.clone()
+            })
+            std.tasks.Task.cancel(move probe_task)
+            std.tasks.Task.cancel(move catalog_task)
+            std.tasks.Task.cancel(move dm_poll_task)
+            std.tasks.Task.cancel(move action_task)
+            std.tasks.Task.cancel(move launch_task)
+            std.tasks.Task.cancel(move boot_task)
+            std.tasks.Task.cancel(move self_upgrade_task)
+        }
+        // Swap happens AFTER the window closes (off the UI thread / after the UI loop exits),
+        // re-verifying discovery & trust (release-key revocation + Scam veto) right before swap,
+        // and forwarding custom data-dir args so v2 locates the journal.
+        // On pre-swap, during-swap, or post-swap failure (including x0xd down, veto/revocation,
+        // busy lock, missing stage dir, mid-swap restore, or watchdog supervision failure),
+        // records an honest cleaned reason for next launch, attempts to relaunch the live binary
+        // with `relaunch_args_for_data_dir`, and prints manual-start guidance to stderr if
+        // automatic relaunch fails.
+        // Shipped builds keep ReleaseKeyPin.UnsetPreAlpha and fail closed with zero disk/network/process work.
+        if opts.mode == .Normal {
+            if pending_self_upgrade is .Some(staged) {
+                let live_exe = staged.swap_unit.executable_path()
+                let outcome = x0x_app_store.self_upgrade.execute_post_close_self_upgrade_shipped(
+                    post_close_ep,
+                    staged,
+                    x0x_app_store.startup.APP_STORE_RELEASE_SEQ,
+                    host_target,
+                    opts.dir.clone(),
+                    opts.custom_data_dir,
+                    now_unix_secs(),
+                    os,
+                    post_close_blocked,
+                )
+                if x0x_app_store.self_upgrade.format_post_close_stderr_notice(
+                    outcome,
+                    live_exe,
+                    opts.dir,
+                    opts.custom_data_dir,
+                ) is .Some(line) {
+                    std.sys.Stdio.eprintln(line)
+                }
+            }
+        }
+        0
+    }
+}

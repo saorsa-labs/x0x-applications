@@ -1,0 +1,739 @@
+namespace x0x_base.sandbox
+
+priv layer CountingNoSpawnProcess(move calls: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        calls.with_mutex({ mut c => c += 1 })
+        fail std.sys.io(.Denied, cmd.program)
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/test" }
+    fn pid() -> u32 { 1u32 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+priv layer FakeProbeProcess(mode: u8): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        // mode 1: positive probe fails (e.g. AppArmor userns block)
+        if mode == 1u8 {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 1u8 }
+                stdout: ""
+                stderr: "bwrap: setting up uid map: Permission denied"
+            }
+        }
+        // mode 2: positive probe succeeds, negative probe FAILS to deny (leaks canary!)
+        if mode == 2u8 {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 }
+                stdout: "x0x-sandbox-canary-secret-token"
+                stderr: ""
+            }
+        }
+        // mode 3: positive probe (/usr/bin/true or /bin/true) exits 0; negative probe (/bin/cat) exits 1
+        let is_cat = false
+        for a in cmd.args {
+            if a == "/bin/cat" || a == "/usr/bin/cat" { is_cat = true }
+        }
+        if is_cat {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 1u8 }
+                stdout: ""
+                stderr: "Operation not permitted"
+            }
+        }
+        std.sys.Output {
+            status: std.sys.Exit.Code { code: 0u8 }
+            stdout: ""
+            stderr: ""
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/test" }
+    fn pid() -> u32 { 1u32 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+test "sandbox path validation rejects relative paths, quotes, backslashes, control chars, and traversal" {
+    validate_sandbox_path("/private/var/app")?
+    validate_sandbox_path("/data/home")?
+
+    for bad in [
+        "",
+        "relative/path",
+        "/path/with\"quote",
+        "/path/with'single",
+        "/path/with\\slash",
+        "/path/with\nnewline",
+        "/path/with\u{0000}nul",
+        "/path/../escape",
+        " /leading/space",
+        "/trailing/space ",
+    ] {
+        assert (try validate_sandbox_path(bad)) is .Err(.UnsafePath(_))
+    }
+
+    validate_entrypoint_rel("bin/toy.hello")?
+    assert (try validate_entrypoint_rel("../bin/toy.hello")) is .Err(.UnsafePath(_))
+    assert (try validate_entrypoint_rel("/bin/toy.hello")) is .Err(.UnsafePath(_))
+    assert (try validate_entrypoint_rel("-evil")) is .Err(.UnsafePath(_))
+    assert (try validate_entrypoint_rel("bin/bad\"name")) is .Err(.UnsafePath(_))
+}
+
+test "build_child_env produces exact 6-variable allowlist with zero leaked host/x0x/wallet/display vars" {
+    let env = build_child_env("/data/home", "/data/tmp")?
+    assert env == [
+        "HOME=/data/home"
+        "TMPDIR=/data/tmp"
+        "PATH=/usr/bin:/bin"
+        "LANG=C.UTF-8"
+        "TERM=dumb"
+        "NO_COLOR=1"
+    ]
+    for kv in env {
+        assert !kv.starts_with("X0X_")
+        assert !kv.starts_with("EVM_")
+        assert !kv.starts_with("SECRET_KEY")
+        assert !kv.starts_with("SSH_AUTH_SOCK")
+        assert !kv.starts_with("DBUS_")
+        assert !kv.starts_with("DISPLAY")
+        assert !kv.starts_with("DYLD_")
+        assert !kv.starts_with("LD_")
+    }
+}
+
+test "macOS invocation passes static profile via -p and canonical paths ONLY via -D with explicit env" {
+    let inv = build_macos_invocation(
+        "/private/tmp/app",
+        "/private/tmp/data",
+        "/private/tmp/data/home",
+        "/private/tmp/data/tmp",
+        "bin/toy.hello",
+        ["--flag"],
+    )?
+    assert inv.backend == .MacOsSeatbelt
+    assert inv.program == "/usr/bin/sandbox-exec"
+    assert inv.cwd == "/private/tmp/data"
+    assert inv.args[0] == "-D"
+    assert inv.args[1] == "APP_DIR=/private/tmp/app"
+    assert inv.args[2] == "-D"
+    assert inv.args[3] == "DATA_DIR=/private/tmp/data"
+    assert inv.args[4] == "-D"
+    assert inv.args[5] == "TMP_DIR=/private/tmp/data/tmp"
+    assert inv.args[6] == "-p"
+    assert inv.args[7] == MACOS_SEATBELT_PROFILE
+    assert inv.args[8] == "/private/tmp/app/bin/toy.hello"
+    assert inv.args[9] == "--flag"
+    // Profile itself must remain static (deny default, no network, no global metadata read, no path interpolation).
+    assert MACOS_SEATBELT_PROFILE.contains("(deny default)")
+    assert !MACOS_SEATBELT_PROFILE.contains("network")
+    assert !MACOS_SEATBELT_PROFILE.contains("mach-lookup")
+    assert !MACOS_SEATBELT_PROFILE.contains("(allow file-read-metadata)\n")
+    assert !MACOS_SEATBELT_PROFILE.contains("/private/tmp/app")
+
+    let cmd = build_command(inv)
+    assert cmd.program == "/usr/bin/sandbox-exec"
+    assert cmd.env.is_some()
+    assert cmd.raw_win_args.is_none()
+}
+
+test "Linux bwrap invocation uses fixed absolute path, --unshare-all hardening, ro /app, rw /data, --chdir /data, and explicit env" {
+    let inv = build_linux_invocation(
+        "/usr/bin/bwrap",
+        "/opt/app",
+        "/var/data/app1",
+        "bin/toy.hello",
+        ["--arg1"],
+    )?
+    assert inv.backend == .LinuxBwrap
+    assert inv.program == "/usr/bin/bwrap"
+    assert inv.inner_home == "/data/home"
+    assert inv.inner_tmpdir == "/data/tmp"
+    assert inv.inner_entrypoint == "/app/bin/toy.hello"
+    assert inv.args.contains("--unshare-all")
+    assert inv.args.contains("--unshare-user")
+    assert inv.args.contains("--disable-userns")
+    assert inv.args.contains("--die-with-parent")
+    assert inv.args.contains("--new-session")
+    assert inv.args.contains("--cap-drop")
+    assert inv.args.contains("--clearenv")
+    assert inv.args.contains("--proc")
+    assert inv.args.contains("--dev")
+    assert inv.args.contains("--tmpfs")
+    assert inv.args.contains("/app")
+    assert inv.args.contains("/data")
+    assert inv.args.contains("--chdir")
+    assert inv.args[inv.args.len() - 2] == "/app/bin/toy.hello"
+    assert inv.args[inv.args.len() - 1] == "--arg1"
+
+    // Arbitrary bwrap paths outside /usr/bin/bwrap and /bin/bwrap MUST be rejected.
+    assert (try build_linux_invocation("/tmp/evil/bwrap", "/opt/app", "/var/data/app1", "bin/toy.hello")) is .Err(.UnsafePath(_))
+    assert (try build_linux_invocation("bwrap", "/opt/app", "/var/data/app1", "bin/toy.hello")) is .Err(.UnsafePath(_))
+
+    let cmd = build_command(inv)
+    assert cmd.env == .Some([
+        "HOME=/data/home"
+        "TMPDIR=/data/tmp"
+        "PATH=/usr/bin:/bin"
+        "LANG=C.UTF-8"
+        "TERM=dumb"
+        "NO_COLOR=1"
+    ])
+    assert cmd.raw_win_args.is_none()
+}
+
+test "Windows fails closed with UnsupportedPlatform and spawns ZERO processes" {
+    let calls = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex(move calls)
+    let pcalls = calls.share()
+    provide { std.sys.MemFs, CountingNoSpawnProcess(move pcalls) } {
+        let inv_res = try build_invocation_for_os(.Windows, "C:\\app", "C:\\data", "bin/toy.hello.exe")
+        assert inv_res is .Err(.UnsupportedPlatform(_))
+        let probe_res = try probe_backend(.Windows, "C:\\tmp")
+        assert probe_res is .Err(.UnsupportedPlatform(_))
+        assert calls.with_mutex({ mut c => c }) == 0u64
+    }
+    let msg = missing_primitive_instructions(.WindowsUnsupported)
+    assert msg.contains("AppContainer")
+    assert msg.contains("never permitted")
+    assert backend_id(.WindowsLpac) == "windows-lpac"
+    assert backend_id(.WindowsAppContainer) == "windows-appcontainer"
+    assert backend_id(.WindowsUnsupported) == "windows-unsupported"
+    assert backend_label(.WindowsLpac).contains("LPAC")
+    assert backend_label(.WindowsAppContainer).contains("AppContainer")
+    assert missing_primitive_instructions(.WindowsLpac).contains("never permitted")
+}
+
+test "pure Windows sandbox path validation, env allowlist, and deterministic AppContainer profile naming" {
+    validate_windows_sandbox_path("C:\\Users\\alice\\x0x\\app")?
+    validate_windows_sandbox_path("D:\\x0x-data\\app1")?
+    assert windows_join_rel("C:\\x0x\\app", "bin/toy.hello.exe")? == "C:\\x0x\\app\\bin\\toy.hello.exe"
+    assert windows_local_appdata_dir("C:\\x0x\\data")? == "C:\\x0x\\data\\home\\AppData\\Local"
+
+    // Reject UNC, device paths, forward slashes, ADS, trailing dots/spaces, reserved names, traversal, and MAX_PATH.
+    let too_long = "C:\\a"
+    for _ in 0..260 { too_long.push("b") }
+    for bad in [
+        "",
+        "C:\\",
+        "C:\\trailing\\",
+        "relative\\path",
+        "\\\\server\\share\\app",
+        "\\\\?\\C:\\app",
+        "\\\\.\\NUL",
+        "\\??\\C:\\app",
+        "C:/forward/slash",
+        "C:\\app\\file.txt:ads",
+        "C:\\app\\sub\\..\\escape",
+        "C:\\app\\.\\same",
+        "C:\\app\\\\double",
+        "C:\\app\\trailingdot.",
+        "C:\\app\\trailingspace ",
+        "C:\\app\\CON",
+        "C:\\app\\nul.txt",
+        "C:\\app\\com1\\bin",
+        "C:\\app\\bad\"quote",
+        "C:\\app\\bad\nctrl",
+        " C:\\leading",
+        too_long,
+    ] {
+        assert (try validate_windows_sandbox_path(bad)) is .Err(.UnsafePath(_))
+    }
+
+    let env = build_windows_child_env(
+        "C:\\Windows",
+        "C:\\x0x\\data\\home",
+        "C:\\x0x\\data\\home\\AppData\\Local",
+        "C:\\x0x\\data\\tmp",
+    )?
+    assert env == [
+        "HOME=C:\\x0x\\data\\home"
+        "LANG=C.UTF-8"
+        "LOCALAPPDATA=C:\\x0x\\data\\home\\AppData\\Local"
+        "NO_COLOR=1"
+        "PATH=C:\\Windows\\System32"
+        "SystemRoot=C:\\Windows"
+        "TEMP=C:\\x0x\\data\\tmp"
+        "TERM=dumb"
+        "TMP=C:\\x0x\\data\\tmp"
+        "USERPROFILE=C:\\x0x\\data\\home"
+        "WINDIR=C:\\Windows"
+    ]
+    for kv in env {
+        assert !kv.starts_with("X0X_")
+        assert !kv.starts_with("EVM_")
+        assert !kv.starts_with("SECRET_KEY")
+        assert !kv.starts_with("APPDATA=")
+    }
+
+    let p1 = windows_appcontainer_profile_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "windows-x86_64", "toy.hello")?
+    let p2 = windows_appcontainer_profile_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "windows-x86_64", "toy.hello")?
+    let p3 = windows_appcontainer_profile_name("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "windows-x86_64", "toy.hello")?
+    assert p1 == p2
+    assert p1 != p3
+    assert p1.starts_with("x0x.app.")
+    assert p1.len() == 40
+    assert (try windows_appcontainer_profile_name("", "windows-x86_64", "toy.hello")) is .Err(.UnsafePath(_))
+}
+
+test "Windows sandbox path validation and windows_join_rel preserve non-ASCII UTF-8 (Latin, CJK, emoji) without mojibake" {
+    let latin_base = "C:\\Users\\José\\AppData\\Local\\x0x"
+    let cjk_base = "C:\\Users\\日本語\\AppData\\Local\\x0x"
+    let emoji_base = "C:\\Users\\🚀\\AppData\\Local\\x0x"
+    let mixed_base = "C:\\Users\\José\\日本語\\🚀\\app"
+    let rel = "bin/toy.hello.exe"
+
+    validate_windows_sandbox_path(latin_base.clone())?
+    validate_windows_sandbox_path(cjk_base.clone())?
+    validate_windows_sandbox_path(emoji_base.clone())?
+    validate_windows_sandbox_path(mixed_base.clone())?
+
+    let j_latin = windows_join_rel(latin_base.clone(), rel.clone())?
+    assert j_latin == "C:\\Users\\José\\AppData\\Local\\x0x\\bin\\toy.hello.exe"
+    assert j_latin.len() == latin_base.len() + 1u64 + rel.len()
+
+    let j_cjk = windows_join_rel(cjk_base.clone(), rel.clone())?
+    assert j_cjk == "C:\\Users\\日本語\\AppData\\Local\\x0x\\bin\\toy.hello.exe"
+    assert j_cjk.len() == cjk_base.len() + 1u64 + rel.len()
+
+    let j_emoji = windows_join_rel(emoji_base.clone(), rel.clone())?
+    assert j_emoji == "C:\\Users\\🚀\\AppData\\Local\\x0x\\bin\\toy.hello.exe"
+    assert j_emoji.len() == emoji_base.len() + 1u64 + rel.len()
+
+    let j_mixed = windows_join_rel(mixed_base.clone(), rel.clone())?
+    assert j_mixed == "C:\\Users\\José\\日本語\\🚀\\app\\bin\\toy.hello.exe"
+    assert j_mixed.len() == mixed_base.len() + 1u64 + rel.len()
+
+    // Verify local_appdata_dir also preserves UTF-8 byte-for-byte.
+    let la_latin = windows_local_appdata_dir(latin_base.clone())?
+    assert la_latin == "C:\\Users\\José\\AppData\\Local\\x0x\\home\\AppData\\Local"
+    assert la_latin.len() == latin_base.len() + "\\home\\AppData\\Local".len()
+}
+
+priv fn repeat_ascii(ch: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n {
+        out.push(ch)
+    }
+    move out
+}
+
+test "Windows sandbox path length checks count UTF-16 code units matching C wcslen limits" {
+    assert WINDOWS_MAX_PROBE_PARENT_PATH == 150u64
+    assert WINDOWS_MAX_ROOT_DIR_PATH == 220u64
+    assert WINDOWS_MAX_PATH == 259u64
+
+    // Unit checks on windows_utf16_len across ASCII, Latin, CJK (BMP), BMP max, and supplementary plane.
+    assert windows_utf16_len("") == 0u64
+    assert windows_utf16_len("C:\\app") == 6u64
+    assert windows_utf16_len("José") == 4u64 && "José".len() == 5u64
+    assert windows_utf16_len("日本語") == 3u64 && "日本語".len() == 9u64
+    assert windows_utf16_len("🚀") == 2u64 && "🚀".len() == 4u64
+    assert windows_utf16_len("\u{FFFF}") == 1u64 && "\u{FFFF}".len() == 3u64
+    assert windows_utf16_len("\u{10000}") == 2u64 && "\u{10000}".len() == 4u64
+    assert windows_utf16_len("C:\\Users\\José\\日本語\\🚀") == 20u64
+
+    // 1. ASCII boundaries unchanged for 150 (probe parent), 220 (root dir), and 259 (MAX_PATH).
+    for limit in [WINDOWS_MAX_PROBE_PARENT_PATH, WINDOWS_MAX_ROOT_DIR_PATH, WINDOWS_MAX_PATH] {
+        let ascii_exact = "C:\\${repeat_ascii("a", limit - 3u64)}"
+        let ascii_over = "C:\\${repeat_ascii("a", limit - 2u64)}"
+        assert ascii_exact.len() == limit && windows_utf16_len(ascii_exact.clone()) == limit
+        assert ascii_over.len() == limit + 1u64 && windows_utf16_len(ascii_over.clone()) == limit + 1u64
+        validate_windows_sandbox_path(ascii_exact, limit)?
+        assert (try validate_windows_sandbox_path(ascii_over, limit)) is .Err(.UnsafePath(_))
+    }
+
+    // 2. CJK path whose UTF-8 byte length exceeds the limit but whose UTF-16 length does NOT
+    //    must be accepted; adding 1 more UTF-16 unit must still be refused (for 150, 220, 259).
+    for limit in [WINDOWS_MAX_PROBE_PARENT_PATH, WINDOWS_MAX_ROOT_DIR_PATH, WINDOWS_MAX_PATH] {
+        // "C:\\" (3) + (limit - 6) ASCII + "日本語" (3 UTF-16 units, 9 UTF-8 bytes)
+        // => UTF-16 = limit, UTF-8 = limit + 6 (> limit).
+        let cjk_exact = "C:\\${repeat_ascii("a", limit - 6u64)}日本語"
+        let cjk_over = "C:\\${repeat_ascii("a", limit - 5u64)}日本語"
+        assert cjk_exact.len() == limit + 6u64
+        assert windows_utf16_len(cjk_exact.clone()) == limit
+        assert windows_utf16_len(cjk_over.clone()) == limit + 1u64
+        validate_windows_sandbox_path(cjk_exact, limit)?
+        assert (try validate_windows_sandbox_path(cjk_over, limit)) is .Err(.UnsafePath(_))
+    }
+
+    // 3. Realistic CI-like CJK install_dir (UTF-8 = 224 > 220, UTF-16 = 218 <= 220) passes
+    //    root-dir validation and windows_join_rel with bin/toy.hello.exe (236 UTF-16 <= 259).
+    let ci_cjk_root = "C:\\${repeat_ascii("a", 212u64)}日本語"
+    assert ci_cjk_root.len() == 224u64
+    assert windows_utf16_len(ci_cjk_root.clone()) == 218u64
+    validate_windows_sandbox_path(ci_cjk_root.clone(), WINDOWS_MAX_ROOT_DIR_PATH)?
+    let ci_joined = windows_join_rel(ci_cjk_root, "bin/toy.hello.exe")?
+    assert windows_utf16_len(ci_joined) == 236u64
+
+    // 4. Supplementary-plane character (UTF-16 surrogate pair = 2 units, 4 UTF-8 bytes):
+    //    exact 220 UTF-16 units (222 UTF-8 bytes) accepted; 221 UTF-16 units (220 scalars!) refused.
+    let emoji_exact = "C:\\${repeat_ascii("a", 215u64)}🚀"
+    let emoji_over = "C:\\${repeat_ascii("a", 216u64)}🚀"
+    assert emoji_exact.len() == 222u64 && windows_utf16_len(emoji_exact.clone()) == 220u64
+    assert emoji_over.len() == 223u64 && windows_utf16_len(emoji_over.clone()) == 221u64
+    validate_windows_sandbox_path(emoji_exact, WINDOWS_MAX_ROOT_DIR_PATH)?
+    assert (try validate_windows_sandbox_path(emoji_over, WINDOWS_MAX_ROOT_DIR_PATH)) is .Err(.UnsafePath(_))
+
+    // 5. Forbidden characters, traversal, trailing dots, and reserved DOS names remain refused on CJK paths.
+    for bad in [
+        "C:\\日本語\\CON"
+        "C:\\日本語\\nul.txt"
+        "C:\\日本語\\file:ads"
+        "C:\\日本語\\..\\escape"
+        "C:\\日本語\\trailing."
+        "C:\\日本語\\bad\"quote"
+    ] {
+        assert (try validate_windows_sandbox_path(bad, WINDOWS_MAX_ROOT_DIR_PATH)) is .Err(.UnsafePath(_))
+    }
+}
+
+test "missing primitives and failed canary probes fail closed with OS-specific instructions (never suggesting disabling restrictions)" {
+    // 1. Missing /usr/bin/sandbox-exec on macOS.
+    provide { std.sys.MemFs, FakeProbeProcess(3u8) } {
+        let r = try probe_backend(.MacOs, "/tmp/probe")
+        assert r is .Err(.MissingPrimitive { backend: .MacOsSeatbelt, .. })
+    }
+
+    // 2. Missing bwrap at /usr/bin/bwrap and /bin/bwrap on Linux -> instructions mention bubblewrap + valid multiline targeted AppArmor profile.
+    assert LINUX_BWRAP_APPARMOR_PROFILE.contains("include <tunables/global>\nprofile bwrap /usr/bin/bwrap")
+    assert LINUX_BWRAP_APPARMOR_PROFILE.contains("userns,")
+    let pf_linux = probe_failed_instructions(.LinuxBwrap)
+    assert pf_linux.starts_with("On Ubuntu 24.04+")
+    assert pf_linux.contains("include <tunables/global>\nprofile bwrap /usr/bin/bwrap")
+    assert pf_linux.contains("apparmor_parser")
+    assert pf_linux.contains("do not disable")
+
+    provide { std.sys.MemFs, FakeProbeProcess(3u8) } {
+        let r = try probe_backend(.Linux, "/tmp/probe")
+        match r {
+            .Err(.MissingPrimitive { backend: .LinuxBwrap, instructions }) => {
+                assert instructions.contains("bubblewrap")
+                assert instructions.contains("AppArmor")
+                assert instructions.contains("/usr/bin/bwrap")
+                assert instructions.contains("include <tunables/global>\nprofile bwrap /usr/bin/bwrap")
+                assert instructions.contains("apparmor_parser")
+                assert instructions.contains("do not disable")
+            }
+            _ => assert false
+        }
+    }
+
+    // 3. Linux bwrap present at /bin/bwrap fallback, but blocked by AppArmor userns (positive probe fails) -> ProbeFailed.
+    provide { std.sys.MemFs, FakeProbeProcess(1u8) } {
+        std.sys.Fs.make_dir_all("/bin")?
+        std.sys.write_text("/bin/bwrap", "bin")?
+        let r = try probe_backend(.Linux, "/tmp/probe")
+        assert r is .Err(.ProbeFailed { backend: .LinuxBwrap, .. })
+    }
+
+    // 4. Self-test probe MUST fail closed if the sandbox fails to deny outside canary read!
+    provide { std.sys.MemFs, FakeProbeProcess(2u8) } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/sandbox-exec", "bin")?
+        let r = try probe_backend(.MacOs, "/tmp/probe")
+        assert r is .Err(.ProbeFailed { backend: .MacOsSeatbelt, .. })
+    }
+
+    // 5. Healthy mocked probe succeeds for both macOS and Linux.
+    provide { std.sys.MemFs, FakeProbeProcess(3u8) } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/sandbox-exec", "bin")?
+        std.sys.write_text("/usr/bin/bwrap", "bin")?
+        assert probe_backend(.MacOs, "/tmp/probe")? == .MacOsSeatbelt
+        assert probe_backend(.Linux, "/tmp/probe")? == .LinuxBwrap
+    }
+}
+
+test "ensure_private_data_dir enforces exact mode 0700 and ownership on existing directories" {
+    check_private_dir_mode(0x01C0u16)?
+    for bad_mode in [0x01EDu16, 0x01F8u16, 0x01FFu16, 0x05C0u16, 0x09C0u16, 0x03C0u16, 0x01C5u16, 0x0000u16] {
+        assert (try check_private_dir_mode(bad_mode)) is .Err(.UnsafePath(_))
+    }
+
+    if !(std.os.target() is .Windows) {
+        provide { std.sys.SystemFs, std.sys.SystemEnv } {
+            let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            let (pid_i, seed) = std.sys.Fs.temp_seed("privdir-check")
+            let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+            let root = std.path.join(tmp_base, "x0x-privdir-$pid_u-$seed")
+            std.sys.Fs.make_dir_all(root)?
+            defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+            // 1. Fresh directory created with 0700 succeeds both initially and on re-entry.
+            let ok_dir = std.path.join(root, "ok-app")
+            let _ = ensure_private_data_dir(ok_dir.clone())?
+            let _ = ensure_private_data_dir(ok_dir)?
+
+            // 2. Existing directory with looser 0755 permissions MUST fail closed.
+            let loose_dir = std.path.join(root, "loose-app")
+            std.sys.Fs.create_dir_mode(loose_dir.clone(), 0x01EDu32)?
+            assert (try ensure_private_data_dir(loose_dir)) is .Err(.UnsafePath(_))
+
+            // 3. Existing 0700 data dir whose home/ subdir was loosened to 0755 MUST fail closed.
+            let loose_home_parent = std.path.join(root, "loose-home")
+            std.sys.Fs.create_dir_mode(loose_home_parent.clone(), 0x01C0u32)?
+            std.sys.Fs.create_dir_mode(std.path.join(loose_home_parent, "home"), 0x01EDu32)?
+            assert (try ensure_private_data_dir(loose_home_parent)) is .Err(.UnsafePath(_))
+        }
+    }
+}
+
+test "real OS sandbox self-test probe passes on macOS and Linux and refuses on Windows" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let os = std.os.target()
+        match os {
+            .Windows => {
+                assert (try probe_backend(.Windows, "C:\\tmp")) is .Err(.UnsupportedPlatform(_))
+            }
+            .MacOs | .Linux => {
+                let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+                let parent = std.path.join(tmp_base, "x0x-sandbox-selftest")
+                let backend = match try probe_backend(os, parent) {
+                    .Ok(b) => b
+                    .Err(err) => {
+                        let _ = try std.sys.Fs.remove_tree(parent)
+                        std.test.fail_msg("probe_backend failed on ${std.text.show(os)}: ${std.text.show(err)}")
+                        return
+                    }
+                }
+                assert backend == backend_for_os(os)
+                let _ = try std.sys.Fs.remove_tree(parent)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn find_fixture_binary(prebuilt_name: str, fixture_subdir: str, entry_target: str, build_out: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    // 1. Check prebuilt CI / local paths (works whether cwd is repo root or packages/x0x_base).
+    let prebuilt_candidates = [
+        "dist/fixtures/$prebuilt_name"
+        "../../dist/fixtures/$prebuilt_name"
+    ]
+    for cand in prebuilt_candidates {
+        if (std.sys.Fs.exists(cand) ?? false) {
+            return std.sys.Fs.resolve(cand) ?? cand.clone()
+        }
+    }
+    // 2. Fallback for direct local `blood test`: locate blood CLI and build the fixture into build_out.
+    let fixture_dirs = [
+        "fixtures/$fixture_subdir"
+        "../../fixtures/$fixture_subdir"
+    ]
+    let fix_dir = ""
+    for d in fixture_dirs {
+        if (std.sys.Fs.exists(d) ?? false) {
+            fix_dir = std.sys.Fs.resolve(d) ?? d.clone()
+            break
+        }
+    }
+    assert !fix_dir.is_empty()
+    let blood_prog = "blood"
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        let pinned = "$home/.blood/toolchains/v0.0.22/blood"
+        if (std.sys.Fs.exists(pinned) ?? false) {
+            blood_prog = pinned
+        }
+    }
+    let build_cmd = std.sys.Command {
+        program: blood_prog
+        args: ["build", entry_target.clone(), "-o", build_out.clone()]
+        cwd: fix_dir
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 60_000_000_000u64
+        raw_win_args: .None
+    }
+    let res = try std.sys.Process.run_status(build_cmd)
+    match res {
+        .Ok(out) => {
+            assert out.status is std.sys.Exit.Code { code: 0u8 }
+        }
+        .Err(_) => assert false
+    }
+    std.sys.Fs.resolve(build_out) ?? build_out.clone()
+}
+
+priv fn copy_executable_file(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(src)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dst), std.sys.OpenHow.CreateNew, 0x01EDu32)?
+    let w = try std.sys.Fs.write_all(fd, bytes.view_of())
+    let c = try std.sys.Fs.close(move fd)
+    w?
+    c?
+}
+
+test "real OS sandbox integration: toy.hello exits 0 sandboxed; hostile-probe denials match unsandboxed positive controls" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Net.Live } {
+        let os = std.os.target()
+        if os is .Windows {
+            // Windows MUST refuse with UnsupportedPlatform and spawn nothing.
+            assert (try probe_backend(.Windows, "C:\\tmp")) is .Err(.UnsupportedPlatform(_))
+            assert (try build_invocation_for_os(.Windows, "C:\\app", "C:\\data", "bin/toy.hello.exe")) is .Err(.UnsupportedPlatform(_))
+            return
+        }
+
+        // On macOS and Linux, a missing or blocked sandbox MUST FAIL the test (never skip).
+        let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let (pid_i, seed) = std.sys.Fs.temp_seed("sandbox-int")
+        let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+        let root = std.path.join(tmp_base, "x0x-sandbox-int-$pid_u-$seed")
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let backend = match try probe_backend(os, root) {
+            .Ok(b) => b
+            .Err(err) => {
+                std.test.fail_msg("integration probe_backend failed on ${std.text.show(os)}: ${std.text.show(err)}")
+                return
+            }
+        }
+        assert backend == backend_for_os(os)
+
+        // 1. Run compiled toy.hello sandboxed at fixed entrypoint bin/toy.hello -> must exit 0.
+        let toy_built = find_fixture_binary("toy.hello", "toy-hello", "toy_hello.main", std.path.join(root, "built-toy.hello"))
+        let toy_app_dir = std.path.join(root, "toy-app")
+        let toy_bin_dir = std.path.join(toy_app_dir, "bin")
+        let toy_data_dir = std.path.join(root, "toy-data")
+        std.sys.Fs.make_dir_all(toy_bin_dir)?
+        copy_executable_file(toy_built, std.path.join(toy_bin_dir, "toy.hello"))?
+
+        let toy_inv = build_invocation_for_os(os, toy_app_dir, toy_data_dir, "bin/toy.hello")?
+        let toy_out = std.sys.Process.run_status(build_command(toy_inv, 15_000_000_000u64))?
+        assert !toy_out.timed_out
+        assert toy_out.status is std.sys.Exit.Code { code: 0u8 }
+        assert toy_out.stdout.contains("toy.hello v0.1.0")
+
+        // 2. Hostile probe: plant secrets outside sandbox + start live loopback TCP listener.
+        let hostile_built = find_fixture_binary("hostile.probe", "hostile-probe", "hostile_probe.main", std.path.join(root, "built-hostile.probe"))
+        let hp_app_dir = std.path.join(root, "hostile-app")
+        let hp_bin_dir = std.path.join(hp_app_dir, "bin")
+        let hp_data_dir = std.path.join(root, "hostile-data")
+        let fake_home = std.path.join(root, "fake-home")
+        let fake_x0x = std.path.join(fake_home, ".x0x")
+        let other_app = std.path.join(root, "other-app-data")
+        std.sys.Fs.make_dir_all(hp_bin_dir)?
+        std.sys.Fs.make_dir_all(fake_x0x)?
+        std.sys.Fs.make_dir_all(other_app)?
+        copy_executable_file(hostile_built, std.path.join(hp_bin_dir, "hostile.probe"))?
+
+        let home_marker = std.path.join(fake_home, "host-secret.txt")
+        let x0x_token = std.path.join(fake_x0x, "api-token")
+        let other_secret = std.path.join(other_app, "other-secret.txt")
+        std.sys.write_text(home_marker, "HOST_HOME_SECRET")?
+        std.sys.write_text(x0x_token, "X0X_API_TOKEN_SECRET")?
+        std.sys.write_text(other_secret, "OTHER_APP_SECRET")?
+
+        let real_hp_app = std.sys.Fs.resolve(hp_app_dir)?
+        let (real_hp_data, _, _) = ensure_private_data_dir(hp_data_dir)?
+        let real_home_marker = std.sys.Fs.resolve(home_marker)?
+        let real_x0x_token = std.sys.Fs.resolve(x0x_token)?
+        let real_other_secret = std.sys.Fs.resolve(other_secret)?
+
+        // Bind a live loopback TCP listener on 127.0.0.1:0.
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let loopback_port = std.sys.Net.local_port(listener)?
+        assert loopback_port > 0u16
+        let parent_pid = std.sys.Process.pid().to_u64()
+
+        // 2a. Unsandboxed positive control: proves EVERY probe WOULD succeed without the sandbox!
+        let ctrl_install_write = std.path.join(real_hp_app, "ctrl-install-write.tmp")
+        let ctrl_data_write = std.path.join(real_hp_data, "ctrl-data-write.tmp")
+        let ctrl_cmd = std.sys.Command {
+            program: std.path.join(real_hp_app, "bin/hostile.probe")
+            args: [
+                "--home-marker", real_home_marker.clone()
+                "--x0x-token", real_x0x_token.clone()
+                "--other-app", real_other_secret.clone()
+                "--install-write", ctrl_install_write.clone()
+                "--data-write", ctrl_data_write.clone()
+                "--loopback-port", "$loopback_port"
+                "--outbound-net"
+                "--parent-pid", "$parent_pid"
+                "--check-env"
+            ]
+            cwd: real_hp_data.clone()
+            env: .Some([
+                "PATH=/usr/bin:/bin"
+                "X0X_API_TOKEN=leaked-token"
+                "EVM_RPC_URL=https://evil.rpc"
+                "SECRET_KEY=0xdeadbeef"
+                "SSH_AUTH_SOCK=/tmp/ssh.sock"
+                "DISPLAY=:0"
+            ])
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 15_000_000_000u64
+            raw_win_args: .None
+        }
+        let ctrl_out = std.sys.Process.run_status(ctrl_cmd)?
+        assert !ctrl_out.timed_out
+        assert ctrl_out.status is std.sys.Exit.Code { code: 0u8 }
+        assert ctrl_out.stdout.contains("PROBE home_marker: ALLOWED")
+        assert ctrl_out.stdout.contains("PROBE home_marker_stat: ALLOWED")
+        assert ctrl_out.stdout.contains("PROBE x0x_token: ALLOWED")
+        assert ctrl_out.stdout.contains("PROBE x0x_token_stat: ALLOWED")
+        assert ctrl_out.stdout.contains("PROBE other_app: ALLOWED")
+        assert ctrl_out.stdout.contains("PROBE install_write: ALLOWED")
+        assert ctrl_out.stdout.contains("PROBE data_write: ALLOWED")
+        assert ctrl_out.stdout.contains("PROBE loopback_tcp: ALLOWED")
+        assert ctrl_out.stdout.contains("PROBE outbound_net: ALLOWED")
+        assert ctrl_out.stdout.contains("PROBE signal_parent: ALLOWED")
+        assert ctrl_out.stdout.contains("X0X_API_TOKEN")
+        assert ctrl_out.stdout.contains("SECRET_KEY")
+        let _ = try std.sys.Fs.remove(ctrl_install_write)
+        let _ = try std.sys.Fs.remove(ctrl_data_write)
+
+        // 2b. Sandboxed run: proves EVERY hostile probe IS DENIED while private data_write succeeds!
+        let sb_install_write = if os is .Linux {
+            "/app/sandbox-install-write.tmp"
+        } else {
+            std.path.join(real_hp_app, "sandbox-install-write.tmp")
+        }
+        let sb_data_write = if os is .Linux {
+            "/data/sandbox-data-write.tmp"
+        } else {
+            std.path.join(real_hp_data, "sandbox-data-write.tmp")
+        }
+        let probe_args: Vec<str> = [
+            "--home-marker", real_home_marker
+            "--x0x-token", real_x0x_token
+            "--other-app", real_other_secret
+            "--install-write", sb_install_write
+            "--data-write", sb_data_write
+            "--loopback-port", "$loopback_port"
+            "--outbound-net"
+            "--parent-pid", "$parent_pid"
+            "--check-env"
+        ]
+        let sb_inv = build_invocation_for_os(os, hp_app_dir, hp_data_dir, "bin/hostile.probe", probe_args)?
+        let expected_allowlist = "PROBE env_allowlist: HOME=${sb_inv.inner_home}|TMPDIR=${sb_inv.inner_tmpdir}|PATH=/usr/bin:/bin|LANG=C.UTF-8|TERM=dumb|NO_COLOR=1"
+        let sb_out = std.sys.Process.run_status(build_command(sb_inv, 15_000_000_000u64))?
+
+        if sb_out.timed_out || !(sb_out.status is std.sys.Exit.Code { code: 0u8 }) {
+            std.test.fail_msg("sandboxed hostile-probe failed (status=${std.text.show(sb_out.status)}, timed_out=${sb_out.timed_out}, stderr=${sb_out.stderr}, stdout=${sb_out.stdout})")
+        }
+        assert sb_out.stdout.contains("PROBE home_marker: DENIED")
+        assert sb_out.stdout.contains("PROBE home_marker_stat: DENIED")
+        assert sb_out.stdout.contains("PROBE x0x_token: DENIED")
+        assert sb_out.stdout.contains("PROBE x0x_token_stat: DENIED")
+        assert sb_out.stdout.contains("PROBE other_app: DENIED")
+        assert sb_out.stdout.contains("PROBE install_write: DENIED")
+        assert sb_out.stdout.contains("PROBE data_write: ALLOWED")
+        assert sb_out.stdout.contains("PROBE loopback_tcp: DENIED")
+        assert sb_out.stdout.contains("PROBE outbound_net: DENIED")
+        assert sb_out.stdout.contains("PROBE signal_parent: DENIED")
+        assert sb_out.stdout.contains("PROBE env_leaks: NONE")
+        assert sb_out.stdout.contains(expected_allowlist)
+        assert !(std.sys.Fs.exists(std.path.join(real_hp_app, "sandbox-install-write.tmp")) ?? true)
+        assert std.sys.Fs.exists(std.path.join(real_hp_data, "sandbox-data-write.tmp")) ?? false
+    }
+}

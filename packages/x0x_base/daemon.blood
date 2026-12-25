@@ -1,0 +1,485 @@
+/// Read-only discovery and health/identity probe for a local `x0xd` daemon.
+/// Every HTTP request targets loopback `127.0.0.1` only.
+/// `GET /health` is sent WITHOUT the bearer token and must look like a real `x0xd`
+/// health reply before any authenticated endpoint receives `Authorization: Bearer`.
+namespace x0x_base.daemon
+
+/// Deliberately omits `Show` so the bearer token cannot leak through formatting.
+pub struct Endpoint {
+    pub base: str
+    pub token: str
+}
+
+@derive(Eq, Show)
+pub struct Trouble {
+    pub why: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Health {
+    pub ok: Option<bool> = .None
+    pub status: Option<str> = .None
+    pub version: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AgentInfo {
+    pub agent_id: str
+    pub machine_id: str
+    pub display_name: Option<str> = .None
+    pub human_name: Option<str> = .None
+    pub user_id: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct RunningInfo {
+    pub health: Health
+    pub agent: AgentInfo
+}
+
+@derive(Eq, Show)
+pub enum DaemonStatus {
+    Running(RunningInfo)
+    NotRunning(str)
+    NotInstalled(str)
+    Trouble(str)
+}
+
+/// Checks that `port_str` is strictly ASCII digits in `1..=65535`.
+priv fn parse_port(port_str: str) -> Option<u64> {
+    if port_str.is_empty() || port_str.len() > 5 { return .None }
+    for i in 0..port_str.len() {
+        let b = port_str.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let n = std.num.parse_u64(port_str) ?? 0
+    if n == 0 || n > 65535 { return .None }
+    .Some(n)
+}
+
+/// Accepts only a loopback `127.0.0.1:<port>` address, so the bearer token never leaves this machine.
+pub fn loopback_base(addr: str) -> str fails { Trouble } {
+    let a = addr.trim()
+    let host = "127.0.0.1:"
+    if !a.starts_with(host) { fail Trouble { why: "x0xd address is not 127.0.0.1" } }
+    let rest: view str = a[host.len()..a.len()]
+    let port_str = "$rest"
+    let n = match parse_port(port_str) {
+        .Some(p) => p
+        .None => fail Trouble { why: "x0xd address has a bad port" }
+    }
+    "http://127.0.0.1:$n"
+}
+
+/// Returns true iff `base` is an exact `http://127.0.0.1:<port>` origin with no trailing path.
+pub fn is_loopback_base(base: str) -> bool {
+    let prefix = "http://127.0.0.1:"
+    if !base.starts_with(prefix) { return false }
+    let rest: view str = base[prefix.len()..base.len()]
+    parse_port("$rest").is_some()
+}
+
+/// Validates that a bearer token is non-empty printable ASCII with no whitespace or control bytes.
+pub fn is_valid_token(token: str) -> bool {
+    if token.is_empty() { return false }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b <= 0x20u8 || b >= 0x7Fu8 { return false }
+    }
+    true
+}
+
+/// Confirms a decoded `/health` payload looks like a real `x0xd` health reply
+/// (`ok: true`, status `"healthy"` or `"degraded"`, and non-empty `version`),
+/// preventing bearer tokens from being sent to a non-x0xd listener on a stale `api.port`.
+pub fn looks_like_x0xd_health(h: Health) -> bool {
+    if h.ok != .Some(true) { return false }
+    let status_ok = match h.status {
+        .Some(st) => st == "healthy" || st == "degraded"
+        .None => false
+    }
+    if !status_ok { return false }
+    match h.version {
+        .Some(v) => !v.trim().is_empty()
+        .None => false
+    }
+}
+
+pub fn locate(dir: str) -> Endpoint needs { std.sys.Fs } fails { Trouble } {
+    if dir.trim().is_empty() {
+        fail Trouble { why: "cannot determine x0xd data directory" }
+    }
+    let addr = try { std.sys.Fs.read_text(std.path.join(dir, "api.port"))? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail Trouble { why: "x0xd is not running (no api.port file)" }
+    }
+    let raw_token = try { std.sys.Fs.read_text(std.path.join(dir, "api-token"))? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail Trouble { why: "cannot read the x0xd api-token file" }
+    }
+    let token = raw_token.trim()
+    if token.is_empty() { fail Trouble { why: "the x0xd api-token file is empty" } }
+    if !is_valid_token(token) { fail Trouble { why: "the api-token file is malformed" } }
+    Endpoint { base: loopback_base(addr)?, token }
+}
+
+pub fn default_limits() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 2000, headers_ms: 4000, total_ms: 5000, idle_ms: 4000 }
+}
+
+/// Builds an unauthenticated `GET /health` request with NO `Authorization` header.
+pub fn build_health_request(base: str) -> http.ClientRequest fails { Trouble } {
+    if !is_loopback_base(base) {
+        fail Trouble { why: "refusing non-loopback x0xd base URL" }
+    }
+    http.ClientRequest.get("$base/health").with_timeout(default_limits())
+}
+
+/// Builds an authenticated loopback request with `Authorization: Bearer <token>`.
+/// Never includes the token in any error message.
+pub fn build_auth_request(e: Endpoint, method: http.Method, path: str) -> http.ClientRequest fails { Trouble } {
+    if !is_loopback_base(e.base) {
+        fail Trouble { why: "refusing non-loopback x0xd base URL" }
+    }
+    if path.is_empty() || path.byte(0) != '/' {
+        fail Trouble { why: "x0xd request path must start with '/'" }
+    }
+    if !is_valid_token(e.token) {
+        fail Trouble { why: "the api-token file is malformed" }
+    }
+    let signed = try { http.ClientRequest.new(method, "${e.base}$path").with_bearer(e.token)? } catch {
+        _ => fail Trouble { why: "the api-token file is malformed" }
+    }
+    (move signed).with_timeout(default_limits())
+}
+
+priv enum GetFail {
+    Unreachable(str)
+    BadResponse(str)
+}
+
+priv fn get_health_unauth(base: str) -> Health needs { http.Client } fails { GetFail } {
+    let req = try { build_health_request(base)? } catch {
+        Trouble { why } => fail GetFail.BadResponse(why)
+    }
+    let h = try {
+        http.Client.execute(req)?.filter_status_ok()?.json<Health>()?
+    } catch {
+        http.ClientError.Request { .. } => fail GetFail.Unreachable("x0xd is not answering on $base")
+        http.ClientError.Response { status, .. } => fail GetFail.BadResponse("x0xd answered /health with an unexpected reply ($status)")
+    }
+    if !looks_like_x0xd_health(h) {
+        fail GetFail.BadResponse("listener on $base did not return a valid x0xd /health reply")
+    }
+    move h
+}
+
+priv fn get_json_auth<T: std.Json>(e: Endpoint, path: str) -> T needs { http.Client } fails { GetFail } {
+    let req = try { build_auth_request(e, .Get, path)? } catch {
+        Trouble { why } => fail GetFail.BadResponse(why)
+    }
+    try {
+        http.Client.execute(req)?.filter_status_ok()?.json<T>()?
+    } catch {
+        http.ClientError.Request { .. } => fail GetFail.Unreachable("x0xd is not answering on ${e.base}")
+        http.ClientError.Response { status, .. } => fail GetFail.BadResponse("x0xd answered $path with an unexpected reply ($status)")
+    }
+}
+
+/// Probes `GET /health` WITHOUT sending the bearer token and validates the reply looks like `x0xd`.
+pub fn health(e: Endpoint) -> Health needs { http.Client } fails { Trouble } {
+    try { get_health_unauth(e.base)? } catch {
+        GetFail.Unreachable(why) | GetFail.BadResponse(why) => fail Trouble { why }
+    }
+}
+
+/// Calls authenticated `GET /agent`. Callers should confirm `health` first so a stale port
+/// owned by a non-x0xd listener never receives the bearer token.
+pub fn agent(e: Endpoint) -> AgentInfo needs { http.Client } fails { Trouble } {
+    try { get_json_auth<AgentInfo>(e, "/agent")? } catch {
+        GetFail.Unreachable(why) | GetFail.BadResponse(why) => fail Trouble { why }
+    }
+}
+
+/// Result of probing local `x0xd`. Deliberately omits `Show` because `endpoint` carries the
+/// bearer token. `endpoint` is `.Some(ep)` iff bare unauthenticated `/health` and `/agent`
+/// both succeeded on `ep`, allowing callers to reuse the exact verified endpoint in the same cycle.
+pub struct ProbeResult {
+    pub status: DaemonStatus
+    pub endpoint: Option<Endpoint>
+}
+
+pub const DAEMON_START_TIMEOUT_NS: u64 = 20_000_000_000
+pub const DAEMON_START_POLL_ATTEMPTS: u64 = 30
+pub const DAEMON_START_POLL_INTERVAL_MS: u64 = 1000
+
+priv fn path_flavor_for(os: std.os.Os) -> std.path.PathFlavor {
+    match os {
+        .Windows => .Windows
+        _ => .Posix
+    }
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+/// Extracts `PATH` (case-insensitive, for Windows `Path`) from an environment snapshot.
+pub fn path_env_from_vars(env_vars: Vec<(str, str)>) -> str {
+    for pair in env_vars {
+        let (k, v) = pair
+        if eq_ascii_ci(k, "PATH") {
+            return v.clone()
+        }
+    }
+    ""
+}
+
+priv fn is_existing_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.trim().is_empty() { return false }
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind == std.sys.FileKind.File
+        .Err(_) => false
+    }
+}
+
+/// Searches `user_bin_dir` first, then each entry in `path_env`, for a regular file named
+/// `binary_name` (following symlinks via `stat`). Host-independent via explicit `os`.
+pub fn locate_binary_in(
+    os: std.os.Os,
+    binary_name: str,
+    user_bin_dir: str,
+    path_env: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if binary_name.trim().is_empty() { return .None }
+    let flavor = path_flavor_for(os)
+    if !user_bin_dir.trim().is_empty() {
+        let cand = std.path.join_in(flavor, user_bin_dir, binary_name)
+        if is_existing_file(cand) {
+            return .Some(move cand)
+        }
+    }
+    if !path_env.is_empty() {
+        let dirs = std.path.split_paths_in(flavor, path_env)
+        for d in dirs {
+            if d.trim().is_empty() { continue }
+            let cand = std.path.join_in(flavor, d, binary_name)
+            if is_existing_file(cand) {
+                return .Some(move cand)
+            }
+        }
+    }
+    .None
+}
+
+/// Locates the `x0x` CLI binary (checking `user_bin_dir` first, then `path_env`).
+pub fn locate_x0x_binary(
+    os: std.os.Os,
+    homes: x0x_base.places.Homes,
+    path_env: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let (cli_name, _) = x0x_base.bootstrap.binary_names(os)
+    locate_binary_in(os, cli_name, x0x_base.places.user_bin_dir(os, homes), path_env)
+}
+
+/// Locates the `x0xd` daemon binary (checking `user_bin_dir` first, then `path_env`).
+pub fn locate_x0xd_binary(
+    os: std.os.Os,
+    homes: x0x_base.places.Homes,
+    path_env: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let (_, daemon_name) = x0x_base.bootstrap.binary_names(os)
+    locate_binary_in(os, daemon_name, x0x_base.places.user_bin_dir(os, homes), path_env)
+}
+
+priv fn has_x0x_binary_present(
+    binary_path: str,
+    path_env: str,
+    os: std.os.Os,
+) -> bool needs { std.sys.Fs } {
+    if !binary_path.is_empty() && is_existing_file(binary_path) {
+        return true
+    }
+    let (cli_name, _) = x0x_base.bootstrap.binary_names(os)
+    if locate_binary_in(os, cli_name, "", path_env).is_some() {
+        return true
+    }
+    false
+}
+
+/// Probes local `x0xd` and classifies its status.
+/// - If `api.port` points to a healthy local `x0xd`, returns `Running` with verified `endpoint`.
+/// - If `api.port` / `api-token` are malformed or the listener fails bare `/health` or `/agent`,
+///   returns `Trouble` (never masked as `NotInstalled` or `NotRunning`).
+/// - Otherwise classifies strictly by binary presence (`binary_path` in user bin dir, then `path_env`):
+///   present => `NotRunning`, absent => `NotInstalled` (even if `dir` already exists on disk).
+pub fn probe_with_endpoint(
+    dir: str,
+    binary_path: str,
+    path_env: str = "",
+    os: std.os.Os = std.os.target(),
+) -> ProbeResult needs { std.sys.Fs, http.Client } {
+    if dir.trim().is_empty() {
+        return ProbeResult { status: DaemonStatus.Trouble("cannot determine x0xd data directory"), endpoint: .None }
+    }
+    let port_path = std.path.join(dir, "api.port")
+    let port_exists = std.sys.Fs.exists(port_path) ?? false
+    let unreachable_why = ""
+    if port_exists {
+        let e = match try locate(dir) {
+            .Ok(ep) => ep
+            .Err(Trouble { why }) => return ProbeResult { status: DaemonStatus.Trouble(why), endpoint: .None }
+        }
+        let h: Option<Health> = match try get_health_unauth(e.base) {
+            .Ok(val) => .Some(move val)
+            .Err(GetFail.Unreachable(why)) => {
+                unreachable_why = why
+                .None
+            }
+            .Err(GetFail.BadResponse(why)) => return ProbeResult { status: DaemonStatus.Trouble(why), endpoint: .None }
+        }
+        if h is .Some(health_val) {
+            match try get_json_auth<AgentInfo>(e, "/agent") {
+                .Ok(a) => {
+                    return ProbeResult {
+                        status: DaemonStatus.Running(RunningInfo { health: move health_val, agent: move a })
+                        endpoint: .Some(move e)
+                    }
+                }
+                .Err(GetFail.Unreachable(why)) => {
+                    unreachable_why = why
+                }
+                .Err(GetFail.BadResponse(why)) => return ProbeResult { status: DaemonStatus.Trouble(why), endpoint: .None }
+            }
+        }
+    }
+    if has_x0x_binary_present(binary_path, path_env, os) {
+        let why = if unreachable_why.is_empty() {
+            "x0xd is not running (no api.port file)"
+        } else {
+            move unreachable_why
+        }
+        return ProbeResult { status: DaemonStatus.NotRunning(move why), endpoint: .None }
+    }
+    ProbeResult {
+        status: DaemonStatus.NotInstalled("x0x binary not found in user bin dir or PATH")
+        endpoint: .None
+    }
+}
+
+pub fn probe_with_binary(dir: str, binary_path: str, path_env: str = "", os: std.os.Os = std.os.target()) -> DaemonStatus needs { std.sys.Fs, http.Client } {
+    probe_with_endpoint(dir, binary_path, path_env, os).status
+}
+
+pub fn probe(dir: str) -> DaemonStatus needs { std.sys.Fs, http.Client } {
+    probe_with_binary(dir, "")
+}
+
+/// Outcome of attempting to start an installed-but-stopped `x0xd` via `x0x start`.
+/// Deliberately omits `Show` because `Started` contains `ProbeResult` (which holds `Endpoint`).
+pub enum StartDaemonOutcome {
+    Started(ProbeResult)
+    Trouble(str)
+    Failed(str)
+    Cancelled
+}
+
+/// Safe human-readable summary for `StartDaemonOutcome` (never contains bearer tokens).
+pub fn StartDaemonOutcome.summary(o: StartDaemonOutcome) -> str {
+    match o {
+        .Started(_) => "x0xd started and verified (/health + /agent)"
+        .Trouble(why) => "x0xd trouble — ${x0x_base.text.clean(why, 96)}"
+        .Failed(why) => "x0xd start failed — ${x0x_base.text.clean(why, 96)}"
+        .Cancelled => "x0xd startup cancelled"
+    }
+}
+
+priv fn scrub_daemon_env(vars: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in vars {
+        let (k, v) = pair
+        if k.is_empty() { continue }
+        if eq_ascii_ci(k, "X0X_API_TOKEN") { continue }
+        out.push("$k=$v")
+    }
+    out
+}
+
+/// Starts an installed-but-stopped `x0xd` by invoking `<x0x_bin> start` (20s timeout, scrubbed
+/// env) and polling bare `/health` + authenticated `/agent` up to `poll_attempts` times.
+/// - Never starts a second daemon if `x0xd` is already `Running` or in a `Trouble` state.
+/// - Never leaks or logs the bearer token (neither stdout/stderr nor error text).
+/// - `wait_next` sleeps between poll attempts and returns `false` if cancelled.
+pub fn start_daemon_with_poll(
+    x0x_bin: str,
+    dir: str,
+    path_env: str,
+    os: std.os.Os,
+    env_vars: Vec<(str, str)>,
+    poll_attempts: u64,
+    wait_next: () -> bool,
+) -> StartDaemonOutcome needs { std.sys.Fs, std.sys.Process, http.Client } {
+    let pre = probe_with_endpoint(dir, x0x_bin, path_env, os)
+    match pre.status {
+        .Running(_) => return .Started(move pre)
+        .Trouble(why) => return .Trouble(why.clone())
+        .NotInstalled(why) => return .Failed(why.clone())
+        .NotRunning(_) => {}
+    }
+    if x0x_bin.trim().is_empty() || !is_existing_file(x0x_bin) {
+        return .Failed("x0x binary not found for daemon start")
+    }
+    if (try x0x_base.ant.validate_cli_path(x0x_bin)).is_err() {
+        return .Failed("x0x binary path is unsafe")
+    }
+    let cmd = std.sys.Command {
+        program: x0x_bin.clone()
+        args: ["start"]
+        cwd: ""
+        env: .Some(scrub_daemon_env(env_vars))
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: DAEMON_START_TIMEOUT_NS
+    }
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Failed("x0x binary not found when starting x0xd")
+        .Err(std.sys.IoError { kind: .Denied, .. }) => return .Failed("permission denied launching x0x start")
+        .Err(_) => return .Failed("failed to spawn x0x start")
+    }
+    if out.timed_out {
+        return .Failed("x0x start timed out after 20s")
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 {
+                return .Failed("x0x start exited with status $code")
+            }
+        }
+        _ => return .Failed("x0x start terminated abnormally")
+    }
+
+    let attempts = if poll_attempts == 0 { 1u64 } else { poll_attempts }
+    let i: u64 = 0
+    while i < attempts {
+        let probed = probe_with_endpoint(dir, x0x_bin, path_env, os)
+        match probed.status {
+            .Running(_) => return .Started(move probed)
+            .Trouble(why) => return .Trouble(why.clone())
+            _ => {}
+        }
+        i += 1
+        if i < attempts {
+            if !wait_next() {
+                return .Cancelled
+            }
+        }
+    }
+    .Failed("x0xd did not become healthy (/health + /agent) within startup timeout")
+}

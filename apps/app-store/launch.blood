@@ -1,0 +1,1385 @@
+/// Fail-closed sandboxed CLI app launcher, entrypoint validator, pre-launch tamper verifier,
+/// strict launch gate, and local bounded JSONL launch records for `apps/app-store`.
+///
+/// Safety invariants:
+/// - First-party only via compiled-in empty allowlist (`FIRST_PARTY_DEV_AGENTS_COUNT = 0`,
+///   `default_launch_policy()`) that ships EMPTY (fail closed, like `ChecksumPin.UnsetPreAlpha`)
+///   until first-party developer agent IDs are pinned; tests pass an explicit `LaunchPolicy`.
+/// - Fixed entrypoint `bin/<app_id>` (`bin/<app_id>.exe` on Windows); zero manifest schema
+///   change. Every path component is `lstat`-checked (rejecting symlinks, non-dirs, non-files,
+///   setuid/setgid, hardlinks, missing exec bit on POSIX), and the resolved real path MUST lie
+///   strictly inside the resolved install dir.
+/// - Pre-launch tamper check verifies the kept archive's exact byte size + constant-time
+///   SHA-256 against the current listing and verifies the entire installed tree in place
+///   matches the verified archive entries (no extra, missing, modified, or symlinked files).
+/// - Strict launch gate: verified installed + live-store listing + `trust_complete` +
+///   developer not revoked + `WoT != Flagged` + installed seq present in current clean scan.
+///   Seeded fixtures are NEVER launchable. `Caution`/`Unranked` require a visible warning and
+///   explicit confirmation. Re-checked inside the launch worker at confirm time.
+/// - Direct `std.sys.spawn_io` of the OS sandbox wrapper (`x0x_base.sandbox`) with `own_group`
+///   on macOS/Linux, and direct `x0x_win_sandbox` AppContainer/LPAC supervision on Windows
+///   (probing LPAC first and falling back ONLY to verified zero-capability plain AppContainer,
+///   never unsandboxed). Explicit allowlisted env, cwd = private per-app data dir, bounded
+///   cleaned output (never persisted), and Stop abort. NEVER uses a shell or `win_shell`.
+/// - Local bounded JSONL launch records (`launch-records.jsonl`, last 50): ids, seq, target,
+///   ant_id, sha256, backend, timestamps, duration, exit kind/value (carrying full 32-bit
+///   Windows `DWORD` exit codes via exact two's-complement `i32` reinterpretation so a failure
+///   with zero low byte never records as `0`). NEVER stores output, env, host paths, or tokens;
+///   NEVER transmitted.
+namespace x0x_app_store.launch
+
+pub const MAX_LAUNCH_RECORDS: u64 = 50
+pub const MAX_LAUNCH_RECORDS_FILE_BYTES: u64 = 262_144
+pub const MAX_LAUNCH_RECORD_LINE_BYTES: u64 = 4_096
+pub const MAX_CAPTURED_OUTPUT_BYTES: u64 = 16_384
+pub const MAX_DISPLAY_OUTPUT_CHARS: u64 = 4_096
+pub const LAUNCH_POLL_SLICE_NS: u64 = 40_000_000u64 // 40ms
+
+/// Compiled-in first-party developer agent allowlist.
+/// Ships EMPTY (fail closed) in pre-alpha until first-party developer agent IDs are pinned.
+pub const FIRST_PARTY_DEV_AGENTS_COUNT: u64 = 0
+
+@derive(Eq, Show)
+pub struct LaunchPolicy {
+    pub first_party_dev_agents: Vec<str> = []
+}
+
+/// Default shipping launch policy: empty first-party allowlist (fails closed).
+pub fn default_launch_policy() -> LaunchPolicy {
+    LaunchPolicy { first_party_dev_agents: [] }
+}
+
+/// Returns true iff `dev_agent_id` is a valid 64-lower-hex ID present in `policy.first_party_dev_agents`.
+pub fn is_first_party_developer(policy: LaunchPolicy, dev_agent_id: str) -> bool {
+    if !x0x_app_store.manifest.is_64_lower_hex(dev_agent_id) {
+        return false
+    }
+    for allowed in policy.first_party_dev_agents {
+        if allowed == dev_agent_id {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub enum EntrypointError {
+    InvalidAppId(str)
+    MissingInstallDir
+    MissingEntrypoint(str)
+    SymlinkComponent(str)
+    UnexpectedFileKind(str)
+    NotExecutable(str)
+    UnsafePermissions(str)
+    HardLinkNotAllowed(str)
+    EscapedInstallRoot(str)
+    IoError(str)
+}
+
+@derive(Eq, Show)
+pub enum LaunchError {
+    GateBlocked(str)
+    EntrypointInvalid(EntrypointError)
+    MissingArchive(str)
+    ArchiveTampered(str)
+    TreeTampered(x0x_base.archive.TreeVerifyError)
+    SandboxUnavailable(x0x_base.sandbox.SandboxError)
+    SpawnFailed(str)
+}
+
+@derive(Eq, Show)
+pub struct LaunchPlan {
+    pub app: x0x_app_store.catalog.AppListing
+    pub install_dir: str
+    pub archive_path: str
+    pub app_data_dir: str
+    pub entrypoint_rel: str
+    pub backend: x0x_base.sandbox.SandboxBackend
+    pub needs_caution_warning: bool
+    pub caution_warning: str
+}
+
+/// Captures the Web-of-Trust tone and Caution/Unranked warning state the user actually saw
+/// and confirmed on the Launch confirmation card so the worker refuses stale confirmations.
+@derive(Copy, Eq, Show)
+pub struct LaunchAcknowledgement {
+    pub confirmed_tone: x0x_app_store.catalog.WotTone
+    pub caution_acknowledged: bool
+}
+
+/// Verifies that the fresh worker-side `plan` still matches the WoT tone and caution warning
+/// that the user acknowledged on the confirmation card. Fails closed (`GateBlocked`) if a
+/// caution/unranked warning is now required without acknowledgement or if the tone changed.
+pub fn verify_launch_acknowledgement(
+    plan: LaunchPlan,
+    ack: LaunchAcknowledgement,
+) fails { LaunchError } {
+    if plan.needs_caution_warning && !ack.caution_acknowledged {
+        fail LaunchError.GateBlocked("Launch blocked: listing now requires a Caution/Unranked warning that was not shown on the confirmation card. Reopen the launch card to review the updated warning.")
+    }
+    if plan.app.wot_tone != ack.confirmed_tone {
+        fail LaunchError.GateBlocked("Launch blocked: listing Web-of-Trust status changed (${std.text.show(ack.confirmed_tone)} -> ${std.text.show(plan.app.wot_tone)}) since the confirmation card was opened. Reopen the launch card.")
+    }
+}
+
+@derive(Eq, Show)
+pub enum LaunchGateOutcome {
+    Allowed(LaunchPlan)
+    Blocked(str)
+}
+
+/// Local-only bounded launch audit record (JSONL).
+/// NEVER contains app output, environment variables, host filesystem paths, or tokens.
+@derive(std.Json, Eq, Show)
+pub struct LaunchRecord {
+    pub app_id: str
+    pub dev_agent_id: str
+    pub seq: u64
+    pub target: str
+    pub ant_id: str
+    pub sha256: str
+    pub backend: str
+    pub started_at_ms: u64
+    pub finished_at_ms: u64
+    pub duration_ms: u64
+    pub exit_kind: str
+    pub exit_value: i32
+}
+
+@derive(Eq, Show)
+pub struct LaunchExecutionResult {
+    pub record: LaunchRecord
+    pub output: str
+    pub output_truncated: bool
+    pub aborted: bool
+    pub summary: str
+}
+
+/// Returns the fixed relative entrypoint path for `app_id`:
+/// `bin/<app_id>` on POSIX (macOS/Linux), `bin/<app_id>.exe` on Windows.
+pub fn entrypoint_rel_for_os(app_id: str, os: std.os.Os) -> str fails { EntrypointError } {
+    if (try x0x_app_store.manifest.validate_app_id(app_id)).is_err() {
+        fail EntrypointError.InvalidAppId("app_id is not safe for fixed entrypoint path")
+    }
+    match os {
+        .Windows => "bin/$app_id.exe"
+        _ => "bin/$app_id"
+    }
+}
+
+/// Returns the planned sandbox backend for `os` before the live canary probe runs.
+/// On Windows, the launcher probes LPAC first and falls back ONLY to verified zero-capability
+/// plain AppContainer; the actual verified mode is recorded in `LaunchRecord.backend` and
+/// `LaunchExecutionResult.summary`.
+pub fn planned_backend_for_os(os: std.os.Os) -> x0x_base.sandbox.SandboxBackend {
+    match os {
+        .MacOs => .MacOsSeatbelt
+        .Linux => .LinuxBwrap
+        .Windows => .WindowsLpac
+        _ => .LinuxBwrap
+    }
+}
+
+/// Human-readable backend label shown on the pre-launch confirmation card for `os`.
+pub fn planned_backend_label_for_os(os: std.os.Os) -> str {
+    match os {
+        .Windows => "Windows LPAC (zero capabilities; falls back only to zero-capability AppContainer if LPAC canary fails)"
+        other => x0x_base.sandbox.backend_label(planned_backend_for_os(other))
+    }
+}
+
+/// Encodes a full 32-bit Windows `DWORD` exit status (`WinExitCode`) into `LaunchRecord.exit_value` (`i32`)
+/// using exact two's-complement bit reinterpretation:
+/// - `0x0000_0000` -> `0` (clean exit; NOT a crash)
+/// - `0x0000_0001..=0x7FFF_FFFF` -> positive `i32` (zero-low-byte failures such as `0x0000_0100` -> `256`)
+/// - `0x8000_0000..=0xFFFF_FFFF` -> negative `i32` (NTSTATUS crashes such as `0xC000_0100` -> `-1073741568`,
+///   `0xC000_0005` -> `-1073741819`).
+/// Preserves all 32 bits so a crash/NTSTATUS code whose low byte is zero NEVER records as clean exit `0`.
+pub fn win_exit_code_to_i32(code: x0x_win_sandbox.WinExitCode) -> i32 {
+    if code.raw <= 0x7FFF_FFFFu32 {
+        code.raw.to_i32()
+    } else {
+        (code.raw.to_i64() - 0x1_0000_0000i64).to_i32()
+    }
+}
+
+/// Exact inverse of `win_exit_code_to_i32`, recovering the full 32-bit Windows `DWORD` exit status.
+pub fn win_exit_code_from_i32(val: i32) -> x0x_win_sandbox.WinExitCode {
+    let raw = if val >= 0i32 {
+        val.to_u32()
+    } else {
+        (val.to_i64() + 0x1_0000_0000i64).to_u32()
+    }
+    x0x_win_sandbox.WinExitCode { raw }
+}
+
+/// Maps a full 32-bit Windows `WinExitCode` to `(exit_kind, exit_value)`:
+/// - `0x8000_0000..=0xFFFF_FFFF` (high bit set / negative two's-complement `i32`) ->
+///   `("ntstatus", win_exit_code_to_i32(ec))`
+/// - `0x0000_0000..=0x7FFF_FFFF` -> `("code", win_exit_code_to_i32(ec))`
+pub fn win_exit_kind_and_value(ec: x0x_win_sandbox.WinExitCode) -> (str, i32) {
+    let val = win_exit_code_to_i32(ec)
+    if ec.is_ntstatus_error() {
+        ("ntstatus", val)
+    } else {
+        ("code", val)
+    }
+}
+
+/// Formats an `exit_value` for UI display: decimal for standard `0..=255` exit codes,
+/// and 8-digit hex (`0xXXXXXXXX`) for NTSTATUS / high 32-bit Windows codes.
+pub fn format_exit_value_display(val: i32) -> str {
+    if val < 0i32 || val > 255i32 {
+        win_exit_code_from_i32(val).hex()
+    } else {
+        "$val"
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn path_is_strictly_inside(child: str, root: str, os: std.os.Os) -> bool {
+    if child.len() <= root.len() {
+        return false
+    }
+    match os {
+        .Windows => {
+            for i in 0..root.len() {
+                if ascii_lower_byte(child.byte(i)) != ascii_lower_byte(root.byte(i)) {
+                    return false
+                }
+            }
+            let sep = child.byte(root.len())
+            sep == '\\' || sep == '/'
+        }
+        _ => {
+            if !child.starts_with(root) {
+                return false
+            }
+            child.byte(root.len()) == '/'
+        }
+    }
+}
+
+/// Enforces POSIX entrypoint permission & link invariants:
+/// - Rejects setuid (`0o4000`) and setgid (`0o2000`).
+/// - Rejects hardlinks (`nlink > 1`).
+/// - Requires at least one POSIX execute bit (`0o111`), failing closed on `0o000` and `0o644`.
+pub fn check_posix_entrypoint_mode(mode: u16, nlink: u64, rel: str) fails { EntrypointError } {
+    if (mode & 0x0C00u16) != 0u16 {
+        fail EntrypointError.UnsafePermissions(rel.clone())
+    }
+    if nlink > 1u64 {
+        fail EntrypointError.HardLinkNotAllowed(rel.clone())
+    }
+    if (mode & 0x0049u16) == 0u16 {
+        fail EntrypointError.NotExecutable(rel.clone())
+    }
+}
+
+/// Validates the fixed entrypoint `bin/<app_id>` (`bin/<app_id>.exe` on Windows):
+/// - `lstat`s `install_dir`, `install_dir/bin`, and `install_dir/bin/<name>`
+/// - Rejects symlinks, non-dirs for parent components, non-files for the entrypoint
+/// - On POSIX: requires exec bit, rejects setuid/setgid (`0o6000`), rejects hardlinks (`nlink > 1`)
+/// - Resolves canonical paths (`Fs.resolve`) and requires the real entrypoint path to lie
+///   strictly inside the resolved `install_dir`.
+/// Returns the validated relative entrypoint path (`bin/<app_id>` or `bin/<app_id>.exe`).
+pub fn validate_entrypoint(
+    install_dir: str,
+    app_id: str,
+    os: std.os.Os,
+) -> str needs { std.sys.Fs } fails { EntrypointError } {
+    let rel = entrypoint_rel_for_os(app_id, os)?
+    if install_dir.trim().is_empty() {
+        fail EntrypointError.MissingInstallDir
+    }
+    let root_st = match try std.sys.Fs.lstat(install_dir) {
+        .Ok(s) => s
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => fail EntrypointError.MissingInstallDir
+        .Err(_) => fail EntrypointError.IoError("cannot lstat install_dir")
+    }
+    if root_st.kind == std.sys.FileKind.Symlink {
+        fail EntrypointError.SymlinkComponent("install_dir")
+    }
+    if root_st.kind != std.sys.FileKind.Dir {
+        fail EntrypointError.UnexpectedFileKind("install_dir")
+    }
+
+    let bin_dir = std.path.join(install_dir, "bin")
+    let bin_st = match try std.sys.Fs.lstat(bin_dir) {
+        .Ok(s) => s
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => fail EntrypointError.MissingEntrypoint(rel)
+        .Err(_) => fail EntrypointError.IoError("cannot lstat bin directory")
+    }
+    if bin_st.kind == std.sys.FileKind.Symlink {
+        fail EntrypointError.SymlinkComponent("bin")
+    }
+    if bin_st.kind != std.sys.FileKind.Dir {
+        fail EntrypointError.UnexpectedFileKind("bin")
+    }
+
+    let file_name = match os {
+        .Windows => "$app_id.exe"
+        _ => app_id.clone()
+    }
+    let entry_path = std.path.join(bin_dir, file_name)
+    let entry_st = match try std.sys.Fs.lstat(entry_path) {
+        .Ok(s) => s
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => fail EntrypointError.MissingEntrypoint(rel)
+        .Err(_) => fail EntrypointError.IoError("cannot lstat entrypoint binary")
+    }
+    if entry_st.kind == std.sys.FileKind.Symlink {
+        fail EntrypointError.SymlinkComponent(rel)
+    }
+    if entry_st.kind != std.sys.FileKind.File {
+        fail EntrypointError.UnexpectedFileKind(rel)
+    }
+
+    if !(os is .Windows) {
+        // On real OS filesystems (`allows_native_watch() == true`), enforce POSIX mode bits
+        // unconditionally (even 0o000). Under in-memory `MemFs` test doubles that do not track
+        // POSIX mode bits (`mode == 0`), skip only the zero-mode check while still checking
+        // non-zero modes and nlink.
+        if std.sys.allows_native_watch() || entry_st.mode != 0u16 {
+            check_posix_entrypoint_mode(entry_st.mode, entry_st.nlink, rel)?
+        } else if entry_st.nlink > 1u64 {
+            fail EntrypointError.HardLinkNotAllowed(rel)
+        }
+    } else if entry_st.nlink > 1u64 {
+        fail EntrypointError.HardLinkNotAllowed(rel)
+    }
+
+    let resolved_root = try { std.sys.Fs.resolve(install_dir)? } catch {
+        _ => fail EntrypointError.IoError("cannot resolve canonical install_dir")
+    }
+    let resolved_entry = try { std.sys.Fs.resolve(entry_path)? } catch {
+        _ => fail EntrypointError.IoError("cannot resolve canonical entrypoint")
+    }
+    if !path_is_strictly_inside(resolved_entry, resolved_root, os) {
+        fail EntrypointError.EscapedInstallRoot(rel)
+    }
+    move rel
+}
+
+/// Computes the isolated per-app private data directory:
+/// `<data_dir>/app-store/app-data/<dev_agent_id>/<target>/<app_id>`.
+pub fn namespaced_app_data_dir(
+    data_dir: str,
+    app: x0x_app_store.catalog.AppListing,
+) -> Result<str, str> {
+    if data_dir.trim().is_empty() {
+        return .Err("Cannot compute per-app data directory: x0x data directory is unset.")
+    }
+    if !x0x_app_store.manifest.is_64_lower_hex(app.dev_agent_id) {
+        return .Err("Invalid dev_agent_id for per-app data directory.")
+    }
+    if !(x0x_app_store.manifest.check_target(app.target) is .Supported(_)) {
+        return .Err("Invalid target for per-app data directory.")
+    }
+    if (try x0x_app_store.manifest.validate_app_id(app.id)).is_err() {
+        return .Err("Invalid app_id for per-app data directory.")
+    }
+    let base = std.path.join(std.path.join(data_dir, "app-store"), "app-data")
+    let dir = std.path.join(std.path.join(std.path.join(base, app.dev_agent_id), app.target), app.id)
+    .Ok(move dir)
+}
+
+/// Returns true iff `install_dir` for `app` exists on disk as a directory (read-only check;
+/// creates nothing on disk).
+pub fn is_app_installed_on_disk(
+    data_dir: str,
+    app: x0x_app_store.catalog.AppListing,
+) -> bool needs { std.sys.Fs } {
+    let dir = match x0x_app_store.actions.namespaced_install_dir(data_dir, app) {
+        .Ok(d) => d
+        .Err(_) => return false
+    }
+    match try std.sys.Fs.lstat(dir) {
+        .Ok(st) => st.kind == std.sys.FileKind.Dir
+        .Err(_) => false
+    }
+}
+
+/// Pre-launch in-place tamper verification:
+/// 1. Verifies the kept archive at `archive_path` exists, is a regular non-symlink file, and
+///    matches the listing's exact `byte_size` and constant-time `sha256`.
+/// 2. Detects archive format (`.TarGz` or `.Zip`) and runs
+///    `x0x_base.archive.verify_tree_matches_archive_bytes` to prove the installed tree has zero
+///    extra, missing, modified, symlinked, setuid/setgid, or hardlinked entries.
+pub fn verify_pre_launch_integrity(
+    app: x0x_app_store.catalog.AppListing,
+    archive_path: str,
+    install_dir: str,
+) -> u64 needs { std.sys.Fs } fails { LaunchError } {
+    let st = match try std.sys.Fs.lstat(archive_path) {
+        .Ok(s) => s
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => fail LaunchError.MissingArchive("kept verified archive is missing; reinstall required")
+        .Err(_) => fail LaunchError.MissingArchive("cannot stat kept verified archive")
+    }
+    if st.kind == std.sys.FileKind.Symlink {
+        fail LaunchError.ArchiveTampered("kept archive path is a symlink")
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail LaunchError.ArchiveTampered("kept archive path is not a regular file")
+    }
+    if st.len == 0u64 || st.len > x0x_base.ant.MAX_DOWNLOAD_BYTES || st.len != app.byte_size {
+        fail LaunchError.ArchiveTampered("kept archive byte_size does not match current listing")
+    }
+    let bytes = try { std.sys.Fs.read(archive_path)? } catch {
+        _ => fail LaunchError.MissingArchive("cannot read kept verified archive")
+    }
+    if bytes.len() != app.byte_size {
+        fail LaunchError.ArchiveTampered("kept archive byte_size changed during read")
+    }
+    if !x0x_base.bootstrap.verify_sha256(bytes.view_of(), app.sha256) {
+        fail LaunchError.ArchiveTampered("kept archive SHA-256 does not match current listing")
+    }
+    let fmt = match x0x_base.archive.detect_format_bytes(bytes.view_of()) {
+        .Some(f) => f
+        .None => fail LaunchError.ArchiveTampered("kept archive format unrecognized")
+    }
+    try { x0x_base.archive.verify_tree_matches_archive_bytes(fmt, bytes.view_of(), install_dir)? } catch {
+        err => fail LaunchError.TreeTampered(err)
+    }
+}
+
+/// Strict fail-closed launch gate evaluated before showing Confirm Launch AND re-evaluated
+/// inside the launch worker immediately before spawning:
+/// - Dispatches macOS to Seatbelt, Linux to `bwrap`, and Windows to `x0x_win_sandbox`
+///   AppContainer/LPAC (actual Windows mode verified by live canary before spawn).
+/// - Refuses seeded fallback fixtures (`source != .LiveStore`).
+/// - Requires active live catalog + `trust_complete == true`.
+/// - Refuses `Flagged` (Scam) listings and revoked developers.
+/// - Reuses `actions.check_listing_installable_for_host`.
+/// - Requires developer `dev_agent_id` in `policy.first_party_dev_agents` (ships empty,
+///   so shipped launches on all OSes including Windows remain held in pre-alpha).
+/// - Requires the exact installed `(id, dev_agent_id, target, seq, ant_id, sha256, byte_size)`
+///   to be present in the current clean live scan (blocks withdrawn or mismatched seq).
+/// - Requires verified install directory, kept archive, and valid fixed entrypoint `bin/<app_id>`.
+/// - Marks `Caution` / `Unranked` with an explicit warning requiring user confirmation.
+pub fn check_launch_gate(
+    app: x0x_app_store.catalog.AppListing,
+    live_mode: bool,
+    trust_complete: bool,
+    current_apps: Vec<x0x_app_store.catalog.AppListing>,
+    revoked_ids: Vec<str>,
+    data_dir: str,
+    host_target: str,
+    os: std.os.Os,
+    policy: LaunchPolicy,
+) -> LaunchGateOutcome needs { std.sys.Fs } {
+    let backend = planned_backend_for_os(os)
+    if app.source != .LiveStore {
+        return .Blocked("Launch refused: seeded pre-alpha toy fixtures are never launchable.")
+    }
+    if !live_mode {
+        return .Blocked("Launch blocked: live x0xd store catalog is not active.")
+    }
+    if !trust_complete {
+        return .Blocked("Launch blocked: trust data is incomplete (clean live scan required).")
+    }
+    if app.wot_tone == .Flagged {
+        return .Blocked("Launch blocked: trusted reviewer flagged this listing as scam.")
+    }
+    for rev in revoked_ids {
+        if rev == app.dev_agent_id {
+            return .Blocked("Launch blocked: developer identity is revoked.")
+        }
+    }
+    if x0x_app_store.actions.check_listing_installable_for_host(app.clone(), trust_complete, host_target) is .Err(reason) {
+        return .Blocked("Launch blocked: $reason")
+    }
+    if !is_first_party_developer(policy, app.dev_agent_id) {
+        return .Blocked("Launch held (pre-alpha): first-party apps only; compiled-in first-party allowlist (FIRST_PARTY_DEV_AGENTS_COUNT = 0) is currently empty (public/third-party launching is held).")
+    }
+
+    // Confirm the exact installed seq & digest are present in the current clean live scan.
+    let matched: Option<x0x_app_store.catalog.AppListing> = .None
+    for cur in current_apps {
+        if cur.source == .LiveStore
+            && cur.id == app.id
+            && cur.dev_agent_id == app.dev_agent_id
+            && cur.target == app.target
+            && cur.seq == app.seq
+            && cur.ant_id == app.ant_id
+            && cur.sha256 == app.sha256
+            && cur.byte_size == app.byte_size
+        {
+            matched = .Some(cur.clone())
+            break
+        }
+    }
+    let live_match = match matched {
+        .Some(m) => m
+        .None => return .Blocked("Launch blocked: installed seq ${app.seq} is not present in the current clean live scan (withdrawn or superseded).")
+    }
+    if live_match.wot_tone == .Flagged {
+        return .Blocked("Launch blocked: current live scan flags this listing as scam.")
+    }
+
+    let install_dir = match x0x_app_store.actions.namespaced_install_dir(data_dir, app.clone()) {
+        .Ok(d) => d
+        .Err(e) => return .Blocked("Launch blocked: $e")
+    }
+    let archive_path = match x0x_app_store.actions.namespaced_download_path(data_dir, app.clone()) {
+        .Ok(p) => p
+        .Err(e) => return .Blocked("Launch blocked: $e")
+    }
+    let app_data_dir = match namespaced_app_data_dir(data_dir, app.clone()) {
+        .Ok(d) => d
+        .Err(e) => return .Blocked("Launch blocked: $e")
+    }
+
+    // Require kept archive present before launch.
+    match try std.sys.Fs.lstat(archive_path) {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.File {
+                return .Blocked("Launch blocked: kept verified archive is not a regular file.")
+            }
+        }
+        .Err(_) => return .Blocked("Launch blocked: kept verified archive is missing; reinstall required.")
+    }
+
+    let entry_rel = match try validate_entrypoint(install_dir, app.id, os) {
+        .Ok(r) => r
+        .Err(EntrypointError.MissingInstallDir) => return .Blocked("Launch blocked: app seq ${app.seq} is not installed.")
+        .Err(EntrypointError.MissingEntrypoint(p)) => return .Blocked("Not launchable: fixed CLI entrypoint '$p' is missing.")
+        .Err(err) => return .Blocked("Launch blocked: entrypoint validation failed (${std.text.show(err)}).")
+    }
+
+    let (needs_warn, warn_text) = match live_match.wot_tone {
+        .Caution => (
+            true,
+            "CAUTION WARNING: a trusted reviewer marked this build Caution (${x0x_base.text.clean(live_match.wot_badge, 48)}). Confirm only if you trust this build.",
+        )
+        .Unranked => (
+            true,
+            "UNRANKED WARNING: no fresh trusted Good review for this build (${x0x_base.text.clean(live_match.wot_badge, 48)}). Confirm only if you trust this build.",
+        )
+        _ => (false, "")
+    }
+
+    .Allowed(LaunchPlan {
+        app: move live_match
+        install_dir: move install_dir
+        archive_path: move archive_path
+        app_data_dir: move app_data_dir
+        entrypoint_rel: move entry_rel
+        backend
+        needs_caution_warning: needs_warn
+        caution_warning: move warn_text
+    })
+}
+
+/// Cleans captured multiline CLI output for UI display: preserves `\n`, strips all other
+/// ASCII/C1 control characters and Unicode bidi/zero-width overrides, and caps scalar count.
+pub fn clean_output_text(raw: str, max_chars: u64 = MAX_DISPLAY_OUTPUT_CHARS) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in raw.chars() {
+        if c == '\r' { continue }
+        if c == '\n' {
+            if n >= max_chars {
+                out.push("\n... [output truncated]")
+                break
+            }
+            out.push("\n")
+            n += 1
+            continue
+        }
+        let control = c < 32 || (c >= 127 && c < 160)
+        let direction = (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+        if control || direction { continue }
+        if n >= max_chars {
+            out.push("\n... [output truncated]")
+            break
+        }
+        std.text.push_scalar(mut out, c)
+        n += 1
+    }
+    out.trim()
+}
+
+/// Local bounded JSONL launch records path: `<data_dir>/app-store/launch-records.jsonl`.
+pub fn launch_records_path(data_dir: str) -> str {
+    if data_dir.trim().is_empty() {
+        ""
+    } else {
+        std.path.join(std.path.join(data_dir, "app-store"), "launch-records.jsonl")
+    }
+}
+
+/// Reads existing local launch records boundedly (fail-quiet on missing, symlink,
+/// non-regular, oversized, non-UTF-8, or corrupt files; ignores malformed lines and
+/// retains at most the last `MAX_LAUNCH_RECORDS` valid entries).
+pub fn read_launch_records(data_dir: str) -> Vec<LaunchRecord> needs { std.sys.Fs } {
+    let path = launch_records_path(data_dir)
+    if path.is_empty() { return [] }
+    let st = match try std.sys.Fs.lstat(path) {
+        .Ok(s) => s
+        .Err(_) => return []
+    }
+    if st.kind != std.sys.FileKind.File || st.len == 0u64 || st.len > MAX_LAUNCH_RECORDS_FILE_BYTES {
+        return []
+    }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let text = match text_opt {
+        .Some(t) => t
+        .None => return []
+    }
+    let parsed: Vec<LaunchRecord> = []
+    let start: u64 = 0
+    for i in 0..=text.len() {
+        let at_end = i == text.len()
+        if at_end || text.byte(i) == '\n' {
+            if i > start && (i - start) <= MAX_LAUNCH_RECORD_LINE_BYTES {
+                let line_v: view str = text[start..i]
+                let line = "$line_v".trim()
+                if !line.is_empty() {
+                    if (try std.json.decode<LaunchRecord>(line)) is .Ok(rec) {
+                        parsed.push(move rec)
+                    }
+                }
+            }
+            start = i + 1
+        }
+    }
+    if parsed.len() <= MAX_LAUNCH_RECORDS {
+        return move parsed
+    }
+    let trimmed: Vec<LaunchRecord> = []
+    let first = parsed.len() - MAX_LAUNCH_RECORDS
+    for j in first..parsed.len() {
+        trimmed.push(parsed[j].clone())
+    }
+    move trimmed
+}
+
+/// Local-only crash history summary for a specific `(dev_agent_id, app_id, seq)` build.
+/// Warning-only: never blocks launches, never auto-rolls back, never transmitted anywhere.
+@derive(Eq, Show)
+pub struct CrashHistorySummary {
+    pub total_launches: u64 = 0
+    pub crash_count: u64 = 0
+    pub non_zero_exits: u64 = 0
+    pub signal_exits: u64 = 0
+    pub last_crash_kind: str = ""
+    pub last_crash_value: i32 = 0
+}
+
+/// Returns true iff `rec` represents a non-zero exit code, Windows NTSTATUS crash
+/// (`exit_kind == "ntstatus"` with negative `i32` encoding, i.e. raw `>= 0x80000000`),
+/// or signal termination. Clean exits (`code == 0`) and explicit user Stop aborts
+/// (`aborted`) are not counted as crashes.
+pub fn is_crash_record(rec: LaunchRecord) -> bool {
+    if rec.exit_kind == "code" {
+        return rec.exit_value != 0i32
+    }
+    if rec.exit_kind == "signal" {
+        return true
+    }
+    if rec.exit_kind == "ntstatus" {
+        return rec.exit_value < 0i32
+    }
+    false
+}
+
+/// Computes the local crash history summary for `(dev_agent_id, app_id, seq)` from `records`.
+pub fn summarize_crash_history_from_records(
+    records: Vec<LaunchRecord>,
+    dev_agent_id: str,
+    app_id: str,
+    seq: u64,
+) -> CrashHistorySummary {
+    let out = CrashHistorySummary {}
+    if dev_agent_id.is_empty() || app_id.is_empty() || seq == 0u64 {
+        return move out
+    }
+    for rec in records {
+        if rec.dev_agent_id != dev_agent_id || rec.app_id != app_id || rec.seq != seq {
+            continue
+        }
+        out.total_launches += 1
+        if is_crash_record(rec.clone()) {
+            out.crash_count += 1
+            if rec.exit_kind == "signal" {
+                out.signal_exits += 1
+                out.last_crash_kind = "signal"
+            } else if rec.exit_kind == "ntstatus" {
+                out.non_zero_exits += 1
+                out.last_crash_kind = "ntstatus"
+            } else {
+                out.non_zero_exits += 1
+                out.last_crash_kind = "code"
+            }
+            out.last_crash_value = rec.exit_value
+        }
+    }
+    move out
+}
+
+/// Reads `<data_dir>/app-store/launch-records.jsonl` fail-quietly and summarizes local crash
+/// history for `(dev_agent_id, app_id, seq)`.
+pub fn crash_history_for_app(
+    data_dir: str,
+    dev_agent_id: str,
+    app_id: str,
+    seq: u64,
+) -> CrashHistorySummary needs { std.sys.Fs } {
+    let recs = read_launch_records(data_dir)
+    summarize_crash_history_from_records(recs, dev_agent_id, app_id, seq)
+}
+
+/// Formats a compact badge label when at least one local crash is recorded (warning only).
+pub fn format_crash_badge(summary: CrashHistorySummary) -> Option<str> {
+    if summary.crash_count == 0u64 {
+        return .None
+    }
+    if summary.crash_count == 1u64 {
+        .Some("1 CRASH (LOCAL)")
+    } else {
+        .Some("${summary.crash_count} CRASHES (LOCAL)")
+    }
+}
+
+/// Formats a human-readable local-only crash history warning for listings and the Confirm Launch card.
+/// Returns `.None` when `summary.crash_count == 0`.
+pub fn format_crash_warning(summary: CrashHistorySummary) -> Option<str> {
+    if summary.crash_count == 0u64 {
+        return .None
+    }
+    let detail = if summary.non_zero_exits > 0 && summary.signal_exits > 0 {
+        "${summary.non_zero_exits} non-zero exit(s), ${summary.signal_exits} signal(s)"
+    } else if summary.signal_exits > 0 {
+        "${summary.signal_exits} signal exit(s), last signal ${summary.last_crash_value}"
+    } else if summary.last_crash_kind == "ntstatus" {
+        "${summary.non_zero_exits} non-zero exit(s), last NTSTATUS ${format_exit_value_display(summary.last_crash_value)}"
+    } else {
+        "${summary.non_zero_exits} non-zero exit(s), last code ${format_exit_value_display(summary.last_crash_value)}"
+    }
+    .Some("Local crash history: ${summary.crash_count} crash(es) recorded for this build ($detail; warning only, local-only).")
+}
+
+/// Appends one `LaunchRecord` to `<data_dir>/app-store/launch-records.jsonl` atomically,
+/// retaining at most `max_records` (default 50) most recent records.
+pub fn append_launch_record(
+    data_dir: str,
+    rec: LaunchRecord,
+    max_records: u64 = MAX_LAUNCH_RECORDS,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = launch_records_path(data_dir)
+    if path.is_empty() {
+        fail std.sys.io(.Invalid, "empty data_dir")
+    }
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let existing = read_launch_records(data_dir)
+    existing.push(rec.clone())
+    let keep = if max_records == 0 { 1u64 } else { max_records }
+    let start_idx: u64 = if existing.len() > keep { existing.len() - keep } else { 0u64 }
+    let buf = std.bytes.Bytes.new()
+    for i in start_idx..existing.len() {
+        let encoded = std.json.encode<LaunchRecord>(existing[i].clone())
+        buf.push_str(encoded)
+        buf.push_byte('\n')
+    }
+    std.sys.Fs.write_atomic(path, buf.into_vec())?
+}
+
+priv fn now_unix_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000i64).to_u64() }
+}
+
+priv fn exit_kind_and_value(exit: std.sys.Exit) -> (str, i32) {
+    match exit {
+        .Code { code } => ("code", code.to_i32())
+        .Signal { number } => ("signal", number.to_i32())
+        .Unknown => ("unknown", -1i32)
+    }
+}
+
+priv fn append_bounded_bytes(mut dst: std.bytes.Bytes, chunk: [u8], cap: u64, mut truncated: bool) {
+    if chunk.len == 0 { return }
+    if dst.len() >= cap {
+        truncated = true
+        return
+    }
+    let rem = cap - dst.len()
+    if chunk.len <= rem {
+        dst.push_bytes(chunk)
+    } else {
+        let head: [u8] = chunk[0..rem]
+        dst.push_bytes(head)
+        truncated = true
+    }
+}
+
+priv fn cancelled_before_start_result(
+    app: x0x_app_store.catalog.AppListing,
+    backend: x0x_base.sandbox.SandboxBackend,
+    now_ms: u64,
+) -> LaunchExecutionResult {
+    LaunchExecutionResult {
+        record: LaunchRecord {
+            app_id: app.id.clone()
+            dev_agent_id: app.dev_agent_id.clone()
+            seq: app.seq
+            target: app.target.clone()
+            ant_id: app.ant_id.clone()
+            sha256: app.sha256.clone()
+            backend: x0x_base.sandbox.backend_id(backend)
+            started_at_ms: now_ms
+            finished_at_ms: now_ms
+            duration_ms: 0u64
+            exit_kind: "aborted"
+            exit_value: -1i32
+        }
+        output: ""
+        output_truncated: false
+        aborted: true
+        summary: "Launch cancelled before start."
+    }
+}
+
+priv fn normalize_windows_host_path(path: str) -> str {
+    let stripped = if path.starts_with("\\\\?\\")
+        && !path.starts_with("\\\\?\\UNC\\")
+        && !path.starts_with("\\\\?\\unc\\")
+        && path.len() > 4u64
+    {
+        let rest: view str = path[4..path.len()]
+        "$rest"
+    } else {
+        path.clone()
+    }
+    let out = ""
+    for c in stripped.chars() {
+        if c == '/' {
+            out.push("\\")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    while out.len() > 3u64 && out.byte(out.len() - 1u64) == '\\' {
+        let head: view str = out[0..(out.len() - 1u64)]
+        out = "$head"
+    }
+    move out
+}
+
+/// Maps a `WinSandboxError` from `x0x_win_sandbox` into a fail-closed `LaunchError` with
+/// clear user-facing diagnostics (including explicit messages for data-tree depth/node caps,
+/// reparse points, and hard links).
+pub fn map_win_sandbox_error(
+    err: x0x_win_sandbox.WinSandboxError,
+    backend: x0x_base.sandbox.SandboxBackend,
+) -> LaunchError {
+    match err {
+        .UnsupportedPlatform(msg) => .SandboxUnavailable(.UnsupportedPlatform(msg.clone()))
+        .ProbeFailed(msg) => .SandboxUnavailable(.ProbeFailed {
+            backend
+            reason: "Windows AppContainer/LPAC canary self-test failed: $msg"
+            instructions: x0x_base.sandbox.missing_primitive_instructions(backend)
+        })
+        .ReparsePointRefused(msg) => .SandboxUnavailable(.UnsafePath(
+            "Windows sandbox refused launch: a symlink, junction, or reparse point was detected in the app install or private data directory ($msg). Remove the link and retry."
+        ))
+        .HardLinkRefused(msg) => .SandboxUnavailable(.UnsafePath(
+            "Windows sandbox refused launch: a hard-linked file (multiple directory links) was detected in the app install or private data directory ($msg). Remove the hard link and retry."
+        ))
+        .UnsafePath(msg) => {
+            let is_tree_limit = msg.contains("tree exceeded depth/node or MAX_PATH limits")
+            let is_path_too_long = msg.contains("exceeds MAX_PATH") || msg.contains("exceed MAX_PATH")
+            if is_tree_limit {
+                .SandboxUnavailable(.UnsafePath(
+                    "Windows sandbox refused launch: the app install or private data directory tree exceeded sandbox safety limits (max 4096 files/directories, max depth 16, or path length limit; $msg). Clean up old files in the private data directory and retry."
+                ))
+            } else if is_path_too_long {
+                .SandboxUnavailable(.UnsafePath(
+                    "Windows sandbox refused launch: the app install or private data directory path is too long for Windows sandbox path limits ($msg). Choose a shorter data or install directory path and retry."
+                ))
+            } else {
+                .SandboxUnavailable(.UnsafePath("Windows sandbox refused launch due to unsafe path or safety limit ($msg)."))
+            }
+        }
+        .LoopbackExemptRefused(msg) => .SandboxUnavailable(.ProbeFailed {
+            backend
+            reason: "Windows sandbox refused launch: AppContainer loopback exemption check failed or SID is exempt ($msg)."
+            instructions: x0x_base.sandbox.missing_primitive_instructions(backend)
+        })
+        .AclFailed(msg) => .SandboxUnavailable(.IoError("Windows sandbox ACL setup failed: $msg"))
+        .ProfileFailed(msg) => .SandboxUnavailable(.IoError("Windows AppContainer profile setup failed: $msg"))
+        .InvalidArg(msg) => .SandboxUnavailable(.UnsafePath("Windows sandbox invalid launch argument ($msg)."))
+        .IoError(msg) => .SandboxUnavailable(.IoError("Windows sandbox I/O error: $msg"))
+        .TokenVerifyFailed(msg) => .SpawnFailed("Windows sandbox refused launch: suspended child token verification failed ($msg)")
+        .JobFailed(msg) => .SpawnFailed("Windows sandbox refused launch: Job Object containment failed ($msg)")
+        .SpawnFailed(msg) => .SpawnFailed("Windows sandbox spawn failed ($msg)")
+        .TableFull => .SpawnFailed("Windows sandbox child handle table is full; stop another running app and retry")
+        .InvalidHandle => .SpawnFailed("Windows sandbox child handle invalid")
+    }
+}
+
+priv fn record_spawn_error(
+    data_dir: str,
+    app: x0x_app_store.catalog.AppListing,
+    verified_backend: x0x_base.sandbox.SandboxBackend,
+    started_ms: u64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let fin_ms = now_unix_ms()
+    let dur = if fin_ms >= started_ms { fin_ms - started_ms } else { 0u64 }
+    let rec = LaunchRecord {
+        app_id: app.id.clone()
+        dev_agent_id: app.dev_agent_id.clone()
+        seq: app.seq
+        target: app.target.clone()
+        ant_id: app.ant_id.clone()
+        sha256: app.sha256.clone()
+        backend: x0x_base.sandbox.backend_id(verified_backend)
+        started_at_ms: started_ms
+        finished_at_ms: fin_ms
+        duration_ms: dur
+        exit_kind: "spawn_error"
+        exit_value: -1i32
+    }
+    let _ = try append_launch_record(data_dir, rec)
+}
+
+priv fn finalize_launch_execution(
+    data_dir: str,
+    app: x0x_app_store.catalog.AppListing,
+    verified_backend: x0x_base.sandbox.SandboxBackend,
+    started_ms: u64,
+    exit_kind: str,
+    exit_value: i32,
+    aborted: bool,
+    move captured: std.bytes.Bytes,
+    truncated: bool,
+) -> LaunchExecutionResult needs { std.sys.Fs, std.sys.Clock } {
+    let finished_ms = now_unix_ms()
+    let duration_ms = if finished_ms >= started_ms { finished_ms - started_ms } else { 0u64 }
+    let rec = LaunchRecord {
+        app_id: app.id.clone()
+        dev_agent_id: app.dev_agent_id.clone()
+        seq: app.seq
+        target: app.target.clone()
+        ant_id: app.ant_id.clone()
+        sha256: app.sha256.clone()
+        backend: x0x_base.sandbox.backend_id(verified_backend)
+        started_at_ms: started_ms
+        finished_at_ms: finished_ms
+        duration_ms
+        exit_kind: exit_kind.clone()
+        exit_value
+    }
+    let _ = try append_launch_record(data_dir, rec.clone())
+
+    let raw_out = std.sys.decode_utf8_lossy(captured.into_vec())
+    let cleaned = clean_output_text(raw_out, MAX_DISPLAY_OUTPUT_CHARS)
+    let out_final = if truncated && !cleaned.ends_with("[output truncated]") {
+        "$cleaned\n... [output truncated]"
+    } else {
+        move cleaned
+    }
+    let summary = if aborted {
+        "Stopped ${x0x_base.text.clean(app.id, 48)} (${rec.backend}, ${duration_ms} ms)."
+    } else if exit_kind == "code" {
+        "Exited ${x0x_base.text.clean(app.id, 48)} with code ${format_exit_value_display(exit_value)} (${rec.backend}, ${duration_ms} ms)."
+    } else if exit_kind == "ntstatus" {
+        "Crashed ${x0x_base.text.clean(app.id, 48)} with NTSTATUS ${format_exit_value_display(exit_value)} (${rec.backend}, ${duration_ms} ms)."
+    } else if exit_kind == "signal" {
+        "Terminated ${x0x_base.text.clean(app.id, 48)} by signal $exit_value (${rec.backend}, ${duration_ms} ms)."
+    } else {
+        "Finished ${x0x_base.text.clean(app.id, 48)} (${rec.backend}, ${duration_ms} ms)."
+    }
+
+    LaunchExecutionResult {
+        record: move rec
+        output: move out_final
+        output_truncated: truncated
+        aborted
+        summary: move summary
+    }
+}
+
+/// Executes a sandboxed CLI app launch end-to-end on the launch worker:
+/// 1. Re-checks the full launch gate and card acknowledgement at confirm time.
+/// 2. Honors `should_stop()` before probe, before integrity check, and before spawn.
+/// 3. Runs the live OS sandbox self-test probe first (narrows the check-to-exec window):
+///    - macOS/Linux: `x0x_base.sandbox.probe_backend` (Seatbelt / `bwrap`).
+///    - Windows: `x0x_win_sandbox.probe` (LPAC first; falls back ONLY to verified
+///      zero-capability plain AppContainer; fails closed otherwise, NEVER unsandboxed).
+/// 4. Runs pre-launch archive + installed-tree tamper verification in place and re-validates
+///    the fixed entrypoint right before spawn.
+/// 5. Spawns directly via `std.sys.spawn_io` (macOS/Linux) or `x0x_win_sandbox.spawn`
+///    (Windows, strictly binding to the `ProbeOutcome` returned by step 3). NEVER uses a shell.
+/// 6. Streams stdout/stderr into a bounded in-memory buffer without busy-spinning, supporting
+///    Stop abort (process-group abort on POSIX; Job Object abort on Windows) and clean close
+///    on every path.
+/// 7. Writes a local-only bounded JSONL `LaunchRecord` recording the actual verified backend
+///    and full 32-bit Windows exit codes (never containing output, env, host paths, or tokens).
+pub fn execute_sandboxed_launch(
+    app: x0x_app_store.catalog.AppListing,
+    live_mode: bool,
+    trust_complete: bool,
+    current_apps: Vec<x0x_app_store.catalog.AppListing>,
+    revoked_ids: Vec<str>,
+    data_dir: str,
+    host_target: str,
+    os: std.os.Os,
+    policy: LaunchPolicy,
+    ack: LaunchAcknowledgement,
+    app_args: Vec<str>,
+    should_stop: () -> bool,
+) -> LaunchExecutionResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, x0x_win_sandbox.WinSandboxFfi } fails { LaunchError } {
+    // 1. Re-check strict launch gate + user card acknowledgement at confirm time inside the worker.
+    let plan = match check_launch_gate(
+        app,
+        live_mode,
+        trust_complete,
+        current_apps,
+        revoked_ids,
+        data_dir,
+        host_target,
+        os,
+        policy,
+    ) {
+        .Allowed(p) => p
+        .Blocked(why) => fail LaunchError.GateBlocked(why)
+    }
+    verify_launch_acknowledgement(plan.clone(), ack)?
+
+    if should_stop() {
+        return cancelled_before_start_result(plan.app, plan.backend, now_unix_ms())
+    }
+
+    // 2. Live OS sandbox self-test probe BEFORE tamper verification to narrow the check-to-exec window.
+    let app_store_dir = std.path.join(data_dir, "app-store")
+    let probe_parent = std.path.join(app_store_dir, "sandbox-probe")
+    let win_probe_opt: Option<x0x_win_sandbox.ProbeOutcome> = .None
+    let verified_backend = if os is .Windows {
+        try { std.sys.Fs.make_dir_all(app_store_dir)? } catch {
+            err => fail LaunchError.SandboxUnavailable(.IoError(
+                "failed to create app-store directory for Windows sandbox probe: ${x0x_base.text.clean(std.text.show(err), 120)}"
+            ))
+        }
+        let probe_parent_win = normalize_windows_host_path(probe_parent)
+        let outcome = try { x0x_win_sandbox.probe(probe_parent_win)? } catch {
+            err => fail map_win_sandbox_error(err, .WindowsLpac)
+        }
+        let b = outcome.backend
+        win_probe_opt = .Some(move outcome)
+        b
+    } else {
+        try { x0x_base.sandbox.probe_backend(os, probe_parent)? } catch {
+            err => fail LaunchError.SandboxUnavailable(err)
+        }
+    }
+
+    if should_stop() {
+        return cancelled_before_start_result(plan.app, verified_backend, now_unix_ms())
+    }
+
+    // 3. Pre-launch tamper check: kept archive sha256+size AND installed tree match.
+    let _ = verify_pre_launch_integrity(plan.app.clone(), plan.archive_path.clone(), plan.install_dir.clone())?
+
+    // 4. Re-validate entrypoint right after tree verification.
+    let entry_rel = try { validate_entrypoint(plan.install_dir, plan.app.id, os)? } catch {
+        err => fail LaunchError.EntrypointInvalid(err)
+    }
+
+    if os is .Windows {
+        let probe_outcome = match move win_probe_opt {
+            .Some(o) => move o
+            .None => fail LaunchError.SandboxUnavailable(.ProbeFailed {
+                backend: .WindowsLpac
+                reason: "Windows sandbox probe outcome missing"
+                instructions: x0x_base.sandbox.missing_primitive_instructions(.WindowsLpac)
+            })
+        }
+        let profile = try {
+            x0x_base.sandbox.windows_appcontainer_profile_name(
+                plan.app.dev_agent_id.clone(),
+                plan.app.target.clone(),
+                plan.app.id.clone(),
+            )?
+        } catch {
+            err => fail LaunchError.SandboxUnavailable(err)
+        }
+        let data_parent = std.path.parent(plan.app_data_dir) ?? ""
+        if !data_parent.is_empty() {
+            try { std.sys.Fs.make_dir_all(data_parent)? } catch {
+                _ => fail LaunchError.SandboxUnavailable(.IoError("failed to create parent directory for per-app private data"))
+            }
+        }
+        // Pass both install_dir and app_data_dir directly without Fs.resolve so the C shim's
+        // reparse checks symmetrically see and refuse any junction at or above either path
+        // (including a junction swapped in before spawn). 8.3 short paths are canonicalized
+        // inside the shim via GetFinalPathNameByHandleW.
+        let norm_install_dir = normalize_windows_host_path(plan.install_dir)
+        let norm_app_data_dir = normalize_windows_host_path(plan.app_data_dir)
+
+        if should_stop() {
+            return cancelled_before_start_result(plan.app, verified_backend, now_unix_ms())
+        }
+
+        let started_ms = now_unix_ms()
+        let child = try {
+            x0x_win_sandbox.spawn(
+                probe_outcome,
+                profile,
+                norm_install_dir,
+                norm_app_data_dir,
+                entry_rel,
+                app_args,
+            )?
+        } catch {
+            err => {
+                let is_spawn_stage = match err {
+                    .SpawnFailed(_) | .TokenVerifyFailed(_) | .JobFailed(_) | .TableFull => true
+                    _ => false
+                }
+                if is_spawn_stage {
+                    record_spawn_error(data_dir, plan.app.clone(), verified_backend, started_ms)
+                }
+                fail map_win_sandbox_error(err, verified_backend)
+            }
+        }
+        defer x0x_win_sandbox.close(mut child)
+
+        let captured = std.bytes.Bytes.new()
+        let truncated = false
+        let aborted = false
+        let eof_out = false
+        let eof_err = false
+        let exit_opt: Option<x0x_win_sandbox.WinExitCode> = .None
+
+        loop {
+            if should_stop() {
+                aborted = true
+                let _ = try x0x_win_sandbox.abort(child.clone(), x0x_win_sandbox.DEFAULT_ABORT_EXIT_CODE)
+                let _ = try x0x_win_sandbox.wait(child.clone(), 5000u32)
+                break
+            }
+            let progressed = false
+            if !eof_out {
+                match try x0x_win_sandbox.read(child.clone(), .Stdout, 4096u64) {
+                    .Ok(.Data(chunk)) => {
+                        progressed = true
+                        append_bounded_bytes(mut captured, chunk.view_of(), MAX_CAPTURED_OUTPUT_BYTES, mut truncated)
+                    }
+                    .Ok(.WouldBlock) => {}
+                    .Ok(.Eof) | .Err(_) => { eof_out = true }
+                }
+            }
+            if !eof_err {
+                match try x0x_win_sandbox.read(child.clone(), .Stderr, 4096u64) {
+                    .Ok(.Data(chunk)) => {
+                        progressed = true
+                        append_bounded_bytes(mut captured, chunk.view_of(), MAX_CAPTURED_OUTPUT_BYTES, mut truncated)
+                    }
+                    .Ok(.WouldBlock) => {}
+                    .Ok(.Eof) | .Err(_) => { eof_err = true }
+                }
+            }
+            if should_stop() {
+                aborted = true
+                let _ = try x0x_win_sandbox.abort(child.clone(), x0x_win_sandbox.DEFAULT_ABORT_EXIT_CODE)
+                let _ = try x0x_win_sandbox.wait(child.clone(), 5000u32)
+                break
+            }
+            let wait_res = if !progressed {
+                try x0x_win_sandbox.wait(child.clone(), 40u32)
+            } else {
+                try x0x_win_sandbox.try_wait(child.clone())
+            }
+            match wait_res {
+                .Ok(.Exited(ec)) => {
+                    exit_opt = .Some(ec)
+                    // Drain remaining buffered stdout/stderr briefly before closing.
+                    let drain_steps: u64 = 0
+                    while drain_steps < 16u64 && (!eof_out || !eof_err) {
+                        let drained_any = false
+                        if !eof_out {
+                            match try x0x_win_sandbox.read(child.clone(), .Stdout, 4096u64) {
+                                .Ok(.Data(chunk)) => {
+                                    drained_any = true
+                                    append_bounded_bytes(mut captured, chunk.view_of(), MAX_CAPTURED_OUTPUT_BYTES, mut truncated)
+                                }
+                                .Ok(.WouldBlock) => {}
+                                .Ok(.Eof) | .Err(_) => { eof_out = true }
+                            }
+                        }
+                        if !eof_err {
+                            match try x0x_win_sandbox.read(child.clone(), .Stderr, 4096u64) {
+                                .Ok(.Data(chunk)) => {
+                                    drained_any = true
+                                    append_bounded_bytes(mut captured, chunk.view_of(), MAX_CAPTURED_OUTPUT_BYTES, mut truncated)
+                                }
+                                .Ok(.WouldBlock) => {}
+                                .Ok(.Eof) | .Err(_) => { eof_err = true }
+                            }
+                        }
+                        if !drained_any { break }
+                        drain_steps += 1
+                    }
+                    break
+                }
+                .Ok(.Running) => {}
+                .Err(_) => { break }
+            }
+        }
+        x0x_win_sandbox.close(mut child)
+
+        let (exit_kind, exit_value) = if aborted {
+            ("aborted", -1i32)
+        } else {
+            match exit_opt {
+                .Some(ec) => win_exit_kind_and_value(ec)
+                .None => ("unknown", -1i32)
+            }
+        }
+        return finalize_launch_execution(
+            data_dir,
+            plan.app,
+            verified_backend,
+            started_ms,
+            exit_kind,
+            exit_value,
+            aborted,
+            move captured,
+            truncated,
+        )
+    }
+
+    // 5. POSIX (macOS/Linux): build sandbox wrapper argv + exact env allowlist.
+    let inv = try {
+        x0x_base.sandbox.build_invocation_for_os(
+            os,
+            plan.install_dir,
+            plan.app_data_dir,
+            entry_rel,
+            app_args,
+        )?
+    } catch {
+        err => fail LaunchError.SandboxUnavailable(err)
+    }
+
+    if should_stop() {
+        return cancelled_before_start_result(plan.app, verified_backend, now_unix_ms())
+    }
+
+    let cmd = x0x_base.sandbox.build_command(inv, 0u64)
+    let opts = x0x_base.sandbox.launch_spawn_options()
+    let started_ms = now_unix_ms()
+
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+        _ => {
+            record_spawn_error(data_dir, plan.app.clone(), verified_backend, started_ms)
+            fail LaunchError.SpawnFailed("failed to spawn sandbox wrapper")
+        }
+    }
+
+    let captured = std.bytes.Bytes.new()
+    let truncated = false
+    let aborted = false
+    let exit_opt: Option<std.sys.Exit> = .None
+    let tmp_buf = std.bytes.Bytes.new()
+
+    loop {
+        if should_stop() {
+            aborted = true
+            child.abort()
+            break
+        }
+        let slice_timer = std.time.Timer.start()
+        tmp_buf.clear()
+        let n_out = try { child.read_stdout_within(mut tmp_buf, LAUNCH_POLL_SLICE_NS)? } catch { _ => 0u64 }
+        if n_out > 0 {
+            append_bounded_bytes(mut captured, tmp_buf.view_of(), MAX_CAPTURED_OUTPUT_BYTES, mut truncated)
+        }
+        tmp_buf.clear()
+        let n_err = try { child.read_stderr_within(mut tmp_buf, 5_000_000u64)? } catch { _ => 0u64 }
+        if n_err > 0 {
+            append_bounded_bytes(mut captured, tmp_buf.view_of(), MAX_CAPTURED_OUTPUT_BYTES, mut truncated)
+        }
+        if should_stop() {
+            aborted = true
+            child.abort()
+            break
+        }
+        // If stdout and stderr both returned 0 immediately (e.g. child closed stdio pipes while
+        // continuing to run), wait_within/sleep for the remaining poll slice to prevent busy-spinning.
+        let wait_res = if n_out == 0 && n_err == 0 {
+            let elapsed = slice_timer.elapsed_ns()
+            if elapsed < LAUNCH_POLL_SLICE_NS {
+                let rem = LAUNCH_POLL_SLICE_NS - elapsed
+                let r = try child.wait_within(rem)
+                if r is .Ok(.None) {
+                    let elapsed2 = slice_timer.elapsed_ns()
+                    if elapsed2 < LAUNCH_POLL_SLICE_NS {
+                        std.time.sleep(std.time.nanos(LAUNCH_POLL_SLICE_NS - elapsed2))
+                    }
+                }
+                r
+            } else {
+                try child.try_wait()
+            }
+        } else {
+            try child.try_wait()
+        }
+        match wait_res {
+            .Ok(.Some(ex)) => {
+                exit_opt = .Some(ex)
+                // Drain remaining buffered stdout/stderr briefly before closing.
+                let drain_steps: u64 = 0
+                while drain_steps < 16u64 {
+                    tmp_buf.clear()
+                    let d1 = try { child.read_stdout_within(mut tmp_buf, 5_000_000u64)? } catch { _ => 0u64 }
+                    if d1 > 0 {
+                        append_bounded_bytes(mut captured, tmp_buf.view_of(), MAX_CAPTURED_OUTPUT_BYTES, mut truncated)
+                    }
+                    tmp_buf.clear()
+                    let d2 = try { child.read_stderr_within(mut tmp_buf, 5_000_000u64)? } catch { _ => 0u64 }
+                    if d2 > 0 {
+                        append_bounded_bytes(mut captured, tmp_buf.view_of(), MAX_CAPTURED_OUTPUT_BYTES, mut truncated)
+                    }
+                    if d1 == 0 && d2 == 0 { break }
+                    drain_steps += 1
+                }
+                let _ = try child.close_exit()
+                break
+            }
+            .Ok(.None) => {}
+            .Err(_) => {
+                let _ = try child.close_exit()
+                break
+            }
+        }
+    }
+
+    let (exit_kind, exit_value) = if aborted {
+        ("aborted", -1i32)
+    } else {
+        match exit_opt {
+            .Some(ex) => exit_kind_and_value(ex)
+            .None => ("unknown", -1i32)
+        }
+    }
+
+    finalize_launch_execution(
+        data_dir,
+        plan.app,
+        verified_backend,
+        started_ms,
+        exit_kind,
+        exit_value,
+        aborted,
+        move captured,
+        truncated,
+    )
+}

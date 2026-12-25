@@ -1,0 +1,1651 @@
+/// Interactive user-triggered pre-alpha actions for `apps/app-store`.
+///
+/// Safety invariants:
+/// - Always runs off the UI thread via worker + channel.
+/// - `Scam` verdicts, seeded pre-alpha fixtures (`source != .LiveStore`), incomplete trust
+///   data (`trust_complete == false`), and host target mismatches are blocked fail-closed
+///   before any download or install.
+/// - Download and install directories are strictly namespaced by validated
+///   `(dev_agent_id, target, app_id, seq)` so one developer can never collide with or
+///   overwrite another developer's app.
+/// - Download & Verify uses read-only `x0x_base.ant.download_verified_with_env`
+///   (`--evm-network arbitrum-one`, scrubbed env, zero payment, fresh sibling `.part` file)
+///   against the listing's `(ant_id, sha256, byte_size)`, then validates the archive in pure Blood.
+/// - Install requires explicit user confirmation AFTER verification, refuses to clobber an
+///   existing install directory, reads the archive once into memory, verifies exact byte size
+///   and constant-time SHA-256 on that buffer, extracts from that same buffer into sibling
+///   staging, atomically moves into the final install dir, and NEVER auto-launches installed apps.
+/// - Check Updates / Auto-Install x0x reports `ChecksumPin.UnsetPreAlpha` honestly and NEVER
+///   bypasses the compiled-in pin.
+namespace x0x_app_store.actions
+
+pub const DM_PREVIEW_DISCLOSURE: str = "Disclosure: sending a DM reveals your x0x agent ID to the recipient. A successful send or accept-once creates a local contact record for the peer at Unknown trust (trust is never raised). If you are not a trusted contact, the recipient's x0xd may hold or refuse your DM. App Store does not store local DM copies."
+
+pub const INCIDENT_REPORT_DISCLOSURE: str = "Opt-in incident report: sent ONLY as a confirmed DM to the selected recipient (never a public store key, never gossip, never Autonomi, zero WoT rank effect). Excludes stdout/stderr, env, host paths, tokens, wallet keys, and timestamps."
+
+@derive(Copy, Eq, Show)
+pub enum DmPayloadKind {
+    DeveloperMessage
+    IncidentReport
+}
+
+@derive(Eq, Show)
+pub struct DmPreview {
+    pub kind: DmPayloadKind
+    pub sender_agent_id: str
+    pub recipient_agent_id: str
+    pub recipient_label: str
+    pub logical_id: str
+    pub message_bytes: str
+    pub created_at: u64
+    pub is_trusted_contact_recipient: bool = false
+    pub app_id: str
+    pub listing_dev_agent_id: str
+    pub listing_seq: u64
+    pub listing_ant_id: str
+    pub listing_sha256: str
+}
+
+@derive(Eq, Show)
+pub struct DmThreadSnapshot {
+    pub peer_agent_id: str
+    pub history: Option<x0x_base.dm.HistoryResult> = .None
+    pub held_requests: Vec<x0x_base.dm.HeldDirectRequest> = []
+    pub error: str = ""
+}
+
+@derive(Eq, Show)
+pub enum DmActionResult {
+    Sent {
+        recipient_agent_id: str
+        logical_id: str
+        kind: DmPayloadKind
+        outcome: x0x_base.dm.SendOutcome
+        summary: str
+    }
+    ReceiptChecked {
+        info: x0x_base.dm.ReceiptInfo
+        summary: str
+    }
+    QueuedCancelled {
+        logical_id: str
+        summary: str
+    }
+    RequestAcceptedOnce {
+        request_id: str
+        peer_agent_id: str
+        summary: str
+    }
+    RequestDropped {
+        request_id: str
+        peer_agent_id: str
+        summary: str
+    }
+    SendFailed {
+        logical_id: str
+        recipient_agent_id: str = ""
+        outcome_unknown: bool = false
+        summary: str
+    }
+    Blocked(str)
+    Failed(str)
+}
+
+@derive(Eq, Show)
+pub enum ActionRequest {
+    DownloadAndVerify { app: x0x_app_store.catalog.AppListing, trust_complete: bool = true }
+    InstallVerified { app: x0x_app_store.catalog.AppListing, archive_path: str, trust_complete: bool = true }
+    CheckUpdatesAndAutoInstallX0x
+    InspectLocalArchive { archive_path: str }
+    QuoteArchiveCost { archive_path: str, quoted_at: u64 = 0 }
+    RecordSeenPayoutAddr {
+        dev_agent_id: str
+        app_id: str
+        payout_addr: str
+        seen_at: u64
+    }
+    PublishListingPoc {
+        topic: str
+        manifest: x0x_app_store.manifest.AppManifest
+        user_confirmed: bool
+    }
+    JoinStore {
+        topic: str
+        user_confirmed: bool
+    }
+    PublishAttestation {
+        app: x0x_app_store.catalog.AppListing
+        preview: x0x_app_store.publish.AttestationPreview
+        user_confirmed: bool
+    }
+    PublishHeartbeat {
+        app: x0x_app_store.catalog.AppListing
+        preview: x0x_app_store.publish.HeartbeatPreview
+        user_confirmed: bool
+    }
+    SendDm {
+        app: x0x_app_store.catalog.AppListing
+        preview: DmPreview
+        trusted_contacts: Vec<x0x_base.stores.Contact>
+        revoked_ids: Vec<str>
+        user_confirmed: bool
+    }
+    CheckDmReceipt {
+        logical_id: str
+        recipient_agent_id: str
+    }
+    CancelQueuedDm {
+        logical_id: str
+        recipient_agent_id: str
+    }
+    AcceptHeldDmOnce {
+        request_id: str
+        peer_agent_id: str
+    }
+    DropHeldDm {
+        request_id: str
+        peer_agent_id: str
+    }
+}
+
+@derive(Eq, Show)
+pub enum ActionStatus {
+    Idle
+    Working(str)
+    VerifiedReady {
+        app_id: str
+        dev_agent_id: str
+        target: str
+        seq: u64
+        archive_path: str
+        sha256: str
+        byte_size: u64
+        summary: str
+    }
+    Installed {
+        app_id: str
+        install_dir: str
+        summary: str
+    }
+    StoreJoined {
+        topic: str
+        summary: str
+    }
+    AttestationPublished {
+        topic: str
+        key: str
+        summary: str
+    }
+    HeartbeatPublished {
+        topic: str
+        key: str
+        summary: str
+    }
+    ArchiveInspected {
+        inspection: x0x_app_store.payments.ArchiveInspection
+        summary: str
+    }
+    CostQuoted {
+        bound: x0x_app_store.payments.BoundCostQuote
+        summary: str
+    }
+    PayoutPinRecorded {
+        store: x0x_app_store.payments.PayoutPinStore
+        status: x0x_app_store.payments.PayoutPinFileStatus
+        summary: str
+    }
+    PayoutPinRecordFailed {
+        status: x0x_app_store.payments.PayoutPinFileStatus
+        summary: str
+    }
+    DmAction(DmActionResult)
+    Blocked(str)
+    Info(str)
+    Failed(str)
+}
+
+/// Structured result of `execute_join_store_outcome` distinguishing pre-POST failures
+/// (e.g. transient `/health` error, where the topic should NOT be blocked) from post-POST
+/// or `InvalidJoinPolicy` failures (where the topic MUST be blocked for this session).
+@derive(Eq, Show)
+pub struct JoinStoreOutcome {
+    pub status: ActionStatus
+    pub should_block_topic: bool = false
+}
+
+pub fn dm_result_summary(res: DmActionResult) -> str {
+    match res {
+        .Sent { summary, .. } => x0x_base.text.clean(summary, 220)
+        .ReceiptChecked { summary, .. } => x0x_base.text.clean(summary, 220)
+        .QueuedCancelled { summary, .. } => x0x_base.text.clean(summary, 220)
+        .RequestAcceptedOnce { summary, .. } => x0x_base.text.clean(summary, 220)
+        .RequestDropped { summary, .. } => x0x_base.text.clean(summary, 220)
+        .SendFailed { summary, .. } => x0x_base.text.clean(summary, 220)
+        .Blocked(msg) => x0x_base.text.clean(msg, 200)
+        .Failed(msg) => x0x_base.text.clean(msg, 220)
+    }
+}
+
+/// Returns a clean single-line status message for UI display.
+pub fn status_line(status: ActionStatus) -> str {
+    match status {
+        .Idle => "Ready (PRE-ALPHA: manual download & verify only; apps are never auto-launched)."
+        .Working(msg) => x0x_base.text.clean(msg, 120)
+        .VerifiedReady { summary, .. } => x0x_base.text.clean(summary, 140)
+        .Installed { summary, .. } => x0x_base.text.clean(summary, 140)
+        .StoreJoined { summary, .. } => x0x_base.text.clean(summary, 180)
+        .AttestationPublished { summary, .. } => x0x_base.text.clean(summary, 180)
+        .HeartbeatPublished { summary, .. } => x0x_base.text.clean(summary, 180)
+        .ArchiveInspected { summary, .. } => x0x_base.text.clean(summary, 180)
+        .CostQuoted { summary, .. } => x0x_base.text.clean(summary, 220)
+        .PayoutPinRecorded { summary, .. } => x0x_base.text.clean(summary, 180)
+        .PayoutPinRecordFailed { summary, .. } => x0x_base.text.clean(summary, 180)
+        .DmAction(res) => dm_result_summary(res)
+        .Blocked(msg) => x0x_base.text.clean(msg, 180)
+        .Info(msg) => x0x_base.text.clean(msg, 180)
+        .Failed(msg) => x0x_base.text.clean(msg, 220)
+    }
+}
+
+/// Checks whether a listing is eligible for manual download/install on an explicit `host_target`.
+/// Refuses `Scam` verdicts, seeded pre-alpha fixtures, incomplete trust data, unsupported or
+/// mismatched host targets, and invalid/unsafe manifest fields fail-closed.
+pub fn check_listing_installable_for_host(
+    app: x0x_app_store.catalog.AppListing,
+    trust_complete: bool,
+    host_target: str,
+) -> Result<(), str> {
+    if app.wot_tone == .Flagged {
+        return .Err("Install blocked: trusted reviewer flagged this listing as scam.")
+    }
+    if app.source != .LiveStore {
+        return .Err("Download refused: seeded pre-alpha toy fixtures are not downloadable.")
+    }
+    if !trust_complete {
+        return .Err("Install blocked: trust data is incomplete (contacts, revocations, or reviewer scan failed).")
+    }
+    if !x0x_app_store.manifest.is_64_lower_hex(app.dev_agent_id) {
+        return .Err("Download refused: listing dev_agent_id is not canonical 64-hex.")
+    }
+    if !(x0x_app_store.manifest.check_target(app.target) is .Supported(_)) {
+        return .Err("Download refused: listing target is not a supported v1 native target.")
+    }
+    if !(x0x_app_store.manifest.check_target(host_target) is .Supported(_)) {
+        return .Err("Download refused: host target '${x0x_base.text.clean(host_target, 32)}' is not a supported v1 native target.")
+    }
+    if app.target != host_target {
+        return .Err("Download refused: listing target '${x0x_base.text.clean(app.target, 32)}' does not match host target '${x0x_base.text.clean(host_target, 32)}'.")
+    }
+    if !x0x_app_store.catalog.valid_ant_id(app.ant_id) {
+        return .Err("Download refused: listing ant_id is not canonical 64-hex.")
+    }
+    if !x0x_app_store.manifest.is_64_lower_hex(app.sha256) {
+        return .Err("Download refused: listing sha256 is missing or invalid.")
+    }
+    if app.byte_size == 0 {
+        return .Err("Download refused: listing byte_size is 0.")
+    }
+    if app.byte_size > x0x_base.ant.MAX_DOWNLOAD_BYTES {
+        return .Err("Download refused: listing byte_size exceeds maximum archive size.")
+    }
+    if app.seq == 0 {
+        return .Err("Download refused: listing seq must be >= 1.")
+    }
+    if (try x0x_app_store.manifest.validate_app_id(app.id)).is_err() {
+        return .Err("Download refused: listing app_id is unsafe.")
+    }
+    .Ok(())
+}
+
+/// Checks whether a listing is eligible for manual download/install on the running host.
+/// Refuses `Scam` verdicts, seeded pre-alpha fixtures, incomplete trust data, host target
+/// mismatches, and invalid/unsafe manifest fields fail-closed.
+pub fn check_listing_installable(
+    app: x0x_app_store.catalog.AppListing,
+    trust_complete: bool = true,
+) -> Result<(), str> {
+    check_listing_installable_for_host(app, trust_complete, x0x_app_store.manifest.current_host_target())
+}
+
+/// Returns true iff `status` is `VerifiedReady` for this exact listing identity, sequence,
+/// digest, and byte size.
+pub fn is_verified_for_app(status: ActionStatus, app: x0x_app_store.catalog.AppListing) -> Option<str> {
+    match status {
+        .VerifiedReady { app_id, dev_agent_id, target, seq, archive_path, sha256, byte_size, .. } => {
+            if app_id == app.id
+                && dev_agent_id == app.dev_agent_id
+                && target == app.target
+                && seq == app.seq
+                && sha256 == app.sha256
+                && byte_size == app.byte_size
+            {
+                .Some(archive_path.clone())
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn app_store_root(data_dir: str) -> str {
+    if data_dir.trim().is_empty() { "" } else { std.path.join(data_dir, "app-store") }
+}
+
+priv fn validate_path_namespace(app: x0x_app_store.catalog.AppListing) -> Result<(), str> {
+    if !x0x_app_store.manifest.is_64_lower_hex(app.dev_agent_id) {
+        return .Err("Invalid dev_agent_id path component (must be 64-lower-hex).")
+    }
+    if !(x0x_app_store.manifest.check_target(app.target) is .Supported(_)) {
+        return .Err("Invalid target path component (must be a supported v1 target).")
+    }
+    if (try x0x_app_store.manifest.validate_app_id(app.id)).is_err() {
+        return .Err("Invalid app_id path component.")
+    }
+    if app.seq == 0 {
+        return .Err("Invalid seq path component.")
+    }
+    .Ok(())
+}
+
+/// Computes the namespaced download archive path:
+/// `<data_dir>/app-store/downloads/<dev_agent_id>/<target>/<app_id>-seq<seq>.archive`.
+pub fn namespaced_download_path(data_dir: str, app: x0x_app_store.catalog.AppListing) -> Result<str, str> {
+    let root = app_store_root(data_dir)
+    if root.is_empty() {
+        return .Err("Cannot compute download path: x0x data directory is unset.")
+    }
+    validate_path_namespace(app.clone())?
+    let dl_dir = std.path.join(std.path.join(std.path.join(root, "downloads"), app.dev_agent_id), app.target)
+    .Ok(std.path.join(dl_dir, "${app.id}-seq${app.seq}.archive"))
+}
+
+/// Computes the namespaced app install directory:
+/// `<data_dir>/app-store/installed/<dev_agent_id>/<target>/<app_id>/seq-<seq>`.
+pub fn namespaced_install_dir(data_dir: str, app: x0x_app_store.catalog.AppListing) -> Result<str, str> {
+    let root = app_store_root(data_dir)
+    if root.is_empty() {
+        return .Err("Cannot compute install path: x0x data directory is unset.")
+    }
+    validate_path_namespace(app.clone())?
+    let app_root = std.path.join(
+        std.path.join(std.path.join(std.path.join(root, "installed"), app.dev_agent_id), app.target),
+        app.id,
+    )
+    .Ok(std.path.join(app_root, "seq-${app.seq}"))
+}
+
+/// Picks the best available `ant` executable (`"ant"` on PATH if valid, else `ant_fallback`).
+pub fn resolve_ant_program(ant_fallback: str, env_vars: Vec<(str, str)>) -> str needs { std.sys.Fs, std.sys.Process } {
+    if x0x_base.ant.probe_program_with_env("ant", env_vars.clone()) is .Available(_) {
+        return "ant"
+    }
+    if !ant_fallback.is_empty() && (std.sys.Fs.exists(ant_fallback) ?? false) {
+        if x0x_base.ant.probe_program_with_env(ant_fallback, env_vars) is .Available(_) {
+            return ant_fallback.clone()
+        }
+    }
+    "ant"
+}
+
+/// Read-only Download & Verify (PRE-ALPHA) gated against an explicit `host_target`:
+/// 1. Blocks Scam, seeded fixtures, incomplete trust, and target mismatches before touching
+///    the network or disk.
+/// 2. Downloads into `<data_dir>/app-store/downloads/<dev_agent_id>/<target>/<app_id>-seq<seq>.archive`
+///    via `x0x_base.ant.download_verified_with_env` (read-only, arbitrum-one, scrubbed env,
+///    fresh sibling `.part`, verifies exact byte_size and constant-time SHA-256).
+/// 3. Validates the downloaded archive in pure Blood (`inspect_archive_bytes`) before
+///    marking it ready for explicit user install.
+pub fn execute_download_and_verify_for_host(
+    app: x0x_app_store.catalog.AppListing,
+    data_dir: str,
+    ant_program: str,
+    env_vars: Vec<(str, str)>,
+    trust_complete: bool,
+    host_target: str,
+) -> ActionStatus needs { std.sys.Fs, std.sys.Process } {
+    if check_listing_installable_for_host(app.clone(), trust_complete, host_target) is .Err(reason) {
+        return ActionStatus.Blocked(reason)
+    }
+    let archive_path = match namespaced_download_path(data_dir, app.clone()) {
+        .Ok(p) => p
+        .Err(reason) => return ActionStatus.Failed(reason)
+    }
+    let dl_dir = std.path.parent(archive_path) ?? ""
+    if dl_dir.is_empty() || (try std.sys.Fs.make_dir_all(dl_dir)).is_err() {
+        return ActionStatus.Failed("Failed to create download staging directory.")
+    }
+
+    let verified = match try x0x_base.ant.download_verified_with_env(
+        ant_program,
+        app.ant_id,
+        archive_path.clone(),
+        app.sha256,
+        app.byte_size,
+        env_vars,
+        .ArbitrumOne,
+        false,
+    ) {
+        .Ok(v) => v
+        .Err(err) => return ActionStatus.Failed("Download & verify failed: ${x0x_base.text.clean(std.text.show(err), 110)}")
+    }
+
+    let st = match try std.sys.Fs.lstat(verified.path) {
+        .Ok(s) => s
+        .Err(_) => {
+            let _ = try std.sys.Fs.remove(verified.path)
+            return ActionStatus.Failed("Failed to stat verified archive for inspection.")
+        }
+    }
+    if st.kind != std.sys.FileKind.File {
+        let _ = try std.sys.Fs.remove(verified.path)
+        return ActionStatus.Failed("Archive verification failed: downloaded path is not a regular file.")
+    }
+    if st.len > x0x_base.ant.MAX_DOWNLOAD_BYTES || st.len != app.byte_size {
+        let _ = try std.sys.Fs.remove(verified.path)
+        return ActionStatus.Failed("Archive verification failed: unexpected file size before inspection.")
+    }
+    let bytes = match try std.sys.Fs.read(verified.path) {
+        .Ok(b) => b
+        .Err(_) => {
+            let _ = try std.sys.Fs.remove(verified.path)
+            return ActionStatus.Failed("Failed to read verified archive for inspection.")
+        }
+    }
+    if bytes.len() != app.byte_size || !x0x_base.bootstrap.verify_sha256(bytes.view_of(), app.sha256) {
+        let _ = try std.sys.Fs.remove(verified.path)
+        return ActionStatus.Failed("Archive verification failed after download; file removed.")
+    }
+    let fmt = match x0x_base.archive.detect_format_bytes(bytes.view_of()) {
+        .Some(f) => f
+        .None => {
+            let _ = try std.sys.Fs.remove(verified.path)
+            return ActionStatus.Failed("Archive validation failed: unsupported archive format (expected .tar.gz or .zip).")
+        }
+    }
+    let entries = match try x0x_base.archive.inspect_archive_bytes(fmt, bytes.view_of()) {
+        .Ok(list) => list
+        .Err(err) => {
+            let _ = try std.sys.Fs.remove(verified.path)
+            return ActionStatus.Failed("Archive rejected (${std.text.show(err)}); unverified download removed.")
+        }
+    }
+
+    let short_sha = x0x_base.text.short_id(verified.sha256, 12)
+    ActionStatus.VerifiedReady {
+        app_id: app.id.clone()
+        dev_agent_id: app.dev_agent_id.clone()
+        target: app.target.clone()
+        seq: app.seq
+        archive_path: verified.path.clone()
+        sha256: verified.sha256.clone()
+        byte_size: verified.byte_size
+        summary: "Verified (PRE-ALPHA): ${entries.len()} archive entries, sha256 $short_sha... (${verified.byte_size} B). Click Install to stage."
+    }
+}
+
+/// Read-only Download & Verify (PRE-ALPHA) gated against the running host's target.
+pub fn execute_download_and_verify(
+    app: x0x_app_store.catalog.AppListing,
+    data_dir: str,
+    ant_program: str,
+    env_vars: Vec<(str, str)>,
+    trust_complete: bool = true,
+) -> ActionStatus needs { std.sys.Fs, std.sys.Process } {
+    execute_download_and_verify_for_host(
+        app,
+        data_dir,
+        ant_program,
+        env_vars,
+        trust_complete,
+        x0x_app_store.manifest.current_host_target(),
+    )
+}
+
+/// Explicit Install (PRE-ALPHA) gated against an explicit `host_target`:
+/// 1. Re-checks installability gates (Scam, LiveStore, trust_complete, host target, safe fields).
+/// 2. Refuses if `<data_dir>/app-store/installed/<dev_agent_id>/<target>/<app_id>/seq-<seq>`
+///    already exists (never deletes an existing install).
+/// 3. Stats and reads the archive ONCE into memory, verifies exact `byte_size` and
+///    constant-time SHA-256 on that buffer, and extracts from the exact same buffer into
+///    sibling staging before atomically renaming into `final_dir`.
+/// 4. NEVER auto-launches the installed app.
+pub fn execute_install_verified_for_host(
+    app: x0x_app_store.catalog.AppListing,
+    archive_path: str,
+    data_dir: str,
+    trust_complete: bool,
+    host_target: str,
+) -> ActionStatus needs { std.sys.Fs } {
+    if check_listing_installable_for_host(app.clone(), trust_complete, host_target) is .Err(reason) {
+        return ActionStatus.Blocked(reason)
+    }
+    let final_dir = match namespaced_install_dir(data_dir, app.clone()) {
+        .Ok(p) => p
+        .Err(reason) => return ActionStatus.Failed(reason)
+    }
+    let app_root = std.path.parent(final_dir) ?? ""
+    if app_root.is_empty() {
+        return ActionStatus.Failed("Install failed: cannot determine app install directory.")
+    }
+
+    // Never clobber an existing installation: refuse cleanly if final_dir already exists.
+    match try std.sys.Fs.lstat(final_dir) {
+        .Ok(_) => return ActionStatus.Failed("Install refused: ${x0x_base.text.clean(app.id, 48)} seq ${app.seq} is already installed at $final_dir.")
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+        .Err(_) => return ActionStatus.Failed("Install failed: cannot inspect install destination.")
+    }
+
+    if (try x0x_base.ant.validate_cli_path(archive_path)).is_err() {
+        return ActionStatus.Failed("Install refused: archive path is unsafe.")
+    }
+    // Stat first to enforce MAX_DOWNLOAD_BYTES and exact byte_size before reading.
+    let st = match try std.sys.Fs.lstat(archive_path) {
+        .Ok(s) => s
+        .Err(_) => return ActionStatus.Failed("Install failed: cannot stat verified archive.")
+    }
+    if st.kind != std.sys.FileKind.File {
+        return ActionStatus.Failed("Install refused: archive path is not a regular file.")
+    }
+    if st.len > x0x_base.ant.MAX_DOWNLOAD_BYTES || st.len != app.byte_size {
+        return ActionStatus.Failed("Install refused: staged archive failed byte-size verification.")
+    }
+
+    // Single read: verify exact byte_size + constant-time SHA-256 and extract from this
+    // exact in-memory buffer (eliminating verify-then-read TOCTOU).
+    let bytes = match try std.sys.Fs.read(archive_path) {
+        .Ok(b) => b
+        .Err(_) => return ActionStatus.Failed("Install failed: cannot read verified archive.")
+    }
+    if bytes.len() != app.byte_size {
+        return ActionStatus.Failed("Install refused: staged archive failed byte-size verification.")
+    }
+    if !x0x_base.bootstrap.verify_sha256(bytes.view_of(), app.sha256) {
+        return ActionStatus.Failed("Install refused: staged archive failed SHA-256 verification.")
+    }
+    let fmt = match x0x_base.archive.detect_format_bytes(bytes.view_of()) {
+        .Some(f) => f
+        .None => return ActionStatus.Failed("Install refused: unsupported archive format.")
+    }
+
+    if (try std.sys.Fs.make_dir_all(app_root)).is_err() {
+        return ActionStatus.Failed("Install failed: cannot create app install directory.")
+    }
+    let stage_dir = match allocate_install_stage_dir(app_root, app.seq) {
+        .Ok(p) => p
+        .Err(reason) => return ActionStatus.Failed(reason)
+    }
+
+    match try x0x_base.archive.extract_archive_bytes(fmt, bytes.view_of(), stage_dir) {
+        .Ok(_) => {}
+        .Err(err) => {
+            let _ = try std.sys.Fs.remove_tree(stage_dir)
+            return ActionStatus.Failed("Install refused: archive extraction failed (${std.text.show(err)}).")
+        }
+    }
+
+    // Re-check final_dir does not exist right before atomic rename (never remove_tree(final_dir)).
+    match try std.sys.Fs.lstat(final_dir) {
+        .Ok(_) => {
+            let _ = try std.sys.Fs.remove_tree(stage_dir)
+            return ActionStatus.Failed("Install refused: ${x0x_base.text.clean(app.id, 48)} seq ${app.seq} is already installed at $final_dir.")
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+        .Err(_) => {
+            let _ = try std.sys.Fs.remove_tree(stage_dir)
+            return ActionStatus.Failed("Install failed: cannot inspect install destination.")
+        }
+    }
+
+    if (try std.sys.Fs.rename(stage_dir, final_dir)).is_err() {
+        let _ = try std.sys.Fs.remove_tree(stage_dir)
+        return ActionStatus.Failed("Install failed: atomic move into $final_dir failed.")
+    }
+
+    ActionStatus.Installed {
+        app_id: app.id.clone()
+        install_dir: final_dir.clone()
+        summary: "Installed (PRE-ALPHA, NOT auto-launched): $final_dir"
+    }
+}
+
+priv fn allocate_install_stage_dir(app_root: str, seq: u64) -> Result<str, str> needs { std.sys.Fs } {
+    let attempt: u64 = 0
+    while attempt < 64u64 {
+        let (pid, seed) = std.sys.Fs.temp_seed(app_root)
+        let pid_abs: u64 = if pid < 0i32 { (0i64 - pid.to_i64()).to_u64() } else { pid.to_u64() }
+        let cand = std.path.join(app_root, ".stage-seq-$seq-$pid_abs-$seed-$attempt")
+        match try std.sys.Fs.lstat(cand) {
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(move cand)
+            .Ok(_) => { attempt += 1 }
+            .Err(_) => return .Err("Install failed: cannot inspect staging directory.")
+        }
+    }
+    .Err("Install failed: could not allocate unique staging directory.")
+}
+
+/// Explicit Install (PRE-ALPHA) gated against the running host's target.
+pub fn execute_install_verified(
+    app: x0x_app_store.catalog.AppListing,
+    archive_path: str,
+    data_dir: str,
+    trust_complete: bool = true,
+) -> ActionStatus needs { std.sys.Fs } {
+    execute_install_verified_for_host(
+        app,
+        archive_path,
+        data_dir,
+        trust_complete,
+        x0x_app_store.manifest.current_host_target(),
+    )
+}
+
+/// Reports the pre-alpha `x0x` auto-install pin state and App Store self-upgrade state honestly.
+/// Never bypasses `ChecksumPin.UnsetPreAlpha` or `ReleaseKeyPin.UnsetPreAlpha` and makes zero
+/// network requests while unset.
+pub fn execute_check_updates_and_x0x(os: std.os.Os, arch: Option<x0x_base.bootstrap.Arch>) -> ActionStatus {
+    let x0x_msg = x0x_base.bootstrap.pin_status_summary(os, arch)
+    ActionStatus.Info("$x0x_msg | ${x0x_app_store.self_upgrade.PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE} (pre-alpha)")
+}
+
+priv fn format_archive_inspect_error(err: x0x_app_store.payments.PaymentError) -> str {
+    match err {
+        .ArchiveInvalidPath => "archive path is invalid or unsafe."
+        .ArchiveMissing => "archive file was not found."
+        .ArchiveNotRegularFile => "archive path is not a regular file (symlinks and directories are refused)."
+        .ArchiveEmpty => "archive file is empty."
+        .ArchiveTooLarge { actual, limit } => "archive file is too large ($actual B; max $limit B)."
+        .ArchiveReadFailed => "failed to read local archive file."
+        .QuoteInvalid(why) => x0x_base.text.clean(why, 140)
+        _ => "archive inspection failed."
+    }
+}
+
+/// Inspects a local regular archive file off the UI thread (`payments.inspect_local_archive`),
+/// returning its `sha256` and `byte_size`. `ant_id` stays manual; zero network calls.
+pub fn execute_inspect_local_archive(archive_path: str) -> ActionStatus needs { std.sys.Fs } {
+    let trimmed = archive_path.trim()
+    if trimmed.is_empty() {
+        return ActionStatus.Blocked("Provide a local archive path to inspect.")
+    }
+    match try x0x_app_store.payments.inspect_local_archive(trimmed) {
+        .Ok(info) => {
+            let short_sha = x0x_base.text.short_id(info.sha256.clone(), 12)
+            ActionStatus.ArchiveInspected {
+                inspection: info.clone()
+                summary: "Archive inspected locally (ant_id stays manual): ${info.byte_size} B, sha256 $short_sha..."
+            }
+        }
+        .Err(err) => ActionStatus.Failed("Inspect archive failed: ${format_archive_inspect_error(err)}")
+    }
+}
+
+/// Executes read-only `ant file cost` for the Publish POC panel, binding the quote to the
+/// inspected `(path, sha256, byte_size)` and `quoted_at` timestamp (5-minute TTL).
+/// Never uploads, scrubs wallet/EVM env vars, and spends nothing.
+pub fn execute_quote_archive_cost_bound(
+    archive_path: str,
+    ant_program: str,
+    env_vars: Vec<(str, str)>,
+    quoted_at: u64,
+) -> ActionStatus needs { std.sys.Fs, std.sys.Process } {
+    let trimmed = archive_path.trim()
+    if trimmed.is_empty() {
+        return ActionStatus.Blocked("Provide a local archive path for read-only cost quote.")
+    }
+    if quoted_at == 0u64 {
+        return ActionStatus.Failed("Cost quote refused: system clock unavailable for 5-minute quote expiry.")
+    }
+    let inspected = match try x0x_app_store.payments.inspect_local_archive(trimmed.clone()) {
+        .Ok(info) => info
+        .Err(err) => return ActionStatus.Failed("Cost quote failed during local archive inspect: ${format_archive_inspect_error(err)}")
+    }
+    let quote = match try x0x_app_store.publish.quote_archive_cost_readonly(ant_program, trimmed, env_vars) {
+        .Ok(q) => q
+        .Err(err) => return ActionStatus.Failed("Cost quote failed: ${x0x_base.text.clean(std.text.show(err), 110)}")
+    }
+    match try x0x_app_store.payments.bind_cost_quote(inspected, quote, quoted_at) {
+        .Ok(bound) => {
+            let sum = bound.formatted.summary_line.clone()
+            ActionStatus.CostQuoted {
+                bound: move bound
+                summary: move sum
+            }
+        }
+        .Err(err) => ActionStatus.Failed("Cost quote binding failed: ${format_archive_inspect_error(err)}")
+    }
+}
+
+/// Executes read-only `ant file cost` for the Publish POC panel (never uploads, never spends).
+pub fn execute_quote_archive_cost(
+    archive_path: str,
+    ant_program: str,
+    env_vars: Vec<(str, str)>,
+) -> ActionStatus needs { std.sys.Process } {
+    if archive_path.trim().is_empty() {
+        return ActionStatus.Blocked("Provide a local archive path for read-only cost quote.")
+    }
+    match try x0x_app_store.publish.quote_archive_cost_readonly(ant_program, archive_path.trim(), env_vars) {
+        .Ok(q) => ActionStatus.Info(x0x_app_store.publish.format_cost_quote_summary(q))
+        .Err(err) => ActionStatus.Failed("Cost quote failed: ${x0x_base.text.clean(std.text.show(err), 110)}")
+    }
+}
+
+/// Persists a seen payout address atomically to `<data_dir>/app-store/payout-pins.json` off the UI thread.
+/// Called ONLY on explicit user action (confirmed simulated tip or explicit acknowledgement),
+/// never on passive viewing. Refuses to overwrite a corrupt/unreadable pin file.
+pub fn execute_record_seen_payout_addr(
+    data_dir: str,
+    dev_agent_id: str,
+    app_id: str,
+    payout_addr: str,
+    seen_at: u64,
+) -> ActionStatus needs { std.sys.Fs } {
+    match try x0x_app_store.payments.record_seen_payout_addr(data_dir.clone(), dev_agent_id, app_id, payout_addr, seen_at) {
+        .Ok(store) => ActionStatus.PayoutPinRecorded {
+            store: move store
+            status: .Loaded
+            summary: "Saved payout address locally to payout-pins.json."
+        }
+        .Err(_) => {
+            let cur_status = x0x_app_store.payments.load_payout_pins(data_dir).status
+            let msg = if cur_status == .CorruptOrUnreadable {
+                "Warning: payout-pins.json is corrupt or unreadable and was NOT overwritten."
+            } else {
+                "Could not save payout-pins.json locally."
+            }
+            ActionStatus.PayoutPinRecordFailed {
+                status: cur_status
+                summary: move msg
+            }
+        }
+    }
+}
+
+/// Executes explicitly confirmed pre-alpha POC manifest signing & store publishing off the UI thread.
+/// Re-verifies bare `/health` before sending the durable token, NEVER invokes `ant file upload`,
+/// holds no wallet keys, and requires `PutOutcome.Published`.
+pub fn execute_publish_listing_poc(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    topic: str,
+    manifest: x0x_app_store.manifest.AppManifest,
+    user_confirmed: bool,
+) -> ActionStatus needs { http.Client } {
+    if !user_confirmed {
+        return ActionStatus.Blocked("Publish POC refused: explicit confirmation required.")
+    }
+    let ep = match ep_opt {
+        .Some(e) => e
+        .None => return ActionStatus.Blocked("Publish POC blocked: local x0xd is not running.")
+    }
+    if (try x0x_base.daemon.health(ep.clone())).is_err() {
+        return ActionStatus.Failed("Publish POC failed: local x0xd /health verification failed.")
+    }
+    match try x0x_app_store.publish.publish_manifest(ep, topic, manifest, true) {
+        .Ok(pub_res) => ActionStatus.Info(
+            "Published signed manifest POC to ${x0x_base.text.clean(pub_res.topic, 48)} (${pub_res.envelope_bytes_len} B, zero upload/spend)."
+        )
+        .Err(.SavedNotPublished) => ActionStatus.Failed(
+            "Publish POC failed: x0xd saved locally but did not publish to gossip peers (SavedNotPublished)."
+        )
+        .Err(err) => ActionStatus.Failed("Publish POC failed: ${x0x_base.text.clean(std.text.show(err), 110)}")
+    }
+}
+
+/// Executes an explicitly confirmed `POST /stores/<topic>/join` (`self_keyed` ONLY) off the
+/// UI thread after re-verifying bare `/health` and validating `topic` with `publish.validate_topic`.
+/// Verifies via `GET /stores` that `topic` is present with `policy == "self_keyed"`; fails
+/// closed on absence, policy mismatch, or GET failure without claiming the store was left.
+/// Sets `should_block_topic = true` ONLY on `InvalidJoinPolicy` or after `POST /join` was
+/// attempted (NOT on transient pre-POST `/health` failures).
+pub fn execute_join_store_outcome(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    topic: str,
+    user_confirmed: bool,
+) -> JoinStoreOutcome needs { http.Client } {
+    if !user_confirmed {
+        return JoinStoreOutcome {
+            status: ActionStatus.Blocked("Join store refused: explicit confirmation required.")
+            should_block_topic: false
+        }
+    }
+    let trimmed = topic.trim()
+    if (try x0x_app_store.publish.validate_topic(trimmed)).is_err() {
+        return JoinStoreOutcome {
+            status: ActionStatus.Blocked("Join store refused: topic must start with 'x0x/app-store/' and pass strict validation.")
+            should_block_topic: false
+        }
+    }
+    let ep = match ep_opt {
+        .Some(e) => e
+        .None => return JoinStoreOutcome {
+            status: ActionStatus.Blocked("Join store blocked: local x0xd is not running.")
+            should_block_topic: false
+        }
+    }
+    if (try x0x_base.daemon.health(ep.clone())).is_err() {
+        return JoinStoreOutcome {
+            status: ActionStatus.Failed("Join store failed: local x0xd /health verification failed.")
+            should_block_topic: false
+        }
+    }
+    match try x0x_base.stores.join_self_keyed_store_verified(ep, trimmed.clone()) {
+        .Ok(st) => JoinStoreOutcome {
+            status: ActionStatus.StoreJoined {
+                topic: st.topic.clone()
+                summary: "Joined self_keyed store ${x0x_base.text.clean(st.topic, 64)} (verified via GET /stores); refreshing catalog..."
+            }
+            should_block_topic: false
+        }
+        .Err(.InvalidJoinPolicy(detail)) => JoinStoreOutcome {
+            status: ActionStatus.Failed(
+                "Join store verification failed: ${x0x_base.text.clean(detail, 200)}"
+            )
+            should_block_topic: true
+        }
+        .Err(err) => {
+            let post_attempted = match err {
+                .NonLoopbackEndpoint | .BadToken | .InvalidInput(_) => false
+                _ => true
+            }
+            JoinStoreOutcome {
+                status: ActionStatus.Failed(
+                    "Join store failed (x0xd has no leave route; store not scanned for this session): ${x0x_base.text.clean(std.text.show(err), 140)}"
+                )
+                should_block_topic: post_attempted
+            }
+        }
+    }
+}
+
+/// Convenience wrapper returning the `ActionStatus` of `execute_join_store_outcome`.
+pub fn execute_join_store(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    topic: str,
+    user_confirmed: bool,
+) -> ActionStatus needs { http.Client } {
+    execute_join_store_outcome(ep_opt, topic, user_confirmed).status
+}
+
+priv fn review_rating_label(r: x0x_base.wot.Rating) -> str {
+    match r {
+        .Good => "Good"
+        .Caution => "Caution"
+        .Scam => "Scam"
+    }
+}
+
+/// Executes an explicitly confirmed reviewer attestation publish off the UI thread.
+/// Safety invariants:
+/// - Refuses unless `user_confirmed == true` and `app.source == .LiveStore` (seeded never attestable).
+/// - Verifies bare unauthenticated `GET /health` BEFORE any authenticated call.
+/// - Re-fetches local `GET /agent` and refuses on writer `agent_id` mismatch against `preview`.
+/// - Verifies target `topic` is joined with exact `policy == "self_keyed"` via `GET /stores` before PUT.
+/// - Re-computes canonical key and JSON bytes and refuses on any mismatch against `preview`.
+/// - Writes key-prefix-implied value via `stores.put_value` (<= 2048 B, no ML-DSA-65 envelope).
+/// - Requires `PutOutcome.Published`: `SavedNotPublished` is reported as a failure, never as published.
+pub fn execute_publish_attestation(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    app: x0x_app_store.catalog.AppListing,
+    preview: x0x_app_store.publish.AttestationPreview,
+    user_confirmed: bool,
+    now_secs: u64,
+) -> ActionStatus needs { http.Client } {
+    if !user_confirmed {
+        return ActionStatus.Blocked("Attestation refused: explicit confirmation required.")
+    }
+    if app.source != .LiveStore {
+        return ActionStatus.Blocked("Attestation refused: seeded pre-alpha fixtures are not attestable.")
+    }
+    if x0x_app_store.publish.check_preview_fresh(preview.created_at, now_secs) is .Err(why) {
+        return ActionStatus.Blocked("Attestation refused: $why")
+    }
+    if (try x0x_app_store.publish.validate_topic(preview.topic)).is_err() {
+        return ActionStatus.Blocked("Attestation refused: invalid target store topic.")
+    }
+    if preview.topic != app.source_topic.trim() {
+        return ActionStatus.Blocked("Attestation refused: preview topic does not match the selected listing source_topic.")
+    }
+    if preview.ant_id != app.ant_id || preview.sha256 != app.sha256 {
+        return ActionStatus.Blocked("Attestation refused: preview does not match the selected listing digest.")
+    }
+    let ep = match ep_opt {
+        .Some(e) => e
+        .None => return ActionStatus.Blocked("Attestation blocked: local x0xd is not running.")
+    }
+    if (try x0x_base.daemon.health(ep.clone())).is_err() {
+        return ActionStatus.Failed("Attestation failed: local x0xd /health verification failed.")
+    }
+    let local_agent = match try x0x_base.daemon.agent(ep.clone()) {
+        .Ok(info) => info.agent_id
+        .Err(_) => return ActionStatus.Failed("Attestation failed: could not verify local x0xd /agent identity.")
+    }
+    if local_agent != preview.writer_agent_id {
+        return ActionStatus.Failed("Attestation refused: local x0xd agent ID does not match the previewed writer agent ID.")
+    }
+    match try x0x_app_store.publish.verify_self_keyed_store(ep.clone(), preview.topic.clone()) {
+        .Ok(_) => {}
+        .Err(.StoreNotSelfKeyed(detail)) => {
+            return ActionStatus.Failed("Attestation refused: target store must be self_keyed (${x0x_base.text.clean(detail, 140)}).")
+        }
+        .Err(err) => {
+            return ActionStatus.Failed("Attestation refused: failed to verify target store policy via GET /stores (${x0x_base.text.clean(std.text.show(err), 120)}).")
+        }
+    }
+    let expected_key = match try x0x_app_store.publish.attestation_store_key(local_agent.clone(), preview.ant_id.clone(), preview.sha256.clone()) {
+        .Ok(k) => k
+        .Err(_) => return ActionStatus.Failed("Attestation refused: invalid key fields.")
+    }
+    let expected_json = match try x0x_app_store.publish.build_attestation_json(
+        preview.ant_id.clone(),
+        preview.sha256.clone(),
+        preview.rating,
+        preview.funded_by,
+        preview.created_at,
+        preview.note.clone(),
+    ) {
+        .Ok(j) => j
+        .Err(_) => return ActionStatus.Failed("Attestation refused: invalid canonical JSON payload.")
+    }
+    if expected_key != preview.key || expected_json != preview.json_bytes {
+        return ActionStatus.Failed("Attestation refused: preview key or JSON bytes do not match canonical payload.")
+    }
+    let pub_res = try x0x_app_store.publish.publish_attestation(
+        ep,
+        preview.topic.clone(),
+        local_agent,
+        preview.ant_id,
+        preview.sha256,
+        preview.rating,
+        preview.funded_by,
+        preview.created_at,
+        true,
+        preview.note,
+    )
+    match pub_res {
+        .Ok(key) => ActionStatus.AttestationPublished {
+            topic: preview.topic.clone()
+            key: key.clone()
+            summary: "Published ${review_rating_label(preview.rating)} attestation under your agent ID to ${x0x_base.text.clean(preview.topic, 64)} (refreshing catalog...)."
+        }
+        .Err(.SavedNotPublished) => ActionStatus.Failed(
+            "Attestation failed: saved locally, not published to gossip peers (SavedNotPublished)."
+        )
+        .Err(err) => {
+            let clean_err = x0x_base.text.clean(std.text.show(err), 140)
+            ActionStatus.Failed("Attestation failed: $clean_err")
+        }
+    }
+}
+
+/// Executes an explicitly confirmed manual reviewer heartbeat publish off the UI thread.
+/// Safety invariants:
+/// - Refuses unless `user_confirmed == true` and `app.source == .LiveStore`.
+/// - Verifies bare unauthenticated `GET /health` BEFORE any authenticated call.
+/// - Re-fetches local `GET /agent` and refuses on writer `agent_id` mismatch against `preview`.
+/// - Verifies target `topic` is joined with exact `policy == "self_keyed"` via `GET /stores` before PUT.
+/// - Re-computes canonical key and JSON bytes and refuses on any mismatch against `preview`.
+/// - Writes key-prefix-implied value via `stores.put_value` (<= 512 B, no ML-DSA-65 envelope).
+/// - Requires `PutOutcome.Published`: `SavedNotPublished` is reported as a failure, never as published.
+pub fn execute_publish_heartbeat(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    app: x0x_app_store.catalog.AppListing,
+    preview: x0x_app_store.publish.HeartbeatPreview,
+    user_confirmed: bool,
+    now_secs: u64,
+) -> ActionStatus needs { http.Client } {
+    if !user_confirmed {
+        return ActionStatus.Blocked("Heartbeat refused: explicit confirmation required.")
+    }
+    if app.source != .LiveStore {
+        return ActionStatus.Blocked("Heartbeat refused: seeded pre-alpha fixtures are not attestable.")
+    }
+    if x0x_app_store.publish.check_preview_fresh(preview.heartbeat_at, now_secs) is .Err(why) {
+        return ActionStatus.Blocked("Heartbeat refused: $why")
+    }
+    if (try x0x_app_store.publish.validate_topic(preview.topic)).is_err() {
+        return ActionStatus.Blocked("Heartbeat refused: invalid target store topic.")
+    }
+    if preview.topic != app.source_topic.trim() {
+        return ActionStatus.Blocked("Heartbeat refused: preview topic does not match the selected listing source_topic.")
+    }
+    let ep = match ep_opt {
+        .Some(e) => e
+        .None => return ActionStatus.Blocked("Heartbeat blocked: local x0xd is not running.")
+    }
+    if (try x0x_base.daemon.health(ep.clone())).is_err() {
+        return ActionStatus.Failed("Heartbeat failed: local x0xd /health verification failed.")
+    }
+    let local_agent = match try x0x_base.daemon.agent(ep.clone()) {
+        .Ok(info) => info.agent_id
+        .Err(_) => return ActionStatus.Failed("Heartbeat failed: could not verify local x0xd /agent identity.")
+    }
+    if local_agent != preview.writer_agent_id {
+        return ActionStatus.Failed("Heartbeat refused: local x0xd agent ID does not match the previewed writer agent ID.")
+    }
+    match try x0x_app_store.publish.verify_self_keyed_store(ep.clone(), preview.topic.clone()) {
+        .Ok(_) => {}
+        .Err(.StoreNotSelfKeyed(detail)) => {
+            return ActionStatus.Failed("Heartbeat refused: target store must be self_keyed (${x0x_base.text.clean(detail, 140)}).")
+        }
+        .Err(err) => {
+            return ActionStatus.Failed("Heartbeat refused: failed to verify target store policy via GET /stores (${x0x_base.text.clean(std.text.show(err), 120)}).")
+        }
+    }
+    let expected_key = match try x0x_app_store.publish.heartbeat_store_key(local_agent.clone()) {
+        .Ok(k) => k
+        .Err(_) => return ActionStatus.Failed("Heartbeat refused: invalid key fields.")
+    }
+    let expected_json = match try x0x_app_store.publish.build_heartbeat_json(preview.heartbeat_at) {
+        .Ok(j) => j
+        .Err(_) => return ActionStatus.Failed("Heartbeat refused: invalid canonical JSON payload.")
+    }
+    if expected_key != preview.key || expected_json != preview.json_bytes {
+        return ActionStatus.Failed("Heartbeat refused: preview key or JSON bytes do not match canonical payload.")
+    }
+    let pub_res = try x0x_app_store.publish.publish_heartbeat(
+        ep,
+        preview.topic.clone(),
+        local_agent,
+        preview.heartbeat_at,
+        true,
+    )
+    match pub_res {
+        .Ok(key) => ActionStatus.HeartbeatPublished {
+            topic: preview.topic.clone()
+            key: key.clone()
+            summary: "Published heartbeat under your agent ID to ${x0x_base.text.clean(preview.topic, 64)} (refreshing catalog...)."
+        }
+        .Err(.SavedNotPublished) => ActionStatus.Failed(
+            "Heartbeat failed: saved locally, not published to gossip peers (SavedNotPublished)."
+        )
+        .Err(err) => {
+            let clean_err = x0x_base.text.clean(std.text.show(err), 140)
+            ActionStatus.Failed("Heartbeat failed: $clean_err")
+        }
+    }
+}
+
+/// Dispatches an interactive UI action request off the UI thread (filesystem/process actions).
+pub fn run_action(
+    req: ActionRequest,
+    data_dir: str,
+    ant_fallback: str,
+    env_vars: Vec<(str, str)>,
+    os: std.os.Os,
+    arch: Option<x0x_base.bootstrap.Arch>,
+) -> ActionStatus needs { std.sys.Fs, std.sys.Process } {
+    let host_target = match arch {
+        .Some(a) => x0x_app_store.manifest.host_target_for(os, a)
+        .None => ""
+    }
+    match req {
+        .DownloadAndVerify { app, trust_complete } => {
+            if check_listing_installable_for_host(app.clone(), trust_complete, host_target) is .Err(reason) {
+                return ActionStatus.Blocked(reason)
+            }
+            let prog = resolve_ant_program(ant_fallback, env_vars.clone())
+            execute_download_and_verify_for_host(app, data_dir, prog, env_vars, trust_complete, host_target)
+        }
+        .InstallVerified { app, archive_path, trust_complete } => {
+            execute_install_verified_for_host(app, archive_path, data_dir, trust_complete, host_target)
+        }
+        .CheckUpdatesAndAutoInstallX0x => {
+            execute_check_updates_and_x0x(os, arch)
+        }
+        .InspectLocalArchive { archive_path } => {
+            execute_inspect_local_archive(archive_path)
+        }
+        .QuoteArchiveCost { archive_path, quoted_at } => {
+            let prog = resolve_ant_program(ant_fallback, env_vars.clone())
+            if quoted_at > 0u64 {
+                execute_quote_archive_cost_bound(archive_path, prog, env_vars, quoted_at)
+            } else {
+                execute_quote_archive_cost(archive_path, prog, env_vars)
+            }
+        }
+        .RecordSeenPayoutAddr { dev_agent_id, app_id, payout_addr, seen_at } => {
+            execute_record_seen_payout_addr(data_dir, dev_agent_id, app_id, payout_addr, seen_at)
+        }
+        .PublishListingPoc { .. }
+        | .JoinStore { .. }
+        | .PublishAttestation { .. }
+        | .PublishHeartbeat { .. }
+        | .SendDm { .. }
+        | .CheckDmReceipt { .. }
+        | .CancelQueuedDm { .. }
+        | .AcceptHeldDmOnce { .. }
+        | .DropHeldDm { .. } => {
+            ActionStatus.Failed("Requested action requires local x0xd HTTP client.")
+        }
+    }
+}
+
+priv fn str_in_vec(list: Vec<str>, needle: str) -> bool {
+    for item in list {
+        if item == needle { return true }
+    }
+    false
+}
+
+priv fn is_trusted_contact_in(contacts: Vec<x0x_base.stores.Contact>, agent_id: str) -> bool {
+    for c in contacts {
+        if c.agent_id == agent_id && c.trust_level == "trusted" {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates whether a DM recipient is eligible for the selected listing:
+/// - Listing must be `.LiveStore` (seeded fixtures are disabled).
+/// - Listing `dev_agent_id` must be 64 lower hex and NOT revoked.
+/// - Recipient must be 64 lower hex, NOT revoked, and NOT self (`local_agent_id`).
+/// - For `DeveloperMessage`: recipient MUST equal `app.dev_agent_id` (no free-form recipient).
+/// - For `IncidentReport`: recipient MUST be either `app.dev_agent_id` or a trusted contact
+///   already listed by local `x0xd` (read-only; never escalates trust).
+/// Returns `.Ok(is_trusted_contact_recipient)` when allowed.
+pub fn check_dm_recipient_allowed(
+    app: x0x_app_store.catalog.AppListing,
+    kind: DmPayloadKind,
+    recipient_agent_id: str,
+    local_agent_id: str,
+    trusted_contacts: Vec<x0x_base.stores.Contact>,
+    revoked_ids: Vec<str>,
+) -> Result<bool, str> {
+    if app.source != .LiveStore {
+        return .Err("Direct messaging is disabled for seeded pre-alpha toy fixtures.")
+    }
+    if !x0x_base.dm.is_64_lower_hex(app.dev_agent_id) {
+        return .Err("Listing developer agent_id is missing or invalid.")
+    }
+    if str_in_vec(revoked_ids.clone(), app.dev_agent_id) {
+        return .Err("Direct messaging is disabled because this listing's developer is revoked.")
+    }
+    if !x0x_base.dm.is_64_lower_hex(recipient_agent_id) {
+        return .Err("Recipient agent_id is missing or invalid.")
+    }
+    if str_in_vec(revoked_ids, recipient_agent_id) {
+        return .Err("Direct messaging is disabled because the recipient is revoked.")
+    }
+    if local_agent_id.trim().is_empty() {
+        return .Err("Start local x0xd first so your sender agent ID can be verified.")
+    }
+    if !x0x_base.dm.is_64_lower_hex(local_agent_id) {
+        return .Err("Local sender agent_id is invalid.")
+    }
+    if recipient_agent_id == local_agent_id {
+        return .Err("Direct messaging to your own agent ID is disabled.")
+    }
+    if recipient_agent_id == app.dev_agent_id {
+        return .Ok(false)
+    }
+    match kind {
+        .DeveloperMessage => {
+            .Err("Developer DM recipient is locked to the selected listing's dev_agent_id.")
+        }
+        .IncidentReport => {
+            if is_trusted_contact_in(trusted_contacts, recipient_agent_id) {
+                .Ok(true)
+            } else {
+                .Err("Incident report recipient must be the listing's developer or a trusted contact reported by local x0xd.")
+            }
+        }
+    }
+}
+
+/// Builds a two-step preview for a Developer DM (message <= 4096 UTF-8 B, no NUL/reserved
+/// daemon prefix, strictly verbatim so preview text equals sent bytes) without making any
+/// network call. `logical_id` is fixed at preview time.
+pub fn build_developer_dm_preview(
+    app: x0x_app_store.catalog.AppListing,
+    raw_message: str,
+    logical_id: str,
+    created_at: u64,
+    local_agent_id: str,
+    revoked_ids: Vec<str>,
+) -> Result<DmPreview, str> {
+    let is_trusted_recipient = check_dm_recipient_allowed(
+        app.clone(),
+        .DeveloperMessage,
+        app.dev_agent_id.clone(),
+        local_agent_id.clone(),
+        [],
+        revoked_ids,
+    )?
+    if (try x0x_base.dm.validate_logical_id(logical_id.clone())).is_err() {
+        return .Err("Invalid logical_id (must be 1..=128 chars of [a-z0-9-_.:]).")
+    }
+    let trimmed = raw_message.trim()
+    match try x0x_base.dm.validate_dm_message(trimmed.clone()) {
+        .Ok(()) => {}
+        .Err(.MessageTooLarge { len, limit }) => {
+            return .Err("Message is too large ($len UTF-8 bytes; max $limit bytes).")
+        }
+        .Err(.ReservedPayload(why)) => {
+            return .Err("Message refused: ${x0x_base.text.clean(why, 140)}.")
+        }
+        .Err(err) => {
+            return .Err("Invalid message: ${x0x_base.text.clean(std.text.show(err), 140)}.")
+        }
+    }
+    if x0x_base.text.clean(trimmed.clone(), x0x_base.dm.MAX_DM_MESSAGE_BYTES) != trimmed {
+        return .Err("Message refused: control, newline, or hidden Unicode direction/zero-width characters cannot be previewed verbatim.")
+    }
+    let short_dev = x0x_base.text.short_id(app.dev_agent_id, 12)
+    .Ok(DmPreview {
+        kind: .DeveloperMessage
+        sender_agent_id: local_agent_id.clone()
+        recipient_agent_id: app.dev_agent_id.clone()
+        recipient_label: "Developer ($short_dev...)"
+        logical_id: logical_id.clone()
+        message_bytes: move trimmed
+        created_at
+        is_trusted_contact_recipient: is_trusted_recipient
+        app_id: app.id.clone()
+        listing_dev_agent_id: app.dev_agent_id.clone()
+        listing_seq: app.seq
+        listing_ant_id: app.ant_id.clone()
+        listing_sha256: app.sha256.clone()
+    })
+}
+
+/// Builds a two-step preview for an opt-in Incident Report sent over confirmed DM.
+/// Takes explicit crash fields (never a serialized `LaunchRecord`), fails closed on any
+/// detected secret/host-path pattern, caps note to <= 256 chars and JSON to <= 2048 B.
+/// Recipient may be the listing's developer or a chosen trusted contact (read-only).
+pub fn build_incident_dm_preview(
+    app: x0x_app_store.catalog.AppListing,
+    prefill: x0x_app_store.incident.CrashPrefill,
+    raw_note: str,
+    recipient_agent_id: str,
+    recipient_label: str,
+    logical_id: str,
+    created_at: u64,
+    os_name: str,
+    os_arch: str,
+    local_agent_id: str,
+    trusted_contacts: Vec<x0x_base.stores.Contact>,
+    revoked_ids: Vec<str>,
+) -> Result<DmPreview, str> {
+    if prefill.app_id != app.id
+        || prefill.dev_agent_id != app.dev_agent_id
+        || prefill.seq != app.seq
+        || prefill.target != app.target
+        || prefill.ant_id != app.ant_id
+        || prefill.sha256 != app.sha256
+    {
+        return .Err("Crash prefill does not match the selected listing build.")
+    }
+    let is_trusted_recipient = check_dm_recipient_allowed(
+        app.clone(),
+        .IncidentReport,
+        recipient_agent_id.clone(),
+        local_agent_id.clone(),
+        trusted_contacts,
+        revoked_ids,
+    )?
+    if (try x0x_base.dm.validate_logical_id(logical_id.clone())).is_err() {
+        return .Err("Invalid logical_id (must be 1..=128 chars of [a-z0-9-_.:]).")
+    }
+    let (_, json_bytes) = match try x0x_app_store.incident.build_incident_report_json(
+        prefill.app_id,
+        prefill.dev_agent_id,
+        prefill.seq,
+        prefill.target,
+        prefill.ant_id,
+        prefill.sha256,
+        prefill.exit_kind,
+        prefill.exit_value,
+        os_name,
+        os_arch,
+        raw_note,
+    ) {
+        .Ok(pair) => pair
+        .Err(.SensitiveContentDetected(why)) => {
+            return .Err("Incident report refused (fail-closed sensitive content check): ${x0x_base.text.clean(why, 140)}. Remove any paths, tokens, or keys from your note.")
+        }
+        .Err(.PayloadTooLarge { len, limit }) => {
+            return .Err("Incident report exceeds $limit bytes ($len B).")
+        }
+        .Err(err) => {
+            return .Err("Invalid incident report: ${x0x_base.text.clean(std.text.show(err), 140)}.")
+        }
+    }
+    let clean_label = if recipient_label.trim().is_empty() {
+        let short_r = x0x_base.text.short_id(recipient_agent_id, 12)
+        if is_trusted_recipient { "Trusted contact ($short_r...)" } else { "Developer ($short_r...)" }
+    } else {
+        x0x_base.text.clean(recipient_label, 64)
+    }
+    .Ok(DmPreview {
+        kind: .IncidentReport
+        sender_agent_id: local_agent_id.clone()
+        recipient_agent_id: recipient_agent_id.clone()
+        recipient_label: move clean_label
+        logical_id: logical_id.clone()
+        message_bytes: move json_bytes
+        created_at
+        is_trusted_contact_recipient: is_trusted_recipient
+        app_id: app.id.clone()
+        listing_dev_agent_id: app.dev_agent_id.clone()
+        listing_seq: app.seq
+        listing_ant_id: app.ant_id.clone()
+        listing_sha256: app.sha256.clone()
+    })
+}
+
+/// Executes an explicitly confirmed DM or opt-in Incident Report send off the UI thread.
+/// Safety invariants:
+/// - Refuses unless `user_confirmed == true` and `app.source == .LiveStore`.
+/// - Refuses expired previews (`MAX_PREVIEW_AGE_SECS`).
+/// - Re-checks listing identity/digest, recipient eligibility, `logical_id`, payload bounds,
+///   and (for incident reports) `parse_incident_report` + zero sensitive patterns.
+/// - Verifies bare unauthenticated `GET /health` BEFORE any authenticated call.
+/// - Re-fetches live `GET /agent` (refusing self-send), live `GET /identity/revocations`
+///   (failing closed on error or revocation), and (for trusted-contact incident recipients)
+///   live `GET /contacts` (confirming recipient is still trusted; never promotes trust).
+/// - Never calls `POST /agents/connect` automatically; never leaks bearer tokens.
+pub fn execute_send_dm(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    app: x0x_app_store.catalog.AppListing,
+    preview: DmPreview,
+    trusted_contacts: Vec<x0x_base.stores.Contact>,
+    revoked_ids: Vec<str>,
+    user_confirmed: bool,
+    now_secs: u64,
+) -> DmActionResult needs { http.Client } {
+    if !user_confirmed {
+        return DmActionResult.Blocked("DM refused: explicit preview confirmation required.")
+    }
+    if app.source != .LiveStore {
+        return DmActionResult.Blocked("DM refused: seeded pre-alpha fixtures cannot be messaged.")
+    }
+    if x0x_app_store.publish.check_preview_fresh(preview.created_at, now_secs) is .Err(why) {
+        return DmActionResult.Blocked("DM refused: $why")
+    }
+    if preview.app_id != app.id
+        || preview.listing_dev_agent_id != app.dev_agent_id
+        || preview.listing_seq != app.seq
+        || preview.listing_ant_id != app.ant_id
+        || preview.listing_sha256 != app.sha256
+    {
+        return DmActionResult.Blocked("DM refused: target listing changed since preview was created.")
+    }
+    if !x0x_base.dm.is_64_lower_hex(preview.sender_agent_id) {
+        return DmActionResult.Blocked("DM refused: preview missing valid sender_agent_id.")
+    }
+    if (try x0x_base.dm.validate_logical_id(preview.logical_id.clone())).is_err() {
+        return DmActionResult.Blocked("DM refused: invalid logical_id.")
+    }
+    if (try x0x_base.dm.validate_dm_message(preview.message_bytes.clone())).is_err() {
+        return DmActionResult.Blocked("DM refused: message failed client-side size/prefix safety check.")
+    }
+    if x0x_base.text.clean(preview.message_bytes.clone(), x0x_base.dm.MAX_DM_MESSAGE_BYTES) != preview.message_bytes {
+        return DmActionResult.Blocked("DM refused: message bytes are not verbatim displayable (control/hidden Unicode or outer whitespace).")
+    }
+    if preview.kind == .IncidentReport {
+        let rep = match try x0x_app_store.incident.parse_incident_report(preview.message_bytes.clone()) {
+            .Ok(r) => r
+            .Err(_) => return DmActionResult.Blocked("Incident report refused: payload failed strict schema/redaction check.")
+        }
+        if rep.app_id != app.id
+            || rep.dev_agent_id != app.dev_agent_id
+            || rep.seq != app.seq
+            || rep.target != app.target
+            || rep.ant_id != app.ant_id
+            || rep.sha256 != app.sha256
+        {
+            return DmActionResult.Blocked("Incident report refused: parsed report fields do not match the selected listing.")
+        }
+    }
+    let ep = match ep_opt {
+        .Some(e) => e
+        .None => return DmActionResult.Blocked("DM blocked: local x0xd is not running.")
+    }
+    if (try x0x_base.daemon.health(ep.clone())).is_err() {
+        return DmActionResult.SendFailed {
+            logical_id: preview.logical_id.clone()
+            summary: "DM failed: local x0xd /health verification failed."
+        }
+    }
+    let local_agent = match try x0x_base.daemon.agent(ep.clone()) {
+        .Ok(info) => info.agent_id
+        .Err(_) => return DmActionResult.SendFailed {
+            logical_id: preview.logical_id.clone()
+            summary: "DM failed: could not verify local x0xd /agent identity."
+        }
+    }
+    if local_agent != preview.sender_agent_id {
+        return DmActionResult.Blocked("DM refused: local x0xd agent ID changed since preview was created.")
+    }
+    // Check cached/snapshot eligibility first, then live revocations + live contacts (if needed).
+    let expected_trusted = match check_dm_recipient_allowed(
+        app.clone(),
+        preview.kind,
+        preview.recipient_agent_id.clone(),
+        local_agent.clone(),
+        trusted_contacts,
+        revoked_ids,
+    ) {
+        .Ok(flag) => flag
+        .Err(why) => return DmActionResult.Blocked("DM refused: $why")
+    }
+    let rev_resp = match try x0x_base.stores.list_revocations_checked(ep.clone()) {
+        .Ok(r) => r
+        .Err(_) => return DmActionResult.SendFailed {
+            logical_id: preview.logical_id.clone()
+            summary: "DM refused: failed to verify live /identity/revocations."
+        }
+    }
+    if !rev_resp.complete {
+        return DmActionResult.SendFailed {
+            logical_id: preview.logical_id.clone()
+            summary: "DM refused: local x0xd revocations list is incomplete."
+        }
+    }
+    let live_revoked = x0x_base.stores.revoked_agent_ids(rev_resp.records)
+    if str_in_vec(live_revoked.clone(), app.dev_agent_id) || str_in_vec(live_revoked, preview.recipient_agent_id) {
+        return DmActionResult.Blocked("DM refused: developer or recipient is revoked.")
+    }
+    if expected_trusted || preview.is_trusted_contact_recipient {
+        if preview.kind != .IncidentReport {
+            return DmActionResult.Blocked("DM refused: developer DM must target listing dev_agent_id.")
+        }
+        let live_contacts = match try x0x_base.stores.list_contacts(ep.clone()) {
+            .Ok(c) => c
+            .Err(_) => return DmActionResult.SendFailed {
+                logical_id: preview.logical_id.clone()
+                summary: "Incident report refused: failed to verify live /contacts."
+            }
+        }
+        if !is_trusted_contact_in(live_contacts, preview.recipient_agent_id) {
+            return DmActionResult.Blocked("Incident report refused: recipient is no longer a trusted contact.")
+        }
+    }
+
+    match try x0x_base.dm.send_dm_text(
+        ep,
+        preview.recipient_agent_id.clone(),
+        preview.message_bytes.clone(),
+        preview.logical_id.clone(),
+    ) {
+        .Ok(outcome) => {
+            let summary = x0x_base.dm.format_send_outcome(outcome.clone())
+            DmActionResult.Sent {
+                recipient_agent_id: preview.recipient_agent_id.clone()
+                logical_id: preview.logical_id.clone()
+                kind: preview.kind
+                outcome: move outcome
+                summary: move summary
+            }
+        }
+        .Err(.TransportError(why)) => {
+            let lid = x0x_base.text.clean(preview.logical_id.clone(), 64)
+            let clean_why = x0x_base.text.clean(why, 100)
+            DmActionResult.SendFailed {
+                logical_id: preview.logical_id.clone()
+                recipient_agent_id: preview.recipient_agent_id.clone()
+                outcome_unknown: true
+                summary: "DM delivery outcome unknown ($clean_why): local x0xd may still deliver it. Check receipt or retry with logical_id '$lid'."
+            }
+        }
+        .Err(err) => {
+            DmActionResult.SendFailed {
+                logical_id: preview.logical_id.clone()
+                recipient_agent_id: preview.recipient_agent_id.clone()
+                outcome_unknown: false
+                summary: "DM send failed: ${x0x_base.text.clean(std.text.show(err), 160)}"
+            }
+        }
+    }
+}
+
+/// Fetches DM history and held inbound requests for `peer_agent_id` after verifying bare `/health`.
+pub fn execute_refresh_dm_thread(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    peer_agent_id: str,
+) -> DmThreadSnapshot needs { http.Client } {
+    if !x0x_base.dm.is_64_lower_hex(peer_agent_id) {
+        return DmThreadSnapshot {
+            peer_agent_id: ""
+            error: "Invalid peer agent_id."
+        }
+    }
+    let ep = match ep_opt {
+        .Some(e) => e
+        .None => return DmThreadSnapshot {
+            peer_agent_id: peer_agent_id.clone()
+            error: "Local x0xd is not running."
+        }
+    }
+    if (try x0x_base.daemon.health(ep.clone())).is_err() {
+        return DmThreadSnapshot {
+            peer_agent_id: peer_agent_id.clone()
+            error: "Local x0xd /health verification failed."
+        }
+    }
+    let err_msg = ""
+    let history_opt: Option<x0x_base.dm.HistoryResult> = match try x0x_base.dm.get_dm_history(ep.clone(), peer_agent_id.clone(), x0x_base.dm.MAX_HISTORY_LIMIT) {
+        .Ok(h) => .Some(move h)
+        .Err(err) => {
+            err_msg = "History load failed: ${x0x_base.text.clean(std.text.show(err), 140)}"
+            .None
+        }
+    }
+    let held: Vec<x0x_base.dm.HeldDirectRequest> = match try x0x_base.dm.list_held_requests(ep, peer_agent_id.clone(), 50) {
+        .Ok(list) => move list
+        .Err(err) => {
+            if err_msg.is_empty() {
+                err_msg = "Held requests load failed: ${x0x_base.text.clean(std.text.show(err), 140)}"
+            }
+            []
+        }
+    }
+    DmThreadSnapshot {
+        peer_agent_id: peer_agent_id.clone()
+        history: move history_opt
+        held_requests: move held
+        error: move err_msg
+    }
+}
+
+/// Checks a DM receipt via `GET /direct/receipts/:logical_id?agent_id=<recipient>` after bare `/health`.
+pub fn execute_check_dm_receipt(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    logical_id: str,
+    recipient_agent_id: str,
+) -> DmActionResult needs { http.Client } {
+    let ep = match ep_opt {
+        .Some(e) => e
+        .None => return DmActionResult.Blocked("Receipt check blocked: local x0xd is not running.")
+    }
+    if (try x0x_base.daemon.health(ep.clone())).is_err() {
+        return DmActionResult.Failed("Receipt check failed: local x0xd /health verification failed.")
+    }
+    match try x0x_base.dm.get_receipt(ep, logical_id.clone(), recipient_agent_id) {
+        .Ok(info) => {
+            let reason_part = match info.reason.clone() {
+                .Some(r) => " (reason: $r)"
+                .None => ""
+            }
+            let summary = "Receipt for ${x0x_base.text.clean(info.logical_id, 64)}: ${info.status}$reason_part"
+            DmActionResult.ReceiptChecked { info: move info, summary: move summary }
+        }
+        .Err(err) => DmActionResult.Failed("Receipt check failed: ${x0x_base.text.clean(std.text.show(err), 160)}")
+    }
+}
+
+/// Cancels a queued DM send via `DELETE /direct/receipts/:logical_id?agent_id=<recipient>` after bare `/health`.
+pub fn execute_cancel_queued_dm(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    logical_id: str,
+    recipient_agent_id: str,
+) -> DmActionResult needs { http.Client } {
+    let ep = match ep_opt {
+        .Some(e) => e
+        .None => return DmActionResult.Blocked("Cancel queued DM blocked: local x0xd is not running.")
+    }
+    if (try x0x_base.daemon.health(ep.clone())).is_err() {
+        return DmActionResult.Failed("Cancel queued DM failed: local x0xd /health verification failed.")
+    }
+    match try x0x_base.dm.cancel_queued_dm(ep, logical_id.clone(), recipient_agent_id) {
+        .Ok(info) => DmActionResult.QueuedCancelled {
+            logical_id: info.logical_id.clone()
+            summary: "Cancelled queued DM (${x0x_base.text.clean(info.logical_id, 64)})."
+        }
+        .Err(err) => DmActionResult.Failed("Cancel queued DM failed: ${x0x_base.text.clean(std.text.show(err), 160)}")
+    }
+}
+
+/// Accepts one held inbound DM request once (`trust_sender: false, accept_all_from_sender: false`).
+/// NEVER promotes contact trust.
+pub fn execute_accept_held_dm_once(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    request_id: str,
+    peer_agent_id: str,
+) -> DmActionResult needs { http.Client } {
+    let ep = match ep_opt {
+        .Some(e) => e
+        .None => return DmActionResult.Blocked("Accept DM blocked: local x0xd is not running.")
+    }
+    if (try x0x_base.daemon.health(ep.clone())).is_err() {
+        return DmActionResult.Failed("Accept DM failed: local x0xd /health verification failed.")
+    }
+    match try x0x_base.dm.accept_held_request_once(ep, request_id.clone()) {
+        .Ok(acc) => {
+            if acc.sender_agent_id.is_empty() || acc.sender_agent_id != peer_agent_id {
+                return DmActionResult.Failed("Accept DM warning: x0xd already accepted the request, but the reply sender did not match the selected peer.")
+            }
+            DmActionResult.RequestAcceptedOnce {
+                request_id: request_id.clone()
+                peer_agent_id: peer_agent_id.clone()
+                summary: "Accepted held reply once (local contact created at Unknown trust; trust not raised; refreshing history...)."
+            }
+        }
+        .Err(err) => DmActionResult.Failed("Accept DM failed: ${x0x_base.text.clean(std.text.show(err), 160)}")
+    }
+}
+
+/// Drops one held inbound DM request (`block_sender: false`).
+pub fn execute_drop_held_dm(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    request_id: str,
+    peer_agent_id: str,
+) -> DmActionResult needs { http.Client } {
+    let ep = match ep_opt {
+        .Some(e) => e
+        .None => return DmActionResult.Blocked("Drop DM blocked: local x0xd is not running.")
+    }
+    if (try x0x_base.daemon.health(ep.clone())).is_err() {
+        return DmActionResult.Failed("Drop DM failed: local x0xd /health verification failed.")
+    }
+    match try x0x_base.dm.drop_held_request(ep, request_id.clone()) {
+        .Ok(_) => DmActionResult.RequestDropped {
+            request_id: request_id.clone()
+            peer_agent_id: peer_agent_id.clone()
+            summary: "Dropped held reply (sender not blocked)."
+        }
+        .Err(err) => DmActionResult.Failed("Drop DM failed: ${x0x_base.text.clean(std.text.show(err), 160)}")
+    }
+}

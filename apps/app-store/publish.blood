@@ -1,0 +1,607 @@
+/// Developer manifest signing, store publishing, attestation/heartbeat publishing, and
+/// read-only cost quote helpers for `apps/app-store` (pre-alpha POC).
+///
+/// Safety invariants:
+/// - Every write action requires explicit `user_confirmed == true` before touching `/agent/sign`
+///   or `PUT /stores/:topic/:key`.
+/// - Manifests are canonical 11-field `AppManifest` v1 JSON validated with `manifest.validate`,
+///   signed via `x0x_base.identity.sign_payload` (which validates response fields and self-verifies
+///   via `POST /agent/verify`), and stored as `SignedManifestEnvelope` at
+///   `<agent64>/manifest/<app_id>/<target>` via `x0x_base.stores.put_signed_envelope`.
+/// - Attestations (`<agent64>/attestation/<ant_id>/<sha256>`) and heartbeats (`<agent64>/heartbeat`)
+///   are published via `x0x_base.stores.put_value`.
+/// - Every store write requires `PutOutcome.Published`: `SavedNotPublished` (HTTP 202 or
+///   `published: false`) is reported honestly as `PublishError.SavedNotPublished`.
+/// - ZERO mainnet upload capability in v1: this module NEVER invokes `ant file upload`, holds no
+///   wallet keys, and performs read-only `ant file cost` quotes only.
+namespace x0x_app_store.publish
+
+pub const POC_PAYMENT_NOTICE: str = "PRE-ALPHA POC: read-only cost quote only. No Autonomi upload is executed, no wallet keys are held, and zero spend occurs."
+
+pub const MAX_ATTESTATION_NOTE_CHARS: u64 = 256
+pub const MAX_PREVIEW_AGE_SECS: u64 = 300
+pub const MAX_PREVIEW_FUTURE_SKEW_SECS: u64 = 60
+
+/// Verifies that a preview timestamp `preview_ts` is fresh relative to `now_secs`
+/// (within `MAX_PREVIEW_AGE_SECS` in the past and `MAX_PREVIEW_FUTURE_SKEW_SECS` in the future).
+/// Fails closed if either timestamp is 0.
+pub fn check_preview_fresh(preview_ts: u64, now_secs: u64) -> Result<(), str> {
+    if preview_ts == 0 || now_secs == 0 {
+        return .Err("Preview timestamp or system clock is unavailable; re-preview before confirming.")
+    }
+    if now_secs > preview_ts && (now_secs - preview_ts) > MAX_PREVIEW_AGE_SECS {
+        return .Err("Preview expired (older than ${MAX_PREVIEW_AGE_SECS}s). Re-preview before confirming.")
+    }
+    if preview_ts > now_secs && (preview_ts - now_secs) > MAX_PREVIEW_FUTURE_SKEW_SECS {
+        return .Err("Preview timestamp is ahead of current clock; re-preview before confirming.")
+    }
+    .Ok(())
+}
+
+@derive(Eq, Show)
+pub enum PublishError {
+    NotConfirmed
+    InvalidTopic(str)
+    InvalidManifest(x0x_app_store.manifest.ManifestError)
+    InvalidPayoutAddr(x0x_app_store.payments.PayoutAddrError)
+    InvalidRecoveryKey(x0x_app_store.payments.RecoveryKeyError)
+    InvalidInput(str)
+    SeededListingNotAttestable
+    StoreNotSelfKeyed(str)
+    WriterAgentMismatch { expected: str, actual: str }
+    PreviewMismatch(str)
+    PayloadTooLarge { len: u64, limit: u64 }
+    SignFailed(x0x_base.identity.SignError)
+    StoreFailed(x0x_base.stores.StoreError)
+    SavedNotPublished
+    AntCostFailed(x0x_base.ant.AntError)
+}
+
+@derive(Eq, Show)
+pub struct AttestationPreview {
+    pub topic: str
+    pub key: str
+    pub writer_agent_id: str
+    pub ant_id: str
+    pub sha256: str
+    pub rating: x0x_base.wot.Rating
+    pub funded_by: x0x_base.wot.FundedBy
+    pub created_at: u64
+    pub note: Option<str> = .None
+    pub json_bytes: str
+    pub is_self_vote: bool = false
+}
+
+@derive(Eq, Show)
+pub struct HeartbeatPreview {
+    pub topic: str
+    pub key: str
+    pub writer_agent_id: str
+    pub heartbeat_at: u64
+    pub json_bytes: str
+}
+
+@derive(Eq, Show)
+pub struct PublishedListing {
+    pub topic: str
+    pub key: str
+    pub manifest: x0x_app_store.manifest.AppManifest
+    pub envelope: x0x_app_store.live.SignedManifestEnvelope
+    pub envelope_bytes_len: u64
+}
+
+/// Validates an app-store topic (`x0x/app-store/<non-empty-safe-suffix>`).
+pub fn validate_topic(topic: str) fails { PublishError } {
+    let trimmed = topic.trim()
+    if trimmed != topic || !x0x_app_store.live.is_app_store_topic(topic) {
+        fail PublishError.InvalidTopic("topic must start with 'x0x/app-store/' with no surrounding whitespace")
+    }
+    if topic.len() <= 14 || topic.len() > 128 {
+        fail PublishError.InvalidTopic("topic suffix must be 1..=114 characters")
+    }
+    for i in 0..topic.len() {
+        let b = topic.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == '/'
+        if !ok {
+            fail PublishError.InvalidTopic("topic contains disallowed character")
+        }
+    }
+    if topic.contains("..") || topic.contains("//") || topic.byte(topic.len() - 1) == '/' {
+        fail PublishError.InvalidTopic("topic must not contain '..', '//', or trailing '/'")
+    }
+}
+
+priv fn validate_optional_publish_payout(payout_addr: Option<str>) -> Option<str> fails { PublishError } {
+    match payout_addr {
+        .None => .None
+        .Some(raw) => {
+            let valid = try { x0x_app_store.payments.validate_payout_addr(raw)? } catch {
+                err => fail PublishError.InvalidPayoutAddr(err)
+            }
+            .Some(move valid)
+        }
+    }
+}
+
+priv fn validate_optional_publish_recovery_key(recovery_key: Option<str>) -> Option<str> fails { PublishError } {
+    match recovery_key {
+        .None => .None
+        .Some(raw) => {
+            let valid = try { x0x_app_store.payments.validate_publish_recovery_key(raw)? } catch {
+                err => fail PublishError.InvalidRecoveryKey(err)
+            }
+            .Some(move valid)
+        }
+    }
+}
+
+/// Builds and validates a canonical 11-field `AppManifest` v1.
+/// Strictly validates optional `payout_addr` via `payments.validate_payout_addr`
+/// (never echoing rejected input) and optional `recovery_key` via
+/// `payments.validate_publish_recovery_key` (refusing > 128 chars or dirty chars instead
+/// of silently truncating).
+pub fn build_canonical_manifest(
+    app_id: str,
+    dev_agent_id: str,
+    version: str,
+    seq: u64,
+    target: str,
+    ant_id: str,
+    sha256: str,
+    byte_size: u64,
+    expiry: u64,
+    recovery_key: Option<str> = .None,
+    payout_addr: Option<str> = .None,
+) -> x0x_app_store.manifest.AppManifest fails { PublishError } {
+    let checked_payout = validate_optional_publish_payout(payout_addr)?
+    let checked_recovery = validate_optional_publish_recovery_key(recovery_key)?
+    let raw = x0x_app_store.manifest.AppManifest {
+        app_id: app_id.clone()
+        dev_agent_id: dev_agent_id.clone()
+        version: version.clone()
+        seq
+        target: target.clone()
+        ant_id: ant_id.clone()
+        sha256: sha256.clone()
+        byte_size
+        recovery_key: move checked_recovery
+        payout_addr: move checked_payout
+        expiry
+    }
+    try { x0x_app_store.manifest.validate(move raw)? } catch {
+        err => fail PublishError.InvalidManifest(err)
+    }
+}
+
+/// Encodes a validated `AppManifest` v1 to its exact canonical JSON representation
+/// (all 11 fields in canonical struct order, bounded by `MAX_SIGNED_MANIFEST_PAYLOAD_BYTES`,
+/// and round-trip checked with `manifest.parse`).
+pub fn canonical_manifest_json(m: x0x_app_store.manifest.AppManifest) -> str fails { PublishError } {
+    let _ = validate_optional_publish_payout(m.payout_addr.clone())?
+    let _ = validate_optional_publish_recovery_key(m.recovery_key.clone())?
+    let validated = try { x0x_app_store.manifest.validate(m.clone())? } catch {
+        err => fail PublishError.InvalidManifest(err)
+    }
+    let json_text = std.json.encode<x0x_app_store.manifest.AppManifest>(validated.clone())
+    if json_text.len() > x0x_app_store.live.MAX_SIGNED_MANIFEST_PAYLOAD_BYTES {
+        fail PublishError.PayloadTooLarge {
+            len: json_text.len()
+            limit: x0x_app_store.live.MAX_SIGNED_MANIFEST_PAYLOAD_BYTES
+        }
+    }
+    // Round-trip verify through the strict deny_unknown_fields parser.
+    let reparsed = try { x0x_app_store.manifest.parse(json_text)? } catch {
+        err => fail PublishError.InvalidManifest(err)
+    }
+    if reparsed != validated {
+        fail PublishError.InvalidInput("canonical manifest JSON failed round-trip equality check")
+    }
+    move json_text
+}
+
+/// Canonical manifest store key: `<dev_agent_id>/manifest/<app_id>/<target>`.
+pub fn manifest_store_key(dev_agent_id: str, app_id: str, target: str) -> str fails { PublishError } {
+    if !x0x_app_store.manifest.is_64_lower_hex(dev_agent_id) {
+        fail PublishError.InvalidInput("dev_agent_id must be 64 lowercase hex")
+    }
+    if (try x0x_app_store.manifest.validate_app_id(app_id)).is_err() {
+        fail PublishError.InvalidInput("app_id is invalid")
+    }
+    if !(x0x_app_store.manifest.check_target(target) is .Supported(_)) {
+        fail PublishError.InvalidInput("target is not a supported v1 native target")
+    }
+    "$dev_agent_id/manifest/$app_id/$target"
+}
+
+/// Canonical attestation store key: `<reviewer_agent_id>/attestation/<ant_id>/<sha256>`.
+pub fn attestation_store_key(reviewer_agent_id: str, ant_id: str, sha256: str) -> str fails { PublishError } {
+    if !x0x_app_store.manifest.is_64_lower_hex(reviewer_agent_id) {
+        fail PublishError.InvalidInput("reviewer_agent_id must be 64 lowercase hex")
+    }
+    if !x0x_app_store.manifest.is_canonical_ant_id(ant_id) {
+        fail PublishError.InvalidInput("ant_id must be canonical bare 64 lowercase hex")
+    }
+    if !x0x_app_store.manifest.is_64_lower_hex(sha256) {
+        fail PublishError.InvalidInput("sha256 must be 64 lowercase hex")
+    }
+    "$reviewer_agent_id/attestation/$ant_id/$sha256"
+}
+
+/// Canonical heartbeat store key: `<reviewer_agent_id>/heartbeat`.
+pub fn heartbeat_store_key(reviewer_agent_id: str) -> str fails { PublishError } {
+    if !x0x_app_store.manifest.is_64_lower_hex(reviewer_agent_id) {
+        fail PublishError.InvalidInput("reviewer_agent_id must be 64 lowercase hex")
+    }
+    "$reviewer_agent_id/heartbeat"
+}
+
+/// Signs a validated canonical `AppManifest` via `POST /agent/sign` (with context
+/// `"x0x-app-store.manifest.v1"` and self-verification via `POST /agent/verify`) and
+/// constructs the canonical `SignedManifestEnvelope` JSON bytes.
+pub fn build_signed_manifest_envelope(
+    ep: x0x_base.daemon.Endpoint,
+    manifest: x0x_app_store.manifest.AppManifest,
+) -> (x0x_app_store.live.SignedManifestEnvelope, Vec<u8>) needs { http.Client } fails { PublishError } {
+    let validated = try { x0x_app_store.manifest.validate(manifest.clone())? } catch {
+        err => fail PublishError.InvalidManifest(err)
+    }
+    let canonical = canonical_manifest_json(validated.clone())?
+    let payload_buf = std.bytes.Bytes.with_capacity(canonical.len())
+    payload_buf.push_str(canonical)
+    let signed = try {
+        x0x_base.identity.sign_payload(
+            ep,
+            x0x_app_store.live.MANIFEST_SIGN_CONTEXT,
+            payload_buf.view_of(),
+            .Some(validated.dev_agent_id.clone()),
+        )?
+    } catch {
+        err => fail PublishError.SignFailed(err)
+    }
+    let env = x0x_app_store.live.SignedManifestEnvelope {
+        payload_b64: signed.payload_b64
+        public_key_b64: signed.public_key_b64
+        signature_b64: signed.signature_b64
+        context: x0x_app_store.live.MANIFEST_SIGN_CONTEXT
+    }
+    let env_json = std.json.encode<x0x_app_store.live.SignedManifestEnvelope>(env.clone())
+    if env_json.len() > x0x_app_store.live.MAX_SIGNED_ENVELOPE_BYTES {
+        fail PublishError.PayloadTooLarge {
+            len: env_json.len()
+            limit: x0x_app_store.live.MAX_SIGNED_ENVELOPE_BYTES
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(env_json.len())
+    out.push_str(env_json)
+    (move env, out.into_vec())
+}
+
+/// Signs and publishes a canonical `AppManifest` as a `SignedManifestEnvelope` at
+/// `<dev_agent_id>/manifest/<app_id>/<target>` using `stores.put_signed_envelope`.
+/// - Refuses with `PublishError.NotConfirmed` unless `user_confirmed == true`.
+/// - Requires `PutOutcome.Published` (`SavedNotPublished` fails honestly).
+pub fn publish_manifest(
+    ep: x0x_base.daemon.Endpoint,
+    topic: str,
+    manifest: x0x_app_store.manifest.AppManifest,
+    user_confirmed: bool,
+) -> PublishedListing needs { http.Client } fails { PublishError } {
+    if !user_confirmed {
+        fail PublishError.NotConfirmed
+    }
+    validate_topic(topic)?
+    let _ = validate_optional_publish_payout(manifest.payout_addr.clone())?
+    let _ = validate_optional_publish_recovery_key(manifest.recovery_key.clone())?
+    let validated = try { x0x_app_store.manifest.validate(manifest.clone())? } catch {
+        err => fail PublishError.InvalidManifest(err)
+    }
+    let key = manifest_store_key(validated.dev_agent_id, validated.app_id, validated.target)?
+    let (env, env_bytes) = build_signed_manifest_envelope(ep.clone(), validated.clone())?
+    let outcome = try {
+        x0x_base.stores.put_signed_envelope(
+            ep,
+            topic,
+            key.clone(),
+            env_bytes.view_of(),
+            .Some("application/json"),
+        )?
+    } catch {
+        err => fail PublishError.StoreFailed(err)
+    }
+    match outcome {
+        .Published => PublishedListing {
+            topic: topic.clone()
+            key: move key
+            manifest: move validated
+            envelope: move env
+            envelope_bytes_len: env_bytes.len()
+        }
+        .SavedNotPublished => fail PublishError.SavedNotPublished
+    }
+}
+
+priv fn rating_str(r: x0x_base.wot.Rating) -> str {
+    match r {
+        .Good => "good"
+        .Caution => "caution"
+        .Scam => "scam"
+    }
+}
+
+priv fn funded_by_str(f: x0x_base.wot.FundedBy) -> str {
+    match f {
+        .Independent => "independent"
+        .Community => "community"
+        .Developer => "developer"
+    }
+}
+
+/// Cleans an optional reviewer attestation note (single-line sanitized, strictly <= 256 chars, idempotent).
+pub fn clean_attestation_note(raw: str) -> Option<str> {
+    let cleaned = x0x_base.text.clean_capped(raw, MAX_ATTESTATION_NOTE_CHARS)
+    if cleaned.is_empty() { .None } else { .Some(move cleaned) }
+}
+
+/// Verifies via `GET /stores` that `topic` is joined on local `x0xd` with exact policy
+/// `"self_keyed"`. Fails closed if `GET /stores` fails, `topic` is absent, or policy differs.
+pub fn verify_self_keyed_store(
+    ep: x0x_base.daemon.Endpoint,
+    topic: str,
+) -> x0x_base.stores.StoreSummary needs { http.Client } fails { PublishError } {
+    validate_topic(topic)?
+    let stores = try { x0x_base.stores.list_stores(ep)? } catch {
+        err => fail PublishError.StoreFailed(err)
+    }
+    for st in stores {
+        if st.topic == topic {
+            if st.policy == "self_keyed" {
+                return st.clone()
+            }
+            fail PublishError.StoreNotSelfKeyed(
+                "store '${x0x_base.text.clean(topic, 96)}' has policy '${x0x_base.text.clean(st.policy, 32)}', expected 'self_keyed'"
+            )
+        }
+    }
+    fail PublishError.StoreNotSelfKeyed(
+        "store '${x0x_base.text.clean(topic, 96)}' is not joined on local x0xd"
+    )
+}
+
+/// Builds canonical `AttestationWire` JSON bounded by `MAX_ATTESTATION_BYTES`.
+pub fn build_attestation_json(
+    ant_id: str,
+    sha256: str,
+    rating: x0x_base.wot.Rating,
+    funded_by: x0x_base.wot.FundedBy = .Independent,
+    created_at: u64 = 0,
+    note: Option<str> = .None,
+) -> str fails { PublishError } {
+    if !x0x_app_store.manifest.is_canonical_ant_id(ant_id) {
+        fail PublishError.InvalidInput("ant_id must be canonical bare 64 lowercase hex")
+    }
+    if !x0x_app_store.manifest.is_64_lower_hex(sha256) {
+        fail PublishError.InvalidInput("sha256 must be 64 lowercase hex")
+    }
+    let clean_note: Option<str> = match note {
+        .Some(raw) => clean_attestation_note(raw)
+        .None => .None
+    }
+    let wire = x0x_app_store.live.AttestationWire {
+        ant_id: ant_id.clone()
+        sha256: sha256.clone()
+        rating: rating_str(rating)
+        funded_by: .Some(funded_by_str(funded_by))
+        created_at: if created_at > 0 { .Some(created_at) } else { .None }
+        note: move clean_note
+    }
+    let json_text = std.json.encode<x0x_app_store.live.AttestationWire>(wire)
+    if json_text.len() > x0x_app_store.live.MAX_ATTESTATION_BYTES {
+        fail PublishError.PayloadTooLarge {
+            len: json_text.len()
+            limit: x0x_app_store.live.MAX_ATTESTATION_BYTES
+        }
+    }
+    move json_text
+}
+
+/// Builds an exact reviewer attestation preview bound to a live listing's `(ant_id, sha256)`
+/// and `source_topic` (refusing seeded fixtures and non-`self_keyed` source policies).
+/// Developer self-votes are flagged (`is_self_vote = true`) as a warning, not blocked.
+pub fn build_attestation_preview(
+    app: x0x_app_store.catalog.AppListing,
+    writer_agent_id: str,
+    rating: x0x_base.wot.Rating,
+    funded_by: x0x_base.wot.FundedBy,
+    created_at: u64,
+    raw_note: str = "",
+) -> AttestationPreview fails { PublishError } {
+    if app.source != .LiveStore {
+        fail PublishError.SeededListingNotAttestable
+    }
+    let topic = app.source_topic.trim()
+    validate_topic(topic)?
+    if app.source_policy != "self_keyed" {
+        let pol = if app.source_policy.is_empty() { "unknown" } else { x0x_base.text.clean(app.source_policy, 32) }
+        fail PublishError.StoreNotSelfKeyed(
+            "listing source store has policy '$pol', expected 'self_keyed'"
+        )
+    }
+    let key = attestation_store_key(writer_agent_id, app.ant_id, app.sha256)?
+    let clean_note = clean_attestation_note(raw_note)
+    let json_bytes = build_attestation_json(
+        app.ant_id,
+        app.sha256,
+        rating,
+        funded_by,
+        created_at,
+        clean_note.clone(),
+    )?
+    let is_self_vote = !app.dev_agent_id.is_empty() && writer_agent_id == app.dev_agent_id
+    AttestationPreview {
+        topic: move topic
+        key: move key
+        writer_agent_id: writer_agent_id.clone()
+        ant_id: app.ant_id.clone()
+        sha256: app.sha256.clone()
+        rating
+        funded_by
+        created_at
+        note: move clean_note
+        json_bytes: move json_bytes
+        is_self_vote
+    }
+}
+
+/// Publishes a reviewer attestation via `stores.put_value` at
+/// `<reviewer_agent_id>/attestation/<ant_id>/<sha256>`.
+/// Requires `user_confirmed == true` and `PutOutcome.Published`.
+pub fn publish_attestation(
+    ep: x0x_base.daemon.Endpoint,
+    topic: str,
+    reviewer_agent_id: str,
+    ant_id: str,
+    sha256: str,
+    rating: x0x_base.wot.Rating,
+    funded_by: x0x_base.wot.FundedBy,
+    created_at: u64,
+    user_confirmed: bool,
+    note: Option<str> = .None,
+) -> str needs { http.Client } fails { PublishError } {
+    if !user_confirmed {
+        fail PublishError.NotConfirmed
+    }
+    validate_topic(topic)?
+    let key = attestation_store_key(reviewer_agent_id, ant_id, sha256)?
+    let json_text = build_attestation_json(ant_id, sha256, rating, funded_by, created_at, note)?
+    let buf = std.bytes.Bytes.with_capacity(json_text.len())
+    buf.push_str(json_text)
+    let outcome = try {
+        x0x_base.stores.put_value(
+            ep,
+            topic,
+            key.clone(),
+            buf.view_of(),
+            .Some("application/json"),
+        )?
+    } catch {
+        err => fail PublishError.StoreFailed(err)
+    }
+    match outcome {
+        .Published => move key
+        .SavedNotPublished => fail PublishError.SavedNotPublished
+    }
+}
+
+/// Builds canonical `HeartbeatWire` JSON bounded by `MAX_HEARTBEAT_BYTES`.
+pub fn build_heartbeat_json(heartbeat_at: u64) -> str fails { PublishError } {
+    if heartbeat_at == 0 {
+        fail PublishError.InvalidInput("heartbeat_at must be > 0")
+    }
+    let json_text = std.json.encode<x0x_app_store.live.HeartbeatWire>(x0x_app_store.live.HeartbeatWire {
+        heartbeat_at
+    })
+    if json_text.len() > x0x_app_store.live.MAX_HEARTBEAT_BYTES {
+        fail PublishError.PayloadTooLarge {
+            len: json_text.len()
+            limit: x0x_app_store.live.MAX_HEARTBEAT_BYTES
+        }
+    }
+    move json_text
+}
+
+/// Builds an exact manual reviewer heartbeat preview targeting a live listing's `source_topic`
+/// (refusing seeded fixtures and non-`self_keyed` source policies).
+pub fn build_heartbeat_preview(
+    app: x0x_app_store.catalog.AppListing,
+    writer_agent_id: str,
+    heartbeat_at: u64,
+) -> HeartbeatPreview fails { PublishError } {
+    if app.source != .LiveStore {
+        fail PublishError.SeededListingNotAttestable
+    }
+    let topic = app.source_topic.trim()
+    validate_topic(topic)?
+    if app.source_policy != "self_keyed" {
+        let pol = if app.source_policy.is_empty() { "unknown" } else { x0x_base.text.clean(app.source_policy, 32) }
+        fail PublishError.StoreNotSelfKeyed(
+            "listing source store has policy '$pol', expected 'self_keyed'"
+        )
+    }
+    let key = heartbeat_store_key(writer_agent_id)?
+    let json_bytes = build_heartbeat_json(heartbeat_at)?
+    HeartbeatPreview {
+        topic: move topic
+        key: move key
+        writer_agent_id: writer_agent_id.clone()
+        heartbeat_at
+        json_bytes: move json_bytes
+    }
+}
+
+/// Publishes a reviewer heartbeat via `stores.put_value` at `<reviewer_agent_id>/heartbeat`.
+/// Requires `user_confirmed == true` and `PutOutcome.Published`.
+pub fn publish_heartbeat(
+    ep: x0x_base.daemon.Endpoint,
+    topic: str,
+    reviewer_agent_id: str,
+    heartbeat_at: u64,
+    user_confirmed: bool,
+) -> str needs { http.Client } fails { PublishError } {
+    if !user_confirmed {
+        fail PublishError.NotConfirmed
+    }
+    validate_topic(topic)?
+    let key = heartbeat_store_key(reviewer_agent_id)?
+    let json_text = build_heartbeat_json(heartbeat_at)?
+    let buf = std.bytes.Bytes.with_capacity(json_text.len())
+    buf.push_str(json_text)
+    let outcome = try {
+        x0x_base.stores.put_value(
+            ep,
+            topic,
+            key.clone(),
+            buf.view_of(),
+            .Some("application/json"),
+        )?
+    } catch {
+        err => fail PublishError.StoreFailed(err)
+    }
+    match outcome {
+        .Published => move key
+        .SavedNotPublished => fail PublishError.SavedNotPublished
+    }
+}
+
+/// Read-only dry-run/POC cost quote via `ant --evm-network arbitrum-one file cost <path> --merkle --json`.
+/// Never invokes upload, scrubs EVM and wallet env vars, and spends nothing.
+pub fn quote_archive_cost_readonly(
+    ant_program: str,
+    archive_path: str,
+    env_vars: Vec<(str, str)>,
+) -> x0x_base.ant.CostQuote needs { std.sys.Process } fails { PublishError } {
+    try {
+        x0x_base.ant.quote_file_cost_with_env(
+            ant_program,
+            archive_path,
+            env_vars,
+            .ArbitrumOne,
+            false,
+            .None,
+        )?
+    } catch {
+        err => fail PublishError.AntCostFailed(err)
+    }
+}
+
+/// Formats a read-only `CostQuote` with exact integer ANT/ETH formatting and an explicit POC notice (zero spend, no upload).
+pub fn format_cost_quote_summary(q: x0x_base.ant.CostQuote) -> str {
+    match try x0x_app_store.payments.format_cost_estimate_breakdown(q.clone()) {
+        .Ok(fmt) => fmt.summary_line
+        .Err(_) => "Estimate only (read-only POC, zero spend): ${q.file_size} B, ${q.chunk_count} chunk(s), 0 ANT listing fee, 0% store cut."
+    }
+}

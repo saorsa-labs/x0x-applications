@@ -37,7 +37,12 @@ GROUPS = [("c1" * 32, "Garden club", "secret", 5), ("c2" * 32, "Town square", "p
 
 
 def count(n):
-    return {"eager": {"bytes": int(n)}, "ihave": {"bytes": int(n / 9)}}
+    return {
+        "eager": {"bytes": int(n * 0.65)},
+        "ihave": {"bytes": int(n * 0.22)},
+        "iwant": {"bytes": int(n * 0.08)},
+        "prune": {"bytes": int(n * 0.05)},
+    }
 
 
 def reply(path):
@@ -53,13 +58,23 @@ def reply(path):
     if path == "/machines/discovered":
         return {"machines": [{"machine_id": m, "nat_type": "FullCone"} for _, m, _ in AGENTS]}
     if path == "/network/status":
-        return {"connected_peers": 9, "avg_rtt_ms": 42, "nat_type": "FullCone"}
+        return {"connected_peers": 9, "direct_connections": 7, "relayed_connections": 2, "avg_rtt_ms": 42, "nat_type": "FullCone", "uptime_secs": int(age) + 7200}
+    if path == "/peers":
+        return {"ok": True, "peers": [{"id": m, "link": "degraded" if i == 4 else "healthy"} for i, (_, m, _) in enumerate(AGENTS[:9])]}
+    if path == "/health":
+        return {"ok": True, "data": {"status": "healthy", "version": "0.65.0", "peers": 9, "send_ready_peers": 9, "uptime_secs": int(age) + 7200, "degraded_reason": None}}
+    if path == "/grants/received":
+        return {"ok": True, "grants": [{"id": "g1", "grantor_agent": AGENTS[0][0], "scope": "dm", "revoked": False}]}
+    if path == "/files/transfers":
+        return {"ok": True, "transfers": []}
+    if path == "/upgrade":
+        return {"ok": True, "update_available": False, "current_version": "0.65.0"}
     if path == "/owner/agents":
         return {"agents": [{"agent_id": AGENTS[2][0], "revoked": False, "label": "workshop", "journal_label": None}]}
     if path == "/owner/machines":
         return {"machines": []}
     if path == "/diagnostics/connectivity":
-        return {"per_peer_transport": [{"peer_id": m, "generation": 1, "udp_rx_bytes": int(age * 900 * (i + 1)), "udp_tx_bytes": int(age * 1500 * (9 - i))} for i, (_, m, _) in enumerate(AGENTS[:9])]}
+        return {"per_peer_transport": [{"peer_id": m, "generation": 1, "rtt_ms": 18 + i * 24, "packet_loss_rate": 0.03 if i == 4 else 0.0, "current_mtu": 1350, "udp_rx_bytes": int(age * 900 * (i + 1)), "udp_tx_bytes": int(age * 1500 * (9 - i))} for i, (_, m, _) in enumerate(AGENTS[:9])]}
     if path == "/diagnostics/gossip":
         topics = [("x0x/caps/v1", 21000), ("x0x.identity.announce.v2", 9000), ("x0x.revocation.v3", 3000), (f"x0x.group.{'c1' * 8}.meta", 1200), ("weather", 600)]
         return {
@@ -151,7 +166,11 @@ def main():
         (data / "api.port").write_text(f"127.0.0.1:{server.server_port}")
         (data / "api-token").write_text(TOKEN)
         env = {**os.environ, "XDG_CONFIG_HOME": tmp}
-        panes = [(out / "traffic.png", ["--traffic"]), (out / "spaces.png", ["--spaces", "--card"])]
+        panes = [
+            (out / "traffic.png", ["--traffic"]),
+            (out / "messages.png", ["--messages"]),
+            (out / "spaces.png", ["--spaces", "--card"]),
+        ]
         for picture, _ in panes:
             picture.unlink(missing_ok=True)
         start = lambda picture, args: subprocess.Popen([program, str(data), *args, "--picture", str(picture)], env=env)

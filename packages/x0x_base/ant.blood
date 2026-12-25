@@ -1,0 +1,805 @@
+/// Read-only and verified `ant` CLI adapter for Autonomi storage.
+///
+/// Safety invariants:
+/// - Network allowlist: ONLY built-in `"arbitrum-one"`, or `"local"` strictly when
+///   `allow_devnet` is explicitly true. `--evm-network` is always passed explicitly.
+/// - Child environment scrubbing: removes `EVM_RPC_URL`, `EVM_PAYMENT_TOKEN_ADDRESS`,
+///   `EVM_PAYMENT_VAULT_ADDRESS`, `EVM_DATA_PAYMENTS_ADDRESS`, and any other `EVM_*` or
+///   `AUTONOMI_EVM_*` override (case-insensitive) from every spawned `ant` process.
+///   Read-only commands also strip `SECRET_KEY` and `AUTONOMI_WALLET_KEY`.
+/// - Verified downloads require canonical bare 64-lowercase-hex `ant_id`, safe destination
+///   path, and post-download verification of BOTH byte size and SHA-256 against the signed
+///   AppManifest (deleting unverified bytes on mismatch).
+/// - Upload command builder is explicitly gated on `user_confirmed: true` and is never
+///   invoked automatically.
+namespace x0x_base.ant
+
+pub const NETWORK_ARBITRUM_ONE: str = "arbitrum-one"
+pub const NETWORK_LOCAL: str = "local"
+
+/// Default probe timeout for `ant --version` (2 seconds).
+pub const PROBE_TIMEOUT_NS: u64 = 2_000_000_000
+/// Default timeout for `ant file cost` / `ant file download` (60 seconds).
+pub const OP_TIMEOUT_NS: u64 = 60_000_000_000
+/// Maximum permitted app archive download size (reuses archive module total cap: 512 MiB).
+pub const MAX_DOWNLOAD_BYTES: u64 = x0x_base.archive.DEFAULT_MAX_TOTAL_BYTES
+
+@derive(Copy, Eq, Show)
+pub enum AntNetwork {
+    ArbitrumOne
+    LocalDevnet
+}
+
+@derive(Eq, Show)
+pub enum AntStatus {
+    Available(str)
+    NotInstalled(str)
+    Trouble(str)
+}
+
+@derive(Eq, Show)
+pub enum AntError {
+    InvalidAntId(str)
+    UnsafePath(str)
+    NetworkRefused(str)
+    UploadNotConfirmed
+    SpawnFailed(str)
+    CommandFailed { code: u8, stderr: str }
+    TimedOut
+    MalformedOutput(str)
+    IoFailed(str)
+    SizeMismatch { actual: u64, expected: u64 }
+    HashMismatch { actual: str, expected: str }
+}
+
+/// JSON shape returned by `ant file cost <path> --merkle --json`
+/// (`ant_core::data::UploadCostEstimate`).
+@derive(std.Json, Eq, Show)
+pub struct CostQuote {
+    pub file_size: u64
+    pub chunk_count: u64
+    pub storage_cost_atto: str
+    pub estimated_gas_cost_wei: str
+    pub payment_mode: Option<str> = .None
+    pub confidence: Option<str> = .None
+}
+
+/// JSON shape returned by `ant file upload <path> --public --merkle --json`.
+@derive(std.Json, Eq, Show)
+pub struct UploadResult {
+    pub address: Option<str> = .None
+    pub mode: Option<str> = .None
+    pub total_chunks: u64 = 0
+    pub chunks_stored: u64 = 0
+    pub chunks_failed: u64 = 0
+    pub size: u64 = 0
+    pub sha256: Option<str> = .None
+    pub storage_cost_atto: Option<str> = .None
+    pub gas_cost_wei: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct ParsedUpload {
+    pub ant_id: str
+    pub byte_size: u64
+    pub sha256: Option<str>
+    pub total_chunks: u64
+    pub chunks_stored: u64
+}
+
+@derive(Eq, Show)
+pub struct VerifiedUpload {
+    pub ant_id: str
+    pub byte_size: u64
+    pub sha256: str
+    pub total_chunks: u64
+    pub chunks_stored: u64
+}
+
+@derive(Eq, Show)
+pub struct VerifiedDownload {
+    pub path: str
+    pub byte_size: u64
+    pub sha256: str
+}
+
+/// Canonical bare 64 lowercase hex `ant_id` check (no `ant::` or `ant://` prefix).
+pub fn is_canonical_ant_id(ant_id: str) -> bool {
+    ant_id.len() == 64 && std.enc.is_lower_hex(ant_id)
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn starts_with_ascii_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if ascii_upper_byte(s.byte(i)) != ascii_upper_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    a.len() == b.len() && starts_with_ascii_ci(a, b)
+}
+
+/// Returns true for any EVM override environment variable that MUST be scrubbed before
+/// spawning `ant` (including `EVM_RPC_URL`, `EVM_PAYMENT_TOKEN_ADDRESS`,
+/// `EVM_PAYMENT_VAULT_ADDRESS`, `EVM_DATA_PAYMENTS_ADDRESS`, and any other `EVM_*` or
+/// `AUTONOMI_EVM_*` variable, case-insensitive).
+pub fn is_scrubbed_evm_env_var(name: str) -> bool {
+    if starts_with_ascii_ci(name, "EVM_") { return true }
+    if starts_with_ascii_ci(name, "AUTONOMI_EVM_") { return true }
+    false
+}
+
+/// Returns true for wallet private-key environment variables stripped on read-only operations.
+pub fn is_wallet_secret_env_var(name: str) -> bool {
+    eq_ascii_ci(name, "SECRET_KEY") || eq_ascii_ci(name, "AUTONOMI_WALLET_KEY")
+}
+
+/// Builds a child `envp` (`KEY=VALUE`) with all `EVM_*` / `AUTONOMI_EVM_*` overrides removed.
+/// When `strip_wallet_secrets` is true (all read-only commands), also strips `SECRET_KEY`
+/// and `AUTONOMI_WALLET_KEY`.
+pub fn scrub_env(vars: Vec<(str, str)>, strip_wallet_secrets: bool = true) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in vars {
+        let (k, v) = pair
+        if k.is_empty() { continue }
+        if is_scrubbed_evm_env_var(k) { continue }
+        if strip_wallet_secrets && is_wallet_secret_env_var(k) { continue }
+        out.push("$k=$v")
+    }
+    out
+}
+
+/// Validates a network name against the strict allowlist:
+/// only `"arbitrum-one"`, or `"local"` when `allow_devnet == true`.
+pub fn parse_network(name: str, allow_devnet: bool) -> AntNetwork fails { AntError } {
+    if name == NETWORK_ARBITRUM_ONE {
+        return .ArbitrumOne
+    }
+    if name == NETWORK_LOCAL {
+        if allow_devnet {
+            return .LocalDevnet
+        }
+        fail AntError.NetworkRefused("network 'local' is only allowed in explicit devnet test mode")
+    }
+    fail AntError.NetworkRefused("unsupported EVM network '$name'; only 'arbitrum-one' is permitted")
+}
+
+/// Converts an `AntNetwork` to the exact `--evm-network` CLI flag value, refusing
+/// `LocalDevnet` unless `allow_devnet == true`.
+pub fn network_flag_value(network: AntNetwork, allow_devnet: bool) -> str fails { AntError } {
+    match network {
+        .ArbitrumOne => NETWORK_ARBITRUM_ONE
+        .LocalDevnet => {
+            if !allow_devnet {
+                fail AntError.NetworkRefused("network 'local' is only allowed in explicit devnet test mode")
+            }
+            NETWORK_LOCAL
+        }
+    }
+}
+
+/// Validates a local filesystem path passed to the `ant` CLI:
+/// non-empty, no control/NUL bytes, does not start with `'-'` (prevents option injection),
+/// and contains no `..` traversal component.
+pub fn validate_cli_path(path: str) fails { AntError } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || trimmed != path {
+        fail AntError.UnsafePath("path must be non-empty without leading/trailing whitespace")
+    }
+    if path.byte(0) == '-' {
+        fail AntError.UnsafePath("path must not start with '-'")
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            fail AntError.UnsafePath("path contains control character")
+        }
+    }
+    // Check path segments across both '/' and '\\' for '..' traversal.
+    let start: u64 = 0
+    for i in 0..=path.len() {
+        let at_end = i == path.len()
+        if at_end || path.byte(i) == '/' || path.byte(i) == '\\' {
+            let seg: view str = path[start..i]
+            if seg == ".." {
+                fail AntError.UnsafePath("path must not contain '..' traversal component")
+            }
+            start = i + 1
+        }
+    }
+}
+
+/// Parses `ant --version` output (e.g. `"ant 0.3.4-beta.2\n"`) into the bare version string.
+pub fn parse_version_output(stdout: str) -> Option<str> {
+    let trimmed = stdout.trim()
+    if trimmed.is_empty() { return .None }
+    let line_end = trimmed.len()
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '\n' || b == '\r' {
+            line_end = i
+            break
+        }
+    }
+    let line: view str = trimmed[0..line_end]
+    let line_str = "$line".trim()
+    if !line_str.starts_with("ant ") { return .None }
+    let rest: view str = line_str[4..line_str.len()]
+    let ver = "$rest".trim()
+    if ver.is_empty() || ver.len() > 64 { return .None }
+    let first = ver.byte(0)
+    if first < '0' || first > '9' { return .None }
+    for i in 0..ver.len() {
+        let b = ver.byte(i)
+        let ok = (b >= '0' && b <= '9')
+            || (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || b == '.'
+            || b == '-'
+            || b == '+'
+        if !ok { return .None }
+    }
+    .Some(ver)
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Parses JSON output from `ant file cost <path> --merkle --json` fail-closed.
+pub fn parse_cost_json(json_text: str) -> CostQuote fails { AntError } {
+    let q = try { std.json.decode<CostQuote>(json_text.trim())? } catch {
+        _ => fail AntError.MalformedOutput("invalid JSON from ant file cost")
+    }
+    if !is_ascii_digits(q.storage_cost_atto) {
+        fail AntError.MalformedOutput("storage_cost_atto is not an unsigned decimal integer")
+    }
+    if !is_ascii_digits(q.estimated_gas_cost_wei) {
+        fail AntError.MalformedOutput("estimated_gas_cost_wei is not an unsigned decimal integer")
+    }
+    move q
+}
+
+/// Parses JSON output from `ant file upload <path> --public --merkle --json` fail-closed.
+/// Requires a canonical 64-lowercase-hex `address`, `chunks_failed == 0`, and non-zero `size`.
+/// Does NOT require `sha256` (e.g. `ant 0.3.4-beta.2` omits it); when present, validates that
+/// it is canonical 64 lowercase hex so callers can cross-check it against the local file hash.
+pub fn parse_upload_json(json_text: str) -> ParsedUpload fails { AntError } {
+    let u = try { std.json.decode<UploadResult>(json_text.trim())? } catch {
+        _ => fail AntError.MalformedOutput("invalid JSON from ant file upload")
+    }
+    if u.chunks_failed != 0u64 {
+        fail AntError.MalformedOutput("ant file upload reported chunks_failed > 0")
+    }
+    let addr = match u.address {
+        .Some(a) => a
+        .None => fail AntError.MalformedOutput("ant file upload JSON missing address")
+    }
+    if !is_canonical_ant_id(addr) {
+        fail AntError.MalformedOutput("ant file upload address is not canonical 64 lowercase hex")
+    }
+    let sha_opt: Option<str> = match u.sha256 {
+        .Some(s) => {
+            if !is_canonical_ant_id(s) {
+                fail AntError.MalformedOutput("ant file upload sha256 is not canonical 64 lowercase hex")
+            }
+            .Some(move s)
+        }
+        .None => .None
+    }
+    if u.size == 0u64 {
+        fail AntError.MalformedOutput("ant file upload size must be > 0")
+    }
+    ParsedUpload {
+        ant_id: move addr
+        byte_size: u.size
+        sha256: move sha_opt
+        total_chunks: u.total_chunks
+        chunks_stored: u.chunks_stored
+    }
+}
+
+pub fn build_version_args() -> Vec<str> {
+    ["--version"]
+}
+
+/// Builds the leading network flags for `ant`.
+/// - Production (`ArbitrumOne`): strictly `["--evm-network", "arbitrum-one"]`; refuses any
+///   `devnet_manifest` parameter fail-closed.
+/// - Local devnet (`LocalDevnet` with `allow_devnet == true`): when `devnet_manifest` is
+///   `.Some(path)`, validates `path` and prepends `["--devnet-manifest", path, "--allow-loopback"]`
+///   before `["--evm-network", "local"]`.
+priv fn network_prefix_args(
+    network: AntNetwork,
+    allow_devnet: bool,
+    devnet_manifest: Option<str>,
+) -> Vec<str> fails { AntError } {
+    let net = network_flag_value(network, allow_devnet)?
+    match devnet_manifest {
+        .None => ["--evm-network", net]
+        .Some(man) => {
+            if network != .LocalDevnet || !allow_devnet {
+                fail AntError.NetworkRefused("devnet_manifest is only allowed when network == LocalDevnet and allow_devnet == true")
+            }
+            validate_cli_path(man)?
+            ["--devnet-manifest", man.clone(), "--allow-loopback", "--evm-network", net]
+        }
+    }
+}
+
+/// Builds argv for `ant [--devnet-manifest <m> --allow-loopback] --evm-network <preset> file cost <path> --merkle --json`.
+pub fn build_cost_args(
+    path: str,
+    network: AntNetwork,
+    allow_devnet: bool,
+    devnet_manifest: Option<str> = .None,
+) -> Vec<str> fails { AntError } {
+    validate_cli_path(path)?
+    let out = network_prefix_args(network, allow_devnet, devnet_manifest)?
+    out.push("file")
+    out.push("cost")
+    out.push(path.clone())
+    out.push("--merkle")
+    out.push("--json")
+    move out
+}
+
+/// Builds argv for `ant [--devnet-manifest <m> --allow-loopback] --evm-network <preset> file download <ant_id> -o <dest> --json`.
+pub fn build_download_args(
+    ant_id: str,
+    dest_path: str,
+    network: AntNetwork,
+    allow_devnet: bool,
+    devnet_manifest: Option<str> = .None,
+) -> Vec<str> fails { AntError } {
+    if !is_canonical_ant_id(ant_id) {
+        fail AntError.InvalidAntId("ant_id must be canonical bare 64 lowercase hex")
+    }
+    validate_cli_path(dest_path)?
+    let out = network_prefix_args(network, allow_devnet, devnet_manifest)?
+    out.push("file")
+    out.push("download")
+    out.push(ant_id.clone())
+    out.push("-o")
+    out.push(dest_path.clone())
+    out.push("--json")
+    move out
+}
+
+/// Explicitly gated upload command builder. Refuses unless `user_confirmed == true`.
+/// Not invoked anywhere in the shipped desktop app.
+pub fn build_upload_args(
+    path: str,
+    network: AntNetwork,
+    allow_devnet: bool,
+    user_confirmed: bool,
+    devnet_manifest: Option<str> = .None,
+) -> Vec<str> fails { AntError } {
+    if !user_confirmed {
+        fail AntError.UploadNotConfirmed
+    }
+    validate_cli_path(path)?
+    let out = network_prefix_args(network, allow_devnet, devnet_manifest)?
+    out.push("file")
+    out.push("upload")
+    out.push(path.clone())
+    out.push("--public")
+    out.push("--merkle")
+    out.push("--json")
+    move out
+}
+
+/// Builds a `std.sys.Command` with scrubbed environment variables and explicit timeout.
+pub fn build_command(
+    program: str,
+    move args: Vec<str>,
+    env_vars: Vec<(str, str)>,
+    timeout_ns: u64,
+    strip_wallet_secrets: bool = true,
+) -> std.sys.Command {
+    std.sys.Command {
+        program: program.clone()
+        args: move args
+        cwd: ""
+        env: .Some(scrub_env(env_vars, strip_wallet_secrets))
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns
+    }
+}
+
+/// Verifies a downloaded file's exact byte size AND constant-time SHA-256 against the
+/// signed AppManifest `(expected_sha256, expected_byte_size)`. Stats the file first and
+/// enforces `MAX_DOWNLOAD_BYTES` so oversized or wrong-sized files are refused without
+/// being fully read into memory. Fails closed on any mismatch.
+pub fn verify_downloaded_file(
+    dest_path: str,
+    expected_sha256: str,
+    expected_byte_size: u64,
+) -> VerifiedDownload needs { std.sys.Fs } fails { AntError } {
+    validate_cli_path(dest_path)?
+    if !is_canonical_ant_id(expected_sha256) {
+        fail AntError.InvalidAntId("expected_sha256 must be 64 lowercase hex")
+    }
+    if expected_byte_size == 0 {
+        fail AntError.SizeMismatch { actual: 0, expected: 0 }
+    }
+    if expected_byte_size > MAX_DOWNLOAD_BYTES {
+        fail AntError.SizeMismatch { actual: expected_byte_size, expected: MAX_DOWNLOAD_BYTES }
+    }
+    let st = try { std.sys.Fs.lstat(dest_path)? } catch {
+        _ => fail AntError.IoFailed("cannot stat downloaded file")
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail AntError.IoFailed("downloaded path is not a regular file")
+    }
+    if st.len > MAX_DOWNLOAD_BYTES {
+        fail AntError.SizeMismatch { actual: st.len, expected: MAX_DOWNLOAD_BYTES }
+    }
+    if st.len != expected_byte_size {
+        fail AntError.SizeMismatch { actual: st.len, expected: expected_byte_size }
+    }
+    let bytes = try { std.sys.Fs.read(dest_path)? } catch {
+        _ => fail AntError.IoFailed("cannot read downloaded file")
+    }
+    let actual_size = bytes.len()
+    if actual_size != expected_byte_size {
+        fail AntError.SizeMismatch { actual: actual_size, expected: expected_byte_size }
+    }
+    let actual_hex = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    if !x0x_base.bootstrap.verify_sha256(bytes.view_of(), expected_sha256) {
+        fail AntError.HashMismatch { actual: move actual_hex, expected: expected_sha256.clone() }
+    }
+    VerifiedDownload {
+        path: dest_path.clone()
+        byte_size: actual_size
+        sha256: move actual_hex
+    }
+}
+
+/// Probes `ant --version` using a caller-supplied environment snapshot (safe to run on
+/// worker threads without touching `std.sys.Env`).
+pub fn probe_program_with_env(
+    program: str,
+    env_vars: Vec<(str, str)>,
+) -> AntStatus needs { std.sys.Process } {
+    if program.trim().is_empty() {
+        return AntStatus.NotInstalled("ant binary path is empty")
+    }
+    let cmd = build_command(program, build_version_args(), env_vars, PROBE_TIMEOUT_NS, true)
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return AntStatus.NotInstalled("ant CLI not found in PATH")
+        .Err(std.sys.IoError { kind: .Denied, .. }) => return AntStatus.Trouble("ant CLI is not executable (permission denied)")
+        .Err(_) => return AntStatus.Trouble("failed to launch ant CLI")
+    }
+    if out.timed_out {
+        return AntStatus.Trouble("ant --version timed out")
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 {
+                return AntStatus.Trouble("ant --version exited with status $code")
+            }
+        }
+        _ => return AntStatus.Trouble("ant --version terminated abnormally")
+    }
+    match parse_version_output(out.stdout) {
+        .Some(ver) => AntStatus.Available(move ver)
+        .None => AntStatus.Trouble("could not parse ant --version output")
+    }
+}
+
+/// Probes `ant` on PATH first, then falls back to `fallback_program` (e.g. `~/.local/bin/ant`)
+/// if present and `ant` on PATH is missing or not Autonomi `ant` (e.g. Apache Ant).
+pub fn probe_with_env(
+    fallback_program: str,
+    env_vars: Vec<(str, str)>,
+) -> AntStatus needs { std.sys.Fs, std.sys.Process } {
+    let first = probe_program_with_env("ant", env_vars.clone())
+    if first is .Available(_) { return first }
+    if !fallback_program.is_empty() {
+        if std.sys.Fs.exists(fallback_program) ?? false {
+            let second = probe_program_with_env(fallback_program, env_vars)
+            if second is .Available(_) || first is .NotInstalled(_) {
+                return second
+            }
+        }
+    }
+    first
+}
+
+pub fn probe_program(program: str) -> AntStatus needs { std.sys.Env, std.sys.Process } {
+    probe_program_with_env(program, std.sys.Env.vars())
+}
+
+/// Computes the standard fallback binary path for `ant` in the user bin directory.
+pub fn default_fallback_path(os: std.os.Os, homes: x0x_base.places.Homes) -> str {
+    let bin_dir = x0x_base.places.user_bin_dir(os, homes)
+    if bin_dir.is_empty() { return "" }
+    match os {
+        .Windows => std.path.join_in(.Windows, bin_dir, "ant.exe")
+        _ => std.path.join_in(.Posix, bin_dir, "ant")
+    }
+}
+
+/// Probes `ant` on PATH first, then falls back to the standard user bin directory
+/// (`~/.local/bin/ant` or `%LOCALAPPDATA%\x0x\bin\ant.exe`) for GUI launches with minimal PATH.
+pub fn probe_default() -> AntStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let fallback = default_fallback_path(std.os.target(), x0x_base.places.homes())
+    probe_with_env(fallback, std.sys.Env.vars())
+}
+
+/// Runs `ant file cost` with a caller-supplied scrubbed environment snapshot (worker-safe).
+pub fn quote_file_cost_with_env(
+    program: str,
+    path: str,
+    env_vars: Vec<(str, str)>,
+    network: AntNetwork = .ArbitrumOne,
+    allow_devnet: bool = false,
+    devnet_manifest: Option<str> = .None,
+) -> CostQuote needs { std.sys.Process } fails { AntError } {
+    let args = build_cost_args(path, network, allow_devnet, devnet_manifest)?
+    let cmd = build_command(program, move args, env_vars, OP_TIMEOUT_NS, true)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        _ => fail AntError.SpawnFailed("failed to execute ant file cost")
+    }
+    if out.timed_out { fail AntError.TimedOut }
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 {
+                fail AntError.CommandFailed { code, stderr: x0x_base.text.clean(out.stderr, 200) }
+            }
+        }
+        _ => fail AntError.SpawnFailed("ant file cost terminated abnormally")
+    }
+    parse_cost_json(out.stdout)?
+}
+
+/// Runs `ant --evm-network <preset> file cost <path> --merkle --json` with scrubbed env.
+pub fn quote_file_cost(
+    program: str,
+    path: str,
+    network: AntNetwork = .ArbitrumOne,
+    allow_devnet: bool = false,
+    devnet_manifest: Option<str> = .None,
+) -> CostQuote needs { std.sys.Env, std.sys.Process } fails { AntError } {
+    quote_file_cost_with_env(program, path, std.sys.Env.vars(), network, allow_devnet, devnet_manifest)?
+}
+
+/// Stats and computes `(byte_size, sha256_hex)` for a local regular file using a bounded read
+/// capped at `MAX_DOWNLOAD_BYTES`. Fails closed on missing, non-regular, empty, or oversized files.
+priv fn hash_local_file_bounded(path: str) -> (u64, str) needs { std.sys.Fs } fails { AntError } {
+    validate_cli_path(path)?
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        _ => fail AntError.IoFailed("cannot stat upload file")
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail AntError.IoFailed("upload path is not a regular file")
+    }
+    if st.len == 0u64 {
+        fail AntError.SizeMismatch { actual: 0u64, expected: 1u64 }
+    }
+    if st.len > MAX_DOWNLOAD_BYTES {
+        fail AntError.SizeMismatch { actual: st.len, expected: MAX_DOWNLOAD_BYTES }
+    }
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        _ => fail AntError.IoFailed("cannot read upload file")
+    }
+    if bytes.len() == 0u64 || bytes.len() > MAX_DOWNLOAD_BYTES {
+        fail AntError.SizeMismatch { actual: bytes.len(), expected: st.len }
+    }
+    if bytes.len() != st.len {
+        fail AntError.SizeMismatch { actual: bytes.len(), expected: st.len }
+    }
+    let hex = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    (bytes.len(), move hex)
+}
+
+/// Local-devnet-ONLY upload helper for the non-shipping devnet proof harness.
+/// Strictly refuses `ArbitrumOne`, refuses `!allow_devnet`, refuses `!user_confirmed`,
+/// and requires a validated `devnet_manifest` path so mainnet spend is impossible by construction.
+/// Computes the SHA-256 locally from the uploaded file bytes (bounded read), verifies `size`
+/// (and `sha256` if `ant` emits it) against the local file, and relies on a subsequent read-back
+/// download + SHA-256 comparison as the authoritative check.
+/// Scrubs `EVM_*` env vars while preserving `SECRET_KEY` for the devnet funded test wallet.
+pub fn upload_file_devnet_with_env(
+    program: str,
+    path: str,
+    devnet_manifest: str,
+    env_vars: Vec<(str, str)>,
+    allow_devnet: bool,
+    user_confirmed: bool,
+) -> VerifiedUpload needs { std.sys.Fs, std.sys.Process } fails { AntError } {
+    if !user_confirmed {
+        fail AntError.UploadNotConfirmed
+    }
+    if !allow_devnet {
+        fail AntError.NetworkRefused("devnet upload requires explicit allow_devnet == true")
+    }
+    validate_cli_path(devnet_manifest)?
+    let (local_size, local_sha256) = hash_local_file_bounded(path)?
+    let args = build_upload_args(path, .LocalDevnet, true, true, .Some(devnet_manifest.clone()))?
+    let cmd = build_command(program, move args, env_vars, 300_000_000_000u64, false)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        _ => fail AntError.SpawnFailed("failed to execute ant file upload")
+    }
+    if out.timed_out { fail AntError.TimedOut }
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 {
+                fail AntError.CommandFailed { code, stderr: x0x_base.text.clean(out.stderr, 200) }
+            }
+        }
+        _ => fail AntError.SpawnFailed("ant file upload terminated abnormally")
+    }
+    let parsed = parse_upload_json(out.stdout)?
+    if parsed.byte_size != local_size {
+        fail AntError.SizeMismatch { actual: parsed.byte_size, expected: local_size }
+    }
+    if parsed.sha256 is .Some(reported_sha) {
+        if reported_sha != local_sha256 {
+            fail AntError.HashMismatch { actual: move reported_sha, expected: local_sha256 }
+        }
+    }
+    VerifiedUpload {
+        ant_id: parsed.ant_id
+        byte_size: local_size
+        sha256: move local_sha256
+        total_chunks: parsed.total_chunks
+        chunks_stored: parsed.chunks_stored
+    }
+}
+
+/// Allocates a fresh sibling `.part` path confirmed non-existent before spawning `ant`.
+priv fn allocate_sibling_part_path(dest_path: str) -> str needs { std.sys.Fs } fails { AntError } {
+    let attempt: u64 = 0
+    while attempt < 64u64 {
+        let (pid, seq) = std.sys.Fs.temp_seed(dest_path)
+        let pid_abs: u64 = if pid < 0i32 { (0i64 - pid.to_i64()).to_u64() } else { pid.to_u64() }
+        let cand = "$dest_path.$pid_abs-$seq-$attempt.part"
+        match try std.sys.Fs.lstat(cand) {
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+                validate_cli_path(cand)?
+                return move cand
+            }
+            .Ok(_) => {
+                attempt += 1
+            }
+            .Err(_) => fail AntError.IoFailed("cannot check temporary download path")
+        }
+    }
+    fail AntError.IoFailed("failed to allocate unique sibling .part download path")
+}
+
+/// Runs `ant --evm-network <preset> file download <ant_id> -o <temp_part> --json` with a
+/// caller-supplied scrubbed environment snapshot (safe on worker threads), verifies BOTH
+/// byte size (bounded by `MAX_DOWNLOAD_BYTES`, non-zero) and SHA-256 on the temporary file,
+/// and atomically renames it onto `dest_path` ONLY on success.
+/// On ANY failure (spawn error, timeout, non-zero exit, signal, size/hash mismatch), removes
+/// only the temporary `.part` file and never modifies or deletes a pre-existing `dest_path`.
+/// Refuses if `dest_path` already exists as a directory.
+pub fn download_verified_with_env(
+    program: str,
+    ant_id: str,
+    dest_path: str,
+    expected_sha256: str,
+    expected_byte_size: u64,
+    env_vars: Vec<(str, str)>,
+    network: AntNetwork = .ArbitrumOne,
+    allow_devnet: bool = false,
+    devnet_manifest: Option<str> = .None,
+) -> VerifiedDownload needs { std.sys.Fs, std.sys.Process } fails { AntError } {
+    if !is_canonical_ant_id(expected_sha256) {
+        fail AntError.InvalidAntId("expected_sha256 must be 64 lowercase hex")
+    }
+    if expected_byte_size == 0 {
+        fail AntError.SizeMismatch { actual: 0, expected: 0 }
+    }
+    if expected_byte_size > MAX_DOWNLOAD_BYTES {
+        fail AntError.SizeMismatch { actual: expected_byte_size, expected: MAX_DOWNLOAD_BYTES }
+    }
+    if !is_canonical_ant_id(ant_id) {
+        fail AntError.InvalidAntId("ant_id must be canonical bare 64 lowercase hex")
+    }
+    validate_cli_path(dest_path)?
+    let _ = network_prefix_args(network, allow_devnet, devnet_manifest.clone())?
+
+    match try std.sys.Fs.lstat(dest_path) {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Dir {
+                fail AntError.UnsafePath("destination path is an existing directory")
+            }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+        .Err(_) => fail AntError.IoFailed("cannot inspect destination path")
+    }
+
+    let temp_path = allocate_sibling_part_path(dest_path)?
+    let args = build_download_args(ant_id, temp_path.clone(), network, allow_devnet, devnet_manifest)?
+    let cmd = build_command(program, move args, env_vars, OP_TIMEOUT_NS, true)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        _ => {
+            let _ = try std.sys.Fs.remove(temp_path)
+            fail AntError.SpawnFailed("failed to execute ant file download")
+        }
+    }
+    if out.timed_out {
+        let _ = try std.sys.Fs.remove(temp_path)
+        fail AntError.TimedOut
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 {
+                let _ = try std.sys.Fs.remove(temp_path)
+                fail AntError.CommandFailed { code, stderr: x0x_base.text.clean(out.stderr, 200) }
+            }
+        }
+        _ => {
+            let _ = try std.sys.Fs.remove(temp_path)
+            fail AntError.SpawnFailed("ant file download terminated abnormally")
+        }
+    }
+    let verified = match try verify_downloaded_file(temp_path, expected_sha256, expected_byte_size) {
+        .Ok(v) => v
+        .Err(err) => {
+            let _ = try std.sys.Fs.remove(temp_path)
+            fail err
+        }
+    }
+    // Re-check dest_path is not a directory before atomic replacement.
+    if (try std.sys.Fs.lstat(dest_path)) is .Ok(st) {
+        if st.kind == std.sys.FileKind.Dir {
+            let _ = try std.sys.Fs.remove(temp_path)
+            fail AntError.UnsafePath("destination path is an existing directory")
+        }
+    }
+    if (try std.sys.Fs.rename(temp_path, dest_path)).is_err() {
+        let _ = try std.sys.Fs.remove(temp_path)
+        fail AntError.IoFailed("failed to move verified download into destination path")
+    }
+    VerifiedDownload {
+        path: dest_path.clone()
+        byte_size: verified.byte_size
+        sha256: verified.sha256
+    }
+}
+
+/// Runs `ant --evm-network <preset> file download <ant_id> -o <temp_part> --json` with scrubbed env,
+/// verifies BOTH byte size and SHA-256 against the signed AppManifest, and renames onto `dest_path`
+/// only on success. On timeout, non-zero exit, abnormal termination, or size/hash mismatch, removes
+/// only the temporary sibling `.part` file and preserves any pre-existing `dest_path`.
+pub fn download_verified(
+    program: str,
+    ant_id: str,
+    dest_path: str,
+    expected_sha256: str,
+    expected_byte_size: u64,
+    network: AntNetwork = .ArbitrumOne,
+    allow_devnet: bool = false,
+    devnet_manifest: Option<str> = .None,
+) -> VerifiedDownload needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AntError } {
+    download_verified_with_env(
+        program,
+        ant_id,
+        dest_path,
+        expected_sha256,
+        expected_byte_size,
+        std.sys.Env.vars(),
+        network,
+        allow_devnet,
+        devnet_manifest,
+    )?
+}

@@ -1,0 +1,306 @@
+/// Subjective Web-of-Trust (WoT) evaluator for app listings.
+///
+/// Design invariants (no global scores):
+/// - Only attestations from user-selected trusted contacts count; everyone else is ignored.
+/// - Attestations from revoked identities (via `GET /identity/revocations`) are ignored.
+/// - Attestations whose store writer was NOT verified (`writer_verified == false`) are ignored.
+/// - Every `good`/`caution`/`scam` attestation binds strictly to the exact `(ant_id, sha256)`
+///   of the listed version; attestations for another `ant_id` or `sha256` do not carry over.
+/// - Duplicate attestations from the same contact are counted once (with fail-closed severity
+///   precedence `Scam > Caution > Good`, and developer-funding sticky per contact/artifact).
+/// - `funded_by: "developer"` `good` votes may still display, but NEVER qualify an artifact
+///   for auto-apply eligibility.
+/// - Missing or stale (> 24h = 86400s) reviewer heartbeats fail closed per reviewer: each
+///   `good` vote is counted only if that attester's own heartbeat is present and fresh
+///   (<= 24h old and within future skew); stale/missing `good` votes cannot produce `Trusted`
+///   or `auto_apply_eligible = true` (while existing trusted `Scam` / `Caution` warnings are
+///   still counted regardless of heartbeat freshness and remain not eligible).
+namespace x0x_base.wot
+
+@derive(Copy, Eq, Show)
+pub enum Rating {
+    Good
+    Caution
+    Scam
+}
+
+@derive(Copy, Eq, Show)
+pub enum FundedBy {
+    Independent
+    Community
+    Developer
+}
+
+@derive(Copy, Eq, Show)
+pub enum WotVerdict {
+    Trusted
+    Caution
+    Scam
+    Unranked
+}
+
+@derive(Eq, Show)
+pub struct Attestation {
+    pub attester_agent_id: str
+    pub writer_verified: bool
+    pub ant_id: str
+    pub sha256: str
+    pub rating: Rating
+    pub funded_by: FundedBy = .Independent
+    pub created_at: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct WotEvaluation {
+    pub verdict: WotVerdict
+    pub auto_apply_eligible: bool
+    pub reviewers_fresh: bool
+    pub has_trusted_contacts: bool = false
+    pub trust_data_complete: bool = true
+    pub stale_good_count: u64 = 0
+    pub trusted_good_count: u64
+    pub independent_good_count: u64
+    pub developer_funded_good_count: u64
+    pub trusted_caution_count: u64
+    pub trusted_scam_count: u64
+}
+
+/// Parses a rating string (`"good"`, `"caution"`, `"scam"`) fail-closed.
+pub fn parse_rating(raw: str) -> Option<Rating> {
+    if raw == "good" { return .Some(.Good) }
+    if raw == "caution" { return .Some(.Caution) }
+    if raw == "scam" { return .Some(.Scam) }
+    .None
+}
+
+/// Parses an optional `funded_by` string fail-closed:
+/// absent => `.Independent`, `"independent"` / `"community"` => qualifying,
+/// anything else (including `"developer"`, `"dev"`, `"sponsored"`, `""`) => `.Developer`.
+pub fn parse_funded_by(raw: Option<str>) -> FundedBy {
+    match raw {
+        .None => .Independent
+        .Some(s) => {
+            let t = s.trim()
+            if eq_ascii_ci(t, "independent") { return .Independent }
+            if eq_ascii_ci(t, "community") { return .Community }
+            .Developer
+        }
+    }
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn is_64_lower_hex(s: str) -> bool {
+    s.len() == 64 && std.enc.is_lower_hex(s)
+}
+
+priv fn rating_severity(r: Rating) -> u8 {
+    match r {
+        .Good => 1u8
+        .Caution => 2u8
+        .Scam => 3u8
+    }
+}
+
+priv struct ContactVote {
+    rating: Rating
+    developer_funded: bool
+}
+
+/// Evaluates the subjective Web-of-Trust verdict for one exact `(target_ant_id, target_sha256)`.
+/// `reviewer_heartbeats` maps `agent_id -> latest heartbeat_at` for per-attester freshness checks:
+/// a `Good` vote is counted only if that attester's own heartbeat is present and fresh, whereas
+/// `Scam` and `Caution` warnings are always counted regardless of freshness.
+/// When `dev_agent_id` is provided, attestations from `dev_agent_id` never count toward
+/// independent good / auto-apply eligibility.
+pub fn evaluate(
+    target_ant_id: str,
+    target_sha256: str,
+    trusted_contacts: Vec<str>,
+    revoked_agents: Vec<str>,
+    attestations: Vec<Attestation>,
+    reviewer_heartbeats: std.BTreeMap<str, u64>,
+    now: u64,
+    dev_agent_id: str = "",
+) -> WotEvaluation {
+    if !is_64_lower_hex(target_ant_id) || !is_64_lower_hex(target_sha256) {
+        return WotEvaluation {
+            verdict: .Unranked
+            auto_apply_eligible: false
+            reviewers_fresh: false
+            trusted_good_count: 0
+            independent_good_count: 0
+            developer_funded_good_count: 0
+            trusted_caution_count: 0
+            trusted_scam_count: 0
+        }
+    }
+
+    let trusted_set = std.BTreeSet.new<str>()
+    for c in trusted_contacts {
+        if is_64_lower_hex(c) {
+            let _ = trusted_set.insert(c.clone())
+        }
+    }
+    let revoked_set = std.BTreeSet.new<str>()
+    for r in revoked_agents {
+        if is_64_lower_hex(r) {
+            let _ = revoked_set.insert(r.clone())
+        }
+    }
+
+    let has_trusted_contacts = false
+    for c in trusted_contacts {
+        if is_64_lower_hex(c) && !revoked_set.contains(c) {
+            has_trusted_contacts = true
+            break
+        }
+    }
+
+    // Deduplicate per trusted non-revoked contact so duplicates count once,
+    // with fail-closed severity precedence (Scam > Caution > Good) and sticky developer funding.
+    let per_contact = std.BTreeMap.new<str, ContactVote>()
+    for att in attestations {
+        if !att.writer_verified { continue }
+        if !is_64_lower_hex(att.attester_agent_id) { continue }
+        if !trusted_set.contains(att.attester_agent_id) { continue }
+        if revoked_set.contains(att.attester_agent_id) { continue }
+        if att.ant_id != target_ant_id || att.sha256 != target_sha256 { continue }
+
+        let is_self_vote = !dev_agent_id.is_empty() && att.attester_agent_id == dev_agent_id
+        let is_dev_funded = att.funded_by == .Developer || is_self_vote
+        match per_contact.get_cloned(att.attester_agent_id) {
+            .None => {
+                per_contact.insert(att.attester_agent_id.clone(), ContactVote {
+                    rating: att.rating
+                    developer_funded: is_dev_funded
+                })
+            }
+            .Some(prev) => {
+                let worst = if rating_severity(att.rating) > rating_severity(prev.rating) {
+                    att.rating
+                } else {
+                    prev.rating
+                }
+                per_contact.insert(att.attester_agent_id.clone(), ContactVote {
+                    rating: worst
+                    developer_funded: prev.developer_funded || is_dev_funded
+                })
+            }
+        }
+    }
+
+    let trusted_good: u64 = 0
+    let independent_good: u64 = 0
+    let dev_funded_good: u64 = 0
+    let stale_good: u64 = 0
+    let trusted_caution: u64 = 0
+    let trusted_scam: u64 = 0
+
+    let entries = per_contact.entries_cloned()
+    for pair in entries {
+        let (agent_id, vote) = pair
+        match vote.rating {
+            .Scam => trusted_scam += 1
+            .Caution => trusted_caution += 1
+            .Good => {
+                let attester_hb = reviewer_heartbeats.get_cloned(agent_id)
+                if x0x_base.upgrade.heartbeat_fresh(attester_hb, now) {
+                    trusted_good += 1
+                    if vote.developer_funded {
+                        dev_funded_good += 1
+                    } else {
+                        independent_good += 1
+                    }
+                } else {
+                    stale_good += 1
+                }
+            }
+        }
+    }
+
+    let has_any_fresh_trusted = false
+    for pair in reviewer_heartbeats.entries_cloned() {
+        let (agent_id, ts) = pair
+        if trusted_set.contains(agent_id)
+            && !revoked_set.contains(agent_id)
+            && x0x_base.upgrade.heartbeat_fresh(.Some(ts), now)
+        {
+            has_any_fresh_trusted = true
+            break
+        }
+    }
+
+    let reviewers_fresh = if trusted_good > 0 {
+        true
+    } else if stale_good > 0 {
+        false
+    } else {
+        has_any_fresh_trusted
+    }
+
+    let verdict = if trusted_scam > 0 {
+        WotVerdict.Scam
+    } else if trusted_caution > 0 {
+        WotVerdict.Caution
+    } else if trusted_good > 0 {
+        WotVerdict.Trusted
+    } else {
+        WotVerdict.Unranked
+    }
+    let auto_apply_eligible = verdict == .Trusted && independent_good > 0
+
+    WotEvaluation {
+        verdict
+        auto_apply_eligible
+        reviewers_fresh
+        has_trusted_contacts
+        trust_data_complete: true
+        stale_good_count: stale_good
+        trusted_good_count: trusted_good
+        independent_good_count: independent_good
+        developer_funded_good_count: dev_funded_good
+        trusted_caution_count: trusted_caution
+        trusted_scam_count: trusted_scam
+    }
+}
+
+/// Human-readable badge label summarizing a subjective WoT evaluation.
+/// Distinguishes honestly between incomplete trust data, zero trusted contacts,
+/// stale reviewers (when trusted contacts exist), and unranked new versions.
+pub fn badge_label(eval: WotEvaluation) -> str {
+    match eval.verdict {
+        .Scam => "${eval.trusted_scam_count} friend flagged scam"
+        .Caution => "${eval.trusted_caution_count} friend flagged caution"
+        .Trusted => {
+            if eval.independent_good_count == 0 && eval.developer_funded_good_count > 0 {
+                "${eval.trusted_good_count} friend good (dev-funded)"
+            } else if eval.trusted_good_count == 1 {
+                "1 friend says good"
+            } else {
+                "${eval.trusted_good_count} friends say good"
+            }
+        }
+        .Unranked => {
+            if !eval.trust_data_complete {
+                "unranked (trust data incomplete)"
+            } else if !eval.has_trusted_contacts {
+                "unranked (no trusted contacts)"
+            } else if !eval.reviewers_fresh {
+                "unranked (reviewers stale)"
+            } else {
+                "unranked (new version)"
+            }
+        }
+    }
+}
