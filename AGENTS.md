@@ -8,7 +8,7 @@ runtime-probed macOS WKWebView host shim via `libobjc` + `dlopen` with a clean s
 Linux/Windows and zero link-time WebKit/AppKit dependency).
 
 - Blood syntax: `blood guide`, `blood guide std`, `blood guide list`.
-- After an edit: `blood check && blood test`. For a UI change, also `scripts/build.sh APP`,
+- After an edit: `blood check && scripts/prebuild-wasm-helpers.sh && blood test`. For a UI change, also `scripts/build.sh APP`,
   `scripts/package.sh APP` and `scripts/smoke.sh APP`, then look at `dist/pictures/`.
 - Every app in this repository MUST implement safe, verified auto-upgrade and MUST auto-install
   `x0x`/`x0xd` on startup if missing (building on `packages/x0x_base`). Constellation's

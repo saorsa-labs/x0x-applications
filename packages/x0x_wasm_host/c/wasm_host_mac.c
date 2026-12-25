@@ -26,8 +26,10 @@
  *   - `webView:requestDeviceOrientationAndMotionPermissionForOrigin:initiatedByFrame:decisionHandler:`
  *     (iOS-only in SDK; registered defensively): ALWAYS Deny.
  *   - Screen capture (`getDisplayMedia`): denied natively via
- *     `WKPreferences._setScreenCaptureEnabled:NO` (when selector exists) and
- *     `WKUIDelegatePrivate._webView:requestDisplayCapturePermissionForOrigin:initiatedByFrame:withSystemAudio:decisionHandler:`
+ *     `WKPreferences._setScreenCaptureEnabled:NO` (requiring both setter and
+ *     `_screenCaptureEnabled` getter and failing closed before creating the
+ *     `WKWebView` in both normal and self-test launches if missing or non-zero)
+ *     and `WKUIDelegatePrivate._webView:requestDisplayCapturePermissionForOrigin:initiatedByFrame:withSystemAudio:decisionHandler:`
  *     (plus 4-arg fallback) returning `WKDisplayCapturePermissionDecisionDeny` (`0`),
  *     backed by a mandatory document-start `WKUserScript` defence-in-depth patch.
  *   - Notifications: no public macOS `WKUIDelegate` grant path; denied by default.
@@ -59,6 +61,7 @@
 #include <objc/runtime.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -404,7 +407,7 @@ int32_t x0x_wasm_host_probe(
     if (!ensure_frameworks_loaded()) {
         snprintf(
             msg, sizeof(msg),
-            "unsupported: dlopen failed for Foundation/AppKit/WebKit on macOS %u.%u.%u",
+            "unsupported: dlopen failed for Foundation/AppKit/WebKit/Network.framework on macOS %u.%u.%u",
             maj, min, pat);
         write_buf(msg, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
         return X0X_WASM_PROBE_UNSUPPORTED;
@@ -448,7 +451,7 @@ int32_t x0x_wasm_host_probe(
 
     snprintf(
         msg, sizeof(msg),
-        "supported: macOS %u.%u.%u, WKWebView and +[WKWebsiteDataStore dataStoreForIdentifier:] available",
+        "supported: macOS %u.%u.%u, WKWebView, Network.framework, and +[WKWebsiteDataStore dataStoreForIdentifier:] available",
         maj, min, pat);
     write_buf(msg, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
     return X0X_WASM_PROBE_SUPPORTED;
@@ -558,7 +561,7 @@ typedef struct {
     pthread_t socks_thread;
     int socks_thread_started;
     void *socks_conns;
-    volatile int socks_hits;
+    _Atomic int socks_hits;
     char socks_user[8];
     char socks_pass[36];
 
@@ -793,6 +796,9 @@ static void finalize_self_test(X0xHostContext *ctx)
         ? "webkit"
         : (ctx->media_delegate_via_hook ? "native_hook" : "none");
     int cam_ok = ctx->allow_camera ? 1 : ((ctx->camera_denied && cam_delegate_denied) ? 1 : 0);
+    int display_native_unavailable = (strcmp(ctx->display_err, "Unavailable") == 0
+                                      && strcmp(ctx->display_iframe_err, "Unavailable") == 0) ? 1 : 0;
+    int socks_hits_val = atomic_load_explicit(&ctx->socks_hits, memory_order_relaxed);
 
     int all_ok = (!ctx->timed_out
                   && !ctx->load_failed
@@ -810,7 +816,8 @@ static void finalize_self_test(X0xHostContext *ctx)
                   && ctx->display_script_installed
                   && ctx->display_denied
                   && ctx->display_denied_iframe
-                  && ctx->socks_hits >= 1) ? 1 : 0;
+                  && display_native_unavailable
+                  && socks_hits_val >= 1) ? 1 : 0;
 
     char clean_host[96];
     char clean_prev[96];
@@ -835,7 +842,7 @@ static void finalize_self_test(X0xHostContext *ctx)
         "host=%s host_match=%d secure_context=%d cross_origin_isolated=%d wasm_ready=%d "
         "storage_rw=%d storage_prev=%s ext_nav_blocked=%d popup_blocked=%d "
         "camera_denied=%d camera_delegate_denied=%d camera_delegate_via=%s camera_err=%s "
-        "display_native_deny=%d display_denied=%d display_err=%s "
+        "display_native_deny=%d display_delegate_denied_count=%d display_denied=%d display_err=%s "
         "display_denied_iframe=%d display_iframe_err=%s proxy_hits=%d "
         "vis=%s timed_out=%d load_failed=%d load_err=%s status=%s",
         all_ok,
@@ -856,11 +863,12 @@ static void finalize_self_test(X0xHostContext *ctx)
         delegate_via,
         clean_cam_err,
         ctx->display_native_deny,
+        ctx->display_delegate_denied_count,
         ctx->display_denied,
         clean_disp_err,
         ctx->display_denied_iframe,
         clean_disp_ifr_err,
-        (int)ctx->socks_hits,
+        socks_hits_val,
         clean_vis,
         ctx->timed_out,
         ctx->load_failed,
@@ -1540,7 +1548,7 @@ static void ui_deny_permission_decision(
 }
 
 static void ui_deny_display_permission_audio(
-    id self, SEL _cmd, id webView, id origin, id frame, signed char withSystemAudio, void *decisionHandler)
+    id self, SEL _cmd, id webView, id origin, id frame, _Bool withSystemAudio, void *decisionHandler)
 {
     (void)self;
     (void)_cmd;
@@ -1820,14 +1828,33 @@ static void socks_conn_close(X0xSocksConn *c)
 
 static void socks_queue_reply(X0xSocksConn *c, const uint8_t *buf, size_t len, int close_after)
 {
-    if (len > sizeof(c->c_out)) {
+    if (c->c_out_off > 0u && c->c_out_off < c->c_out_len) {
+        memmove(c->c_out, c->c_out + c->c_out_off, c->c_out_len - c->c_out_off);
+        c->c_out_len -= c->c_out_off;
+        c->c_out_off = 0u;
+    } else if (c->c_out_off >= c->c_out_len) {
+        c->c_out_off = 0u;
+        c->c_out_len = 0u;
+    }
+    if (len > sizeof(c->c_out) - c->c_out_len) {
         socks_conn_close(c);
         return;
     }
-    memcpy(c->c_out, buf, len);
-    c->c_out_len = len;
-    c->c_out_off = 0u;
-    c->close_after_out = close_after;
+    memcpy(c->c_out + c->c_out_len, buf, len);
+    c->c_out_len += len;
+    if (close_after) {
+        c->close_after_out = 1;
+    }
+}
+
+static void socks_consume_in(X0xSocksConn *c, size_t n)
+{
+    if (n >= c->c_in_len) {
+        c->c_in_len = 0u;
+        return;
+    }
+    memmove(c->c_in, c->c_in + n, c->c_in_len - n);
+    c->c_in_len -= n;
 }
 
 static int socks_start_upstream(X0xSocksConn *c, uint16_t port, int use_ipv6)
@@ -1866,105 +1893,133 @@ static int socks_start_upstream(X0xSocksConn *c, uint16_t port, int use_ipv6)
 
 static void socks_handle_handshake(X0xHostContext *ctx, X0xSocksConn *c)
 {
-    if (c->state == SOCKS_GREET) {
-        if (c->c_in_len < 2u) {
-            return;
-        }
-        if (c->c_in[0] != 0x05u) {
-            socks_conn_close(c);
-            return;
-        }
-        size_t nmethods = (size_t)c->c_in[1];
-        if (c->c_in_len < 2u + nmethods) {
-            return;
-        }
-        int has_userpass = 0;
-        for (size_t i = 0u; i < nmethods; ++i) {
-            if (c->c_in[2u + i] == 0x02u) {
-                has_userpass = 1;
-                break;
+    for (;;) {
+        if (c->state == SOCKS_GREET) {
+            if (c->c_in_len < 2u) {
+                return;
             }
-        }
-        c->c_in_len = 0u;
-        if (!has_userpass) {
-            static const uint8_t kNoMethod[2] = {0x05u, 0xFFu};
-            socks_queue_reply(c, kNoMethod, sizeof(kNoMethod), 1);
-            return;
-        }
-        static const uint8_t kUseUserPass[2] = {0x05u, 0x02u};
-        socks_queue_reply(c, kUseUserPass, sizeof(kUseUserPass), 0);
-        c->state = SOCKS_AUTH;
-        return;
-    }
-
-    if (c->state == SOCKS_AUTH) {
-        if (c->c_in_len < 2u) {
-            return;
-        }
-        if (c->c_in[0] != 0x01u) {
-            socks_conn_close(c);
-            return;
-        }
-        size_t ulen = (size_t)c->c_in[1];
-        if (c->c_in_len < 3u + ulen) {
-            return;
-        }
-        size_t plen = (size_t)c->c_in[2u + ulen];
-        if (c->c_in_len < 3u + ulen + plen) {
-            return;
-        }
-        int user_ok = ct_eq_bytes(c->c_in + 2u, ulen, (const uint8_t *)ctx->socks_user, strlen(ctx->socks_user));
-        int pass_ok = ct_eq_bytes(c->c_in + 3u + ulen, plen, (const uint8_t *)ctx->socks_pass, strlen(ctx->socks_pass));
-        c->c_in_len = 0u;
-        if (!user_ok || !pass_ok) {
-            static const uint8_t kAuthFail[2] = {0x01u, 0x01u};
-            socks_queue_reply(c, kAuthFail, sizeof(kAuthFail), 1);
-            return;
-        }
-        static const uint8_t kAuthOk[2] = {0x01u, 0x00u};
-        socks_queue_reply(c, kAuthOk, sizeof(kAuthOk), 0);
-        c->state = SOCKS_REQ;
-        return;
-    }
-
-    if (c->state == SOCKS_REQ) {
-        if (c->c_in_len < 5u) {
-            return;
-        }
-        uint8_t ver = c->c_in[0];
-        uint8_t cmd = c->c_in[1];
-        uint8_t rsv = c->c_in[2];
-        uint8_t atyp = c->c_in[3];
-        if (ver != 0x05u || cmd != 0x01u || rsv != 0x00u || atyp != 0x03u) {
-            static const uint8_t kNotAllowed[10] = {0x05u, 0x02u, 0x00u, 0x01u, 0, 0, 0, 0, 0, 0};
-            c->c_in_len = 0u;
-            socks_queue_reply(c, kNotAllowed, sizeof(kNotAllowed), 1);
-            return;
-        }
-        size_t dlen = (size_t)c->c_in[4];
-        if (c->c_in_len < 5u + dlen + 2u) {
-            return;
-        }
-        char req_host[260];
-        memcpy(req_host, c->c_in + 5u, dlen);
-        req_host[dlen] = '\0';
-        uint16_t dport = (uint16_t)(((uint16_t)c->c_in[5u + dlen] << 8) | (uint16_t)c->c_in[6u + dlen]);
-        c->c_in_len = 0u;
-
-        /* Strictly enforce exact `<52-char-label>.localhost` and exact `<port>`. */
-        if (!eq_str_ci(req_host, ctx->expected_host) || dport != ctx->port) {
-            static const uint8_t kNotAllowed[10] = {0x05u, 0x02u, 0x00u, 0x01u, 0, 0, 0, 0, 0, 0};
-            socks_queue_reply(c, kNotAllowed, sizeof(kNotAllowed), 1);
-            return;
-        }
-
-        ctx->socks_hits++;
-        if (socks_start_upstream(c, ctx->port, 0) != 0) {
-            if (socks_start_upstream(c, ctx->port, 1) != 0) {
-                static const uint8_t kRefused[10] = {0x05u, 0x05u, 0x00u, 0x01u, 0, 0, 0, 0, 0, 0};
-                socks_queue_reply(c, kRefused, sizeof(kRefused), 1);
+            if (c->c_in[0] != 0x05u) {
+                socks_conn_close(c);
+                return;
             }
+            size_t nmethods = (size_t)c->c_in[1];
+            if (c->c_in_len < 2u + nmethods) {
+                return;
+            }
+            int has_userpass = 0;
+            for (size_t i = 0u; i < nmethods; ++i) {
+                if (c->c_in[2u + i] == 0x02u) {
+                    has_userpass = 1;
+                    break;
+                }
+            }
+            socks_consume_in(c, 2u + nmethods);
+            if (!has_userpass) {
+                c->c_in_len = 0u;
+                static const uint8_t kNoMethod[2] = {0x05u, 0xFFu};
+                socks_queue_reply(c, kNoMethod, sizeof(kNoMethod), 1);
+                return;
+            }
+            static const uint8_t kUseUserPass[2] = {0x05u, 0x02u};
+            socks_queue_reply(c, kUseUserPass, sizeof(kUseUserPass), 0);
+            if (c->state == SOCKS_FREE) {
+                return;
+            }
+            c->state = SOCKS_AUTH;
+            continue;
         }
+
+        if (c->state == SOCKS_AUTH) {
+            if (c->c_in_len < 2u) {
+                return;
+            }
+            if (c->c_in[0] != 0x01u) {
+                socks_conn_close(c);
+                return;
+            }
+            size_t ulen = (size_t)c->c_in[1];
+            if (c->c_in_len < 3u + ulen) {
+                return;
+            }
+            size_t plen = (size_t)c->c_in[2u + ulen];
+            if (c->c_in_len < 3u + ulen + plen) {
+                return;
+            }
+            int user_ok = ct_eq_bytes(c->c_in + 2u, ulen, (const uint8_t *)ctx->socks_user, strlen(ctx->socks_user));
+            int pass_ok = ct_eq_bytes(c->c_in + 3u + ulen, plen, (const uint8_t *)ctx->socks_pass, strlen(ctx->socks_pass));
+            socks_consume_in(c, 3u + ulen + plen);
+            if (!user_ok || !pass_ok) {
+                c->c_in_len = 0u;
+                static const uint8_t kAuthFail[2] = {0x01u, 0x01u};
+                socks_queue_reply(c, kAuthFail, sizeof(kAuthFail), 1);
+                return;
+            }
+            static const uint8_t kAuthOk[2] = {0x01u, 0x00u};
+            socks_queue_reply(c, kAuthOk, sizeof(kAuthOk), 0);
+            if (c->state == SOCKS_FREE) {
+                return;
+            }
+            c->state = SOCKS_REQ;
+            continue;
+        }
+
+        if (c->state == SOCKS_REQ) {
+            if (c->c_in_len < 5u) {
+                return;
+            }
+            uint8_t ver = c->c_in[0];
+            uint8_t cmd = c->c_in[1];
+            uint8_t rsv = c->c_in[2];
+            uint8_t atyp = c->c_in[3];
+            if (ver != 0x05u || cmd != 0x01u || rsv != 0x00u || atyp != 0x03u) {
+                static const uint8_t kNotAllowed[10] = {0x05u, 0x02u, 0x00u, 0x01u, 0, 0, 0, 0, 0, 0};
+                c->c_in_len = 0u;
+                socks_queue_reply(c, kNotAllowed, sizeof(kNotAllowed), 1);
+                return;
+            }
+            size_t dlen = (size_t)c->c_in[4];
+            if (c->c_in_len < 5u + dlen + 2u) {
+                return;
+            }
+            int has_nul = (memchr(c->c_in + 5u, '\0', dlen) != NULL);
+            char req_host[260];
+            memcpy(req_host, c->c_in + 5u, dlen);
+            req_host[dlen] = '\0';
+            uint16_t dport = (uint16_t)(((uint16_t)c->c_in[5u + dlen] << 8) | (uint16_t)c->c_in[6u + dlen]);
+            socks_consume_in(c, 5u + dlen + 2u);
+
+            /* Strictly enforce exact `<52-char-label>.localhost` (exact byte length, no embedded NUL)
+             * and exact `<port>`. */
+            size_t expected_len = strlen(ctx->expected_host);
+            if (has_nul || dlen != expected_len || !eq_str_ci(req_host, ctx->expected_host) || dport != ctx->port) {
+                c->c_in_len = 0u;
+                static const uint8_t kNotAllowed[10] = {0x05u, 0x02u, 0x00u, 0x01u, 0, 0, 0, 0, 0, 0};
+                socks_queue_reply(c, kNotAllowed, sizeof(kNotAllowed), 1);
+                return;
+            }
+
+            /* Preserve any application bytes pipelined immediately after SOCKS5 CONNECT. */
+            if (c->c_in_len > 0u) {
+                if (c->c_in_len > X0X_SOCKS_BUF_CAP - c->c2u_len) {
+                    socks_conn_close(c);
+                    return;
+                }
+                memcpy(c->c2u + c->c2u_len, c->c_in, c->c_in_len);
+                c->c2u_len += c->c_in_len;
+                c->c_in_len = 0u;
+            }
+
+            atomic_fetch_add_explicit(&ctx->socks_hits, 1, memory_order_relaxed);
+            if (socks_start_upstream(c, ctx->port, 0) != 0) {
+                if (socks_start_upstream(c, ctx->port, 1) != 0) {
+                    static const uint8_t kRefused[10] = {0x05u, 0x05u, 0x00u, 0x01u, 0, 0, 0, 0, 0, 0};
+                    socks_queue_reply(c, kRefused, sizeof(kRefused), 1);
+                }
+            }
+            return;
+        }
+
+        return;
     }
 }
 
@@ -2493,6 +2548,7 @@ int32_t x0x_wasm_host_run(
 
     X0xHostContext ctx;
     memset(&ctx, 0, sizeof(ctx));
+    atomic_init(&ctx.socks_hits, 0);
     memcpy(ctx.origin, origin_ptr, origin_len);
     ctx.origin[origin_len] = '\0';
     memcpy(ctx.label, label_ptr, label_len);
@@ -2705,13 +2761,19 @@ int32_t x0x_wasm_host_run(
     {
         SEL sel_sc_set = sel_registerName("_setScreenCaptureEnabled:");
         SEL sel_sc_get = sel_registerName("_screenCaptureEnabled");
-        if (msg_bool_sel(prefs, sel_registerName("respondsToSelector:"), sel_sc_set)) {
-            msg_void_bool(prefs, sel_sc_set, 0);
-            if (!msg_bool_sel(prefs, sel_registerName("respondsToSelector:"), sel_sc_get)
-                || msg_bool(prefs, sel_sc_get) == 0) {
-                ctx.display_native_deny = 1;
-            }
+        if (!msg_bool_sel(prefs, sel_registerName("respondsToSelector:"), sel_sc_set)
+            || !msg_bool_sel(prefs, sel_registerName("respondsToSelector:"), sel_sc_get)) {
+            fail_code = X0X_WASM_ERR_INTERNAL;
+            fail_msg = "WKPreferences lacks required native screen-capture denial selectors (_setScreenCaptureEnabled:/_screenCaptureEnabled)";
+            goto cleanup;
         }
+        msg_void_bool(prefs, sel_sc_set, 0);
+        if (msg_bool(prefs, sel_sc_get) != 0) {
+            fail_code = X0X_WASM_ERR_INTERNAL;
+            fail_msg = "WKPreferences._screenCaptureEnabled readback remained non-zero after disabling screen capture";
+            goto cleanup;
+        }
+        ctx.display_native_deny = 1;
     }
     {
         SEL sel_dev = sel_registerName("_setDeveloperExtrasEnabled:");

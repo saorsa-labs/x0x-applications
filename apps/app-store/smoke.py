@@ -13,6 +13,7 @@ import json
 import os
 import pathlib
 import plistlib
+import re
 import socket
 import struct
 import subprocess
@@ -499,13 +500,24 @@ def check_wasm_helpers(program):
                             "display_native_deny=1",
                             "display_denied=1",
                             "display_denied_iframe=1",
-                            "proxy_hits=",
                         ):
                             if required not in out_a1:
                                 errs.append(
                                     f"wasm-host-helper A1 missing {required!r}: stdout={out_a1!r} stderr={err_a1!r}"
                                 )
-                        if "proxy_hits=0 " in out_a1:
+                        if not re.search(r"\bdisplay_err=Unavailable\b", out_a1):
+                            errs.append(
+                                f"wasm-host-helper A1 missing native display_err=Unavailable: stdout={out_a1!r}"
+                            )
+                        if not re.search(r"\bdisplay_iframe_err=Unavailable\b", out_a1):
+                            errs.append(
+                                f"wasm-host-helper A1 missing native display_iframe_err=Unavailable: stdout={out_a1!r}"
+                            )
+                        if not re.search(r"\bdisplay_delegate_denied_count=[0-9]+\b", out_a1):
+                            errs.append(
+                                f"wasm-host-helper A1 missing display_delegate_denied_count: stdout={out_a1!r}"
+                            )
+                        if not re.search(r"\bproxy_hits=[1-9][0-9]*\b", out_a1):
                             errs.append(
                                 f"wasm-host-helper A1 did not route via process-local loopback SOCKS5 mapper: stdout={out_a1!r}"
                             )
@@ -525,9 +537,15 @@ def check_wasm_helpers(program):
                     out_a2 = res_a2.stdout.strip()
                     err_a2 = res_a2.stderr.strip()
                     print(f"smoke wasm-host A2 (rc={res_a2.returncode}): {out_a2 or err_a2}", flush=True)
-                    if res_a2.returncode != 0 or f"storage_prev=store:{WASM_SMOKE_UUID}" not in out_a2:
+                    if (
+                        res_a2.returncode != 0
+                        or f"storage_prev=store:{WASM_SMOKE_UUID}" not in out_a2
+                        or not re.search(r"\bdisplay_err=Unavailable\b", out_a2)
+                        or not re.search(r"\bdisplay_iframe_err=Unavailable\b", out_a2)
+                        or not re.search(r"\bproxy_hits=[1-9][0-9]*\b", out_a2)
+                    ):
                         errs.append(
-                            f"wasm-host-helper A2 persistence check failed (rc={res_a2.returncode}): "
+                            f"wasm-host-helper A2 persistence/native-deny/proxy check failed (rc={res_a2.returncode}): "
                             f"stdout={out_a2!r} stderr={err_a2!r}"
                         )
 
@@ -595,9 +613,15 @@ def check_wasm_helpers(program):
                         errs.append(
                             f"wasm-host-helper(B) failed (rc={res_b.returncode}): stdout={out_b!r} stderr={err_b!r}"
                         )
-                    elif f"store_uuid={WASM_SMOKE_UUID_B}" not in out_b or WASM_SMOKE_UUID in out_b:
+                    elif (
+                        f"store_uuid={WASM_SMOKE_UUID_B}" not in out_b
+                        or WASM_SMOKE_UUID in out_b
+                        or not re.search(r"\bdisplay_err=Unavailable\b", out_b)
+                        or not re.search(r"\bdisplay_iframe_err=Unavailable\b", out_b)
+                        or not re.search(r"\bproxy_hits=[1-9][0-9]*\b", out_b)
+                    ):
                         errs.append(
-                            f"wasm-host-helper(B) store isolation failed (rc={res_b.returncode}): "
+                            f"wasm-host-helper(B) store isolation/native-deny/proxy check failed (rc={res_b.returncode}): "
                             f"stdout={out_b!r} stderr={err_b!r}"
                         )
             finally:

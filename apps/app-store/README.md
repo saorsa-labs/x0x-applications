@@ -464,10 +464,10 @@ written outside git to `EVIDENCE_DIR` (default
 
 ## Run
 
-Build, package, and smoke-test from the repository root:
+Build, package, and smoke-test from the repository root (prebuild the Wasm dev test helpers before `blood test` so real-process tests stay strictly bounded under Blood's 30 s per-test cap):
 
 ```bash
-blood check && blood test
+blood check && scripts/prebuild-wasm-helpers.sh && blood test
 scripts/build.sh app-store
 scripts/package.sh app-store
 scripts/smoke.sh app-store

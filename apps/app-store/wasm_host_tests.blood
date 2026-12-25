@@ -1,10 +1,11 @@
 /// Unit and real-process tests for `--wasm-host-helper` (Slice 11c).
 ///
 /// Cross-platform unit tests run on all four OSes (`macos-arm64`, `linux-x64`, `linux-arm64`,
-/// `windows-x64`). Real-process tests use the lean `--dev` helper entrypoints
-/// (`x0x_app_store.wasm_host_entry.main` + `x0x_app_store.wasm_serve_entry.main`), cached by
-/// source fingerprint in `TMPDIR` behind a PID+mtime recoverable lock, and split into focused
-/// test cases so every test is bounded well under Blood's 30 s limit:
+/// `windows-x64`). Real-process tests read the prebuilt lean `--dev` helper binaries
+/// (`x0x_app_store.wasm_host_entry.main` + `x0x_app_store.wasm_serve_entry.main`) from the shared
+/// per-user fingerprint cache (`x0x_app_store.wasm_dev_cache`, warmed before `blood test` by
+/// `scripts/prebuild-wasm-helpers.sh` so no timed test ever runs `blood build` and every test
+/// stays strictly bounded under Blood's 30 s per-test cap):
 /// - On macOS: proves real runtime probe, real isolated `WKWebsiteDataStore.dataStoreForIdentifier:`
 ///   (matching derived UUID on both store creation and live `WKWebView` readback, persisting across
 ///   restarts for the same `ant_id`, isolated from a second `ant_id`), real `*.localhost`
@@ -185,8 +186,42 @@ priv fn wh_now_unix_secs() -> u64 needs { std.sys.Clock } {
     if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
 }
 
-priv fn wh_build_entry_cached(entry_sym: str, bin_name: str, is_host: bool, os: std.os.Os) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.test.Asserts } {
-    x0x_app_store.wasm_server.ws_build_dev_entry_cached(entry_sym, bin_name, is_host, os)
+priv fn wh_require_cached_entry(bin_name: str, is_host: bool, os: std.os.Os) -> str needs { std.sys.Fs, std.sys.Env, std.test.Asserts } {
+    match x0x_app_store.wasm_dev_cache.require_cached_dev_entry(bin_name, is_host, os) {
+        .Ready(path) => path
+        .Err(msg) => {
+            std.test.fail_msg(msg)
+            ""
+        }
+    }
+}
+
+priv fn wh_assert_proxy_hits_positive(label: str, out: std.sys.Output) needs { std.test.Asserts } {
+    let found = false
+    let hits: u64 = 0u64
+    for tok in out.stdout.trim().split(" ") {
+        if tok.starts_with("proxy_hits=") {
+            let val_v: view str = tok["proxy_hits=".len()..tok.len()]
+            let val_s = "$val_v"
+            let parsed_opt: Option<u64> = try std.num.parse_u64(val_s)
+            if parsed_opt is .Some(n) {
+                found = true
+                hits = n
+            }
+        }
+    }
+    if !found || hits == 0u64 {
+        std.test.fail_msg("$label expected numeric proxy_hits>=1 (found=$found hits=$hits) | stdout=${out.stdout.trim()}")
+    }
+}
+
+priv fn wh_assert_field_exact(label: str, out: std.sys.Output, key_eq_val: str) needs { std.test.Asserts } {
+    for tok in out.stdout.trim().split(" ") {
+        if tok == key_eq_val {
+            return
+        }
+    }
+    std.test.fail_msg("$label stdout missing exact field '$key_eq_val' (status=${std.text.show(out.status)}) | stdout=${out.stdout.trim()} | stderr=${out.stderr.trim()}")
 }
 
 priv fn wh_isolated_env(fake_home: str, secret_val: str, os: std.os.Os) -> Vec<str> needs { std.sys.Env } {
@@ -289,7 +324,7 @@ priv fn wh_run_host_selftest(
 }
 
 // ============================================================================
-// 3. Stale build-lock recovery test (all 4 OSes)
+// 3. Stale build-lock recovery and fail-closed lock-timeout tests (all 4 OSes)
 // ============================================================================
 
 test "wh_acquire_lock_at recovers immediately from a stale dead-PID lock file" {
@@ -301,7 +336,7 @@ test "wh_acquire_lock_at recovers immediately from a stale dead-PID lock file" {
         std.sys.Fs.write(lock_path.clone(), wh_str_bytes("99999999 $now_s\n"))?
 
         let t0 = std.sys.Clock.now()
-        let got = x0x_app_store.wasm_server.ws_acquire_lock_at(lock_path.clone(), 2_000_000_000u64, "")
+        let got = x0x_app_store.wasm_dev_cache.acquire_lock_at(lock_path.clone(), 2_000_000_000u64, "")
         let elapsed_ns = std.sys.Clock.now() - t0
         defer {
             if got is .Some(lp) {
@@ -310,6 +345,57 @@ test "wh_acquire_lock_at recovers immediately from a stale dead-PID lock file" {
         }
         assert got.is_some()
         assert elapsed_ns < 1_000_000_000u64
+    }
+}
+
+test "wasm_dev_cache fails closed on live-lock timeout without unlocked build and fails fast when cold" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let os = std.os.target()
+        let tmp = wh_temp_dir("wasm-lock-closed")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp.clone()) }
+
+        // Hold a live-PID lock file (our own PID + current timestamp) so lock_is_stale is false.
+        let lock_path = std.path.join(tmp, "held.lock")
+        let my_pid = x0x_app_store.wasm_dev_cache.current_pid()
+        let now_s = wh_now_unix_secs()
+        std.sys.Fs.write(lock_path.clone(), wh_str_bytes("$my_pid $now_s\n"))?
+
+        // Use a synthetic bin name that does not exist in the cache so cache fast-path misses.
+        let t0 = std.sys.Clock.now()
+        let lock_res = x0x_app_store.wasm_dev_cache.build_dev_entry_with_budget(
+            "x0x_app_store.nonexistent_entry.main",
+            "wasm-lock-timeout-probe",
+            false,
+            os,
+            250_000_000u64,
+            lock_path.clone(),
+        )
+        let elapsed_ns = std.sys.Clock.now() - t0
+        assert elapsed_ns < 2_000_000_000u64
+        match lock_res {
+            .Err(msg) => {
+                assert msg.contains("timed out waiting for dev-helper build lock")
+                assert msg.contains("scripts/prebuild-wasm-helpers.sh")
+            }
+            .Ready(_) => std.test.fail_msg("expected fail-closed lock timeout, got Ready")
+        }
+
+        // Zero-budget cold-cache lookup fails fast with actionable prebuild guidance.
+        let t1 = std.sys.Clock.now()
+        let cold_res = x0x_app_store.wasm_dev_cache.require_cached_dev_entry(
+            "wasm-cold-cache-probe",
+            true,
+            os,
+        )
+        let cold_ns = std.sys.Clock.now() - t1
+        assert cold_ns < 1_000_000_000u64
+        match cold_res {
+            .Err(msg) => {
+                assert msg.contains("helper cache not warmed")
+                assert msg.contains("scripts/prebuild-wasm-helpers.sh")
+            }
+            .Ready(_) => std.test.fail_msg("expected cold-cache fail-fast, got Ready")
+        }
     }
 }
 
@@ -323,7 +409,7 @@ test "real built --wasm-host-helper refuses invalid args and fails closed unsupp
         let tmp = wh_temp_dir("wasm-host-cli")?
         defer { let _ = try std.sys.Fs.remove_tree(tmp.clone()) }
 
-        let host_bin = wh_build_entry_cached("x0x_app_store.wasm_host_entry.main", "wasm-host", true, os)
+        let host_bin = wh_require_cached_entry(x0x_app_store.wasm_dev_cache.HOST_BIN_NAME, true, os)
         assert !host_bin.is_empty()
 
         let fake_home = std.path.join(tmp, "fake-home")
@@ -371,8 +457,8 @@ test "real macOS WKWebView self-test proves origin, isolation, gates, and persis
         let tmp = wh_temp_dir("wasm-host-a")?
         defer { let _ = try std.sys.Fs.remove_tree(tmp.clone()) }
 
-        let host_bin = wh_build_entry_cached("x0x_app_store.wasm_host_entry.main", "wasm-host", true, os)
-        let serve_bin = wh_build_entry_cached("x0x_app_store.wasm_serve_entry.main", "wasm-serve", false, os)
+        let host_bin = wh_require_cached_entry(x0x_app_store.wasm_dev_cache.HOST_BIN_NAME, true, os)
+        let serve_bin = wh_require_cached_entry(x0x_app_store.wasm_dev_cache.SERVE_BIN_NAME, false, os)
         assert !host_bin.is_empty()
         assert !serve_bin.is_empty()
 
@@ -440,18 +526,21 @@ test "real macOS WKWebView self-test proves origin, isolation, gates, and persis
         wh_assert_stdout_contains("run_a1", run_a1, "camera_denied=1")
         wh_assert_stdout_contains("run_a1", run_a1, "camera_delegate_denied=1")
         wh_assert_stdout_contains("run_a1", run_a1, "display_native_deny=1")
+        wh_assert_stdout_contains("run_a1", run_a1, "display_delegate_denied_count=")
         wh_assert_stdout_contains("run_a1", run_a1, "display_denied=1")
+        wh_assert_field_exact("run_a1", run_a1, "display_err=Unavailable")
         wh_assert_stdout_contains("run_a1", run_a1, "display_denied_iframe=1")
-        wh_assert_stdout_contains("run_a1", run_a1, "proxy_hits=")
-        if run_a1.stdout.contains("proxy_hits=0 ") {
-            std.test.fail_msg("run_a1 did not route through process-local SOCKS5 loopback mapper | stdout=${run_a1.stdout.trim()}")
-        }
+        wh_assert_field_exact("run_a1", run_a1, "display_iframe_err=Unavailable")
+        wh_assert_proxy_hits_positive("run_a1", run_a1)
         wh_assert_no_secret("run_a1", run_a1, secret_val)
 
         wh_assert_exit_code("run_a2", run_a2, 0u8)
         wh_assert_stdout_contains("run_a2", run_a2, "WASM_HOST_SELFTEST ok=1")
         wh_assert_stdout_contains("run_a2", run_a2, "display_native_deny=1")
+        wh_assert_field_exact("run_a2", run_a2, "display_err=Unavailable")
         wh_assert_stdout_contains("run_a2", run_a2, "display_denied_iframe=1")
+        wh_assert_field_exact("run_a2", run_a2, "display_iframe_err=Unavailable")
+        wh_assert_proxy_hits_positive("run_a2", run_a2)
         wh_assert_stdout_contains("run_a2", run_a2, "storage_prev=store:$WH_UUID_A")
         wh_assert_no_secret("run_a2", run_a2, secret_val)
 
@@ -469,8 +558,8 @@ test "real macOS WKWebView host enforces distinct WKWebsiteDataStore for second 
         let tmp = wh_temp_dir("wasm-host-b")?
         defer { let _ = try std.sys.Fs.remove_tree(tmp.clone()) }
 
-        let host_bin = wh_build_entry_cached("x0x_app_store.wasm_host_entry.main", "wasm-host", true, os)
-        let serve_bin = wh_build_entry_cached("x0x_app_store.wasm_serve_entry.main", "wasm-serve", false, os)
+        let host_bin = wh_require_cached_entry(x0x_app_store.wasm_dev_cache.HOST_BIN_NAME, true, os)
+        let serve_bin = wh_require_cached_entry(x0x_app_store.wasm_dev_cache.SERVE_BIN_NAME, false, os)
         assert !host_bin.is_empty()
         assert !serve_bin.is_empty()
 
@@ -529,7 +618,11 @@ test "real macOS WKWebView host enforces distinct WKWebsiteDataStore for second 
         wh_assert_stdout_contains("run_b", run_b, "storage_rw=1")
         wh_assert_stdout_contains("run_b", run_b, "camera_delegate_denied=1")
         wh_assert_stdout_contains("run_b", run_b, "display_native_deny=1")
+        wh_assert_stdout_contains("run_b", run_b, "display_delegate_denied_count=")
+        wh_assert_field_exact("run_b", run_b, "display_err=Unavailable")
         wh_assert_stdout_contains("run_b", run_b, "display_denied_iframe=1")
+        wh_assert_field_exact("run_b", run_b, "display_iframe_err=Unavailable")
+        wh_assert_proxy_hits_positive("run_b", run_b)
         if run_b.stdout.contains(WH_UUID_A) {
             std.test.fail_msg("run_b observed store A UUID $WH_UUID_A | stdout=${run_b.stdout.trim()} | stderr=${run_b.stderr.trim()}")
         }
@@ -548,8 +641,8 @@ test "real macOS WKWebView host emits readiness and exits cleanly on stdin EOF a
         let tmp = wh_temp_dir("wasm-host-life")?
         defer { let _ = try std.sys.Fs.remove_tree(tmp.clone()) }
 
-        let host_bin = wh_build_entry_cached("x0x_app_store.wasm_host_entry.main", "wasm-host", true, os)
-        let serve_bin = wh_build_entry_cached("x0x_app_store.wasm_serve_entry.main", "wasm-serve", false, os)
+        let host_bin = wh_require_cached_entry(x0x_app_store.wasm_dev_cache.HOST_BIN_NAME, true, os)
+        let serve_bin = wh_require_cached_entry(x0x_app_store.wasm_dev_cache.SERVE_BIN_NAME, false, os)
         assert !host_bin.is_empty()
         assert !serve_bin.is_empty()
 

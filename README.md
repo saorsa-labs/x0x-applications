@@ -85,10 +85,10 @@ After cloning, fetch the workspace dependencies once:
 blood pkg fetch
 ```
 
-Check and run all unit and headless `ui.Scene` tests across every app:
+Check, prebuild the `app-store` Wasm dev test helpers (outside Blood's 30 s per-test cap), and run all unit and headless `ui.Scene` tests across every app:
 
 ```bash
-blood check && blood test
+blood check && scripts/prebuild-wasm-helpers.sh && blood test
 ```
 
 Run an app directly from source:
