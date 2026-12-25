@@ -1,0 +1,1139 @@
+/// Pre-alpha payments, payout-address validation, payout-change pinning, simulated tip POC,
+/// exact integer ANT/ETH cost formatting, bound cost quotes, local archive inspection, and
+/// display-only external upload notices for `apps/app-store`.
+///
+/// Safety invariants:
+/// - ZERO wallet key custody, ZERO private-key input, ZERO signing, ZERO transactions,
+///   ZERO Autonomi uploads, ZERO `antd` HTTP client, ZERO real spend.
+/// - `validate_payout_addr` refuses zero addresses, 64-hex private keys (with or without `0x`),
+///   WIF keys, BIP-39-style mnemonic phrases, and malformed strings, and NEVER echoes, stores,
+///   or logs rejected input in any error variant or message.
+/// - Local payout-change pin persistence (`payout-pins.json`) is bounded in size and entry
+///   count, written atomically (`std.sys.Fs.write_atomic`), and fails closed: missing,
+///   unreadable, symlinked, oversized, or corrupt files are treated as "not previously seen",
+///   never as "unchanged".
+/// - Simulated tips are pure local state with explicit "PRE-ALPHA POC / SIMULATION: nothing
+///   sent" wording, 0% store cut, hidden totals, no tx hash, and no copy/QR/payment-link helpers.
+/// - All ANT/ETH unit conversions and tip amount parsing use exact integer/string arithmetic
+///   only (zero floating-point operations).
+namespace x0x_app_store.payments
+
+pub const PAYOUT_PINS_FILENAME: str = "payout-pins.json"
+pub const MAX_PAYOUT_PINS_FILE_BYTES: u64 = 131_072
+pub const MAX_PAYOUT_PIN_ENTRIES: u64 = 512
+
+pub const TOKEN_DECIMALS: u64 = 18
+pub const MAX_TIP_WHOLE_ANT: u64 = 1_000_000_000
+pub const MAX_DECIMAL_INPUT_LEN: u64 = 128
+
+pub const COST_QUOTE_TTL_SECS: u64 = 300
+pub const COST_QUOTE_FUTURE_SKEW_SECS: u64 = 60
+
+pub const MAX_ARCHIVE_INSPECT_BYTES: u64 = x0x_base.ant.MAX_DOWNLOAD_BYTES
+
+pub const STORE_CUT_PERCENT: u64 = 0
+pub const LISTING_FEE_ANT: str = "0"
+
+pub const SIMULATED_TIP_NOTICE: str = "PRE-ALPHA POC / SIMULATION: nothing sent. No wallet, signer, blockchain transaction, DM, or store write occurs."
+pub const COST_ESTIMATE_NOTICE: str = "Estimate only: Autonomi storage and Arbitrum gas prices fluctuate. 0 ANT App Store listing fee; 0% store cut."
+pub const EXTERNAL_UPLOAD_NOTICE: str = "Upload your archive with your own wallet outside the App Store, then paste the resulting ant_id manually. The App Store holds no wallet keys, never runs ant file upload, and charges 0 ANT listing fee (0% store cut)."
+
+// ============================================================================
+// 1. Strict payout address validation (zero-echo error types)
+// ============================================================================
+
+/// Error returned by `validate_payout_addr`.
+/// Intentionally carries NO string payload so rejected input can never be echoed,
+/// stored, or logged via `Show` or error formatting.
+@derive(Copy, Eq, Show)
+pub enum PayoutAddrError {
+    Empty
+    ZeroAddress
+    PrivateKeyRefused
+    MnemonicRefused
+    Malformed
+}
+
+/// Returns a fixed generic error message for a `PayoutAddrError` (never echoes input).
+pub fn payout_addr_error_message(err: PayoutAddrError) -> str {
+    match err {
+        .Empty => "Payout address is empty."
+        .ZeroAddress => "Zero payout address is not allowed."
+        .PrivateKeyRefused => "Private-key-shaped input is refused; enter a public 0x payout address only."
+        .MnemonicRefused => "Recovery phrase input is refused; enter a public 0x payout address only."
+        .Malformed => "Invalid payout address: expected 0x followed by 40 hexadecimal characters."
+    }
+}
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_all_ascii_hex(s: str, start: u64, end: u64) -> bool {
+    if end <= start || end > s.len() { return false }
+    for i in start..end {
+        if !is_ascii_hex_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_base58_byte(b: u8) -> bool {
+    let digit = b >= '1' && b <= '9'
+    let upper = b >= 'A' && b <= 'Z' && b != 'I' && b != 'O'
+    let lower = b >= 'a' && b <= 'z' && b != 'l'
+    digit || upper || lower
+}
+
+priv fn is_wif_like(s: str) -> bool {
+    // Bitcoin/EVM WIF private keys: 51-52 Base58 chars starting with '5', 'K', or 'L'
+    // (also catch 50-53 chars with the same prefix + alphabet for safety).
+    if s.len() < 50 || s.len() > 53 { return false }
+    let first = s.byte(0)
+    if first != '5' && first != 'K' && first != 'L' { return false }
+    for i in 0..s.len() {
+        if !is_base58_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_private_key_hex_like(s: str) -> bool {
+    // 64 bare hex chars or 0x/0X + 64 hex chars.
+    if s.len() == 64 && is_all_ascii_hex(s, 0, 64) {
+        return true
+    }
+    if s.len() == 66 && s.byte(0) == '0' && (s.byte(1) == 'x' || s.byte(1) == 'X') {
+        return is_all_ascii_hex(s, 2, 66)
+    }
+    false
+}
+
+priv fn is_ascii_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_ascii_alpha_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_mnemonic_like(s: str) -> bool {
+    // BIP-39-style mnemonic phrases: multiple whitespace-separated alphabetic words
+    // (e.g. 12/15/18/21/24 words, or any >= 2 space-separated alphabetic words).
+    let words: u64 = 0
+    let alpha_words: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && is_ascii_space_byte(s.byte(i)) {
+            i += 1
+        }
+        if i >= s.len() { break }
+        let start = i
+        let all_alpha = true
+        while i < s.len() && !is_ascii_space_byte(s.byte(i)) {
+            if !is_ascii_alpha_byte(s.byte(i)) {
+                all_alpha = false
+            }
+            i += 1
+        }
+        let wlen = i - start
+        words += 1
+        if all_alpha && wlen >= 2 && wlen <= 24 {
+            alpha_words += 1
+        }
+    }
+    words >= 2 && alpha_words == words
+}
+
+priv fn is_zero_address_literal(s: str) -> bool {
+    if s.len() != 42 { return false }
+    if s.byte(0) != '0' || (s.byte(1) != 'x' && s.byte(1) != 'X') { return false }
+    for i in 2..42 {
+        if s.byte(i) != '0' { return false }
+    }
+    true
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        std.text.push_scalar(mut out, lb.to_u32())
+    }
+    move out
+}
+
+/// Strictly validates a public EVM payout address.
+/// - Accepts exact `0x` + 40 ASCII hex characters in any case (upper, lower, mixed).
+///   EIP-55 checksum is optional.
+/// - Refuses empty strings, the zero address `0x000...000` (any case), private-key-shaped
+///   inputs (64 hex chars with or without `0x`, WIF keys starting with `5`/`K`/`L`),
+///   BIP-39-style mnemonic phrases, and any other malformed input.
+/// - Returns the accepted full 42-character address exactly as given (never truncated).
+/// - Never echoes, stores, or logs rejected input.
+pub fn validate_payout_addr(raw: str) -> str fails { PayoutAddrError } {
+    if raw.trim().is_empty() {
+        fail PayoutAddrError.Empty
+    }
+    let trimmed = raw.trim()
+    if is_mnemonic_like(trimmed) {
+        fail PayoutAddrError.MnemonicRefused
+    }
+    if is_private_key_hex_like(trimmed) || is_wif_like(trimmed) {
+        fail PayoutAddrError.PrivateKeyRefused
+    }
+    if is_zero_address_literal(trimmed) {
+        fail PayoutAddrError.ZeroAddress
+    }
+    // Strict exact format: no surrounding whitespace, exact `0x` prefix + 40 ASCII hex chars.
+    if raw.len() != 42 || raw.byte(0) != '0' || raw.byte(1) != 'x' {
+        fail PayoutAddrError.Malformed
+    }
+    if !is_all_ascii_hex(raw, 2, 42) {
+        fail PayoutAddrError.Malformed
+    }
+    raw.clone()
+}
+
+/// Case-insensitive comparison of two validated payout addresses on their 40-hex body.
+/// Returns `false` if either address fails `validate_payout_addr`.
+pub fn payout_addrs_equal(a: str, b: str) -> bool {
+    let va = match try validate_payout_addr(a) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    let vb = match try validate_payout_addr(b) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    ascii_lower_str(va) == ascii_lower_str(vb)
+}
+
+// ============================================================================
+// 2. Changed-payout-address detection & local atomic seen-addresses store
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum PaymentError {
+    InvalidPayoutAddr(PayoutAddrError)
+    InvalidListingKey(str)
+    InvalidUnitString
+    StorageError(str)
+    ArchiveInvalidPath
+    ArchiveMissing
+    ArchiveNotRegularFile
+    ArchiveEmpty
+    ArchiveTooLarge { actual: u64, limit: u64 }
+    ArchiveReadFailed
+    QuoteInvalid(str)
+}
+
+@derive(Eq, Show)
+pub enum PayoutChangeState {
+    NoPayout
+    InvalidPayout(PayoutAddrError)
+    FirstSeen { current_addr: str }
+    Unchanged { current_addr: str }
+    Changed { previous_addr: str, current_addr: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PayoutPinFileStatus {
+    Missing
+    Loaded
+    CorruptOrUnreadable
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct PayoutPinEntry {
+    pub dev_agent_id: str
+    pub app_id: str
+    pub payout_addr: str
+    pub seen_at: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct PayoutPinStore {
+    pub version: u64 = 1
+    pub entries: Vec<PayoutPinEntry> = []
+}
+
+@derive(Eq, Show)
+pub struct PayoutPinLoadResult {
+    pub store: PayoutPinStore
+    pub status: PayoutPinFileStatus
+}
+
+/// Pure comparison between a previously seen payout address (if any) and the listing's
+/// current manifest `payout_addr`. Compares valid addresses case-insensitively on the hex body.
+pub fn compare_payout_addr(
+    previous_seen: Option<str>,
+    current_opt: Option<str>,
+) -> PayoutChangeState {
+    let raw_cur = match current_opt {
+        .None => return .NoPayout
+        .Some(v) => v
+    }
+    let valid_cur = match try validate_payout_addr(raw_cur) {
+        .Ok(v) => v
+        .Err(err) => return .InvalidPayout(err)
+    }
+    match previous_seen {
+        .None => .FirstSeen { current_addr: move valid_cur }
+        .Some(raw_prev) => {
+            let valid_prev = match try validate_payout_addr(raw_prev) {
+                .Ok(v) => v
+                .Err(_) => return .FirstSeen { current_addr: move valid_cur }
+            }
+            if payout_addrs_equal(valid_prev.clone(), valid_cur.clone()) {
+                .Unchanged { current_addr: move valid_cur }
+            } else {
+                .Changed { previous_addr: move valid_prev, current_addr: move valid_cur }
+            }
+        }
+    }
+}
+
+/// Looks up the previously seen payout address for `(dev_agent_id, app_id)` in a loaded store.
+pub fn lookup_seen_payout_addr(
+    store: PayoutPinStore,
+    dev_agent_id: str,
+    app_id: str,
+) -> Option<str> {
+    if !x0x_app_store.manifest.is_64_lower_hex(dev_agent_id) {
+        return .None
+    }
+    if (try x0x_app_store.manifest.validate_app_id(app_id)).is_err() {
+        return .None
+    }
+    for entry in store.entries {
+        if entry.dev_agent_id == dev_agent_id && entry.app_id == app_id {
+            return .Some(entry.payout_addr.clone())
+        }
+    }
+    .None
+}
+
+/// Pure comparison of a listing's `(dev_agent_id, app_id, current_payout_addr)` against
+/// a loaded `PayoutPinStore`.
+pub fn compare_listing_payout(
+    store: PayoutPinStore,
+    dev_agent_id: str,
+    app_id: str,
+    current_opt: Option<str>,
+) -> PayoutChangeState {
+    let prev = lookup_seen_payout_addr(store, dev_agent_id, app_id)
+    compare_payout_addr(prev, current_opt)
+}
+
+/// Pure update of a `PayoutPinStore` for `(dev_agent_id, app_id)` enforcing validation
+/// and the bounded entry cap (`MAX_PAYOUT_PIN_ENTRIES`, evicting oldest entries first).
+pub fn upsert_seen_payout_addr(
+    store: PayoutPinStore,
+    dev_agent_id: str,
+    app_id: str,
+    payout_addr: str,
+    seen_at: u64,
+) -> PayoutPinStore fails { PaymentError } {
+    if !x0x_app_store.manifest.is_64_lower_hex(dev_agent_id) {
+        fail PaymentError.InvalidListingKey("dev_agent_id must be 64 lowercase hex")
+    }
+    if (try x0x_app_store.manifest.validate_app_id(app_id)).is_err() {
+        fail PaymentError.InvalidListingKey("app_id is invalid")
+    }
+    let valid_addr = try { validate_payout_addr(payout_addr)? } catch {
+        err => fail PaymentError.InvalidPayoutAddr(err)
+    }
+    let next_entries: Vec<PayoutPinEntry> = []
+    for entry in store.entries {
+        if entry.dev_agent_id == dev_agent_id && entry.app_id == app_id {
+            continue
+        }
+        next_entries.push(entry.clone())
+    }
+    next_entries.push(PayoutPinEntry {
+        dev_agent_id: dev_agent_id.clone()
+        app_id: app_id.clone()
+        payout_addr: move valid_addr
+        seen_at
+    })
+    if next_entries.len() > MAX_PAYOUT_PIN_ENTRIES {
+        let start = next_entries.len() - MAX_PAYOUT_PIN_ENTRIES
+        next_entries = next_entries.slice(start, next_entries.len())
+    }
+    PayoutPinStore {
+        version: 1
+        entries: move next_entries
+    }
+}
+
+/// Returns the cross-platform path `<data_dir>/app-store/payout-pins.json` (or `""` if unset).
+pub fn payout_pins_path(data_dir: str) -> str {
+    if data_dir.trim().is_empty() {
+        ""
+    } else {
+        std.path.join(std.path.join(data_dir, "app-store"), PAYOUT_PINS_FILENAME)
+    }
+}
+
+/// Validates a decoded `PayoutPinStore` strictly (version == 1, bounded entries, valid keys
+/// and addresses, no duplicate `(dev_agent_id, app_id)` pairs).
+priv fn validate_pin_store(store: PayoutPinStore) -> bool {
+    if store.version != 1 { return false }
+    if store.entries.len() > MAX_PAYOUT_PIN_ENTRIES { return false }
+    let seen_keys = std.BTreeSet.new<str>()
+    for entry in store.entries {
+        if !x0x_app_store.manifest.is_64_lower_hex(entry.dev_agent_id) { return false }
+        if (try x0x_app_store.manifest.validate_app_id(entry.app_id)).is_err() { return false }
+        if (try validate_payout_addr(entry.payout_addr)).is_err() { return false }
+        let k = "${entry.dev_agent_id}/${entry.app_id}"
+        if seen_keys.contains(k) { return false }
+        let _ = seen_keys.insert(move k)
+    }
+    true
+}
+
+/// Loads the local payout-pins file fail-closed.
+/// Missing, unreadable, symlinked/non-regular, oversized (`> MAX_PAYOUT_PINS_FILE_BYTES`),
+/// non-UTF-8, or corrupt files return an empty `PayoutPinStore` ("not previously seen"),
+/// never crashing and never silently reporting "unchanged".
+pub fn load_payout_pins(data_dir: str) -> PayoutPinLoadResult needs { std.sys.Fs } {
+    let path = payout_pins_path(data_dir)
+    if path.is_empty() {
+        return PayoutPinLoadResult { store: PayoutPinStore {}, status: .Missing }
+    }
+    let parent = std.path.parent(path.clone()) ?? ""
+    if !parent.is_empty() {
+        if (try std.sys.Fs.lstat(parent)) is .Ok(pst) {
+            if pst.kind != std.sys.FileKind.Dir {
+                return PayoutPinLoadResult { store: PayoutPinStore {}, status: .CorruptOrUnreadable }
+            }
+        }
+    }
+    let st = match try std.sys.Fs.lstat(path.clone()) {
+        .Ok(s) => s
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            return PayoutPinLoadResult { store: PayoutPinStore {}, status: .Missing }
+        }
+        .Err(_) => {
+            return PayoutPinLoadResult { store: PayoutPinStore {}, status: .CorruptOrUnreadable }
+        }
+    }
+    if st.kind != std.sys.FileKind.File || st.len == 0u64 || st.len > MAX_PAYOUT_PINS_FILE_BYTES {
+        return PayoutPinLoadResult { store: PayoutPinStore {}, status: .CorruptOrUnreadable }
+    }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let text = match text_opt {
+        .Some(t) => t
+        .None => {
+            return PayoutPinLoadResult { store: PayoutPinStore {}, status: .CorruptOrUnreadable }
+        }
+    }
+    if text.len() > MAX_PAYOUT_PINS_FILE_BYTES {
+        return PayoutPinLoadResult { store: PayoutPinStore {}, status: .CorruptOrUnreadable }
+    }
+    match try std.json.decode<PayoutPinStore>(text) {
+        .Ok(decoded) => {
+            if validate_pin_store(decoded.clone()) {
+                PayoutPinLoadResult { store: move decoded, status: .Loaded }
+            } else {
+                PayoutPinLoadResult { store: PayoutPinStore {}, status: .CorruptOrUnreadable }
+            }
+        }
+        .Err(_) => PayoutPinLoadResult { store: PayoutPinStore {}, status: .CorruptOrUnreadable }
+    }
+}
+
+/// Convenience helper returning just the fail-closed `PayoutPinStore`.
+pub fn load_payout_pins_store(data_dir: str) -> PayoutPinStore needs { std.sys.Fs } {
+    load_payout_pins(data_dir).store
+}
+
+/// Atomically writes a validated `PayoutPinStore` to `<data_dir>/app-store/payout-pins.json`.
+/// Refuses symlinks or directories at the destination path and enforces size and entry bounds.
+pub fn save_payout_pins(
+    data_dir: str,
+    store: PayoutPinStore,
+) needs { std.sys.Fs } fails { PaymentError } {
+    let path = payout_pins_path(data_dir)
+    if path.is_empty() {
+        fail PaymentError.StorageError("app-store data directory is unset")
+    }
+    if !validate_pin_store(store.clone()) {
+        fail PaymentError.StorageError("payout pin store failed validation")
+    }
+    let parent = std.path.parent(path.clone()) ?? ""
+    if !parent.is_empty() {
+        match try std.sys.Fs.lstat(parent.clone()) {
+            .Ok(pst) => {
+                if pst.kind != std.sys.FileKind.Dir {
+                    fail PaymentError.StorageError("app-store data directory path is not a real directory")
+                }
+            }
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+            .Err(_) => fail PaymentError.StorageError("cannot inspect app-store data directory")
+        }
+    }
+    match try std.sys.Fs.lstat(path.clone()) {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.File {
+                fail PaymentError.StorageError("payout pins path is not a regular file")
+            }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+        .Err(_) => fail PaymentError.StorageError("cannot inspect payout pins path")
+    }
+    let encoded = std.json.encode<PayoutPinStore>(store)
+    if encoded.len() > MAX_PAYOUT_PINS_FILE_BYTES {
+        fail PaymentError.StorageError("encoded payout pins file exceeds size cap")
+    }
+    let parent = std.path.parent(path.clone()) ?? ""
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            _ => fail PaymentError.StorageError("failed to create app-store data directory")
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(encoded.len())
+    buf.push_str(encoded)
+    try { std.sys.Fs.write_atomic(path, buf.view_of())? } catch {
+        _ => fail PaymentError.StorageError("failed to atomically write payout pins file")
+    }
+}
+
+/// Loads, updates `(dev_agent_id, app_id) -> payout_addr`, and atomically persists the
+/// local payout-pins file. Fails closed if the destination path is a non-regular file
+/// (e.g. symlink) or cannot be written.
+pub fn record_seen_payout_addr(
+    data_dir: str,
+    dev_agent_id: str,
+    app_id: str,
+    payout_addr: str,
+    seen_at: u64,
+) -> PayoutPinStore needs { std.sys.Fs } fails { PaymentError } {
+    let existing = load_payout_pins(data_dir.clone()).store
+    let updated = upsert_seen_payout_addr(existing, dev_agent_id, app_id, payout_addr, seen_at)?
+    save_payout_pins(data_dir, updated.clone())?
+    move updated
+}
+
+// ============================================================================
+// 3. Exact tip amount parser & simulated tip preview / receipt (no floats)
+// ============================================================================
+
+/// Error returned by `parse_tip_amount`. Zero string payload so input is never echoed.
+@derive(Copy, Eq, Show)
+pub enum TipAmountError {
+    Empty
+    InvalidFormat
+    TooManyDecimals
+    Zero
+    Overflow
+}
+
+pub fn tip_amount_error_message(err: TipAmountError) -> str {
+    match err {
+        .Empty => "Enter a tip amount in ANT."
+        .InvalidFormat => "Invalid tip amount: enter a positive decimal number (digits and optional decimal point)."
+        .TooManyDecimals => "Invalid tip amount: at most 18 decimal places (atto-ANT precision) are supported."
+        .Zero => "Tip amount must be greater than zero."
+        .Overflow => "Tip amount exceeds the maximum allowed pre-alpha simulation bound."
+    }
+}
+
+/// Exact parsed tip amount in ANT and atto-ANT (1 ANT = 10^18 atto-ANT).
+@derive(Eq, Show)
+pub struct TipAmount {
+    pub display_ant: str
+    pub atto_ant: str
+}
+
+priv fn strip_leading_zeros(digits: str) -> str {
+    let first_nz = digits.len()
+    for i in 0..digits.len() {
+        if digits.byte(i) != '0' {
+            first_nz = i
+            break
+        }
+    }
+    if first_nz == digits.len() {
+        "0"
+    } else {
+        let rest: view str = digits[first_nz..digits.len()]
+        "$rest"
+    }
+}
+
+priv fn strip_trailing_zeros(digits: str) -> str {
+    let end = digits.len()
+    while end > 0 && digits.byte(end - 1) == '0' {
+        end -= 1
+    }
+    if end == 0 {
+        ""
+    } else {
+        let head: view str = digits[0..end]
+        "$head"
+    }
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Parses a decimal ANT tip amount using exact integer/string arithmetic only (zero floats).
+/// Grammar after optional leading/trailing ASCII whitespace: `[0-9]+(\.[0-9]{1,18})?`.
+/// Refuses empty input, signs (`-`/`+`), scientific notation, commas, non-digits, > 18 decimals,
+/// zero values (`0`, `0.0`), and amounts exceeding `MAX_TIP_WHOLE_ANT` (1,000,000,000 ANT).
+pub fn parse_tip_amount(raw: str) -> TipAmount fails { TipAmountError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail TipAmountError.Empty
+    }
+    if trimmed.len() > MAX_DECIMAL_INPUT_LEN {
+        fail TipAmountError.Overflow
+    }
+    let dot_pos: Option<u64> = .None
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '.' {
+            if dot_pos.is_some() {
+                fail TipAmountError.InvalidFormat
+            }
+            dot_pos = .Some(i)
+        } else if b < '0' || b > '9' {
+            fail TipAmountError.InvalidFormat
+        }
+    }
+    let (whole_raw, frac_raw): (str, str) = match dot_pos {
+        .None => (trimmed.clone(), "")
+        .Some(dp) => {
+            if dp == 0 || dp + 1 >= trimmed.len() {
+                fail TipAmountError.InvalidFormat
+            }
+            let wv: view str = trimmed[0..dp]
+            let fv: view str = trimmed[(dp + 1)..trimmed.len()]
+            ("$wv", "$fv")
+        }
+    }
+    if frac_raw.len() > TOKEN_DECIMALS {
+        fail TipAmountError.TooManyDecimals
+    }
+    let whole_norm = strip_leading_zeros(whole_raw)
+    let frac_norm = strip_trailing_zeros(frac_raw)
+
+    // Bound check against MAX_TIP_WHOLE_ANT without risking u64 overflow.
+    if whole_norm.len() > 10 {
+        fail TipAmountError.Overflow
+    }
+    let whole_opt: Option<u64> = try std.num.parse_u64(whole_norm)
+    let whole_val = match whole_opt {
+        .Some(v) => v
+        .None => fail TipAmountError.Overflow
+    }
+    if whole_val > MAX_TIP_WHOLE_ANT || (whole_val == MAX_TIP_WHOLE_ANT && !frac_norm.is_empty()) {
+        fail TipAmountError.Overflow
+    }
+    if whole_val == 0 && frac_norm.is_empty() {
+        fail TipAmountError.Zero
+    }
+
+    let display_ant = if frac_norm.is_empty() {
+        whole_norm.clone()
+    } else {
+        "$whole_norm.$frac_norm"
+    }
+
+    // Build exact atto-ANT = whole_norm * 10^18 + frac_padded_to_18, stripped of leading zeros.
+    let frac_padded = frac_norm.clone()
+    while frac_padded.len() < TOKEN_DECIMALS {
+        frac_padded.push("0")
+    }
+    let raw_atto = if whole_norm == "0" {
+        strip_leading_zeros(frac_padded)
+    } else {
+        "$whole_norm$frac_padded"
+    }
+
+    TipAmount {
+        display_ant: move display_ant
+        atto_ant: move raw_atto
+    }
+}
+
+@derive(Eq, Show)
+pub enum TipRefusal {
+    SeededListingNotTippable
+    NoPayoutAddress
+    InvalidPayoutAddress(PayoutAddrError)
+    ScamFlagged
+    DeveloperRevoked
+    IncompleteTrust
+    InvalidListingIdentity(str)
+    InvalidAmount(TipAmountError)
+    PayoutAddressChangedNeedsAck { previous_addr: str, current_addr: str }
+    NotConfirmed
+}
+
+pub fn tip_refusal_message(r: TipRefusal) -> str {
+    match r {
+        .SeededListingNotTippable => "Tip refused: seeded pre-alpha toy fixtures are not tippable."
+        .NoPayoutAddress => "Tip refused: this listing does not declare a developer payout address."
+        .InvalidPayoutAddress(err) => "Tip refused: ${payout_addr_error_message(err)}"
+        .ScamFlagged => "Tip refused: a trusted reviewer flagged this listing as Scam."
+        .DeveloperRevoked => "Tip refused: this developer's agent ID is revoked."
+        .IncompleteTrust => "Tip refused: trust data is incomplete (contacts, revocations, or reviewer scan failed)."
+        .InvalidListingIdentity(why) => "Tip refused: ${x0x_base.text.clean(why, 120)}"
+        .InvalidAmount(err) => tip_amount_error_message(err)
+        .PayoutAddressChangedNeedsAck { .. } => "Tip blocked: this listing's payout address changed since last seen. Acknowledge the change explicitly before continuing."
+        .NotConfirmed => "Simulated tip refused: explicit user confirmation is required."
+    }
+}
+
+/// Pure local preview for a simulated developer tip (PRE-ALPHA POC).
+/// No wallet, signer, transaction, copy/QR/payment-link, DM, or store write.
+@derive(Eq, Show)
+pub struct SimulatedTipPreview {
+    pub app_id: str
+    pub app_name: str
+    pub dev_agent_id: str
+    pub seq: u64
+    pub payout_addr: str
+    pub amount: TipAmount
+    pub payout_change: PayoutChangeState
+    pub payout_change_acknowledged: bool
+    pub store_cut_percent: u64 = STORE_CUT_PERCENT
+    pub totals_hidden: bool = true
+    pub simulation_notice: str = SIMULATED_TIP_NOTICE
+}
+
+/// Pure local simulated tip receipt (PRE-ALPHA POC).
+/// Explicitly marks simulation / nothing sent, 0% store cut, hidden totals, and no tx hash.
+@derive(Eq, Show)
+pub struct SimulatedTipReceipt {
+    pub app_id: str
+    pub dev_agent_id: str
+    pub seq: u64
+    pub payout_addr: str
+    pub amount: TipAmount
+    pub store_cut_percent: u64 = STORE_CUT_PERCENT
+    pub totals_hidden: bool = true
+    pub is_simulation: bool = true
+    pub nothing_sent: bool = true
+    pub notice: str = SIMULATED_TIP_NOTICE
+}
+
+priv fn list_contains_str(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    false
+}
+
+/// Builds a `SimulatedTipPreview` bound strictly to the selected live listing's verified
+/// `payout_addr`. Refuses seeded listings, missing/malformed `payout_addr`, Scam/Flagged
+/// WoT tone, revoked developers, incomplete trust, invalid/zero/overflow tip amounts, and
+/// unacknowledged payout-address changes.
+pub fn build_tip_preview(
+    app: x0x_app_store.catalog.AppListing,
+    trust_complete: bool,
+    revoked_ids: Vec<str>,
+    seen_store: PayoutPinStore,
+    amount_input: str,
+    payout_change_acknowledged: bool,
+) -> SimulatedTipPreview fails { TipRefusal } {
+    if app.source != .LiveStore {
+        fail TipRefusal.SeededListingNotTippable
+    }
+    if app.wot_tone == .Flagged {
+        fail TipRefusal.ScamFlagged
+    }
+    if !trust_complete {
+        fail TipRefusal.IncompleteTrust
+    }
+    if !x0x_app_store.manifest.is_64_lower_hex(app.dev_agent_id) {
+        fail TipRefusal.InvalidListingIdentity("listing dev_agent_id is not canonical 64 lowercase hex")
+    }
+    if (try x0x_app_store.manifest.validate_app_id(app.id)).is_err() {
+        fail TipRefusal.InvalidListingIdentity("listing app_id is invalid")
+    }
+    if app.seq == 0 {
+        fail TipRefusal.InvalidListingIdentity("listing seq must be >= 1")
+    }
+    if list_contains_str(revoked_ids, app.dev_agent_id) {
+        fail TipRefusal.DeveloperRevoked
+    }
+    let raw_addr = match app.payout_addr {
+        .None => fail TipRefusal.NoPayoutAddress
+        .Some(a) => a
+    }
+    let valid_addr = try { validate_payout_addr(raw_addr)? } catch {
+        err => fail TipRefusal.InvalidPayoutAddress(err)
+    }
+    let change = compare_listing_payout(
+        seen_store,
+        app.dev_agent_id.clone(),
+        app.id.clone(),
+        .Some(valid_addr.clone()),
+    )
+    if change.clone() is .Changed { previous_addr, current_addr } {
+        if !payout_change_acknowledged {
+            fail TipRefusal.PayoutAddressChangedNeedsAck {
+                previous_addr: move previous_addr
+                current_addr: move current_addr
+            }
+        }
+    }
+    let amount = try { parse_tip_amount(amount_input)? } catch {
+        err => fail TipRefusal.InvalidAmount(err)
+    }
+    SimulatedTipPreview {
+        app_id: app.id.clone()
+        app_name: x0x_base.text.clean(app.name, 48)
+        dev_agent_id: app.dev_agent_id.clone()
+        seq: app.seq
+        payout_addr: move valid_addr
+        amount: move amount
+        payout_change: move change
+        payout_change_acknowledged
+        store_cut_percent: STORE_CUT_PERCENT
+        totals_hidden: true
+        simulation_notice: SIMULATED_TIP_NOTICE
+    }
+}
+
+/// Confirms a `SimulatedTipPreview` into an in-memory `SimulatedTipReceipt`.
+/// Pure local state: sends nothing, writes nothing, touches no wallet or network.
+/// Re-checks `user_confirmed`, payout address validity, payout-change acknowledgement, and
+/// non-zero amount before returning the simulated receipt.
+pub fn confirm_simulated_tip(
+    preview: SimulatedTipPreview,
+    user_confirmed: bool,
+) -> SimulatedTipReceipt fails { TipRefusal } {
+    if !user_confirmed {
+        fail TipRefusal.NotConfirmed
+    }
+    let valid_addr = try { validate_payout_addr(preview.payout_addr.clone())? } catch {
+        err => fail TipRefusal.InvalidPayoutAddress(err)
+    }
+    if preview.payout_change.clone() is .Changed { previous_addr, current_addr } {
+        if !preview.payout_change_acknowledged {
+            fail TipRefusal.PayoutAddressChangedNeedsAck {
+                previous_addr: move previous_addr
+                current_addr: move current_addr
+            }
+        }
+    }
+    let verified_amount = try { parse_tip_amount(preview.amount.display_ant.clone())? } catch {
+        err => fail TipRefusal.InvalidAmount(err)
+    }
+    if verified_amount.atto_ant != preview.amount.atto_ant {
+        fail TipRefusal.InvalidAmount(.InvalidFormat)
+    }
+    SimulatedTipReceipt {
+        app_id: preview.app_id.clone()
+        dev_agent_id: preview.dev_agent_id.clone()
+        seq: preview.seq
+        payout_addr: move valid_addr
+        amount: move verified_amount
+        store_cut_percent: STORE_CUT_PERCENT
+        totals_hidden: true
+        is_simulation: true
+        nothing_sent: true
+        notice: SIMULATED_TIP_NOTICE
+    }
+}
+
+// ============================================================================
+// 4. Exact integer ANT/ETH formatting & bound cost quote (no floats)
+// ============================================================================
+
+/// Formats an arbitrary-length unsigned base-10 integer string with 18 decimal places
+/// (10^18 base units per whole unit) using integer/string arithmetic only.
+/// Handles zero, sub-unit values, leading zeros, and values exceeding `u64`/`u128`.
+/// Rejects empty or non-digit input without echoing it.
+pub fn format_fixed_18(raw_units: str) -> str fails { PaymentError } {
+    if !is_all_ascii_digits(raw_units) {
+        fail PaymentError.InvalidUnitString
+    }
+    let digits = strip_leading_zeros(raw_units)
+    if digits == "0" {
+        return "0"
+    }
+    let n = digits.len()
+    if n <= TOKEN_DECIMALS {
+        let pad = TOKEN_DECIMALS - n
+        let frac = ""
+        for _ in 0..pad { frac.push("0") }
+        frac.push(digits)
+        let frac_trimmed = strip_trailing_zeros(frac)
+        return "0.$frac_trimmed"
+    }
+    let split = n - TOKEN_DECIMALS
+    let whole_v: view str = digits[0..split]
+    let frac_v: view str = digits[split..n]
+    let whole = "$whole_v"
+    let frac_trimmed = strip_trailing_zeros("$frac_v")
+    if frac_trimmed.is_empty() {
+        move whole
+    } else {
+        "$whole.$frac_trimmed"
+    }
+}
+
+/// Formats `storage_cost_atto` (10^18 atto-ANT per ANT) as an exact decimal string.
+pub fn format_atto_ant(atto: str) -> str fails { PaymentError } {
+    format_fixed_18(atto)?
+}
+
+/// Formats `estimated_gas_cost_wei` (10^18 wei per ETH) as an exact decimal string.
+pub fn format_wei_eth(wei: str) -> str fails { PaymentError } {
+    format_fixed_18(wei)?
+}
+
+/// Formats `storage_cost_atto` with `" ANT"` unit suffix.
+pub fn format_atto_ant_labeled(atto: str) -> str fails { PaymentError } {
+    "${format_atto_ant(atto)?} ANT"
+}
+
+/// Formats `estimated_gas_cost_wei` with `" ETH"` unit suffix.
+pub fn format_wei_eth_labeled(wei: str) -> str fails { PaymentError } {
+    "${format_wei_eth(wei)?} ETH"
+}
+
+/// Returns the standard "estimate only" notice (0 ANT listing fee, 0% store cut).
+pub fn estimate_only_notice() -> str {
+    COST_ESTIMATE_NOTICE
+}
+
+@derive(Eq, Show)
+pub struct FormattedCostEstimate {
+    pub file_size: u64
+    pub chunk_count: u64
+    pub storage_ant: str
+    pub gas_eth: str
+    pub listing_fee_ant: str = LISTING_FEE_ANT
+    pub store_cut_percent: u64 = STORE_CUT_PERCENT
+    pub estimate_notice: str = COST_ESTIMATE_NOTICE
+    pub summary_line: str
+}
+
+/// Formats a read-only `x0x_base.ant.CostQuote` into exact integer-formatted ANT/ETH fields
+/// plus an explicit "Estimate only" / zero-spend summary line.
+pub fn format_cost_estimate_breakdown(
+    q: x0x_base.ant.CostQuote,
+) -> FormattedCostEstimate fails { PaymentError } {
+    let storage_ant = format_atto_ant(q.storage_cost_atto)?
+    let gas_eth = format_wei_eth(q.estimated_gas_cost_wei)?
+    let summary_line = "Estimate only (read-only POC, zero spend): ${q.file_size} B, ${q.chunk_count} chunk(s), storage $storage_ant ANT, gas $gas_eth ETH, $LISTING_FEE_ANT ANT listing fee, $STORE_CUT_PERCENT% store cut."
+    FormattedCostEstimate {
+        file_size: q.file_size
+        chunk_count: q.chunk_count
+        storage_ant: move storage_ant
+        gas_eth: move gas_eth
+        listing_fee_ant: LISTING_FEE_ANT
+        store_cut_percent: STORE_CUT_PERCENT
+        estimate_notice: COST_ESTIMATE_NOTICE
+        summary_line: move summary_line
+    }
+}
+
+// ============================================================================
+// 5. Local archive hash/size inspection, bound cost quotes & external notice
+// ============================================================================
+
+/// Result of inspecting a local regular archive file for pre-filling manifest fields.
+/// `ant_id` is intentionally absent and stays manual.
+@derive(Eq, Show)
+pub struct ArchiveInspection {
+    pub path: str
+    pub sha256: str
+    pub byte_size: u64
+}
+
+/// Reads a local regular archive file with an `lstat` guard and explicit `max_bytes` cap
+/// (capped at `MAX_ARCHIVE_INSPECT_BYTES`), refusing missing files, symlinks, directories,
+/// empty files, unsafe CLI paths, and oversized files. Returns lowercase 64-hex `sha256`
+/// and `byte_size`. Never touches the network or computes/uploads an `ant_id`.
+pub fn inspect_local_archive_with_limit(
+    path: str,
+    max_bytes: u64,
+) -> ArchiveInspection needs { std.sys.Fs } fails { PaymentError } {
+    let limit = if max_bytes == 0u64 || max_bytes > MAX_ARCHIVE_INSPECT_BYTES {
+        MAX_ARCHIVE_INSPECT_BYTES
+    } else {
+        max_bytes
+    }
+    if (try x0x_base.ant.validate_cli_path(path)).is_err() {
+        fail PaymentError.ArchiveInvalidPath
+    }
+    let st = try { std.sys.Fs.lstat(path.clone())? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail PaymentError.ArchiveMissing
+        _ => fail PaymentError.ArchiveReadFailed
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail PaymentError.ArchiveNotRegularFile
+    }
+    if st.len == 0u64 {
+        fail PaymentError.ArchiveEmpty
+    }
+    if st.len > limit {
+        fail PaymentError.ArchiveTooLarge { actual: st.len, limit }
+    }
+    let bytes = try { std.sys.Fs.read(path.clone())? } catch {
+        _ => fail PaymentError.ArchiveReadFailed
+    }
+    if bytes.len() == 0u64 {
+        fail PaymentError.ArchiveEmpty
+    }
+    if bytes.len() > limit {
+        fail PaymentError.ArchiveTooLarge { actual: bytes.len(), limit }
+    }
+    if bytes.len() != st.len {
+        fail PaymentError.ArchiveReadFailed
+    }
+    let sha256 = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    ArchiveInspection {
+        path: path.clone()
+        sha256: move sha256
+        byte_size: bytes.len()
+    }
+}
+
+/// Reads a local regular archive file with an `lstat` guard (refusing missing files,
+/// symlinks, directories, empty files, unsafe CLI paths, and oversized files above
+/// `MAX_ARCHIVE_INSPECT_BYTES`) and returns its lowercase 64-hex `sha256` and `byte_size`.
+/// Never touches the network or computes/uploads an `ant_id`.
+pub fn inspect_local_archive(path: str) -> ArchiveInspection needs { std.sys.Fs } fails { PaymentError } {
+    inspect_local_archive_with_limit(path, MAX_ARCHIVE_INSPECT_BYTES)?
+}
+
+@derive(Eq, Show)
+pub enum CostQuoteError {
+    ClockUnavailable
+    Expired { age_secs: u64, ttl_secs: u64 }
+    FutureSkewed
+    ArchiveChanged(str)
+}
+
+/// Cost quote bound to a specific `(archive_path, sha256, byte_size)` and timestamp
+/// with a 5-minute TTL (`COST_QUOTE_TTL_SECS`).
+@derive(Eq, Show)
+pub struct BoundCostQuote {
+    pub archive_path: str
+    pub sha256: str
+    pub byte_size: u64
+    pub quoted_at: u64
+    pub quote: x0x_base.ant.CostQuote
+    pub formatted: FormattedCostEstimate
+}
+
+/// Binds a read-only `CostQuote` to a verified `ArchiveInspection` and `quoted_at` timestamp.
+/// Refuses invalid timestamps, invalid hashes, or `quote.file_size != archive.byte_size`.
+pub fn bind_cost_quote(
+    archive: ArchiveInspection,
+    quote: x0x_base.ant.CostQuote,
+    quoted_at: u64,
+) -> BoundCostQuote fails { PaymentError } {
+    if quoted_at == 0u64 {
+        fail PaymentError.QuoteInvalid("quoted_at timestamp must be > 0")
+    }
+    if (try x0x_base.ant.validate_cli_path(archive.path)).is_err() {
+        fail PaymentError.ArchiveInvalidPath
+    }
+    if !x0x_app_store.manifest.is_64_lower_hex(archive.sha256) {
+        fail PaymentError.QuoteInvalid("archive sha256 must be 64 lowercase hex")
+    }
+    if archive.byte_size == 0u64 || archive.byte_size > MAX_ARCHIVE_INSPECT_BYTES {
+        fail PaymentError.QuoteInvalid("archive byte_size is out of range")
+    }
+    if quote.file_size != archive.byte_size {
+        fail PaymentError.QuoteInvalid("cost quote file_size does not match inspected archive byte_size")
+    }
+    let formatted = format_cost_estimate_breakdown(quote.clone())?
+    BoundCostQuote {
+        archive_path: archive.path.clone()
+        sha256: archive.sha256.clone()
+        byte_size: archive.byte_size
+        quoted_at
+        quote: quote.clone()
+        formatted: move formatted
+    }
+}
+
+/// Validates that a `BoundCostQuote` has not expired (5-minute TTL) and still matches
+/// the current `ArchiveInspection` on `(path, sha256, byte_size)`.
+pub fn validate_bound_cost_quote(
+    bound: BoundCostQuote,
+    current_archive: ArchiveInspection,
+    now_secs: u64,
+) -> Result<(), CostQuoteError> {
+    if bound.quoted_at == 0u64 || now_secs == 0u64 {
+        return .Err(.ClockUnavailable)
+    }
+    if now_secs > bound.quoted_at {
+        let age = now_secs - bound.quoted_at
+        if age > COST_QUOTE_TTL_SECS {
+            return .Err(.Expired { age_secs: age, ttl_secs: COST_QUOTE_TTL_SECS })
+        }
+    } else if bound.quoted_at > now_secs && (bound.quoted_at - now_secs) > COST_QUOTE_FUTURE_SKEW_SECS {
+        return .Err(.FutureSkewed)
+    }
+    if current_archive.path != bound.archive_path {
+        return .Err(.ArchiveChanged("archive path changed since cost quote"))
+    }
+    if current_archive.byte_size != bound.byte_size {
+        return .Err(.ArchiveChanged("archive byte size changed since cost quote"))
+    }
+    if current_archive.sha256 != bound.sha256 {
+        return .Err(.ArchiveChanged("archive sha256 changed since cost quote"))
+    }
+    .Ok(())
+}
+
+/// Display-only external upload guidance. Never executed; no `antd` HTTP client.
+@derive(Eq, Show)
+pub struct ExternalUploadNotice {
+    pub notice: str
+    pub display_only_command: Option<str>
+    pub never_executed: bool = true
+}
+
+priv fn is_safe_display_cmd_path(path: str) -> bool {
+    if (try x0x_base.ant.validate_cli_path(path)).is_err() {
+        return false
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '"' || b == '\'' || b == '`' || b == '$' || b == ';' || b == '|' || b == '&' || b == '<' || b == '>' {
+            return false
+        }
+    }
+    true
+}
+
+/// Builds a display-only external upload notice (with an optional display-only CLI example
+/// when `archive_path` is a safe path without shell metacharacters). Never executed.
+pub fn build_external_upload_notice(archive_path: Option<str>) -> ExternalUploadNotice {
+    let cmd_opt: Option<str> = match archive_path {
+        .Some(p) => {
+            let trimmed = p.trim()
+            if is_safe_display_cmd_path(trimmed) {
+                .Some("ant --evm-network arbitrum-one file upload \"$trimmed\" --public --merkle --json")
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    ExternalUploadNotice {
+        notice: EXTERNAL_UPLOAD_NOTICE
+        display_only_command: move cmd_opt
+        never_executed: true
+    }
+}
