@@ -100,14 +100,40 @@
     `POST /agent/verify` before returning.
   - `apps/app-store/publish.blood` builds canonical 11-field `AppManifest` v1 JSON, signs and
     publishes `SignedManifestEnvelope` at `<agent64>/manifest/<app_id>/<target>` via
-    `stores.put_signed_envelope`, publishes attestations (`<agent64>/attestation/<ant_id>/<sha256>`)
-    and heartbeats (`<agent64>/heartbeat`) via `stores.put_value`, requires `PutOutcome.Published`
-    (reporting `SavedNotPublished` honestly as a failure), and runs read-only `ant file cost` quotes.
+    `stores.put_signed_envelope`, builds exact previews and publishes reviewer attestations
+    (`<agent64>/attestation/<ant_id>/<sha256>`, <= 2048 B) and manual heartbeats
+    (`<agent64>/heartbeat`, <= 512 B) via `stores.put_value`, requires `PutOutcome.Published`
+    (reporting `SavedNotPublished` honestly as a failure: `"saved locally, not published"`), and
+    runs read-only `ant file cost` quotes.
   - The GUI **Publish (PRE-ALPHA POC)** panel lets a developer preview a canonical manifest,
     request a read-only `ant file cost` quote, and (after explicit preview + confirmation off the
-    UI thread) sign and publish a listing for an archive **already** on Autonomi. It has **zero
-    Autonomi upload capability**, holds no wallet keys, spends nothing, and is completely disabled
-    in `--picture` and `--help` passive modes.
+    UI thread) sign and publish a listing to a joined store on local `x0xd` for an archive
+    **already** on Autonomi. It has **zero Autonomi upload capability**, holds no wallet keys,
+    spends nothing, and is completely disabled in `--picture` and `--help` passive modes.
+- **Reviewer attestation & manual heartbeat UI (`apps/app-store/publish.blood`, `actions.blood`, `view.blood`, `main.blood`, `catalog.blood`, `live.blood`):**
+  - Each live catalog listing carries its discovered `source_topic` and `source_policy`
+    (preferring `self_keyed` on equal `seq` across multiple joined stores; replacements/retractions
+    write to the same source topic).
+  - For a selected live listing in normal mode, the **Reviewer Attestation & Heartbeat** panel
+    lets the user choose rating (`Good` / `Caution` / `Scam`), `funded_by` (`Independent` /
+    `Community` / `Developer`), and an optional sanitized note (<= 256 chars), strictly bound to
+    the listing's exact `(ant_id, sha256)`.
+  - Provenance is **key-prefix-implied** via `stores.put_value` (no ML-DSA-65 envelope): the UI
+    explicitly states **"published under your agent ID"** (never "signed").
+  - Two-step **Preview -> Confirm** off the UI thread: Preview displays the exact JSON bytes,
+    store key, topic, and writer `agent_id`; pending confirmation is cleared on any edit (rating,
+    `funded_by`, note), selection change, agent change, or change to the target listing's
+    identity, trust, digest, revocation, or source topic/policy.
+  - Before any `PUT`, the action worker re-checks confirmation, passive mode, bare unauthenticated
+    `GET /health`, local `GET /agent` matching the previewed writer `agent_id`, `GET /stores`
+    confirming the target topic has exact `policy == "self_keyed"`, and exact preview/key equality.
+  - `PutOutcome.Published` is required; `SavedNotPublished` is reported honestly as a failure
+    (`"saved locally, not published"`), never as published.
+  - Developer self-votes on one's own listing display a warning without blocking (and remain
+    excluded from auto-apply eligibility in WoT evaluation).
+  - Reviewer heartbeats use a separate manual Preview + Confirm button and are **never automatic**.
+  - Seeded fixtures are never attestable (controls hidden and worker refuses); everything is
+    hidden, ignored, and refused in `--picture` and `--help` passive modes.
 - **Fail-closed OS-sandboxed CLI launcher (`packages/x0x_base/sandbox.blood`, `apps/app-store/launch.blood`, `view.blood`, `main.blood`):**
   - Cross-OS `SandboxBackend` abstraction:
     - **macOS:** `/usr/bin/sandbox-exec` by absolute path with a static compiled-in `(deny default)`
@@ -154,16 +180,19 @@
     a real first-party `x0x/app-store/...` topic is pinned; picker suggestions only fill the topic
     field and never auto-join) plus a topic input strictly validated by `publish.validate_topic`
     (`x0x/app-store/` prefix, bounded length, safe ASCII alphabet, no control chars, no `..`, no
-    trailing `/`).
+    `//`, no trailing `/`).
   - Requires an explicit confirmation step stating that joining syncs listings, writes nothing on
     the user's behalf, and trusts no reviewers.
   - Runs off the UI thread on `action_worker` after a bare `/health` re-check, calling
     `POST /stores/<topic>/join` with `JoinPolicy.SelfKeyed` (`policy: "self_keyed"`) ONLY.
   - Immediately verifies via `GET /stores` (`stores.join_self_keyed_store_verified`) that the
     joined topic appears with `policy == "self_keyed"`. If absent, mismatched, or `GET /stores`
-    fails, it reports the failure clearly, blocks that topic from being scanned, and never claims
-    the store was left (`x0xd` exposes no leave route). On verified success, it bumps the catalog
-    generation to trigger an immediate rescan. Completely disabled in `--picture`/`--help` modes.
+    fails (or after `POST /join` fails — never on a transient pre-POST `/health` failure), it
+    reports the failure clearly, blocks that topic from being scanned **for this session** (in
+    memory only, bumping catalog generation immediately), and never claims the store was left
+    (`x0xd` exposes no leave route). On verified success, it unblocks the topic if previously
+    blocked and bumps the catalog generation to trigger an immediate rescan. Completely disabled
+    in `--picture`/`--help` modes.
 - **Local crash history warnings (`apps/app-store/launch.blood`, `view.blood`, `main.blood`):**
   - Reads the bounded local `<data_dir>/app-store/launch-records.jsonl` fail-quietly (tolerating
     missing, corrupt, symlinked, or oversized files with no crash) and counts non-zero exit codes
@@ -178,23 +207,36 @@
     and `scripts/devnet-proof.sh` for isolated 3-node `x0xd` + local Autonomi devnet verification
     on `studio1`.
   - Proves end-to-end: fresh consumer `join_store` + post-join `GET /stores` `self_keyed` policy
-    check via the same path the UI uses; cross-writer refusal (developer PUT under reviewer prefix
-    refused by `x0xd` and never visible on consumer); `toy.hello` publish/discovery/download/verify/install
-    + negative tampered-sig/wrong-SHA256/scam-WoT/mainnet-guardrail checks; real sandboxed launch
-    of installed `bin/toy.hello` through `launch.blood` / `sandbox.blood` (exit 0, output verified;
-    zero unsandboxed toy execution); installed `bin/hostile.probe` denied planted `api-token` /
-    fake `~/.x0x` and loopback TCP (paired with an unsandboxed positive control); sandboxed
-    crashing probe (`--exit-code 42`) recorded in `launch-records.jsonl` and reported by the
-    crash-history reader; and clean PID/PGID-only teardown with zero real spend.
+    check via the same path the UI uses; cross-writer refusal asserting exact HTTP `403` on
+    developer PUTs under reviewer prefix (never visible on consumer); reviewer attestation and
+    manual heartbeat publishing through the exact UI preview/confirm path (Good + fresh heartbeat
+    -> Trusted; replacing Good with Scam -> Flagged; developer-funded Good excluded from
+    auto-apply; unconfirmed writes nothing; non-`self_keyed` store refused; Good without fresh
+    heartbeat stays Unranked; attestation for a different `(ant_id, sha256)` leaves listing
+    Unranked); `toy.hello` publish/discovery/download/verify/install + negative tampered-sig /
+    wrong-SHA256 / scam-WoT / mainnet-guardrail checks; real sandboxed launch of installed
+    `bin/toy.hello` through `launch.blood` / `sandbox.blood` (exit 0, output verified; zero
+    unsandboxed toy execution); installed `bin/hostile.probe` denied consumer's real
+    `<con_data_dir>/api-token` and `api.port` (read & stat), planted `api-token` / fake `~/.x0x`
+    (read & stat), and loopback TCP (paired with an unsandboxed positive control, printing only
+    `ALLOWED`/`DENIED`); sandboxed crashing probe (`--exit-code 42`) recorded in
+    `launch-records.jsonl` and reported by the crash-history reader; validated 40-hex `GIT_SHA`
+    + binary SHA-256 hashes in `summary.json`; fail-closed report/log redaction; and clean
+    PID/PGID-only teardown with zero real spend.
 - **Untrusted text sanitization (`view.blood`):** every rendered app and status field is passed
   through `x0x_base.text.clean` before drawing.
 
 ## What comes in next slices
 
-- **App Store self-upgrade apply:** applying a newly downloaded App Store build (external helper,
-  macOS `.dmg`/bundle handling, Windows running-exe swap, and signed self-upgrade release manifest)
-  is deferred to a next slice. Today, startup journal recovery and post-render health confirmation
-  are wired, and `packages/x0x_base/upgrade.blood` provides the paced staging/swap library.
+- **Developer DM panel & opt-in incident reports (Slice 6b):** loopback `packages/x0x_base/dm.blood`
+  client (`POST /direct/send`, receipts/cancel, `/history` polling only while open, accept-once
+  without trust escalation, no local DM storage) and opt-in crash/incident reports sent strictly
+  as confirmed DMs (never to public stores or gossip).
+- **App Store self-upgrade apply (Slice 7):** applying a newly downloaded App Store build
+  (pinned release & recovery keys, signed self-upgrade release manifest, external swap helper
+  for macOS `.dmg`/bundle and Windows running-exe swap, 60 s health rollback with `bad_seq`,
+  soak and scam veto). Today, startup journal recovery and post-render health confirmation are
+  wired, and `packages/x0x_base/upgrade.blood` provides the staging/swap library.
 - **Cross-OS sandboxing & app launching (remaining before public/third-party gate):** fail-closed
   macOS Seatbelt and Linux `bwrap` CLI sandboxing, `join_store` UI, local crash-history warnings,
   and the `studio1` sandboxed devnet E2E harness are wired, gated behind an empty compiled-in
@@ -202,10 +244,11 @@
   Lifting the first-party-only gate still requires Windows AppContainer/LPAC, Linux Landlock +
   seccomp, GUI display containment, a durable-token broker, a typed capability proxy, and a
   hostile-app suite across all three OSes including GUI.
-- **Pinned production checksums, official store topics, mainnet uploads & donations/tips:**
+- **Pinned production checksums, official store topics, signed attestations, mainnet uploads & donations/tips:**
   release SHA-256 pins for `x0x` and `ant` remain `ChecksumPin.UnsetPreAlpha`, the curated
   first-party store picker ships empty (`curated_store_suggestions() == []`) until official
-  `x0x/app-store/...` topics are pinned, and the shipped App Store binary never invokes
+  `x0x/app-store/...` topics are pinned, reviewer attestations use key-prefix-implied writes
+  (signed attestations come later), and the shipped App Store binary never invokes
   `ant file upload` and holds no wallet keys. Optional Arbitrum One tips come later.
 
 ## Local devnet E2E proof (`studio1` only)
@@ -237,7 +280,7 @@ scripts/devnet-proof.sh
 
 Evidence (redacted logs, redacted `runner-report.json`, `summary.json`, `teardown.json`) is
 written outside git to `EVIDENCE_DIR` (default
-`~/x0x-review/app-store-gates/slice5b/devnet-evidence/<run-id>`).
+`~/x0x-review/app-store-gates/slice6a/devnet-evidence/<run-id>`).
 
 ## Run
 
@@ -277,5 +320,6 @@ Options: `app-store [data-dir] [--picture file.png]` (or `app-store --help` / `-
 | `devnet_runner.blood` | non-shipping `x0x_app_store.devnet_runner.main` CLI called by `scripts/devnet-proof.sh` on `studio1` (opt-in gated, `--evm-network local` + `--devnet-manifest` only, fresh consumer `join_store`, cross-writer refusal, real sandboxed `toy.hello` + `hostile.probe` + crash-probe E2E, never packaged) |
 | `view.blood` | pure Blood UI layout, pre-alpha banner, startup recovery banners, `x0xd` + `ant` status bar with Cancel/Retry/Start controls, incomplete-trust warning, sanitized catalog cards + local crash badges, on-demand `ant` confirm box, Join Store (`self_keyed`) panel, pre-alpha POC Publish panel, Sandbox Launch Summary Card (with crash history and multiline AppArmor instructions), and action controls |
 | `view_tests.blood` | unit tests for status formatting, selection preservation & transient `/stores` preservation, recovery/bootstrap rendering, seeded/incomplete-trust button hiding, Join Store UI, crash-history warnings, and ConfirmCard invalidation/preservation |
-| `main.blood` | CLI options (`--help`/`-h`, `--picture`), pre-window recovery, fast `x0xd`/`ant` probe worker, `/health`-re-verified cached live-store worker, guaranteed-delivery action worker, off-UI bootstrap worker, and window runner |
+| `main.blood` | CLI options (`--help`/`-h`, `--picture`), pre-window recovery, fast `x0xd`/`ant` probe worker, `/health`-re-verified cached live-store worker, guaranteed-delivery action worker (including confirmed reviewer attestation/heartbeat and session-only blocked-topic join_store), off-UI bootstrap worker, and window runner |
+| `main_tests.blood` | wiring tests for session-only `blocked_topics`, generation refresh, pre-POST `/health` vs post-POST `InvalidJoinPolicy` handling, and catalog scan skipping |
 | `smoke.py` | runs the packaged app against a fake loopback `x0xd`, verifies bare `/health`, auth on other GET routes, GET-only browse, zero passive state writes, and non-blank PNG output |

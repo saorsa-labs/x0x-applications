@@ -18,17 +18,47 @@ namespace x0x_app_store.publish
 
 pub const POC_PAYMENT_NOTICE: str = "PRE-ALPHA POC: read-only cost quote only. No Autonomi upload is executed, no wallet keys are held, and zero spend occurs."
 
+pub const MAX_ATTESTATION_NOTE_CHARS: u64 = 256
+
 @derive(Eq, Show)
 pub enum PublishError {
     NotConfirmed
     InvalidTopic(str)
     InvalidManifest(x0x_app_store.manifest.ManifestError)
     InvalidInput(str)
+    SeededListingNotAttestable
+    StoreNotSelfKeyed(str)
+    WriterAgentMismatch { expected: str, actual: str }
+    PreviewMismatch(str)
     PayloadTooLarge { len: u64, limit: u64 }
     SignFailed(x0x_base.identity.SignError)
     StoreFailed(x0x_base.stores.StoreError)
     SavedNotPublished
     AntCostFailed(x0x_base.ant.AntError)
+}
+
+@derive(Eq, Show)
+pub struct AttestationPreview {
+    pub topic: str
+    pub key: str
+    pub writer_agent_id: str
+    pub ant_id: str
+    pub sha256: str
+    pub rating: x0x_base.wot.Rating
+    pub funded_by: x0x_base.wot.FundedBy
+    pub created_at: u64
+    pub note: Option<str> = .None
+    pub json_bytes: str
+    pub is_self_vote: bool = false
+}
+
+@derive(Eq, Show)
+pub struct HeartbeatPreview {
+    pub topic: str
+    pub key: str
+    pub writer_agent_id: str
+    pub heartbeat_at: u64
+    pub json_bytes: str
 }
 
 @derive(Eq, Show)
@@ -61,8 +91,8 @@ pub fn validate_topic(topic: str) fails { PublishError } {
             fail PublishError.InvalidTopic("topic contains disallowed character")
         }
     }
-    if topic.contains("..") || topic.byte(topic.len() - 1) == '/' {
-        fail PublishError.InvalidTopic("topic must not contain '..' or trailing '/'")
+    if topic.contains("..") || topic.contains("//") || topic.byte(topic.len() - 1) == '/' {
+        fail PublishError.InvalidTopic("topic must not contain '..', '//', or trailing '/'")
     }
 }
 
@@ -257,6 +287,37 @@ priv fn funded_by_str(f: x0x_base.wot.FundedBy) -> str {
     }
 }
 
+/// Cleans an optional reviewer attestation note (single-line sanitized, <= 256 chars).
+pub fn clean_attestation_note(raw: str) -> Option<str> {
+    let cleaned = x0x_base.text.clean(raw, MAX_ATTESTATION_NOTE_CHARS)
+    if cleaned.is_empty() { .None } else { .Some(move cleaned) }
+}
+
+/// Verifies via `GET /stores` that `topic` is joined on local `x0xd` with exact policy
+/// `"self_keyed"`. Fails closed if `GET /stores` fails, `topic` is absent, or policy differs.
+pub fn verify_self_keyed_store(
+    ep: x0x_base.daemon.Endpoint,
+    topic: str,
+) -> x0x_base.stores.StoreSummary needs { http.Client } fails { PublishError } {
+    validate_topic(topic)?
+    let stores = try { x0x_base.stores.list_stores(ep)? } catch {
+        err => fail PublishError.StoreFailed(err)
+    }
+    for st in stores {
+        if st.topic == topic {
+            if st.policy == "self_keyed" {
+                return st.clone()
+            }
+            fail PublishError.StoreNotSelfKeyed(
+                "store '${x0x_base.text.clean(topic, 96)}' has policy '${x0x_base.text.clean(st.policy, 32)}', expected 'self_keyed'"
+            )
+        }
+    }
+    fail PublishError.StoreNotSelfKeyed(
+        "store '${x0x_base.text.clean(topic, 96)}' is not joined on local x0xd"
+    )
+}
+
 /// Builds canonical `AttestationWire` JSON bounded by `MAX_ATTESTATION_BYTES`.
 pub fn build_attestation_json(
     ant_id: str,
@@ -264,6 +325,7 @@ pub fn build_attestation_json(
     rating: x0x_base.wot.Rating,
     funded_by: x0x_base.wot.FundedBy = .Independent,
     created_at: u64 = 0,
+    note: Option<str> = .None,
 ) -> str fails { PublishError } {
     if !x0x_app_store.manifest.is_canonical_ant_id(ant_id) {
         fail PublishError.InvalidInput("ant_id must be canonical bare 64 lowercase hex")
@@ -271,12 +333,17 @@ pub fn build_attestation_json(
     if !x0x_app_store.manifest.is_64_lower_hex(sha256) {
         fail PublishError.InvalidInput("sha256 must be 64 lowercase hex")
     }
+    let clean_note: Option<str> = match note {
+        .Some(raw) => clean_attestation_note(raw)
+        .None => .None
+    }
     let wire = x0x_app_store.live.AttestationWire {
         ant_id: ant_id.clone()
         sha256: sha256.clone()
         rating: rating_str(rating)
         funded_by: .Some(funded_by_str(funded_by))
         created_at: if created_at > 0 { .Some(created_at) } else { .None }
+        note: move clean_note
     }
     let json_text = std.json.encode<x0x_app_store.live.AttestationWire>(wire)
     if json_text.len() > x0x_app_store.live.MAX_ATTESTATION_BYTES {
@@ -286,6 +353,53 @@ pub fn build_attestation_json(
         }
     }
     move json_text
+}
+
+/// Builds an exact reviewer attestation preview bound to a live listing's `(ant_id, sha256)`
+/// and `source_topic` (refusing seeded fixtures and non-`self_keyed` source policies).
+/// Developer self-votes are flagged (`is_self_vote = true`) as a warning, not blocked.
+pub fn build_attestation_preview(
+    app: x0x_app_store.catalog.AppListing,
+    writer_agent_id: str,
+    rating: x0x_base.wot.Rating,
+    funded_by: x0x_base.wot.FundedBy,
+    created_at: u64,
+    raw_note: str = "",
+) -> AttestationPreview fails { PublishError } {
+    if app.source != .LiveStore {
+        fail PublishError.SeededListingNotAttestable
+    }
+    let topic = app.source_topic.trim()
+    validate_topic(topic)?
+    if !app.source_policy.is_empty() && app.source_policy != "self_keyed" {
+        fail PublishError.StoreNotSelfKeyed(
+            "listing source store has policy '${x0x_base.text.clean(app.source_policy, 32)}', expected 'self_keyed'"
+        )
+    }
+    let key = attestation_store_key(writer_agent_id, app.ant_id, app.sha256)?
+    let clean_note = clean_attestation_note(raw_note)
+    let json_bytes = build_attestation_json(
+        app.ant_id,
+        app.sha256,
+        rating,
+        funded_by,
+        created_at,
+        clean_note.clone(),
+    )?
+    let is_self_vote = !app.dev_agent_id.is_empty() && writer_agent_id == app.dev_agent_id
+    AttestationPreview {
+        topic: move topic
+        key: move key
+        writer_agent_id: writer_agent_id.clone()
+        ant_id: app.ant_id.clone()
+        sha256: app.sha256.clone()
+        rating
+        funded_by
+        created_at
+        note: move clean_note
+        json_bytes: move json_bytes
+        is_self_vote
+    }
 }
 
 /// Publishes a reviewer attestation via `stores.put_value` at
@@ -301,13 +415,14 @@ pub fn publish_attestation(
     funded_by: x0x_base.wot.FundedBy,
     created_at: u64,
     user_confirmed: bool,
+    note: Option<str> = .None,
 ) -> str needs { http.Client } fails { PublishError } {
     if !user_confirmed {
         fail PublishError.NotConfirmed
     }
     validate_topic(topic)?
     let key = attestation_store_key(reviewer_agent_id, ant_id, sha256)?
-    let json_text = build_attestation_json(ant_id, sha256, rating, funded_by, created_at)?
+    let json_text = build_attestation_json(ant_id, sha256, rating, funded_by, created_at, note)?
     let buf = std.bytes.Bytes.with_capacity(json_text.len())
     buf.push_str(json_text)
     let outcome = try {
@@ -342,6 +457,34 @@ pub fn build_heartbeat_json(heartbeat_at: u64) -> str fails { PublishError } {
         }
     }
     move json_text
+}
+
+/// Builds an exact manual reviewer heartbeat preview targeting a live listing's `source_topic`
+/// (refusing seeded fixtures and non-`self_keyed` source policies).
+pub fn build_heartbeat_preview(
+    app: x0x_app_store.catalog.AppListing,
+    writer_agent_id: str,
+    heartbeat_at: u64,
+) -> HeartbeatPreview fails { PublishError } {
+    if app.source != .LiveStore {
+        fail PublishError.SeededListingNotAttestable
+    }
+    let topic = app.source_topic.trim()
+    validate_topic(topic)?
+    if !app.source_policy.is_empty() && app.source_policy != "self_keyed" {
+        fail PublishError.StoreNotSelfKeyed(
+            "listing source store has policy '${x0x_base.text.clean(app.source_policy, 32)}', expected 'self_keyed'"
+        )
+    }
+    let key = heartbeat_store_key(writer_agent_id)?
+    let json_bytes = build_heartbeat_json(heartbeat_at)?
+    HeartbeatPreview {
+        topic: move topic
+        key: move key
+        writer_agent_id: writer_agent_id.clone()
+        heartbeat_at
+        json_bytes: move json_bytes
+    }
 }
 
 /// Publishes a reviewer heartbeat via `stores.put_value` at `<reviewer_agent_id>/heartbeat`.

@@ -520,3 +520,187 @@ test "execute_join_store enforces confirmation, strict x0x/app-store/ validation
         assert msg.contains("no leave route")
     }
 }
+
+
+test "execute_join_store_outcome distinguishes pre-POST /health failure from absent topic and GET /stores failure and rejects '//'" {
+    let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: "join-outcome-tok" }
+    let topic = "x0x/app-store/community-2"
+    let join_path = "/stores/x0x%2Fapp-store%2Fcommunity-2/join"
+
+    // 1. Consecutive '//' rejected with zero HTTP calls and should_block_topic == false.
+    provide { http.Client.Stub(.empty()) } {
+        let out = execute_join_store_outcome(.Some(ep.clone()), "x0x/app-store//bad", true)
+        assert out.status is .Blocked(_)
+        assert !out.should_block_topic
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+
+    // 2. Transient /health failure before POST /join => Failed, should_block_topic == false!
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/health", 503, r#"{"ok":false}"#)
+        let out = execute_join_store_outcome(.Some(ep.clone()), topic.clone(), true)
+        assert out.status is .Failed(_)
+        assert !out.should_block_topic
+        assert http.ClientStubCtrl.requests().len() == 1
+    }
+
+    // 3. Post-join GET /stores succeeds but topic is absent => Failed + should_block_topic == true.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+        http.ClientStubCtrl.on_post(join_path.clone(), 200, r#"{"ok":true}"#)
+        http.ClientStubCtrl.on_get("/stores", 200, r#"{"ok":true,"stores":[]}"#)
+        let out = execute_join_store_outcome(.Some(ep.clone()), topic.clone(), true)
+        assert out.status is .Failed(_)
+        assert out.should_block_topic
+        let line = status_line(out.status)
+        assert line.contains("absent")
+        assert line.contains("no leave route")
+    }
+
+    // 4. Post-join GET /stores returns HTTP 500 => Failed + should_block_topic == true.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+        http.ClientStubCtrl.on_post(join_path, 200, r#"{"ok":true}"#)
+        http.ClientStubCtrl.on_get("/stores", 500, r#"{"error":"boom"}"#)
+        let out = execute_join_store_outcome(.Some(ep), topic, true)
+        assert out.status is .Failed(_)
+        assert out.should_block_topic
+        assert status_line(out.status).contains("no leave route")
+    }
+}
+
+test "execute_publish_attestation and execute_publish_heartbeat enforce confirmation, seeded block, /health, /agent match, self_keyed GET /stores, SavedNotPublished, and key-implied provenance" {
+    let secret_token = "super-secret-bearer-token-never-leak"
+    let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: secret_token.clone() }
+    let rev_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let other_id = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    let sha = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    let topic = "x0x/app-store/review-dir"
+    let enc_topic = x0x_base.stores.encode_path_segment(topic)
+
+    let app = make_listing_full(DEV_ID, "toy.hello", TEST_HOST, VALID_ANT, .Unranked, sha.clone(), 4096, .LiveStore)
+    app.source_topic = topic.clone()
+    app.source_policy = "self_keyed"
+
+    let att_prev = x0x_app_store.publish.build_attestation_preview(app.clone(), rev_id.clone(), .Good, .Independent, 1_700_000_000, "looks solid")?
+    let hb_prev = x0x_app_store.publish.build_heartbeat_preview(app.clone(), rev_id.clone(), 1_700_000_000)?
+    let enc_att_key = x0x_base.stores.encode_path_segment(att_prev.key.clone())
+    let enc_hb_key = x0x_base.stores.encode_path_segment(hb_prev.key.clone())
+
+    // 1. Unconfirmed, seeded, and missing endpoint block with ZERO HTTP requests.
+    let seeded = x0x_app_store.catalog.seeded_apps()[0].clone()
+    provide { http.Client.Stub(.empty()) } {
+        assert execute_publish_attestation(.Some(ep.clone()), app.clone(), att_prev.clone(), false) is .Blocked(_)
+        assert execute_publish_heartbeat(.Some(ep.clone()), app.clone(), hb_prev.clone(), false) is .Blocked(_)
+        assert execute_publish_attestation(.Some(ep.clone()), seeded.clone(), att_prev.clone(), true) is .Blocked(_)
+        assert execute_publish_heartbeat(.Some(ep.clone()), seeded, hb_prev.clone(), true) is .Blocked(_)
+        assert execute_publish_attestation(.None, app.clone(), att_prev.clone(), true) is .Blocked(_)
+        assert execute_publish_heartbeat(.None, app.clone(), hb_prev.clone(), true) is .Blocked(_)
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+
+    // 2. Bare /health impostor fails closed BEFORE sending bearer token.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"service":"impostor"}"#)
+        let st_a = execute_publish_attestation(.Some(ep.clone()), app.clone(), att_prev.clone(), true)
+        assert st_a is .Failed(_)
+        assert !std.text.show(st_a).contains(secret_token)
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert !reqs[0].headers.contains("Authorization")
+    }
+
+    // 3. Local GET /agent mismatch against preview.writer_agent_id refuses BEFORE PUT.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+        http.ClientStubCtrl.on_get("/agent", 200, "{\"agent_id\":\"$other_id\",\"machine_id\":\"m0\"}")
+        let st_a = execute_publish_attestation(.Some(ep.clone()), app.clone(), att_prev.clone(), true)
+        let st_h = execute_publish_heartbeat(.Some(ep.clone()), app.clone(), hb_prev.clone(), true)
+        assert st_a is .Failed(_) && status_line(st_a).contains("agent ID")
+        assert st_h is .Failed(_) && status_line(st_h).contains("agent ID")
+        for req in http.ClientStubCtrl.requests() {
+            assert req.method != http.Method.Put
+        }
+    }
+
+    // 4. GET /stores returns non-self_keyed policy => refuses BEFORE PUT.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+        http.ClientStubCtrl.on_get("/agent", 200, "{\"agent_id\":\"$rev_id\",\"machine_id\":\"m0\"}")
+        http.ClientStubCtrl.on_get(
+            "/stores",
+            200,
+            "{\"ok\":true,\"stores\":[{\"id\":\"$topic\",\"topic\":\"$topic\",\"owner\":\"$DEV_ID\",\"policy\":\"signed\",\"version\":1,\"policy_version\":1}]}",
+        )
+        let st_a = execute_publish_attestation(.Some(ep.clone()), app.clone(), att_prev.clone(), true)
+        let st_h = execute_publish_heartbeat(.Some(ep.clone()), app.clone(), hb_prev.clone(), true)
+        assert st_a is .Failed(_) && status_line(st_a).contains("self_keyed")
+        assert st_h is .Failed(_) && status_line(st_h).contains("self_keyed")
+        for req in http.ClientStubCtrl.requests() {
+            assert req.method != http.Method.Put
+        }
+    }
+
+    // 5. Tampered preview.json_bytes refuses BEFORE PUT.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+        http.ClientStubCtrl.on_get("/agent", 200, "{\"agent_id\":\"$rev_id\",\"machine_id\":\"m0\"}")
+        http.ClientStubCtrl.on_get(
+            "/stores",
+            200,
+            "{\"ok\":true,\"stores\":[{\"id\":\"$topic\",\"topic\":\"$topic\",\"owner\":null,\"policy\":\"self_keyed\",\"version\":1,\"policy_version\":1}]}",
+        )
+        let bad_prev = att_prev.clone()
+        bad_prev.json_bytes = r#"{"tampered":true}"#
+        let st_bad = execute_publish_attestation(.Some(ep.clone()), app.clone(), bad_prev, true)
+        assert st_bad is .Failed(_) && status_line(st_bad).contains("do not match")
+        for req in http.ClientStubCtrl.requests() {
+            assert req.method != http.Method.Put
+        }
+    }
+
+    // 6. SavedNotPublished (HTTP 202 / published:false) MUST report Failed ("saved locally, not published").
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+        http.ClientStubCtrl.on_get("/agent", 200, "{\"agent_id\":\"$rev_id\",\"machine_id\":\"m0\"}")
+        http.ClientStubCtrl.on_get(
+            "/stores",
+            200,
+            "{\"ok\":true,\"stores\":[{\"id\":\"$topic\",\"topic\":\"$topic\",\"owner\":null,\"policy\":\"self_keyed\",\"version\":1,\"policy_version\":1}]}",
+        )
+        http.ClientStubCtrl.on_put("/stores/$enc_topic/$enc_att_key", 202, r#"{"ok":true,"published":false}"#)
+        http.ClientStubCtrl.on_put("/stores/$enc_topic/$enc_hb_key", 200, r#"{"ok":true,"published":false}"#)
+
+        let st_a = execute_publish_attestation(.Some(ep.clone()), app.clone(), att_prev.clone(), true)
+        let st_h = execute_publish_heartbeat(.Some(ep.clone()), app.clone(), hb_prev.clone(), true)
+        assert st_a is .Failed(_) && status_line(st_a).contains("saved locally, not published")
+        assert st_h is .Failed(_) && status_line(st_h).contains("saved locally, not published")
+        assert !std.text.show(st_a).contains(secret_token)
+        assert !std.text.show(st_h).contains(secret_token)
+    }
+
+    // 7. Published succeeds via key-prefix-implied PUT (no /agent/sign) and wording says "under your agent ID" (not "signed").
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+        http.ClientStubCtrl.on_get("/agent", 200, "{\"agent_id\":\"$rev_id\",\"machine_id\":\"m0\"}")
+        http.ClientStubCtrl.on_get(
+            "/stores",
+            200,
+            "{\"ok\":true,\"stores\":[{\"id\":\"$topic\",\"topic\":\"$topic\",\"owner\":null,\"policy\":\"self_keyed\",\"version\":1,\"policy_version\":1}]}",
+        )
+        http.ClientStubCtrl.on_put("/stores/$enc_topic/$enc_att_key", 200, r#"{"ok":true,"published":true}"#)
+        http.ClientStubCtrl.on_put("/stores/$enc_topic/$enc_hb_key", 200, r#"{"ok":true,"published":true}"#)
+
+        let st_a = execute_publish_attestation(.Some(ep.clone()), app.clone(), att_prev, true)
+        let st_h = execute_publish_heartbeat(.Some(ep), app, hb_prev, true)
+        assert st_a is .AttestationPublished { .. }
+        assert st_h is .HeartbeatPublished { .. }
+        let la = status_line(st_a)
+        let lh = status_line(st_h)
+        assert la.contains("under your agent ID") && !la.contains("signed")
+        assert lh.contains("under your agent ID") && !lh.contains("signed")
+        for req in http.ClientStubCtrl.requests() {
+            assert !req.url.contains("/agent/sign")
+        }
+    }
+}

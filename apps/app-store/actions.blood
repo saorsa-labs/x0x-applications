@@ -34,6 +34,16 @@ pub enum ActionRequest {
         topic: str
         user_confirmed: bool
     }
+    PublishAttestation {
+        app: x0x_app_store.catalog.AppListing
+        preview: x0x_app_store.publish.AttestationPreview
+        user_confirmed: bool
+    }
+    PublishHeartbeat {
+        app: x0x_app_store.catalog.AppListing
+        preview: x0x_app_store.publish.HeartbeatPreview
+        user_confirmed: bool
+    }
 }
 
 @derive(Eq, Show)
@@ -59,9 +69,28 @@ pub enum ActionStatus {
         topic: str
         summary: str
     }
+    AttestationPublished {
+        topic: str
+        key: str
+        summary: str
+    }
+    HeartbeatPublished {
+        topic: str
+        key: str
+        summary: str
+    }
     Blocked(str)
     Info(str)
     Failed(str)
+}
+
+/// Structured result of `execute_join_store_outcome` distinguishing pre-POST failures
+/// (e.g. transient `/health` error, where the topic should NOT be blocked) from post-POST
+/// or `InvalidJoinPolicy` failures (where the topic MUST be blocked for this session).
+@derive(Eq, Show)
+pub struct JoinStoreOutcome {
+    pub status: ActionStatus
+    pub should_block_topic: bool = false
 }
 
 /// Returns a clean single-line status message for UI display.
@@ -72,6 +101,8 @@ pub fn status_line(status: ActionStatus) -> str {
         .VerifiedReady { summary, .. } => x0x_base.text.clean(summary, 140)
         .Installed { summary, .. } => x0x_base.text.clean(summary, 140)
         .StoreJoined { summary, .. } => x0x_base.text.clean(summary, 180)
+        .AttestationPublished { summary, .. } => x0x_base.text.clean(summary, 180)
+        .HeartbeatPublished { summary, .. } => x0x_base.text.clean(summary, 180)
         .Blocked(msg) => x0x_base.text.clean(msg, 180)
         .Info(msg) => x0x_base.text.clean(msg, 180)
         .Failed(msg) => x0x_base.text.clean(msg, 220)
@@ -527,36 +558,259 @@ pub fn execute_publish_listing_poc(
 /// UI thread after re-verifying bare `/health` and validating `topic` with `publish.validate_topic`.
 /// Verifies via `GET /stores` that `topic` is present with `policy == "self_keyed"`; fails
 /// closed on absence, policy mismatch, or GET failure without claiming the store was left.
+/// Sets `should_block_topic = true` ONLY on `InvalidJoinPolicy` or after `POST /join` was
+/// attempted (NOT on transient pre-POST `/health` failures).
+pub fn execute_join_store_outcome(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    topic: str,
+    user_confirmed: bool,
+) -> JoinStoreOutcome needs { http.Client } {
+    if !user_confirmed {
+        return JoinStoreOutcome {
+            status: ActionStatus.Blocked("Join store refused: explicit confirmation required.")
+            should_block_topic: false
+        }
+    }
+    let trimmed = topic.trim()
+    if (try x0x_app_store.publish.validate_topic(trimmed)).is_err() {
+        return JoinStoreOutcome {
+            status: ActionStatus.Blocked("Join store refused: topic must start with 'x0x/app-store/' and pass strict validation.")
+            should_block_topic: false
+        }
+    }
+    let ep = match ep_opt {
+        .Some(e) => e
+        .None => return JoinStoreOutcome {
+            status: ActionStatus.Blocked("Join store blocked: local x0xd is not running.")
+            should_block_topic: false
+        }
+    }
+    if (try x0x_base.daemon.health(ep.clone())).is_err() {
+        return JoinStoreOutcome {
+            status: ActionStatus.Failed("Join store failed: local x0xd /health verification failed.")
+            should_block_topic: false
+        }
+    }
+    match try x0x_base.stores.join_self_keyed_store_verified(ep, trimmed.clone()) {
+        .Ok(st) => JoinStoreOutcome {
+            status: ActionStatus.StoreJoined {
+                topic: st.topic.clone()
+                summary: "Joined self_keyed store ${x0x_base.text.clean(st.topic, 64)} (verified via GET /stores); refreshing catalog..."
+            }
+            should_block_topic: false
+        }
+        .Err(.InvalidJoinPolicy(detail)) => JoinStoreOutcome {
+            status: ActionStatus.Failed(
+                "Join store verification failed: ${x0x_base.text.clean(detail, 200)}"
+            )
+            should_block_topic: true
+        }
+        .Err(err) => {
+            let post_attempted = match err {
+                .NonLoopbackEndpoint | .BadToken | .InvalidInput(_) => false
+                _ => true
+            }
+            JoinStoreOutcome {
+                status: ActionStatus.Failed(
+                    "Join store failed (x0xd has no leave route; store not scanned for this session): ${x0x_base.text.clean(std.text.show(err), 140)}"
+                )
+                should_block_topic: post_attempted
+            }
+        }
+    }
+}
+
+/// Convenience wrapper returning the `ActionStatus` of `execute_join_store_outcome`.
 pub fn execute_join_store(
     ep_opt: Option<x0x_base.daemon.Endpoint>,
     topic: str,
     user_confirmed: bool,
 ) -> ActionStatus needs { http.Client } {
-    if !user_confirmed {
-        return ActionStatus.Blocked("Join store refused: explicit confirmation required.")
+    execute_join_store_outcome(ep_opt, topic, user_confirmed).status
+}
+
+priv fn review_rating_label(r: x0x_base.wot.Rating) -> str {
+    match r {
+        .Good => "Good"
+        .Caution => "Caution"
+        .Scam => "Scam"
     }
-    let trimmed = topic.trim()
-    if (try x0x_app_store.publish.validate_topic(trimmed)).is_err() {
-        return ActionStatus.Blocked("Join store refused: topic must start with 'x0x/app-store/' and pass strict validation.")
+}
+
+/// Executes an explicitly confirmed reviewer attestation publish off the UI thread.
+/// Safety invariants:
+/// - Refuses unless `user_confirmed == true` and `app.source == .LiveStore` (seeded never attestable).
+/// - Verifies bare unauthenticated `GET /health` BEFORE any authenticated call.
+/// - Re-fetches local `GET /agent` and refuses on writer `agent_id` mismatch against `preview`.
+/// - Verifies target `topic` is joined with exact `policy == "self_keyed"` via `GET /stores` before PUT.
+/// - Re-computes canonical key and JSON bytes and refuses on any mismatch against `preview`.
+/// - Writes key-prefix-implied value via `stores.put_value` (<= 2048 B, no ML-DSA-65 envelope).
+/// - Requires `PutOutcome.Published`: `SavedNotPublished` is reported as a failure, never as published.
+pub fn execute_publish_attestation(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    app: x0x_app_store.catalog.AppListing,
+    preview: x0x_app_store.publish.AttestationPreview,
+    user_confirmed: bool,
+) -> ActionStatus needs { http.Client } {
+    if !user_confirmed {
+        return ActionStatus.Blocked("Attestation refused: explicit confirmation required.")
+    }
+    if app.source != .LiveStore {
+        return ActionStatus.Blocked("Attestation refused: seeded pre-alpha fixtures are not attestable.")
+    }
+    if (try x0x_app_store.publish.validate_topic(preview.topic)).is_err() {
+        return ActionStatus.Blocked("Attestation refused: invalid target store topic.")
+    }
+    if preview.ant_id != app.ant_id || preview.sha256 != app.sha256 {
+        return ActionStatus.Blocked("Attestation refused: preview does not match the selected listing digest.")
     }
     let ep = match ep_opt {
         .Some(e) => e
-        .None => return ActionStatus.Blocked("Join store blocked: local x0xd is not running.")
+        .None => return ActionStatus.Blocked("Attestation blocked: local x0xd is not running.")
     }
     if (try x0x_base.daemon.health(ep.clone())).is_err() {
-        return ActionStatus.Failed("Join store failed: local x0xd /health verification failed.")
+        return ActionStatus.Failed("Attestation failed: local x0xd /health verification failed.")
     }
-    match try x0x_base.stores.join_self_keyed_store_verified(ep, trimmed.clone()) {
-        .Ok(st) => ActionStatus.StoreJoined {
-            topic: st.topic.clone()
-            summary: "Joined self_keyed store ${x0x_base.text.clean(st.topic, 64)} (verified via GET /stores); refreshing catalog..."
+    let local_agent = match try x0x_base.daemon.agent(ep.clone()) {
+        .Ok(info) => info.agent_id
+        .Err(_) => return ActionStatus.Failed("Attestation failed: could not verify local x0xd /agent identity.")
+    }
+    if local_agent != preview.writer_agent_id {
+        return ActionStatus.Failed("Attestation refused: local x0xd agent ID does not match the previewed writer agent ID.")
+    }
+    match try x0x_app_store.publish.verify_self_keyed_store(ep.clone(), preview.topic.clone()) {
+        .Ok(_) => {}
+        .Err(.StoreNotSelfKeyed(detail)) => {
+            return ActionStatus.Failed("Attestation refused: target store must be self_keyed (${x0x_base.text.clean(detail, 140)}).")
         }
-        .Err(.InvalidJoinPolicy(detail)) => ActionStatus.Failed(
-            "Join store verification failed: ${x0x_base.text.clean(detail, 200)}"
+        .Err(err) => {
+            return ActionStatus.Failed("Attestation refused: failed to verify target store policy via GET /stores (${x0x_base.text.clean(std.text.show(err), 120)}).")
+        }
+    }
+    let expected_key = match try x0x_app_store.publish.attestation_store_key(local_agent.clone(), preview.ant_id.clone(), preview.sha256.clone()) {
+        .Ok(k) => k
+        .Err(_) => return ActionStatus.Failed("Attestation refused: invalid key fields.")
+    }
+    let expected_json = match try x0x_app_store.publish.build_attestation_json(
+        preview.ant_id.clone(),
+        preview.sha256.clone(),
+        preview.rating,
+        preview.funded_by,
+        preview.created_at,
+        preview.note.clone(),
+    ) {
+        .Ok(j) => j
+        .Err(_) => return ActionStatus.Failed("Attestation refused: invalid canonical JSON payload.")
+    }
+    if expected_key != preview.key || expected_json != preview.json_bytes {
+        return ActionStatus.Failed("Attestation refused: preview key or JSON bytes do not match canonical payload.")
+    }
+    let pub_res = try x0x_app_store.publish.publish_attestation(
+        ep,
+        preview.topic.clone(),
+        local_agent,
+        preview.ant_id,
+        preview.sha256,
+        preview.rating,
+        preview.funded_by,
+        preview.created_at,
+        true,
+        preview.note,
+    )
+    match pub_res {
+        .Ok(key) => ActionStatus.AttestationPublished {
+            topic: preview.topic.clone()
+            key: key.clone()
+            summary: "Published ${review_rating_label(preview.rating)} attestation under your agent ID to ${x0x_base.text.clean(preview.topic, 64)} (refreshing catalog...)."
+        }
+        .Err(.SavedNotPublished) => ActionStatus.Failed(
+            "Attestation failed: saved locally, not published to gossip peers (SavedNotPublished)."
         )
-        .Err(err) => ActionStatus.Failed(
-            "Join store failed (x0xd has no leave route; store not scanned): ${x0x_base.text.clean(std.text.show(err), 140)}"
+        .Err(err) => {
+            let clean_err = x0x_base.text.clean(std.text.show(err), 140)
+            ActionStatus.Failed("Attestation failed: $clean_err")
+        }
+    }
+}
+
+/// Executes an explicitly confirmed manual reviewer heartbeat publish off the UI thread.
+/// Safety invariants:
+/// - Refuses unless `user_confirmed == true` and `app.source == .LiveStore`.
+/// - Verifies bare unauthenticated `GET /health` BEFORE any authenticated call.
+/// - Re-fetches local `GET /agent` and refuses on writer `agent_id` mismatch against `preview`.
+/// - Verifies target `topic` is joined with exact `policy == "self_keyed"` via `GET /stores` before PUT.
+/// - Re-computes canonical key and JSON bytes and refuses on any mismatch against `preview`.
+/// - Writes key-prefix-implied value via `stores.put_value` (<= 512 B, no ML-DSA-65 envelope).
+/// - Requires `PutOutcome.Published`: `SavedNotPublished` is reported as a failure, never as published.
+pub fn execute_publish_heartbeat(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    app: x0x_app_store.catalog.AppListing,
+    preview: x0x_app_store.publish.HeartbeatPreview,
+    user_confirmed: bool,
+) -> ActionStatus needs { http.Client } {
+    if !user_confirmed {
+        return ActionStatus.Blocked("Heartbeat refused: explicit confirmation required.")
+    }
+    if app.source != .LiveStore {
+        return ActionStatus.Blocked("Heartbeat refused: seeded pre-alpha fixtures are not attestable.")
+    }
+    if (try x0x_app_store.publish.validate_topic(preview.topic)).is_err() {
+        return ActionStatus.Blocked("Heartbeat refused: invalid target store topic.")
+    }
+    let ep = match ep_opt {
+        .Some(e) => e
+        .None => return ActionStatus.Blocked("Heartbeat blocked: local x0xd is not running.")
+    }
+    if (try x0x_base.daemon.health(ep.clone())).is_err() {
+        return ActionStatus.Failed("Heartbeat failed: local x0xd /health verification failed.")
+    }
+    let local_agent = match try x0x_base.daemon.agent(ep.clone()) {
+        .Ok(info) => info.agent_id
+        .Err(_) => return ActionStatus.Failed("Heartbeat failed: could not verify local x0xd /agent identity.")
+    }
+    if local_agent != preview.writer_agent_id {
+        return ActionStatus.Failed("Heartbeat refused: local x0xd agent ID does not match the previewed writer agent ID.")
+    }
+    match try x0x_app_store.publish.verify_self_keyed_store(ep.clone(), preview.topic.clone()) {
+        .Ok(_) => {}
+        .Err(.StoreNotSelfKeyed(detail)) => {
+            return ActionStatus.Failed("Heartbeat refused: target store must be self_keyed (${x0x_base.text.clean(detail, 140)}).")
+        }
+        .Err(err) => {
+            return ActionStatus.Failed("Heartbeat refused: failed to verify target store policy via GET /stores (${x0x_base.text.clean(std.text.show(err), 120)}).")
+        }
+    }
+    let expected_key = match try x0x_app_store.publish.heartbeat_store_key(local_agent.clone()) {
+        .Ok(k) => k
+        .Err(_) => return ActionStatus.Failed("Heartbeat refused: invalid key fields.")
+    }
+    let expected_json = match try x0x_app_store.publish.build_heartbeat_json(preview.heartbeat_at) {
+        .Ok(j) => j
+        .Err(_) => return ActionStatus.Failed("Heartbeat refused: invalid canonical JSON payload.")
+    }
+    if expected_key != preview.key || expected_json != preview.json_bytes {
+        return ActionStatus.Failed("Heartbeat refused: preview key or JSON bytes do not match canonical payload.")
+    }
+    let pub_res = try x0x_app_store.publish.publish_heartbeat(
+        ep,
+        preview.topic.clone(),
+        local_agent,
+        preview.heartbeat_at,
+        true,
+    )
+    match pub_res {
+        .Ok(key) => ActionStatus.HeartbeatPublished {
+            topic: preview.topic.clone()
+            key: key.clone()
+            summary: "Published heartbeat under your agent ID to ${x0x_base.text.clean(preview.topic, 64)} (refreshing catalog...)."
+        }
+        .Err(.SavedNotPublished) => ActionStatus.Failed(
+            "Heartbeat failed: saved locally, not published to gossip peers (SavedNotPublished)."
         )
+        .Err(err) => {
+            let clean_err = x0x_base.text.clean(std.text.show(err), 140)
+            ActionStatus.Failed("Heartbeat failed: $clean_err")
+        }
     }
 }
 
@@ -596,6 +850,12 @@ pub fn run_action(
         }
         .JoinStore { .. } => {
             ActionStatus.Failed("Join store requires local x0xd HTTP client.")
+        }
+        .PublishAttestation { .. } => {
+            ActionStatus.Failed("Attestation publishing requires local x0xd HTTP client.")
+        }
+        .PublishHeartbeat { .. } => {
+            ActionStatus.Failed("Heartbeat publishing requires local x0xd HTTP client.")
         }
     }
 }
