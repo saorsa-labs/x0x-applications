@@ -1,7 +1,9 @@
 # x0x-applications
 
 Blood apps that talk to a local `x0xd` over HTTP. One package per folder in `apps/`; shared
-Blood library packages live in `packages/` (starting with `packages/x0x_base`).
+Blood library packages live in `packages/` (`packages/x0x_base`, which stays 100% FFI-free, and
+`packages/x0x_win_sandbox`, which statically links the C11 Win32 AppContainer/LPAC sandbox shim on
+Windows with a no-op stub on macOS/Linux).
 
 - Blood syntax: `blood guide`, `blood guide std`, `blood guide list`.
 - After an edit: `blood check && blood test`. For a UI change, also `scripts/build.sh APP`,
@@ -15,7 +17,8 @@ Blood library packages live in `packages/` (starting with `packages/x0x_base`).
   (`apps/app-store/self_upgrade.blood`, `view.blood`, `main.blood`: automatic background
   check/download/verify/stage, explicit two-step preview + "Apply & Restart" confirmation,
   pre-apply trust re-verification, post-close swap + 60 s v1 watchdog, rollback/`bad_seq`
-  surfacing) are wired end-to-end into normal launches — staying inactive in shipped builds
+  surfacing across `macos-aarch64`, `linux-x86_64`, `linux-aarch64`, and `windows-x86_64`) are
+  wired end-to-end into normal launches — staying inactive in shipped builds
   while `ReleaseKeyPin.UnsetPreAlpha` and `ChecksumPin.UnsetPreAlpha` remain active with zero
   network calls (`--picture` and `--help` remain strictly passive and offline), waiting only on
   the real launch release-key pin for unattended auto-apply. App Store also provides signed
@@ -23,8 +26,10 @@ Blood library packages live in `packages/` (starting with `packages/x0x_base`).
   Autonomi upload capability), confirmed `self_keyed` store joining, reviewer attestation and
   manual heartbeat publishing, a Developer DM panel with held-request Accept Once / Drop and
   opt-in crash incident reports (`apps/app-store/incident.blood`), fail-closed OS-sandboxed CLI
-  launching (`packages/x0x_base/sandbox.blood`, `apps/app-store/launch.blood`, empty shipped
-  first-party allowlist), payments core + UI (`apps/app-store/payments.blood`,
+  launching (`packages/x0x_base/sandbox.blood` on macOS Seatbelt / Linux `bwrap`,
+  `packages/x0x_win_sandbox` AppContainer/LPAC on Windows, `apps/app-store/launch.blood`, empty
+  shipped first-party allowlist `FIRST_PARTY_DEV_AGENTS_COUNT = 0`), payments core + UI
+  (`apps/app-store/payments.blood`,
   `apps/app-store/payments_tests.blood`: Publish panel optional `payout_addr`/`recovery_key`
   inputs, off-UI-thread local archive inspect, 5-minute bound read-only ANT/ETH cost estimates,
   display-only external upload notice; Tip Developer POC simulation replacing the Donations stub

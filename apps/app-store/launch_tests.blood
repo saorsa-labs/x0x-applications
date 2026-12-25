@@ -224,7 +224,27 @@ test "strict launch gate enforces every policy, trust, WoT, revocation, seq-pres
         // 1. Default empty first-party allowlist blocks launch!
         assert check_launch_gate(good_app.clone(), true, true, [good_app.clone()], [], data_dir, "macos-aarch64", .MacOs, empty_policy) is .Blocked(_)
 
-        // 2. Windows always blocked (AppContainer pending).
+        // 2. Windows: default empty first-party allowlist blocks with first-party policy (not "pending"),
+        //    while an explicit test LaunchPolicy allows a valid installed windows-x86_64 listing with bin/toy.hello.exe.
+        let (win_tgz, win_sha) = build_toy_archive_bytes(l_str_bytes("MZ"), "bin/toy.hello.exe", 0x01EDu32)
+        let win_app = make_live_listing("toy.hello", L_DEV_A, "windows-x86_64", 4, win_sha, win_tgz.len(), .Good)
+        stage_installed_app(data_dir, win_app.clone(), win_tgz.view_of())?
+        match check_launch_gate(win_app.clone(), true, true, [win_app.clone()], [], data_dir, "windows-x86_64", .Windows, empty_policy.clone()) {
+            .Blocked(msg) => {
+                assert msg.contains("first-party")
+                assert !msg.contains("pending")
+            }
+            .Allowed(_) => assert false
+        }
+        match check_launch_gate(win_app.clone(), true, true, [win_app.clone()], [], data_dir, "windows-x86_64", .Windows, policy.clone()) {
+            .Allowed(plan) => {
+                assert plan.backend == .WindowsLpac
+                assert plan.entrypoint_rel == "bin/toy.hello.exe"
+                assert !plan.needs_caution_warning
+            }
+            .Blocked(_) => assert false
+        }
+        // Target mismatch (macos-aarch64 listing on windows-x86_64) still blocked.
         assert check_launch_gate(good_app.clone(), true, true, [good_app.clone()], [], data_dir, "windows-x86_64", .Windows, policy.clone()) is .Blocked(_)
 
         // 3. Seeded fixture never launchable.
@@ -405,7 +425,7 @@ test "stale ConfirmCard is refused when listing degrades Good -> Caution or Unra
     defer std.sync.Shared.release_mutex(move calls)
     let pcalls = calls.share()
 
-    provide { std.sys.MemFs, LaunchCountingProcess(move pcalls, false), std.sys.Clock.Live } {
+    provide { std.sys.MemFs, LaunchCountingProcess(move pcalls, false), std.sys.Clock.Live, x0x_win_sandbox.WinSandboxFfi } {
         stage_installed_app(data_dir, good_app.clone(), tgz.view_of())?
 
         // 1. User opened card while listing was Good (no caution warning shown).
@@ -491,7 +511,7 @@ test "should_stop cancels execute_sandboxed_launch before probe_backend and befo
     let calls1 = std.sync.Shared.new_mutex<u64>(0u64)
     defer std.sync.Shared.release_mutex(move calls1)
     let pcalls1 = calls1.share()
-    provide { std.sys.MemFs, LaunchCountingProcess(move pcalls1, true), std.sys.Clock.Live } {
+    provide { std.sys.MemFs, LaunchCountingProcess(move pcalls1, true), std.sys.Clock.Live, x0x_win_sandbox.WinSandboxFfi } {
         stage_installed_app(data_dir, app.clone(), tgz.view_of())?
         std.sys.Fs.make_dir_all("/usr/bin")?
         std.sys.write_text("/usr/bin/sandbox-exec", "bin")?
@@ -523,7 +543,7 @@ test "should_stop cancels execute_sandboxed_launch before probe_backend and befo
     let pcalls2 = calls2.share()
     let check_calls2 = calls2.share()
     defer std.sync.Shared.release_mutex(move check_calls2)
-    provide { std.sys.MemFs, LaunchCountingProcess(move pcalls2, true), std.sys.Clock.Live } {
+    provide { std.sys.MemFs, LaunchCountingProcess(move pcalls2, true), std.sys.Clock.Live, x0x_win_sandbox.WinSandboxFfi } {
         stage_installed_app(data_dir, app.clone(), tgz.view_of())?
         std.sys.Fs.make_dir_all("/usr/bin")?
         std.sys.write_text("/usr/bin/sandbox-exec", "bin")?
@@ -549,34 +569,114 @@ test "should_stop cancels execute_sandboxed_launch before probe_backend and befo
     }
 }
 
+priv fn locate_fixture_for_os(
+    base_name: str,
+    fixture_subdir: str,
+    entry_fn: str,
+    build_out: str,
+    os: std.os.Os,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.test.Asserts } {
+    let bin_name = if os is .Windows { "$base_name.exe" } else { base_name.clone() }
+    if std.sys.Env.var("X0X_FIXTURES_DIR") is .Some(dir) {
+        if !dir.trim().is_empty() {
+            let cand = std.path.join(dir, bin_name.clone())
+            if (std.sys.Fs.exists(cand) ?? false) {
+                return std.sys.Fs.resolve(cand) ?? cand
+            }
+        }
+    }
+    let candidates: Vec<str> = if os is .Windows {
+        [
+            "dist\\fixtures\\$bin_name"
+            "..\\..\\dist\\fixtures\\$bin_name"
+            "dist/fixtures/$bin_name"
+            "../../dist/fixtures/$bin_name"
+        ]
+    } else {
+        [
+            "dist/fixtures/$bin_name"
+            "../../dist/fixtures/$bin_name"
+        ]
+    }
+    for cand in candidates {
+        if (std.sys.Fs.exists(cand) ?? false) {
+            return std.sys.Fs.resolve(cand) ?? cand.clone()
+        }
+    }
+    if os is .Windows {
+        std.test.fail_msg("required Windows fixture '$bin_name' not found in dist/fixtures")
+        return ""
+    }
+    locate_named_fixture(bin_name, fixture_subdir, entry_fn, build_out)
+}
+
+priv fn make_e2e_temp_root(tag: str, os: std.os.Os) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let (pid_i, seed) = std.sys.Fs.temp_seed(tag)
+    let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+    let short_seed = seed % 100_000u64
+    let root = if os is .Windows {
+        let base = std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMP") ?? "C:\\Windows\\Temp"
+        let base_norm = normalize_windows_host_path(base)
+        "$base_norm\\x0x-$tag-$pid_u-$short_seed"
+    } else {
+        let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        std.path.join(tmp_base, "x0x-$tag-$pid_u-$seed")
+    }
+    std.sys.Fs.make_dir_all(root.clone())?
+    if os is .Windows {
+        let resolved = std.sys.Fs.resolve(root.clone()) ?? root
+        normalize_windows_host_path(resolved)
+    } else {
+        move root
+    }
+}
+
+priv fn is_verified_backend_for_os(backend_str: str, os: std.os.Os) -> bool {
+    match os {
+        .Windows => backend_str == "windows-lpac" || backend_str == "windows-appcontainer"
+        other => backend_str == x0x_base.sandbox.backend_id(planned_backend_for_os(other))
+    }
+}
+
 test "execute_sandboxed_launch runs installed bin/toy.hello sandboxed, records bounded JSONL, and refuses post-install tampering" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, x0x_win_sandbox.WinSandboxFfi } {
         let os = std.os.target()
         let good_ack = LaunchAcknowledgement { confirmed_tone: .Good, caution_acknowledged: false }
-        if os is .Windows {
-            let (tgz, sha) = build_toy_archive_bytes(l_str_bytes("MZ"), "bin/toy.hello.exe", 0x01EDu32)
-            let app = make_live_listing("toy.hello", L_DEV_A, "windows-x86_64", 1, sha, tgz.len(), .Good)
-            let policy = LaunchPolicy { first_party_dev_agents: [L_DEV_A] }
-            let r = try execute_sandboxed_launch(app.clone(), true, true, [app], [], "C:\\tmp", "windows-x86_64", .Windows, policy, good_ack, [], || -> bool { false })
-            assert r is .Err(.GateBlocked(_))
-            return
-        }
-
         let host_target = x0x_app_store.manifest.current_host_target()
         assert !host_target.is_empty()
-        let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
-        let (pid_i, seed) = std.sys.Fs.temp_seed("launch-e2e")
-        let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
-        let root = std.path.join(tmp_base, "x0x-launch-e2e-$pid_u-$seed")
-        std.sys.Fs.make_dir_all(root)?
+        let root = make_e2e_temp_root("le1", os)?
         defer { let _ = try std.sys.Fs.remove_tree(root) }
 
-        let data_dir = std.path.join(root, "x0x-data")
-        let toy_bin = locate_toy_fixture(std.path.join(root, "built-toy.hello"))
+        let data_dir = std.path.join(root, "d")
+        let entry_rel = entrypoint_rel_for_os("toy.hello", os)?
+        let toy_bin = locate_fixture_for_os("toy.hello", "toy-hello", "toy_hello.main", std.path.join(root, "built-toy.hello"), os)
         let toy_bytes = std.sys.Fs.read(toy_bin)?
-        let (tgz, sha) = build_toy_archive_bytes(move toy_bytes, "bin/toy.hello", 0x01EDu32)
+        let (tgz, sha) = build_toy_archive_bytes(move toy_bytes, entry_rel, 0x01EDu32)
         let app = make_live_listing("toy.hello", L_DEV_A, host_target.clone(), 1, sha, tgz.len(), .Good)
         stage_installed_app(data_dir, app.clone(), tgz.view_of())?
+
+        // Shipped empty first-party policy MUST refuse launch without spawning on every OS (including Windows).
+        match try execute_sandboxed_launch(
+            app.clone(),
+            true,
+            true,
+            [app.clone()],
+            [],
+            data_dir,
+            host_target.clone(),
+            os,
+            default_launch_policy(),
+            good_ack,
+            [],
+            || -> bool { false },
+        ) {
+            .Err(.GateBlocked(msg)) => {
+                assert msg.contains("first-party")
+                assert !msg.contains("pending")
+            }
+            other => std.test.fail_msg("expected default_launch_policy() GateBlocked on ${std.text.show(os)}, got ${std.text.show(other)}")
+        }
+        assert read_launch_records(data_dir).is_empty()
 
         let policy = LaunchPolicy { first_party_dev_agents: [L_DEV_A] }
         let res = match try execute_sandboxed_launch(
@@ -603,13 +703,16 @@ test "execute_sandboxed_launch runs installed bin/toy.hello sandboxed, records b
         assert res.record.exit_kind == "code"
         assert res.record.exit_value == 0i32
         assert res.record.app_id == "toy.hello"
-        assert res.record.backend == x0x_base.sandbox.backend_id(x0x_base.sandbox.backend_for_os(os))
+        assert res.record.backend != "windows-unsupported"
+        assert is_verified_backend_for_os(res.record.backend.clone(), os)
+        assert res.summary.contains(res.record.backend)
         assert res.output.contains("toy.hello v0.1.0")
 
         // Verify local launch-records.jsonl was written without output or host paths.
         let recs = read_launch_records(data_dir)
         assert recs.len() == 1
         assert recs[0].exit_value == 0i32
+        assert recs[0].backend == res.record.backend
         let raw_jsonl = std.sys.Fs.read_text(launch_records_path(data_dir))?
         assert !raw_jsonl.contains("first-party fixture")
         assert !raw_jsonl.contains(root)
@@ -779,37 +882,23 @@ priv fn locate_named_fixture(
     std.sys.Fs.resolve(build_out) ?? build_out.clone()
 }
 
-test "execute_sandboxed_launch runs toy.calc (stdio-only) and toy.notes (private data dir) on macOS/Linux and refuses on Windows without spawning" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+test "execute_sandboxed_launch runs toy.calc (stdio-only) and toy.notes (private data dir) sandboxed across macOS, Linux, and Windows" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, x0x_win_sandbox.WinSandboxFfi } {
         let os = std.os.target()
         let good_ack = LaunchAcknowledgement { confirmed_tone: .Good, caution_acknowledged: false }
         let policy = LaunchPolicy { first_party_dev_agents: [L_DEV_A] }
-        if os is .Windows {
-            let (calc_tgz, calc_sha) = build_toy_archive_bytes(l_str_bytes("MZ"), "bin/toy.calc.exe", 0x01EDu32)
-            let calc_app = make_live_listing("toy.calc", L_DEV_A, "windows-x86_64", 1, calc_sha, calc_tgz.len(), .Good)
-            assert (try execute_sandboxed_launch(calc_app.clone(), true, true, [calc_app], [], "C:\\tmp", "windows-x86_64", .Windows, policy.clone(), good_ack, [], || -> bool { false })) is .Err(.GateBlocked(_))
-
-            let (notes_tgz, notes_sha) = build_toy_archive_bytes(l_str_bytes("MZ"), "bin/toy.notes.exe", 0x01EDu32)
-            let notes_app = make_live_listing("toy.notes", L_DEV_A, "windows-x86_64", 1, notes_sha, notes_tgz.len(), .Good)
-            assert (try execute_sandboxed_launch(notes_app.clone(), true, true, [notes_app], [], "C:\\tmp", "windows-x86_64", .Windows, policy, good_ack, [], || -> bool { false })) is .Err(.GateBlocked(_))
-            return
-        }
-
         let host_target = x0x_app_store.manifest.current_host_target()
         assert !host_target.is_empty()
-        let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
-        let (pid_i, seed) = std.sys.Fs.temp_seed("launch-toys-8b")
-        let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
-        let root = std.path.join(tmp_base, "x0x-launch-toys-8b-$pid_u-$seed")
-        std.sys.Fs.make_dir_all(root)?
+        let root = make_e2e_temp_root("le2", os)?
         defer { let _ = try std.sys.Fs.remove_tree(root) }
 
-        let data_dir = std.path.join(root, "x0x-data")
+        let data_dir = std.path.join(root, "d")
 
         // 1. toy.calc (deterministic stdio-only calculator)
-        let calc_bin = locate_named_fixture("toy.calc", "toy-calc", "toy_calc.main", std.path.join(root, "built-toy.calc"))
+        let calc_rel = entrypoint_rel_for_os("toy.calc", os)?
+        let calc_bin = locate_fixture_for_os("toy.calc", "toy-calc", "toy_calc.main", std.path.join(root, "built-toy.calc"), os)
         let calc_bytes = std.sys.Fs.read(calc_bin)?
-        let (calc_tgz, calc_sha) = build_toy_archive_bytes(move calc_bytes, "bin/toy.calc", 0x01EDu32)
+        let (calc_tgz, calc_sha) = build_toy_archive_bytes(move calc_bytes, calc_rel, 0x01EDu32)
         let calc_app = make_live_listing("toy.calc", L_DEV_A, host_target.clone(), 1, calc_sha, calc_tgz.len(), .Good)
         stage_installed_app(data_dir, calc_app.clone(), calc_tgz.view_of())?
 
@@ -835,12 +924,15 @@ test "execute_sandboxed_launch runs toy.calc (stdio-only) and toy.notes (private
         }
         assert !calc_res.aborted
         assert calc_res.record.exit_kind == "code" && calc_res.record.exit_value == 0i32
+        assert calc_res.record.backend != "windows-unsupported"
+        assert is_verified_backend_for_os(calc_res.record.backend.clone(), os)
         assert calc_res.output.contains("toy.calc v0.1.0: 6 * 7 = 42")
 
         // 2. toy.notes (writes & reads back one note strictly inside its sandboxed private data dir)
-        let notes_bin = locate_named_fixture("toy.notes", "toy-notes", "toy_notes.main", std.path.join(root, "built-toy.notes"))
+        let notes_rel = entrypoint_rel_for_os("toy.notes", os)?
+        let notes_bin = locate_fixture_for_os("toy.notes", "toy-notes", "toy_notes.main", std.path.join(root, "built-toy.notes"), os)
         let notes_bytes = std.sys.Fs.read(notes_bin)?
-        let (notes_tgz, notes_sha) = build_toy_archive_bytes(move notes_bytes, "bin/toy.notes", 0x01EDu32)
+        let (notes_tgz, notes_sha) = build_toy_archive_bytes(move notes_bytes, notes_rel, 0x01EDu32)
         let notes_app = make_live_listing("toy.notes", L_DEV_A, host_target.clone(), 1, notes_sha, notes_tgz.len(), .Good)
         stage_installed_app(data_dir, notes_app.clone(), notes_tgz.view_of())?
 
@@ -866,6 +958,8 @@ test "execute_sandboxed_launch runs toy.calc (stdio-only) and toy.notes (private
         }
         assert !notes_res.aborted
         assert notes_res.record.exit_kind == "code" && notes_res.record.exit_value == 0i32
+        assert notes_res.record.backend != "windows-unsupported"
+        assert is_verified_backend_for_os(notes_res.record.backend.clone(), os)
         assert notes_res.output.contains("toy.notes v0.1.0: private note round-trip ok (note.txt)")
 
         // Verify note.txt landed inside the per-app private data dir (and nowhere in root).
@@ -873,5 +967,187 @@ test "execute_sandboxed_launch runs toy.calc (stdio-only) and toy.notes (private
         let note_file = std.path.join(private_dir, "note.txt")
         assert std.sys.Fs.read_text(note_file)? == "toy.notes private note v0.1.0\n"
         assert !(std.sys.Fs.exists(std.path.join(root, "note.txt")) ?? true)
+    }
+}
+
+test "Windows 32-bit exit code encoding preserves zero low byte, classifies NTSTATUS crashes, and maps WinSandboxError clearly" {
+    // Clean exit 0 -> 0i32, NOT a crash.
+    let c0 = x0x_win_sandbox.WinExitCode { raw: 0u32 }
+    assert win_exit_code_to_i32(c0) == 0i32
+    assert win_exit_code_from_i32(0i32) == c0
+    assert !is_crash_record(make_crash_rec(L_DEV_A, "toy.hello", 1u64, "code", 0i32))
+    assert format_exit_value_display(0i32) == "0"
+
+    // Non-NTSTATUS exit with zero low byte (0x00000100) -> 256i32, IS a crash (never 0!).
+    let c256 = x0x_win_sandbox.WinExitCode { raw: 0x0000_0100u32 }
+    let i256 = win_exit_code_to_i32(c256)
+    assert i256 == 256i32 && i256 != 0i32
+    assert win_exit_code_from_i32(i256) == c256
+    assert is_crash_record(make_crash_rec(L_DEV_A, "toy.hello", 1u64, "code", i256))
+    assert format_exit_value_display(i256) == "0x00000100"
+
+    // NTSTATUS crash with zero low byte (0xC0000100) -> negative i32, exact round-trip, IS a crash!
+    let c_nt_zero = x0x_win_sandbox.WinExitCode { raw: 0xC000_0100u32 }
+    let i_nt_zero = win_exit_code_to_i32(c_nt_zero)
+    assert i_nt_zero < 0i32 && i_nt_zero != 0i32
+    assert win_exit_code_from_i32(i_nt_zero) == c_nt_zero
+    let nt_rec = LaunchRecord {
+        app_id: "toy.hello"
+        dev_agent_id: L_DEV_A
+        seq: 1u64
+        target: "windows-x86_64"
+        ant_id: L_ANT
+        sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        backend: "windows-lpac"
+        started_at_ms: 1000
+        finished_at_ms: 1020
+        duration_ms: 20
+        exit_kind: "code"
+        exit_value: i_nt_zero
+    }
+    assert is_crash_record(nt_rec.clone())
+    let nt_sum = summarize_crash_history_from_records([nt_rec.clone()], L_DEV_A, "toy.hello", 1u64)
+    assert nt_sum.crash_count == 1u64 && nt_sum.non_zero_exits == 1u64
+    match format_crash_warning(nt_sum) {
+        .Some(w) => assert w.contains("0xC0000100")
+        .None => assert false
+    }
+    // Incident report prefill & builder also accept negative NTSTATUS exit_value cleanly.
+    let prefill = x0x_app_store.incident.extract_crash_prefill(nt_rec)?
+    assert prefill.exit_value == i_nt_zero
+    let (wire, _) = x0x_app_store.incident.build_incident_report_json(
+        prefill.app_id,
+        prefill.dev_agent_id,
+        prefill.seq,
+        prefill.target,
+        prefill.ant_id,
+        prefill.sha256,
+        prefill.exit_kind,
+        prefill.exit_value,
+        "windows",
+        "x86_64",
+    )?
+    assert wire.exit_value == i_nt_zero
+
+    // STATUS_ACCESS_VIOLATION (0xC0000005) & CRT abort (0x40000015) & 0xFFFFFFFF round-trip.
+    for raw in [0xC000_0005u32, 0x4000_0015u32, 0x8000_0000u32, 0xFFFF_FFFFu32] {
+        let code = x0x_win_sandbox.WinExitCode { raw }
+        let enc = win_exit_code_to_i32(code)
+        assert enc != 0i32
+        assert win_exit_code_from_i32(enc) == code
+        assert is_crash_record(make_crash_rec(L_DEV_A, "toy.hello", 1u64, "code", enc))
+    }
+
+    // Clear user-facing messages for Windows tree limits, reparse points, and hard links.
+    assert planned_backend_for_os(.Windows) == .WindowsLpac
+    let win_lbl = planned_backend_label_for_os(.Windows)
+    assert win_lbl.contains("LPAC") && win_lbl.contains("AppContainer") && !win_lbl.contains("pending")
+
+    match map_win_sandbox_error(.UnsafePath("data_dir tree exceeded depth/node or MAX_PATH limits"), .WindowsLpac) {
+        .SandboxUnavailable(.UnsafePath(msg)) => {
+            assert msg.contains("4096") && msg.contains("depth 16")
+        }
+        _ => assert false
+    }
+    match map_win_sandbox_error(.ReparsePointRefused("junction in data_dir"), .WindowsLpac) {
+        .SandboxUnavailable(.UnsafePath(msg)) => assert msg.contains("reparse point") || msg.contains("junction")
+        _ => assert false
+    }
+    match map_win_sandbox_error(.HardLinkRefused("nNumberOfLinks > 1"), .WindowsLpac) {
+        .SandboxUnavailable(.UnsafePath(msg)) => assert msg.contains("hard-linked") || msg.contains("hard link")
+        _ => assert false
+    }
+}
+
+test "Windows execute_sandboxed_launch supports Stop abort on running child and records crash exit" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, x0x_win_sandbox.WinSandboxFfi } {
+        let os = std.os.target()
+        if !(os is .Windows) {
+            return
+        }
+        let host_target = x0x_app_store.manifest.current_host_target()
+        assert host_target == "windows-x86_64"
+        let root = make_e2e_temp_root("le3", os)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let data_dir = std.path.join(root, "d")
+        let hp_rel = entrypoint_rel_for_os("hostile.probe", os)?
+        let hp_bin = locate_fixture_for_os("hostile.probe", "hostile-probe", "hostile_probe.main", std.path.join(root, "built-hostile.probe"), os)
+        let hp_bytes = std.sys.Fs.read(hp_bin)?
+        let (hp_tgz, hp_sha) = build_toy_archive_bytes(move hp_bytes, hp_rel, 0x01EDu32)
+        let hp_app = make_live_listing("hostile.probe", L_DEV_A, host_target.clone(), 1, hp_sha, hp_tgz.len(), .Good)
+        stage_installed_app(data_dir, hp_app.clone(), hp_tgz.view_of())?
+
+        let policy = LaunchPolicy { first_party_dev_agents: [L_DEV_A] }
+        let good_ack = LaunchAcknowledgement { confirmed_tone: .Good, caution_acknowledged: false }
+
+        // 1. Stop abort while long-running child (--sleep-ms 15000) is running -> aborted quickly, job killed.
+        // Calls 1..3 occur before spawn; subsequent calls occur twice per ~40ms poll slice, so
+        // triggering Stop at call 16 lets the child start and emit "PROBE sleeping:" (~240ms) before abort.
+        let stop_calls = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move stop_calls)
+        let stop_cb_calls = stop_calls.share()
+        defer std.sync.Shared.release_mutex(move stop_cb_calls)
+
+        let abort_res = match try execute_sandboxed_launch(
+            hp_app.clone(),
+            true,
+            true,
+            [hp_app.clone()],
+            [],
+            data_dir,
+            host_target.clone(),
+            os,
+            policy.clone(),
+            good_ack,
+            ["--sleep-ms", "15000"],
+            || -> bool {
+                stop_cb_calls.with_mutex({ mut c =>
+                    c += 1u64
+                    c >= 16u64
+                })
+            },
+        ) {
+            .Ok(r) => r
+            .Err(err) => {
+                std.test.fail_msg("Windows Stop-abort test failed: ${std.text.show(err)}")
+                return
+            }
+        }
+        assert abort_res.aborted
+        assert abort_res.record.exit_kind == "aborted"
+        assert is_verified_backend_for_os(abort_res.record.backend.clone(), os)
+        assert abort_res.record.duration_ms < 10_000u64
+        assert abort_res.output.contains("PROBE sleeping:")
+        // Explicit Stop abort is NOT counted as a crash.
+        assert crash_history_for_app(data_dir, L_DEV_A, "hostile.probe", 1u64).crash_count == 0u64
+
+        // 2. Non-zero crash exit (--exit-code 42) -> recorded and counted in local crash history.
+        let crash_res = match try execute_sandboxed_launch(
+            hp_app.clone(),
+            true,
+            true,
+            [hp_app],
+            [],
+            data_dir,
+            host_target,
+            os,
+            policy,
+            good_ack,
+            ["--exit-code", "42"],
+            || -> bool { false },
+        ) {
+            .Ok(r) => r
+            .Err(err) => {
+                std.test.fail_msg("Windows crash-exit test failed: ${std.text.show(err)}")
+                return
+            }
+        }
+        assert !crash_res.aborted
+        assert crash_res.record.exit_kind == "code"
+        assert crash_res.record.exit_value == 42i32
+        assert is_verified_backend_for_os(crash_res.record.backend.clone(), os)
+        assert is_crash_record(crash_res.record)
+        assert crash_history_for_app(data_dir, L_DEV_A, "hostile.probe", 1u64).crash_count == 1u64
     }
 }

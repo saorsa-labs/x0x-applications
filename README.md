@@ -8,14 +8,24 @@ the `x0xd` daemon on your own machine.
 | [Constellation](apps/constellation) | A live, view-only map of your x0x network, with traffic and spaces |
 | [App Store](apps/app-store) | Pre-alpha desktop catalog for x0x apps: live `x0xd` store discovery, subjective Web-of-Trust badges, manual read-only `ant` Download & Verify and explicit Install Verified into namespaced local paths (blocking Scam/incomplete-trust/non-host listings; seeded toy fallback is non-downloadable; no automatic installs, launches, or payments) |
 
-Shared Blood packages live under `packages/` (currently `packages/x0x_base` for loopback `x0xd`
-discovery and daemon startup, untrusted-text sanitization, agent identity signing (`POST /agent/sign`)
-and ML-DSA-65 verification (`POST /agent/verify`), typed `x0xd` store/WoT reads and
-`put_signed_envelope`/`put_value`, read-only verified `ant` CLI downloads/cost quotes/probing,
-pure-Blood archive validation/extraction/tree-verification, cross-OS fail-closed CLI sandboxing
-(`sandbox-exec` Seatbelt on macOS, `bwrap` on Linux, honest refusal on Windows), pin-gated
-`bootstrap.auto_install` and `ant_bootstrap`, and `upgrade` stage/apply/recovery/health-confirmation
-primitives).
+Shared Blood packages live under `packages/`:
+
+- `packages/x0x_base` (100% FFI-free): loopback `x0xd` discovery and daemon startup, untrusted-text
+  sanitization, agent identity signing (`POST /agent/sign`) and ML-DSA-65 verification
+  (`POST /agent/verify`), typed `x0xd` store/WoT reads and `put_signed_envelope`/`put_value`,
+  read-only verified `ant` CLI downloads/cost quotes/probing, pure-Blood archive
+  validation/extraction/tree-verification, cross-OS fail-closed CLI sandboxing primitives
+  (`sandbox-exec` Seatbelt on macOS, `bwrap` on Linux, pure Windows path/env/profile helpers),
+  pin-gated `bootstrap.auto_install` and `ant_bootstrap`, and `upgrade`
+  stage/apply/recovery/health-confirmation primitives.
+- `packages/x0x_win_sandbox`: statically linked C11 Win32 AppContainer/LPAC sandbox shim
+  (`c/win_sandbox_win.c`, `userenv`/`advapi32`/`kernel32`; clean no-op stub on macOS/Linux)
+  and Blood supervision wrapper wired into `apps/app-store` for fail-closed Windows CLI launching
+  (LPAC first, falling back only to verified zero-capability plain AppContainer, never unsandboxed;
+  shipped launches remain held by the empty first-party allowlist in pre-alpha).
+
+First-class v1 native targets are `macos-aarch64`, `linux-x86_64`, `linux-aarch64`, and
+`windows-x86_64` (`wasm-web` stays refused).
 
 ## Mandatory app requirements
 
