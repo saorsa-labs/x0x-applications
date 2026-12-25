@@ -207,12 +207,13 @@ def cmd_setup_cluster(dev_dir: str, rev_dir: str, con_dir: str, topic: str) -> i
         except Exception:
             pass
 
-    # Consumer explicitly trusts Reviewer (Web-of-Trust setup) via /contacts as well.
+    # Consumer explicitly trusts Reviewer (Web-of-Trust setup) via PATCH /contacts/:id
+    # so imported machines and dm_capabilities from the card are preserved.
     st_tr, tr_body = http_json(
-        "POST",
-        f"{con_base}/contacts",
+        "PATCH",
+        f"{con_base}/contacts/{rev_id}",
         con_tok,
-        {"agent_id": rev_id, "trust_level": "trusted"},
+        {"trust_level": "trusted"},
     )
     if st_tr not in (200, 201):
         print(f"consumer failed to trust reviewer: HTTP {st_tr} {tr_body}", file=sys.stderr)
@@ -254,6 +255,53 @@ def cmd_setup_cluster(dev_dir: str, rev_dir: str, con_dir: str, topic: str) -> i
         )
         return 1
 
+    # Opt-in owner identity disclosure on the 3 isolated devnet nodes so each node's
+    # owner-signed AgentCertificate propagates over gossip discovery; x0xd's stranger DM
+    # request queue (`queued_pending_approval` -> GET /direct/requests) requires a verified
+    # sender owner certificate (otherwise non-trusted DMs receive `reject_unverified_sender`).
+    for role, base, tok in [("dev", dev_base, dev_tok), ("rev", rev_base, rev_tok), ("con", con_base, con_tok)]:
+        st_an, an_body = http_json(
+            "POST",
+            f"{base}/announce",
+            tok,
+            {"include_user_identity": True, "human_consent": True},
+        )
+        if st_an != 200 or an_body.get("ok") is not True:
+            print(f"{role} POST /announce (user identity) failed: HTTP {st_an} {an_body}", file=sys.stderr)
+            return 1
+
+    cert_deadline = time.monotonic() + 30.0
+    certs_converged = False
+    last_announce_at = time.monotonic()
+    while time.monotonic() < cert_deadline:
+        st_dc, dc_body = http_json("GET", f"{dev_base}/agents/discovered/{con_id}", dev_tok, timeout=3.0)
+        st_cd, cd_body = http_json("GET", f"{con_base}/agents/discovered/{dev_id}", con_tok, timeout=3.0)
+        dev_sees_con_owner = st_dc == 200 and isinstance((dc_body.get("agent") or {}).get("user_id"), str)
+        con_sees_dev_owner = st_cd == 200 and isinstance((cd_body.get("agent") or {}).get("user_id"), str)
+        if dev_sees_con_owner and con_sees_dev_owner:
+            certs_converged = True
+            break
+        if time.monotonic() - last_announce_at >= 3.0:
+            for _, base, tok in [("dev", dev_base, dev_tok), ("con", con_base, con_tok)]:
+                try:
+                    http_json(
+                        "POST",
+                        f"{base}/announce",
+                        tok,
+                        {"include_user_identity": True, "human_consent": True},
+                        timeout=3.0,
+                    )
+                except Exception:
+                    pass
+            last_announce_at = time.monotonic()
+        time.sleep(0.5)
+    if not certs_converged:
+        print(
+            "dev and con failed to converge verified owner identity announcements within 30s",
+            file=sys.stderr,
+        )
+        return 1
+
     # Developer creates the self_keyed store; Reviewer joins it with explicit self_keyed policy.
     # Consumer is intentionally left unjoined here so devnet_runner proves the exact UI join_store
     # + post-join GET /stores policy verification path on a fresh consumer node.
@@ -288,6 +336,7 @@ def cmd_setup_cluster(dev_dir: str, rev_dir: str, con_dir: str, topic: str) -> i
                 "rev_agent_id": rev_id,
                 "con_agent_id": con_id,
                 "distinct_agent_ids": True,
+                "owner_certs_converged": True,
                 "mesh_peer_counts": {"dev": last_counts[0], "rev": last_counts[1], "con": last_counts[2]},
             }
         )

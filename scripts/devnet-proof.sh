@@ -135,6 +135,9 @@ DEVNET_PID=""
 X0XD_DEV_PID=""
 X0XD_REV_PID=""
 X0XD_CON_PID=""
+X0XD_DEV_STARTED=0
+X0XD_REV_STARTED=0
+X0XD_CON_STARTED=0
 ALLOCATED_PORTS=()
 DEVNET_MANIFEST=""
 DEVNET_MANIFEST_SNAP=""
@@ -180,17 +183,31 @@ cleanup() {
 
   set +e
   # 1. Collect secret files BEFORE stopping devnet (SIGINT removes devnet-manifest.json).
+  # Always redact from the pre-stop snapshot (DEVNET_MANIFEST_SNAP), never the live
+  # DEVNET_MANIFEST path that start-local-devnet itself deletes on SIGINT.
+  # Stay fail-closed (PR #9 Fable 4): once devnet produced a manifest or an x0xd node
+  # became ready, unconditionally pass its expected secret file path so cmd_redact_file
+  # returns non-zero if an expected secret is genuinely missing.
   if [[ -n "$DEVNET_MANIFEST" && -f "$DEVNET_MANIFEST" && -d "$RUN_DIR/work" ]]; then
     DEVNET_MANIFEST_SNAP="$RUN_DIR/work/.devnet-manifest.snapshot.json"
     cp "$DEVNET_MANIFEST" "$DEVNET_MANIFEST_SNAP" 2>/dev/null || true
     chmod 600 "$DEVNET_MANIFEST_SNAP" 2>/dev/null || true
   fi
   local secret_files=()
-  [[ -n "$DEVNET_MANIFEST_SNAP" && -f "$DEVNET_MANIFEST_SNAP" ]] && secret_files+=("$DEVNET_MANIFEST_SNAP")
-  [[ -n "$DEVNET_MANIFEST" && -f "$DEVNET_MANIFEST" ]] && secret_files+=("$DEVNET_MANIFEST")
-  [[ -f "$RUN_DIR/x0x-dev/api-token" ]] && secret_files+=("$RUN_DIR/x0x-dev/api-token")
-  [[ -f "$RUN_DIR/x0x-rev/api-token" ]] && secret_files+=("$RUN_DIR/x0x-rev/api-token")
-  [[ -f "$RUN_DIR/x0x-con/api-token" ]] && secret_files+=("$RUN_DIR/x0x-con/api-token")
+  if [[ -n "$DEVNET_MANIFEST_SNAP" ]]; then
+    secret_files+=("$DEVNET_MANIFEST_SNAP")
+  elif [[ -n "$DEVNET_MANIFEST" ]]; then
+    secret_files+=("$RUN_DIR/work/.devnet-manifest.snapshot.json")
+  fi
+  if (( X0XD_DEV_STARTED == 1 )) || [[ -f "$RUN_DIR/x0x-dev/api-token" ]]; then
+    secret_files+=("$RUN_DIR/x0x-dev/api-token")
+  fi
+  if (( X0XD_REV_STARTED == 1 )) || [[ -f "$RUN_DIR/x0x-rev/api-token" ]]; then
+    secret_files+=("$RUN_DIR/x0x-rev/api-token")
+  fi
+  if (( X0XD_CON_STARTED == 1 )) || [[ -f "$RUN_DIR/x0x-con/api-token" ]]; then
+    secret_files+=("$RUN_DIR/x0x-con/api-token")
+  fi
 
   # 2. Stop recorded x0xd processes cleanly first, then start-local-devnet (SIGINT removes manifest + stops anvil).
   stop_pgrp "$X0XD_CON_PID" TERM 5
@@ -447,18 +464,21 @@ X0XD_DEV_PID="$(X0X_HOME="$RUN_DIR/x0x-dev/x0x-home" HOME="$RUN_DIR/x0x-dev/home
   python3 "$HELPERS" spawn-pgrp "$RUN_DIR/logs/x0xd-dev.log" \
   "$X0XD_BIN" --config "$RUN_DIR/x0x-dev.toml" --no-hard-coded-bootstrap --disable-peer-cache --skip-update-check)"
 python3 "$HELPERS" wait-x0xd "$RUN_DIR/x0x-dev" 30 >/dev/null
+X0XD_DEV_STARTED=1
 
 X0XD_REV_PID="$(X0X_HOME="$RUN_DIR/x0x-rev/x0x-home" HOME="$RUN_DIR/x0x-rev/home" \
   XDG_CONFIG_HOME="$RUN_DIR/x0x-rev/xdg-config" XDG_DATA_HOME="$RUN_DIR/x0x-rev/xdg-data" \
   python3 "$HELPERS" spawn-pgrp "$RUN_DIR/logs/x0xd-rev.log" \
   "$X0XD_BIN" --config "$RUN_DIR/x0x-rev.toml" --no-hard-coded-bootstrap --disable-peer-cache --skip-update-check)"
 python3 "$HELPERS" wait-x0xd "$RUN_DIR/x0x-rev" 30 >/dev/null
+X0XD_REV_STARTED=1
 
 X0XD_CON_PID="$(X0X_HOME="$RUN_DIR/x0x-con/x0x-home" HOME="$RUN_DIR/x0x-con/home" \
   XDG_CONFIG_HOME="$RUN_DIR/x0x-con/xdg-config" XDG_DATA_HOME="$RUN_DIR/x0x-con/xdg-data" \
   python3 "$HELPERS" spawn-pgrp "$RUN_DIR/logs/x0xd-con.log" \
   "$X0XD_BIN" --config "$RUN_DIR/x0x-con.toml" --no-hard-coded-bootstrap --disable-peer-cache --skip-update-check)"
 python3 "$HELPERS" wait-x0xd "$RUN_DIR/x0x-con" 30 >/dev/null
+X0XD_CON_STARTED=1
 
 STORE_TOPIC="x0x/app-store/devnet-$RUN_ID"
 python3 "$HELPERS" setup-cluster "$RUN_DIR/x0x-dev" "$RUN_DIR/x0x-rev" "$RUN_DIR/x0x-con" "$STORE_TOPIC" \
