@@ -35,6 +35,11 @@ pub const ENV_NO_COLOR_VALUE: str = "1"
 pub const PRIVATE_DIR_MODE: u32 = 0x01C0u32 // 0o700
 pub const PROBE_TIMEOUT_NS: u64 = 5_000_000_000u64
 
+pub const WINDOWS_MAX_PATH: u64 = 259
+pub const WINDOWS_MAX_ROOT_DIR_PATH: u64 = 220
+pub const WINDOWS_PROFILE_PREFIX: str = "x0x.app."
+pub const WINDOWS_PROBE_PROFILE_PREFIX: str = "x0x.probe."
+
 /// Static compiled-in macOS Seatbelt profile for CLI apps.
 /// Paths are NEVER interpolated into this string; canonical resolved paths are passed
 /// exclusively via `-D APP_DIR=...`, `-D DATA_DIR=...`, `-D TMP_DIR=...` argv entries.
@@ -47,6 +52,8 @@ pub const MACOS_SEATBELT_PROFILE: str = "(version 1)\n(deny default)\n(allow pro
 pub enum SandboxBackend {
     MacOsSeatbelt
     LinuxBwrap
+    WindowsLpac
+    WindowsAppContainer
     WindowsUnsupported
 }
 
@@ -86,6 +93,8 @@ pub fn backend_id(backend: SandboxBackend) -> str {
     match backend {
         .MacOsSeatbelt => "macos-seatbelt"
         .LinuxBwrap => "linux-bwrap"
+        .WindowsLpac => "windows-lpac"
+        .WindowsAppContainer => "windows-appcontainer"
         .WindowsUnsupported => "windows-unsupported"
     }
 }
@@ -95,6 +104,8 @@ pub fn backend_label(backend: SandboxBackend) -> str {
     match backend {
         .MacOsSeatbelt => "macOS Seatbelt (/usr/bin/sandbox-exec, deny-default)"
         .LinuxBwrap => "Linux bubblewrap (bwrap --unshare-all, read-only /app)"
+        .WindowsLpac => "Windows Less Privileged AppContainer (LPAC, zero capabilities)"
+        .WindowsAppContainer => "Windows AppContainer (zero capabilities)"
         .WindowsUnsupported => "Windows (unavailable: AppContainer/LPAC pending)"
     }
 }
@@ -121,6 +132,7 @@ pub fn missing_primitive_instructions(backend: SandboxBackend) -> str {
     match backend {
         .MacOsSeatbelt => "macOS sandbox-exec was not found or failed self-test at /usr/bin/sandbox-exec. Verify macOS system integrity; unsandboxed execution is never permitted."
         .LinuxBwrap => "bubblewrap (bwrap) is required at /usr/bin/bwrap or /bin/bwrap. Install it with your package manager (e.g. 'sudo apt install bubblewrap' on Debian/Ubuntu or 'sudo dnf install bubblewrap' on Fedora).\nOn Ubuntu 24.04+, if AppArmor restricts unprivileged user namespaces, an administrator can grant bwrap permission with a targeted AppArmor profile at /etc/apparmor.d/bwrap:\n$LINUX_BWRAP_APPARMOR_PROFILE\nLoad it with 'sudo apparmor_parser -r /etc/apparmor.d/bwrap'; do not disable AppArmor or change kernel.apparmor_restrict_unprivileged_userns."
+        .WindowsLpac | .WindowsAppContainer => "Windows AppContainer/LPAC sandboxing failed its self-test or is unavailable on this Windows host. Verify Windows security services (Firewall/Network Isolation and User Profile Service); unsandboxed execution is never permitted."
         .WindowsUnsupported => "App launching on Windows is disabled in pre-alpha: Windows AppContainer/LPAC sandboxing is pending in a future release. Unsandboxed execution is never permitted."
     }
 }
@@ -199,6 +211,163 @@ pub fn build_child_env(home_dir: str, tmp_dir: str) -> Vec<str> fails { SandboxE
         "TERM=$ENV_TERM_VALUE"
         "NO_COLOR=$ENV_NO_COLOR_VALUE"
     ]
+}
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+/// Pure Windows sandbox path validator.
+/// Requires a drive-rooted absolute path (`X:\...`), enforces `max_len` (default `WINDOWS_MAX_PATH` = 259),
+/// and refuses UNC paths (`\\server\share`), device paths (`\\?\`, `\\.\`, `\??\`), forward slashes,
+/// alternate data streams (`:` after drive letter), control/quote/wildcard chars, `.` and `..` segments,
+/// empty segments (`\\`), trailing backslashes, trailing dots/spaces on any component, and reserved
+/// Windows DOS device names.
+pub fn validate_windows_sandbox_path(path: str, max_len: u64 = WINDOWS_MAX_PATH) fails { SandboxError } {
+    if path.is_empty() {
+        fail SandboxError.UnsafePath("Windows sandbox path must not be empty")
+    }
+    if path.trim() != path {
+        fail SandboxError.UnsafePath("Windows sandbox path must not have leading or trailing whitespace")
+    }
+    if path.len() > max_len {
+        fail SandboxError.UnsafePath("Windows sandbox path exceeds MAX_PATH limit ($max_len chars)")
+    }
+    if path.len() < 4 || !is_ascii_letter(path.byte(0)) || path.byte(1) != ':' || path.byte(2) != '\\' {
+        fail SandboxError.UnsafePath("Windows sandbox path must be a non-root drive-rooted path (X:\\...)")
+    }
+    if path.byte(path.len() - 1) == '\\' {
+        fail SandboxError.UnsafePath("Windows sandbox path must not end with a trailing backslash")
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            fail SandboxError.UnsafePath("Windows sandbox path contains a control character")
+        }
+        if b == '/' || b == '"' || b == '\'' || b == '<' || b == '>' || b == '|' || b == '?' || b == '*' {
+            fail SandboxError.UnsafePath("Windows sandbox path contains a forbidden path character")
+        }
+        if i >= 2 && b == ':' {
+            fail SandboxError.UnsafePath("Windows sandbox path must not contain ':' (ADS refused)")
+        }
+    }
+    let start: u64 = 3
+    for i in 3..=path.len() {
+        let at_end = i == path.len()
+        if at_end || path.byte(i) == '\\' {
+            let seg_v: view str = path[start..i]
+            let seg = "$seg_v"
+            if seg.is_empty() {
+                fail SandboxError.UnsafePath("Windows sandbox path must not contain empty segments ('\\\\')")
+            }
+            if seg == "." || seg == ".." {
+                fail SandboxError.UnsafePath("Windows sandbox path must not contain '.' or '..' segments")
+            }
+            let last_b = seg.byte(seg.len() - 1)
+            if last_b == '.' || last_b == ' ' {
+                fail SandboxError.UnsafePath("Windows sandbox path component must not end with '.' or space")
+            }
+            if x0x_base.archive.is_windows_reserved_name(seg) {
+                fail SandboxError.UnsafePath("Windows sandbox path component is a reserved DOS device name")
+            }
+            start = i + 1
+        }
+    }
+}
+
+/// Validates a relative entrypoint path (forward-slash archive form, e.g. `bin/toy.hello.exe`)
+/// for Windows sandbox launch.
+pub fn validate_windows_entrypoint_rel(rel: str) fails { SandboxError } {
+    validate_entrypoint_rel(rel)?
+    for i in 0..rel.len() {
+        let b = rel.byte(i)
+        if b == ':' || b == '<' || b == '>' || b == '|' || b == '?' || b == '*' {
+            fail SandboxError.UnsafePath("Windows entrypoint relative path contains forbidden character")
+        }
+    }
+}
+
+/// Joins a validated Windows root directory (`base_win`) with a validated forward-slash relative
+/// entrypoint path (`rel_posix`), converting `/` to `\` and checking the combined path against
+/// `WINDOWS_MAX_PATH`.
+pub fn windows_join_rel(base_win: str, rel_posix: str) -> str fails { SandboxError } {
+    validate_windows_sandbox_path(base_win, WINDOWS_MAX_ROOT_DIR_PATH)?
+    validate_windows_entrypoint_rel(rel_posix)?
+    let out = base_win.clone()
+    out.push("\\")
+    for i in 0..rel_posix.len() {
+        let b = rel_posix.byte(i)
+        if b == '/' {
+            out.push("\\")
+        } else {
+            std.text.push_scalar(mut out, b.to_u32())
+        }
+    }
+    validate_windows_sandbox_path(out, WINDOWS_MAX_PATH)?
+    move out
+}
+
+/// Returns the isolated Windows `LOCALAPPDATA` directory `<data_dir>\home\AppData\Local`.
+pub fn windows_local_appdata_dir(data_dir: str) -> str fails { SandboxError } {
+    validate_windows_sandbox_path(data_dir, WINDOWS_MAX_ROOT_DIR_PATH)?
+    let out = "$data_dir\\home\\AppData\\Local"
+    validate_windows_sandbox_path(out, WINDOWS_MAX_PATH)?
+    move out
+}
+
+/// Builds the exact explicit Windows child environment allowlist (sorted case-insensitively
+/// by key for Win32 `CREATE_UNICODE_ENVIRONMENT` compatibility).
+/// Contains ONLY `HOME`, `LANG`, `LOCALAPPDATA`, `NO_COLOR`, `PATH` (`<SystemRoot>\System32`),
+/// `SystemRoot`, `TEMP`, `TERM`, `TMP`, `USERPROFILE`, and `WINDIR`. Never inherits host secrets.
+pub fn build_windows_child_env(
+    system_root: str,
+    home_dir: str,
+    local_appdata_dir: str,
+    tmp_dir: str,
+) -> Vec<str> fails { SandboxError } {
+    validate_windows_sandbox_path(system_root, WINDOWS_MAX_ROOT_DIR_PATH)?
+    validate_windows_sandbox_path(home_dir, WINDOWS_MAX_PATH)?
+    validate_windows_sandbox_path(local_appdata_dir, WINDOWS_MAX_PATH)?
+    validate_windows_sandbox_path(tmp_dir, WINDOWS_MAX_PATH)?
+    let sys32 = "$system_root\\System32"
+    validate_windows_sandbox_path(sys32, WINDOWS_MAX_PATH)?
+    [
+        "HOME=$home_dir"
+        "LANG=$ENV_LANG_VALUE"
+        "LOCALAPPDATA=$local_appdata_dir"
+        "NO_COLOR=$ENV_NO_COLOR_VALUE"
+        "PATH=$sys32"
+        "SystemRoot=$system_root"
+        "TEMP=$tmp_dir"
+        "TERM=$ENV_TERM_VALUE"
+        "TMP=$tmp_dir"
+        "USERPROFILE=$home_dir"
+        "WINDIR=$system_root"
+    ]
+}
+
+/// Deterministically derives a fixed per-app Windows AppContainer profile name
+/// (`x0x.app.<32-hex>`, 40 ASCII chars, well under Win32's 64-char moniker limit) from
+/// SHA-256 of `(dev_agent_id, target, app_id)`.
+pub fn windows_appcontainer_profile_name(
+    dev_agent_id: str,
+    target: str,
+    app_id: str,
+) -> str fails { SandboxError } {
+    if dev_agent_id.trim().is_empty() || target.trim().is_empty() || app_id.trim().is_empty() {
+        fail SandboxError.UnsafePath("AppContainer profile inputs must not be empty")
+    }
+    let buf = std.bytes.Bytes.with_capacity(dev_agent_id.len() + target.len() + app_id.len() + 24)
+    buf.push_str("x0x-win-ac-v1")
+    buf.push_byte(0u8)
+    buf.push_str(dev_agent_id)
+    buf.push_byte(0u8)
+    buf.push_str(target)
+    buf.push_byte(0u8)
+    buf.push_str(app_id)
+    let hex = std.enc.hex_32(std.crypto.sha256(buf.view_of()))
+    let prefix32: view str = hex[0..32]
+    "${WINDOWS_PROFILE_PREFIX}$prefix32"
 }
 
 /// Validates that a private per-app directory has exact POSIX mode `0700` (no group/other bits
@@ -471,7 +640,7 @@ pub fn build_invocation_for_os(
 ) -> SandboxInvocation needs { std.sys.Fs } fails { SandboxError } {
     let backend = backend_for_os(os)
     match backend {
-        .WindowsUnsupported => fail SandboxError.UnsupportedPlatform(missing_primitive_instructions(.WindowsUnsupported))
+        .WindowsUnsupported | .WindowsLpac | .WindowsAppContainer => fail SandboxError.UnsupportedPlatform(missing_primitive_instructions(.WindowsUnsupported))
         .MacOsSeatbelt => {
             if !is_executable_file(MACOS_SANDBOX_EXEC) {
                 fail SandboxError.MissingPrimitive {
@@ -575,7 +744,7 @@ pub fn probe_backend(
 ) -> SandboxBackend needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
     let backend = backend_for_os(os)
     match backend {
-        .WindowsUnsupported => fail SandboxError.UnsupportedPlatform(missing_primitive_instructions(.WindowsUnsupported))
+        .WindowsUnsupported | .WindowsLpac | .WindowsAppContainer => fail SandboxError.UnsupportedPlatform(missing_primitive_instructions(.WindowsUnsupported))
         .MacOsSeatbelt => {
             if !is_executable_file(MACOS_SANDBOX_EXEC) {
                 fail SandboxError.MissingPrimitive {
