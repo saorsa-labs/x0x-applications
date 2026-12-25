@@ -1,8 +1,48 @@
 /// Draws the map. Pure: state in, frame out.
 namespace x0x_constellation.view
 
+@derive(Copy, Eq, Show)
+pub enum Layout { Radial, Latency }
+
+/// A user-triggered action sent to the daemon worker when Interactive mode is on.
+pub enum Action {
+    MyCard
+    SendCard(str)
+    SayHello(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Filter { All, Direct, Trusted, Fleet, Watch }
+
+@derive(Copy, Eq, Show)
+pub enum TrafficTab { Overview, Messages, Topics }
+
 @derive(Copy, Eq)
-pub enum Msg { Tick, Select(u64), Clear, Panel, Show(x0x_constellation.panels.Pane), Space(u64), CopyId, CopyAllow, Quit }
+pub enum Msg {
+    Tick
+    Select(u64)
+    Clear
+    Panel
+    Show(x0x_constellation.panels.Pane)
+    TrafficView(TrafficTab)
+    Space(u64)
+    CopyId
+    CopyMachine
+    CopyAllow
+    ToggleInteractive
+    CopyMyCard
+    SendMyCard
+    SayHello
+    DismissNote
+    ToggleLayout
+    SetFilter(Filter)
+    ZoomIn
+    ZoomOut
+    ZoomReset
+    Pan(i32, i32)
+    ToggleHelp
+    Quit
+}
 
 pub struct State {
     pub sky: x0x_constellation.sky.Sky = x0x_constellation.sky.Sky {}
@@ -17,12 +57,25 @@ pub struct State {
     /// Whether the panel and the fleet marks show.
     pub open: bool = true
     pub pane: x0x_constellation.panels.Pane = .Fleet
+    pub traffic_tab: TrafficTab = .Overview
+    pub layout: Layout = .Radial
+    pub filter: Filter = .All
+    pub interactive: bool = false
+    pub pending_action: Option<Action> = .None
+    pub action_note: str = ""
+    pub zoom: f32 = 1.0
+    pub pan_x: f32 = 0.0
+    pub pan_y: f32 = 0.0
+    pub help: bool = false
     pub traffic: x0x_constellation.traffic.Traffic = x0x_constellation.traffic.Traffic {}
     /// Why there are no traffic figures; empty when there are.
     pub traffic_note: str = ""
     pub spaces: Vec<x0x_constellation.spaces.Space> = []
     pub spaces_note: str = ""
     pub spaces_loaded: bool = false
+    pub grants: Vec<x0x_constellation.daemon.Grant> = []
+    pub transfers: Vec<x0x_constellation.daemon.Transfer> = []
+    pub upgrade: Option<x0x_constellation.daemon.UpgradeInfo> = .None
     /// The chosen space's id; empty for none. Its members are ringed on the map.
     pub space: str = ""
     /// Monotonic time of the latest tick.
@@ -53,6 +106,8 @@ const PER_CANVAS: u64 = 23
 const SEED_INK: u32 = 0x4fe3d1u32
 const MINE_INK: u32 = 0x8be36fu32
 const SPACE_INK: u32 = 0xff9ad5u32
+const WARN_INK: u32 = 0xff9e64u32
+const OK_INK: u32 = 0x6ee7b7u32
 
 priv fn ink(rgb: u32, a: f32) -> ui.Color { ui.Color.from_rgb(rgb, a) }
 
@@ -94,23 +149,105 @@ priv fn tempo(st: x0x_constellation.sky.Star) -> u64 {
     1_600_000_000 + ((st.x + 1.0) * 500.0).to_u64() * 1_000_000
 }
 
+/// Whether a star has a degraded link or high packet loss (>2%).
+pub fn is_flagged(s: State, st: x0x_constellation.sky.Star) -> bool {
+    if st.degraded { return true }
+    if s.traffic.peer(st.machine) is .Some(p) {
+        if p.loss_rate is .Some(lr) { if lr > 0.02 { return true } }
+    }
+    false
+}
+
+/// Number of currently online stars flagged by Watch.
+pub fn flagged_count(s: State) -> u64 {
+    let n: u64 = 0
+    for st in s.sky.stars {
+        if st.online && is_flagged(s, st) { n += 1 }
+    }
+    n
+}
+
+/// Whether a star passes the active filter pill.
+pub fn visible(s: State, st: x0x_constellation.sky.Star) -> bool {
+    if st.id == s.chosen { return true }
+    match s.filter {
+        .All => true
+        .Direct => st.linked
+        .Trusted => st.trust == .Trusted
+        .Fleet => st.role != .Other
+        .Watch => is_flagged(s, st)
+    }
+}
+
+/// Applies zoom and pan around the center of the map area.
+priv fn view_pt(s: State, p: ui.canvas.Pt, w: f32, h: f32) -> ui.canvas.Pt {
+    let mid = spot(0.0, 0.0, w, h)
+    ui.canvas.Pt.new(mid.x + (p.x - mid.x) * s.zoom + s.pan_x, mid.y + (p.y - mid.y) * s.zoom + s.pan_y)
+}
+
+/// Radius fraction for a star in Latency mode: closer means lower RTT.
+priv fn rtt_radius(rtt: Option<u64>) -> f32 {
+    match rtt {
+        .Some(ms) => {
+            if ms < 20 { 0.36 } else if ms < 80 { 0.56 } else if ms < 200 { 0.76 } else { 0.94 }
+        }
+        .None => 0.98
+    }
+}
+
+/// Where a star lands in a `w` by `h` window, respecting the active layout mode, zoom, and pan.
+pub fn star_spot(s: State, st: x0x_constellation.sky.Star, w: f32, h: f32) -> ui.canvas.Pt {
+    let base = if s.layout == .Radial {
+        spot(st.x, st.y, w, h)
+    } else {
+        let d = std.f32.sqrt(st.x * st.x + st.y * st.y)
+        let nx = if d > 0.001 { st.x / d } else { 1.0 }
+        let ny = if d > 0.001 { st.y / d } else { 0.0 }
+        let r = rtt_radius(if s.traffic.peer(st.machine) is .Some(p) { p.rtt_ms } else { .None })
+        spot(nx * r, ny * r, w, h)
+    }
+    view_pt(s, base, w, h)
+}
+
+/// Concentric RTT rings drawn behind stars in Latency layout mode.
+priv fn rings(s: State, mut c: ui.canvas.Ctx, w: f32, h: f32) {
+    if s.layout != .Latency { return }
+    let home = view_pt(s, spot(0.0, 0.0, w, h), w, h)
+    let rx = w / 2.0 - 70.0
+    let ry = (h - TOP - BOTTOM - 44.0) / 2.0
+    let base_r = std.num.min(rx, ry) * s.zoom
+    for frac in [0.36f32, 0.56f32, 0.76f32, 0.94f32] {
+        c.arc(home, base_r * frac, 0.0, TAU, ui.canvas.StrokeStyle {
+            width: 0.9, ink: ink(0x4d5d99u32, 0.25), dash_period: 6.0, dash_duty: 0.4, caps: ui.CAP_DASH
+        })
+    }
+}
+
 priv fn threads(s: State, mut c: ui.canvas.Ctx, w: f32, h: f32) {
-    let home = spot(0.0, 0.0, w, h)
+    let home = view_pt(s, spot(0.0, 0.0, w, h), w, h)
     let busy = s.open && s.pane == .Traffic
     let most: f64 = 1.0
     if busy { for p in s.traffic.peers { most = std.num.max(most, p.flow.down + p.flow.up) } }
     for st in s.sky.stars {
-        if !st.linked { continue }
-        let p = spot(st.x, st.y, w, h)
+        if !st.linked || !visible(s, st) { continue }
+        let p = star_spot(s, st, w, h)
         let picked = st.id == s.chosen
         let ours = s.open && st.role != .Other
-        let line = if ours { if st.role == .Seed { SEED_INK } else { MINE_INK } } else { 0x7f9cffu32 }
+        let peer = s.traffic.peer(st.machine)
+        let high_loss = if peer is .Some(pr) { if pr.loss_rate is .Some(lr) { lr > 0.02 } else { false } } else { false }
+        let warn = st.degraded || high_loss
+        let line = if warn { WARN_INK } else if ours { if st.role == .Seed { SEED_INK } else { MINE_INK } } else { 0x7f9cffu32 }
         let flow = s.traffic.flow(st.machine)
-        let thick: f32 = if busy { 0.6 + 5.4 * std.f32.sqrt(((flow.down + flow.up) / most).to_f32()) } else { 0.8 }
-        c.line(p, home, ui.canvas.StrokeStyle { width: if picked { std.num.max(thick, 1.6) } else { thick }, ink: ink(line, if picked { 0.75 } else if ours { 0.42 } else { 0.2 }) })
+        let thick: f32 = if busy { 0.8 + 5.2 * std.f32.sqrt(((flow.down + flow.up) / most).to_f32()) } else { 0.9 }
+        let style = if warn {
+            ui.canvas.StrokeStyle { width: if picked { std.num.max(thick, 1.8) } else { thick }, ink: ink(line, if picked { 0.9 } else { 0.55 }), dash_period: 8.0, dash_duty: 0.5, caps: ui.CAP_DASH }
+        } else {
+            ui.canvas.StrokeStyle { width: if picked { std.num.max(thick, 1.8) } else { thick }, ink: ink(line, if picked { 0.8 } else if ours { 0.48 } else { 0.24 }) }
+        }
+        c.line(p, home, style)
         if st.glowing(s.now) {
             c.quad_bezier(p, ui.canvas.Pt.mid(p, home), home, ui.canvas.StrokeStyle {
-                width: 2.6, ink: ink(hue(st.trust), 1.0), s1: 0.22, tail_feather_px: 40.0
+                width: 2.6, ink: ink(if warn { WARN_INK } else { hue(st.trust) }, 1.0), s1: 0.22, tail_feather_px: 40.0
                 caps: ui.CAP_ROUND, drift: .Slide { period_ns: tempo(st) }
             })
         }
@@ -121,28 +258,30 @@ priv fn bonds(s: State, mut c: ui.canvas.Ctx, w: f32, h: f32) {
     for (i, j) in x0x_constellation.sky.kin(s.sky.stars) {
         let a = s.sky.stars[i]
         let b = s.sky.stars[j]
-        c.line(spot(a.x, a.y, w, h), spot(b.x, b.y, w, h), ui.canvas.StrokeStyle {
+        if !visible(s, a) || !visible(s, b) { continue }
+        c.line(star_spot(s, a, w, h), star_spot(s, b, w, h), ui.canvas.StrokeStyle {
             width: 1.0, ink: ink(0xffd166u32, 0.38), dash_period: 7.0, dash_duty: 0.45, caps: ui.CAP_DASH
         })
     }
 }
 
 priv fn star(s: State, st: x0x_constellation.sky.Star, mut c: ui.canvas.Ctx, w: f32, h: f32) {
-    let at = spot(st.x, st.y, w, h)
-    let r: f32 = if st.linked { 5.0 } else { 3.6 }
+    if !visible(s, st) { return }
+    let at = star_spot(s, st, w, h)
+    let r: f32 = if st.linked { 5.4 } else { 3.8 }
     let rgb = hue(st.trust)
     if !st.online { disc(mut c, at, r, ink(rgb, 0.16), .Still); return }
     let glow = st.glowing(s.now)
     if glow {
         for k in 1..5u64 {
-            disc(mut c, at, r + k.to_f32() * 3.4, ink(rgb, 0.035), .Breathe { period_ns: tempo(st), low: 0.35 })
+            disc(mut c, at, r + k.to_f32() * 3.4, ink(rgb, 0.038), .Breathe { period_ns: tempo(st), low: 0.35 })
         }
     }
     disc(mut c, at, r, ink(rgb, if st.linked || glow { 1.0 } else { 0.55 }), .Still)
     if s.open { mark(st.role, mut c, at) }
     if in_space(s, st.id) { c.arc(at, 15.0, 0.0, TAU, ui.canvas.StrokeStyle { width: 2.2, ink: ink(SPACE_INK, 1.0) }) }
     if st.id == s.chosen {
-        c.arc(at, 15.0, 0.0, 4.6, ui.canvas.StrokeStyle { width: 1.6, ink: ink(0xffffffu32, 0.9), caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 1.4 } })
+        c.arc(at, 16.0, 0.0, 4.6, ui.canvas.StrokeStyle { width: 1.8, ink: ink(0xffffffu32, 0.92), caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 1.4 } })
     }
 }
 
@@ -172,8 +311,8 @@ priv fn mark(role: x0x_constellation.sky.Role, mut c: ui.canvas.Ctx, at: ui.canv
     }
 }
 
-priv fn sun(mut c: ui.canvas.Ctx, w: f32, h: f32) {
-    let at = spot(0.0, 0.0, w, h)
+priv fn sun(s: State, mut c: ui.canvas.Ctx, w: f32, h: f32) {
+    let at = view_pt(s, spot(0.0, 0.0, w, h), w, h)
     disc(mut c, at, 34.0, ink(0x5b7cffu32, 0.10), .Breathe { period_ns: 4_200_000_000, low: 0.4 })
     disc(mut c, at, 19.0, ink(0x6f8cffu32, 0.26), .Still)
     disc(mut c, at, 9.0, ink(0xffffffu32, 1.0), .Still)
@@ -198,15 +337,58 @@ priv fn fact(mut v: ui.View<Msg>, key: str, label: str, value: str) {
 /// A grant and not `x0x trust set`, because trust also opens calls and other access.
 pub fn allow_command(agent: str) -> str { "x0x grant dm --agent $agent --no-harnesses" }
 
-/// Copy buttons. They change nothing in x0xd: you run the command yourself.
+priv fn has_grant(s: State, agent_id: str) -> bool {
+    for g in s.grants {
+        if g.revoked ?? false { continue }
+        if g.grantor_agent is .Some(a) { if a == agent_id { return true } }
+    }
+    false
+}
+
+/// Compact bandwidth sparkline for the selected peer inside its card.
+priv fn sparkline(s: State, machine: str, mut v: ui.View<Msg>) {
+    let hist = s.traffic.history(machine)
+    if hist.len() < 2 { return }
+    let most: f64 = 1.0
+    for val in hist { most = std.num.max(most, val) }
+    let w: f32 = 212.0
+    let h: f32 = 30.0
+    v.canvas("spark", ui.Size { w, h }) { mut c, _ =>
+        c.line(ui.canvas.Pt.new(0.0, h - 1.0), ui.canvas.Pt.new(w, h - 1.0), ui.canvas.StrokeStyle { width: 0.7, ink: ink(0x2d3a66u32, 0.8) })
+        let step = w / (hist.len() - 1).to_f32()
+        for i in 1..hist.len() {
+            let x0 = (i - 1).to_f32() * step
+            let y0 = h - 2.0 - (hist[i - 1] / most).to_f32() * (h - 5.0)
+            let x1 = i.to_f32() * step
+            let y1 = h - 2.0 - (hist[i] / most).to_f32() * (h - 5.0)
+            c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.StrokeStyle { width: 1.6, ink: ink(0x7cc6ffu32, 0.95), caps: ui.CAP_ROUND })
+        }
+    }
+}
+
+/// Copy buttons and optional Interactive card/DM actions.
 priv fn identity(s: State, st: x0x_constellation.sky.Star, mut v: ui.View<Msg>) {
     let key = v.style(ui.Style {
         pad: ui.Insets.xy(12.0, 7.0), radius: 8.0, corners: .Squircle, bg: .Some(ink(0x2a3566u32, 1.0)), hover_bg: .Some(ink(0x37458au32, 1.0))
         color: .Some(ink(0xe8ecffu32, 1.0)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
     })
+    let act = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 7.0), radius: 8.0, corners: .Squircle, bg: .Some(ink(0x1f4c46u32, 1.0)), hover_bg: .Some(ink(0x2a665eu32, 1.0))
+        border_w: 1.0, border: .Some(ink(0x3d8a7eu32, 0.9))
+        color: .Some(ink(0xd7fff7u32, 1.0)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
     let dim = v.style(ui.Style { color: .Some(ink(0x8590b8u32, 1.0)), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let ok = v.style(ui.Style { color: .Some(ink(OK_INK, 1.0)), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
     v.col("identity", ui.Box { gap: 7.0 }) { mut v =>
         v.button_styled("id", if s.copied == "id" { "Copied agent ID" } else { "Copy agent ID" }, key, .CopyId)
+        if x0x_constellation.fleet.is_hex(st.machine) {
+            v.button_styled("mach", if s.copied == "machine" { "Copied machine ID" } else { "Copy machine ID" }, key, .CopyMachine)
+        }
+        if s.interactive {
+            v.button_styled("sendcard", "Send my contact card", act, .SendMyCard)
+            v.button_styled("hello", "Say hello (DM)", act, .SayHello)
+            if !s.action_note.is_empty() { v.text_box("anote", s.action_note, .Fill, .Hug, ok) }
+        }
         // Granting needs your owner key, and someone you trust can message you already.
         if !s.sky.me_owner.is_empty() && (st.trust == .Known || st.trust == .Unknown) {
             v.button_styled("allow", if s.copied == "allow" { "Copied DM command" } else { "Copy command to allow DMs" }, key, .CopyAllow)
@@ -218,19 +400,84 @@ priv fn identity(s: State, st: x0x_constellation.sky.Star, mut v: ui.View<Msg>) 
 priv fn card(s: State, ix: u64, wall: u64, mut v: ui.View<Msg>) {
     let st = s.sky.stars[ix]
     let face = v.style(ui.Style {
-        pad: ui.Insets.all(18.0), radius: 14.0, corners: .Squircle, bg: .Some(ink(0x10152bu32, 0.95))
+        pad: ui.Insets.all(16.0), radius: 14.0, corners: .Squircle, bg: .Some(ink(0x10152bu32, 0.96))
         border_w: 1.0, border: .Some(ink(0x2c3762u32, 1.0))
     })
+    let close_st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 3.0), radius: 6.0, bg: .Some(ink(0x1d264bu32, 1.0)), hover_bg: .Some(ink(0x2c3970u32, 1.0))
+        color: .Some(ink(0xb9c3e8u32, 1.0)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
     let head = v.style(ui.Style { color: .Some(ink(hue(st.trust), 1.0)), font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) })
-    v.col("card", ui.Box { w: .Fixed(248.0), gap: 13.0, style: face }) { mut v =>
-        v.text("name", x0x_constellation.sky.title(st), head)
+    let badge_ok = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 3.0), radius: 6.0, bg: .Some(ink(0x163b33u32, 1.0))
+        color: .Some(ink(OK_INK, 1.0)), font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+    })
+    let badge_warn = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 3.0), radius: 6.0, bg: .Some(ink(0x47281eu32, 1.0))
+        color: .Some(ink(WARN_INK, 1.0)), font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+    })
+    v.col("card", ui.Box { w: .Fixed(256.0), gap: 11.0, style: face }) { mut v =>
+        v.row("hdr", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text("name", x0x_constellation.sky.title(st), head)
+            v.space()
+            v.button_styled("close", "×", close_st, .Clear)
+        }
+        if is_flagged(s, st) {
+            let wbox = v.style(ui.Style {
+                pad: ui.Insets.xy(10.0, 8.0), radius: 8.0, corners: .Squircle
+                bg: .Some(ink(0x3b2219u32, 0.94)), border_w: 1.0, border: .Some(ink(0x8c5234u32, 0.9))
+            })
+            let whdr = v.style(ui.Style { color: .Some(ink(WARN_INK, 1.0)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+            let wtxt = v.style(ui.Style { color: .Some(ink(0xf2c8b0u32, 1.0)), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+            v.col("why-watch", ui.Box { gap: 3.0, style: wbox }) { mut v =>
+                v.text("wh", "Why flagged", whdr)
+                if st.degraded { v.text_box("w1", "• Link marked degraded by /peers (one-sided or unhealthy path).", .Fill, .Hug, wtxt) }
+                if s.traffic.peer(st.machine) is .Some(p) {
+                    if p.loss_rate is .Some(lr) {
+                        if lr > 0.02 {
+                            let pct = (lr * 100.0).to_u64()
+                            v.text_box("w2", "• Packet loss is $pct% (above 2% watch threshold).", .Fill, .Hug, wtxt)
+                        }
+                    }
+                    if p.congestion > 0 { v.text_box("w3", "• ${p.congestion} congestion event(s) on this QUIC link.", .Fill, .Hug, wtxt) }
+                }
+            }
+        }
+        if has_grant(s, st.id) {
+            v.row("badges", ui.Box { gap: 6.0 }) { mut v =>
+                v.text("gr", "Grant active", badge_ok)
+            }
+        }
         if st.role != .Other { fact(mut v, "role", "Fleet", if st.role == .Seed { "x0x seed" } else { "Your machine" }) }
         fact(mut v, "trust", "Trust", word(st.trust))
         fact(mut v, "link", "Connection", if st.linked { "Linked directly to you" } else if st.online { "Seen on the network" } else { "Gone quiet" })
         if st.linked {
             let flow = s.traffic.flow(st.machine)
             fact(mut v, "flow", "Traffic with you", "${x0x_constellation.traffic.speed(flow.down)} in, ${x0x_constellation.traffic.speed(flow.up)} out")
+            sparkline(s, st.machine, mut v)
+            if s.traffic.peer(st.machine) is .Some(p) {
+                let stats = ""
+                if p.rtt_ms is .Some(ms) { stats.push("$ms ms RTT") }
+                if p.loss_rate is .Some(lr) {
+                    if !stats.is_empty() { stats.push(" • ") }
+                    let pct = (lr * 100.0).to_u64()
+                    stats.push("$pct% loss")
+                }
+                if p.mtu is .Some(mtu) {
+                    if !stats.is_empty() { stats.push(" • ") }
+                    stats.push("MTU $mtu")
+                }
+                if !stats.is_empty() { fact(mut v, "quic", "Link quality", stats) }
+            }
         }
+        let mutual = ""
+        for sp in s.spaces {
+            if sp.yours && sp.members.contains(st.id) {
+                if !mutual.is_empty() { mutual.push(", ") }
+                mutual.push(sp.name)
+            }
+        }
+        if !mutual.is_empty() { fact(mut v, "spaces", "Shared spaces", x0x_constellation.sky.clean_to(mutual, 42)) }
         fact(mut v, "seen", "Last announced", ago(st.last_seen, wall))
         fact(mut v, "owner", "Owner", if st.owner.is_empty() { "Not stated" } else if st.owner == s.sky.me_owner { "You" } else { x0x_constellation.sky.short(st.owner) })
         fact(mut v, "agent", "Agent", x0x_constellation.sky.short(st.id))
@@ -256,17 +503,29 @@ pub fn draw(s: State, wall: u64, mut v: ui.View<Msg>) {
     let size = ui.Size { w, h }
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Clear)
     v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods {}, .Panel)
+    v.key(ui.KeyIn.Char { ch: 'l' }, ui.Mods {}, .ToggleLayout)
+    v.key(ui.KeyIn.Char { ch: '?' }, ui.Mods {}, .ToggleHelp)
+    v.key(ui.KeyIn.Char { ch: '+' }, ui.Mods {}, .ZoomIn)
+    v.key(ui.KeyIn.Char { ch: '=' }, ui.Mods {}, .ZoomIn)
+    v.key(ui.KeyIn.Char { ch: '-' }, ui.Mods {}, .ZoomOut)
+    v.key(ui.KeyIn.Char { ch: '0' }, ui.Mods {}, .ZoomReset)
+    v.key(ui.KeyIn.Left, ui.Mods {}, .Pan(40, 0))
+    v.key(ui.KeyIn.Right, ui.Mods {}, .Pan(-40, 0))
+    v.key(ui.KeyIn.Up, ui.Mods {}, .Pan(0, 40))
+    v.key(ui.KeyIn.Down, ui.Mods {}, .Pan(0, -40))
     v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods {}, .Show(.Fleet))
     v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods {}, .Show(.Traffic))
     v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods {}, .Show(.Spaces))
+    v.key(ui.KeyIn.Char { ch: '4' }, ui.Mods {}, .Show(.Events))
     v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods { cmd: true }, .Quit)
     v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ink(0x070a18u32, 1.0)) }) }) { mut v =>
         v.canvas("dust", size) { mut c, _ => dust(mut c, w, h) }
         let room: f32 = if s.sky.find(s.chosen).is_some() { CARD_ROOM } else if panel_shows(s) { PANEL_ROOM } else { 0.0 }
         let m = w - v.spring("room", room, ui.motion.SETTLE)
+        v.canvas("rings", size) { mut c, _ => rings(s, mut c, m, h) }
         v.canvas("bonds", size) { mut c, _ => bonds(s, mut c, m, h) }
         v.canvas("threads", size) { mut c, _ => threads(s, mut c, m, h) }
-        v.canvas("sun", size) { mut c, _ => sun(mut c, m, h) }
+        v.canvas("sun", size) { mut c, _ => sun(s, mut c, m, h) }
         let n = s.sky.stars.len()
         for k in 0..(n + PER_CANVAS - 1) / PER_CANVAS {
             v.canvas("stars$k", size) { mut c, _ =>
@@ -274,20 +533,22 @@ pub fn draw(s: State, wall: u64, mut v: ui.View<Msg>) {
             }
         }
         let you = v.style(ui.Style { color: .Some(ink(0xffffffu32, 0.95)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center) })
-        let home = spot(0.0, 0.0, m, h)
+        let home = view_pt(s, spot(0.0, 0.0, m, h), m, h)
         v.col("you", ui.Box { w: .Hug, pad: ui.Insets { left: home.x - HIT_W / 2.0, top: home.y + 24.0, right: 0.0, bottom: 0.0 } }) { mut v =>
             v.text_box("t", if s.sky.me_name.is_empty() { "You" } else { "${s.sky.me_name} (you)" }, .Fixed(HIT_W), .Hug, you)
         }
-        let named = v.style(ui.Style { color: .Some(ink(0xb9c3e8u32, 0.95)), font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_align: .Some(.Center) })
-        let hidden = v.style(ui.Style { color: .Some(ink(0xb9c3e8u32, 0.0)), hover_color: .Some(ink(0xb9c3e8u32, 0.9)), inherit_hover: true, font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_align: .Some(.Center) })
+        let named = v.style(ui.Style { color: .Some(ink(0xc8d2f0u32, 0.96)), font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_align: .Some(.Center) })
+        let hidden = v.style(ui.Style { color: .Some(ink(0xc8d2f0u32, 0.0)), hover_color: .Some(ink(0xc8d2f0u32, 0.92)), inherit_hover: true, font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_align: .Some(.Center) })
         for i in 0..n {
             let st = s.sky.stars[i]
-            let p = spot(st.x, st.y, m, h)
+            if !visible(s, st) { continue }
+            let p = star_spot(s, st, m, h)
             let show = !st.name.is_empty() || st.id == s.chosen
-            v.col_at("at", i, ui.Box { w: .Hug, pad: ui.Insets { left: std.num.max(p.x - HIT_W / 2.0, 0.0), top: p.y - 14.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let ring_pad: f32 = if in_space(s, st.id) || st.id == s.chosen { 36.0 } else if s.open && st.role != .Other { 31.0 } else { 26.0 }
+            v.col_at("at", i, ui.Box { w: .Hug, pad: ui.Insets { left: std.num.max(p.x - HIT_W / 2.0, 0.0), top: p.y - 16.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                 v.col("hit", ui.Box { w: .Fixed(HIT_W), gap: 0.0 }) { mut v =>
                     v.on_click(.Select(i))
-                    v.spacer("dot", .Fixed(HIT_W), .Fixed(24.0))
+                    v.spacer("dot", .Fixed(HIT_W), .Fixed(ring_pad))
                     v.text_box("t", x0x_constellation.sky.title(st), .Fixed(HIT_W), .Hug, if show { named } else { hidden })
                 }
             }
@@ -298,27 +559,110 @@ pub fn draw(s: State, wall: u64, mut v: ui.View<Msg>) {
 
 priv fn panel_shows(s: State) -> bool { s.open && s.sky.loaded }
 
+priv fn pill(mut v: ui.View<Msg>, key: str, label: str, on: bool, msg: Msg) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(9.0, 3.0), radius: 7.0, corners: .Squircle
+        bg: if on { .Some(ink(0x2a3a70u32, 0.95)) } else { .Some(ink(0x131932u32, 0.72)) }
+        hover_bg: .Some(ink(0x223060u32, 0.95))
+        border_w: 1.0, border: .Some(ink(if on { 0x4c66b8u32 } else { 0x242f54u32 }, 0.9))
+        color: .Some(ink(if on { 0xffffffu32 } else { 0x9aa5ccu32 }, 1.0)), font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+    })
+    v.button_styled(key, label, st, msg)
+}
+
+priv fn help_card(mut v: ui.View<Msg>) {
+    let face = v.style(ui.Style {
+        pad: ui.Insets.all(14.0), radius: 12.0, corners: .Squircle, bg: .Some(ink(0x10152bu32, 0.96))
+        border_w: 1.0, border: .Some(ink(0x3a4a80u32, 1.0))
+    })
+    let dim = v.style(ui.Style { color: .Some(ink(0xb9c3e8u32, 1.0)), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let hdr = v.style(ui.Style { color: .Some(ink(0xffffffu32, 1.0)), font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD) })
+    v.col("help", ui.Box { w: .Fixed(224.0), gap: 5.0, style: face }) { mut v =>
+        v.text("h", "Shortcuts", hdr)
+        v.text("k1", "1 / 2 / 3 / 4  Switch panel", dim)
+        v.text("k2", "L  Radial / Latency rings", dim)
+        v.text("k3", "+ / - / 0  Zoom & reset", dim)
+        v.text("k4", "Arrows  Pan the map", dim)
+        v.text("k5", "F  Show or hide panel", dim)
+        v.text("k6", "Esc  Close card or space", dim)
+        v.text("k7", "?  Toggle this help", dim)
+    }
+}
+
 priv fn frame(s: State, wall: u64, mut v: ui.View<Msg>) {
     let title = v.style(ui.Style { color: .Some(ink(0xffffffu32, 1.0)), font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
     let line = v.style(ui.Style { color: .Some(ink(0x9aa5ccu32, 1.0)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
     let alarm = v.style(ui.Style { color: .Some(ink(0xff8a94u32, 1.0)), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
+    let live_bg = v.style(ui.Style {
+        pad: ui.Insets.xy(7.0, 2.0), radius: 10.0, corners: .Capsule
+        bg: .Some(ink(if s.trouble.is_empty() { 0x13332bu32 } else { 0x451f24u32 }, 0.92))
+        border_w: 1.0, border: .Some(ink(if s.trouble.is_empty() { 0x2f7d65u32 } else { 0x8f3a44u32 }, 0.9))
+    })
+    let live_dot = v.style(ui.Style { corners: .Capsule, bg: .Some(ink(if s.trouble.is_empty() { OK_INK } else { 0xff6b7au32 }, 1.0)) })
+    let live_txt = v.style(ui.Style { color: .Some(ink(if s.trouble.is_empty() { OK_INK } else { 0xff8a94u32 }, 1.0)), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD) })
     v.col("frame", ui.Box { h: .Fill, pad: ui.Insets.xy(24.0, 18.0) }) { mut v =>
         v.row("top", ui.Box {}) { mut v =>
-            v.col("name", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
-                v.text("title", "Constellation", title)
+            v.col("name", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                v.row("title-row", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    v.text("title", "Constellation", title)
+                    if s.sky.loaded {
+                        v.row("live", ui.Box { w: .Hug, gap: 5.0, align: .Center, style: live_bg }) { mut v =>
+                            v.rect("d", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: live_dot })
+                            v.text("t", if s.trouble.is_empty() { "LIVE" } else { "RETRY" }, live_txt)
+                        }
+                    }
+                }
                 if !s.trouble.is_empty() {
                     v.text("state", "${s.trouble}. Retrying.", alarm)
                 } else if !s.sky.loaded {
                     v.text("state", "Reading the sky from x0xd", line)
                 } else {
                     v.text("state", summary(s), line)
+                    v.row("controls", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
+                        pill(mut v, "f-all", "All", s.filter == .All, .SetFilter(.All))
+                        pill(mut v, "f-dir", "Direct", s.filter == .Direct, .SetFilter(.Direct))
+                        pill(mut v, "f-tr", "Trusted", s.filter == .Trusted, .SetFilter(.Trusted))
+                        pill(mut v, "f-fl", "Fleet", s.filter == .Fleet, .SetFilter(.Fleet))
+                        let wc = flagged_count(s)
+                        pill(mut v, "f-wa", if wc > 0 { "Watch ($wc)" } else { "Watch" }, s.filter == .Watch, .SetFilter(.Watch))
+                        pill(mut v, "layout", if s.layout == .Radial { "Radial (L)" } else { "RTT rings (L)" }, s.layout == .Latency, .ToggleLayout)
+                        pill(mut v, "mode", if s.interactive { "Interactive" } else { "View-only" }, s.interactive, .ToggleInteractive)
+                        if s.interactive {
+                            pill(mut v, "mycard", if s.action_note.contains("copied") { "Copied card!" } else { "Copy my card" }, s.action_note.contains("copied"), .CopyMyCard)
+                        }
+                        if s.zoom != 1.0 || s.pan_x != 0.0 || s.pan_y != 0.0 {
+                            pill(mut v, "z-rst", "Reset view", false, .ZoomReset)
+                        }
+                    }
+                    if s.filter == .Watch {
+                        let wc = flagged_count(s)
+                        let wb = v.style(ui.Style {
+                            pad: ui.Insets.xy(10.0, 5.0), radius: 8.0, corners: .Squircle
+                            bg: .Some(ink(0x3a241du32, 0.92)), border_w: 1.0, border: .Some(ink(0x8c5234u32, 0.9))
+                        })
+                        let wt = v.style(ui.Style { color: .Some(ink(0xf2c8b0u32, 1.0)), font: ui.Font.sized(11.5, ui.FACE_MEDIUM) })
+                        v.row("watch-bar", ui.Box { w: .Hug, style: wb }) { mut v =>
+                            v.text("m", if wc == 0 { "Watch: no degraded or lossy links right now." } else { "Watch: $wc flagged — click a node to see why." }, wt)
+                        }
+                    }
+                    if !s.action_note.is_empty() {
+                        let toast_st = v.style(ui.Style {
+                            pad: ui.Insets.xy(10.0, 5.0), radius: 8.0, corners: .Squircle
+                            bg: .Some(ink(0x14352eu32, 0.94)), border_w: 1.0, border: .Some(ink(0x3a8a74u32, 0.9))
+                        })
+                        let toast_txt = v.style(ui.Style { color: .Some(ink(0xcffae8u32, 1.0)), font: ui.Font.sized(11.5, ui.FACE_MEDIUM) })
+                        v.row("toast", ui.Box { w: .Hug, gap: 8.0, align: .Center, style: toast_st }) { mut v =>
+                            v.text("msg", s.action_note, toast_txt)
+                            v.button_styled("x", "×", toast_txt, .DismissNote)
+                        }
+                    }
                 }
             }
             v.space()
-            if s.sky.find(s.chosen) is .Some(ix) { card(s, ix, wall, mut v) } else if panel_shows(s) { x0x_constellation.panels.draw(s, mut v) }
+            if s.help { help_card(mut v) } else if s.sky.find(s.chosen) is .Some(ix) { card(s, ix, wall, mut v) } else if panel_shows(s) { x0x_constellation.panels.draw(s, mut v) }
         }
         v.col("fill", ui.Box { h: .Fill }) { _ => }
-        v.row("foot", ui.Box { gap: 18.0, align: .End }) { mut v =>
+        v.row("foot", ui.Box { gap: 16.0, align: .End }) { mut v =>
             chip(mut v, "a", 0xffd166u32, "Trusted")
             chip(mut v, "b", 0x7cc6ffu32, "Known")
             chip(mut v, "c", 0xd5dcf5u32, "Others")
@@ -327,10 +671,10 @@ priv fn frame(s: State, wall: u64, mut v: ui.View<Msg>) {
                 chip(mut v, "e", SEED_INK, "Diamond: seed")
                 chip(mut v, "f", MINE_INK, "Ring: yours")
             }
-            v.text("hint", if s.open { "F hides the panel" } else { "F shows the panel" }, line)
+            v.text("hint", if s.open { "F panel • ? keys" } else { "F shows panel • ? keys" }, line)
             v.space()
-            v.col("news", ui.Box { w: .Hug, gap: 3.0, align: .End }) { mut v =>
-                for i in 0..s.sky.news.len() { v.item_styled(i, s.sky.news[i], line) }
+            if !s.sky.news.is_empty() {
+                v.item_styled(0, s.sky.news[s.sky.news.len() - 1], line)
             }
         }
     }
@@ -357,15 +701,43 @@ pub fn on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.copied = ""
             }
         }
-        .CopyId | .CopyAllow => {
-            if s.sky.find(s.chosen) is .Some(ix) && x0x_constellation.fleet.is_hex(s.sky.stars[ix].id) {
-                let id = s.sky.stars[ix].id.clone()
-                if msg == .CopyId { s.clip = id; s.copied = "id" } else { s.clip = allow_command(id); s.copied = "allow" }
+        .CopyId | .CopyMachine | .CopyAllow => {
+            if s.sky.find(s.chosen) is .Some(ix) {
+                let st = s.sky.stars[ix]
+                if msg == .CopyMachine {
+                    if x0x_constellation.fleet.is_hex(st.machine) { s.clip = st.machine.clone(); s.copied = "machine" }
+                } else if x0x_constellation.fleet.is_hex(st.id) {
+                    let id = st.id.clone()
+                    if msg == .CopyId { s.clip = id; s.copied = "id" } else { s.clip = allow_command(id); s.copied = "allow" }
+                }
             }
         }
-        .Clear => if s.chosen.is_empty() { s.space = "" } else { s.chosen = "" }
+        .Clear => if s.help { s.help = false } else if !s.chosen.is_empty() { s.chosen = "" } else { s.space = "" }
         .Panel => s.open = !s.open
-        .Show(pane) => { s.pane = pane; s.open = true; s.chosen = "" }
+        .Show(pane) => { s.pane = pane; s.open = true; s.chosen = ""; s.help = false }
+        .TrafficView(tab) => { s.traffic_tab = tab; s.pane = .Traffic; s.open = true }
+        .ToggleInteractive => { s.interactive = !s.interactive; s.action_note = "" }
+        .DismissNote => s.action_note = ""
+        .CopyMyCard => if s.interactive { s.pending_action = .Some(.MyCard); s.action_note = "Fetching your contact card..." }
+        .SendMyCard => {
+            if s.interactive && s.sky.find(s.chosen) is .Some(ix) && x0x_constellation.fleet.is_hex(s.sky.stars[ix].id) {
+                s.pending_action = .Some(.SendCard(s.sky.stars[ix].id.clone()))
+                s.action_note = "Sending your card..."
+            }
+        }
+        .SayHello => {
+            if s.interactive && s.sky.find(s.chosen) is .Some(ix) && x0x_constellation.fleet.is_hex(s.sky.stars[ix].id) {
+                s.pending_action = .Some(.SayHello(s.sky.stars[ix].id.clone()))
+                s.action_note = "Sending hello..."
+            }
+        }
+        .ToggleLayout => s.layout = if s.layout == .Radial { .Latency } else { .Radial }
+        .SetFilter(f) => s.filter = f
+        .ZoomIn => s.zoom = std.num.min(2.6, s.zoom * 1.2)
+        .ZoomOut => s.zoom = std.num.max(0.55, s.zoom / 1.2)
+        .ZoomReset => { s.zoom = 1.0; s.pan_x = 0.0; s.pan_y = 0.0 }
+        .Pan(dx, dy) => { s.pan_x += dx.to_f32(); s.pan_y += dy.to_f32() }
+        .ToggleHelp => s.help = !s.help
         .Space(i) => {
             if i < s.spaces.len() {
                 let id = s.spaces[i].id.clone()
