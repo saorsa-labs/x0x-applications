@@ -1,0 +1,1343 @@
+/// Core App Store self-upgrade engine (Slice 7a — NO UI apply action wired yet).
+///
+/// Security invariants:
+/// - Distinct `SelfUpgradeManifest` (`@std.Json(deny_unknown_fields)`, <= 4096 B) signed under
+///   context `"x0x-app-store.self-upgrade.v1"` (distinct from `"x0x-app-store.manifest.v1"`,
+///   so catalog listings can never be replayed as self-upgrade releases; `AppManifest` v1 stays
+///   frozen at 11 fields).
+/// - Discovery strictly from joined `self_keyed` `x0x/app-store/*` stores under key
+///   `<release_agent64>/self-upgrade/<target>` (ignored by `live.parse_store_key` so release
+///   records never appear as catalog listings). Picks highest valid `seq`; refuses if two valid
+///   records at that `seq` disagree on `(ant_id, sha256, byte_size)`.
+/// - Compiled-in release key pin `PRODUCTION_RELEASE_KEY_PIN = ReleaseKeyPin.UnsetPreAlpha`.
+///   Shipped entry points (`production_policy`, `discover_self_upgrade_shipped`,
+///   `stage_self_upgrade_shipped`) have ZERO env/CLI/file override and perform ZERO joins,
+///   HTTP requests, downloads, staging, or disk writes while the pin is unset.
+///   Only tests and non-shipping `devnet_runner` (additionally gated on
+///   `X0X_DEVNET_PROOF_OPT_IN=1`) may construct a test policy.
+/// - Cryptographic & trust checks: exact ML-DSA-65 pubkey (1952 B) and signature (3309 B),
+///   local constant-time `agent_id` derivation, `release_agent_id == pin == key prefix`,
+///   `app_id` and `target` match, `verify_signed_record` via loopback `POST /agent/verify`,
+///   complete revocation & contacts checks (fail closed on error/incomplete), monotonic `seq`
+///   (`> installed_seq`, `> bad_seq` floor, not in `bad_seqs` list), expiry, Scam veto by any
+///   chosen trusted non-revoked reviewer on exact `(ant_id, sha256)`, and 24h local soak
+///   measured from persisted `first_seen_at` (blocks unattended apply; reported as "soaking"
+///   for user-confirmed apply). Good votes / fresh reviewer heartbeats are NOT required for a
+///   user-confirmed apply; third-party `upgrade.stage`/`apply` gates stay untouched.
+/// - Download & stage: exact `(ant_id, sha256, byte_size)` via `ant.download_verified_with_env`,
+///   re-hash (constant-time SHA-256 + byte size) before pure-Blood single-root unwrap into a
+///   validated sibling staging path, macOS `codesign --verify --strict` + App Translocation
+///   refusal, parent writability preflight (never elevates), exclusive non-blocking lock
+///   `<data_dir>/app-store/self-upgrade.lock`, swap-and-leave-`pending_health`, and 60s v1
+///   watchdog via detached `std.sys.spawn_io`.
+/// - Linux arm64 (`manifest.host_target_for(.Linux, .Arm64) == ""`): fails closed cleanly
+///   with an honest `UnsupportedHost` outcome.
+namespace x0x_app_store.self_upgrade
+
+pub const SELF_UPGRADE_APP_ID: str = "x0x.app-store"
+pub const SELF_UPGRADE_SIGN_CONTEXT: str = "x0x-app-store.self-upgrade.v1"
+pub const MAX_SELF_UPGRADE_MANIFEST_BYTES: u64 = 4096
+pub const DEFAULT_SOAK_SECS: u64 = 86_400
+pub const MAX_SEEN_ENTRIES: u64 = 64
+pub const DEVNET_OPT_IN_ENV: str = "X0X_DEVNET_PROOF_OPT_IN"
+pub const PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE: str = "App Store self-upgrade disabled in pre-alpha: release signing key pin is UnsetPreAlpha"
+
+/// Compiled-in release key pin. Ships as `UnsetPreAlpha` with zero runtime override.
+@derive(Eq, Show)
+pub enum ReleaseKeyPin {
+    Pinned(str)
+    UnsetPreAlpha
+}
+
+pub const PRODUCTION_RELEASE_KEY_PIN: ReleaseKeyPin = ReleaseKeyPin.UnsetPreAlpha
+
+/// Distinct self-upgrade release manifest (`deny_unknown_fields`, <= 4096 B).
+/// Signed under `"x0x-app-store.self-upgrade.v1"` so catalog `AppManifest` listings
+/// (`"x0x-app-store.manifest.v1"`) can never be replayed as self-upgrade releases.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct SelfUpgradeManifest {
+    pub app_id: str
+    pub release_agent_id: str
+    pub version: str
+    pub seq: u64
+    pub target: str
+    pub ant_id: str
+    pub sha256: str
+    pub byte_size: u64
+    pub expiry: u64
+}
+
+/// Signed envelope for a self-upgrade release stored at `<release_agent64>/self-upgrade/<target>`.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct SelfUpgradeEnvelope {
+    pub payload_b64: str
+    pub public_key_b64: str
+    pub signature_b64: str
+    pub context: str
+}
+
+@derive(Eq, Show)
+pub struct SelfUpgradePolicy {
+    pub release_key_pin: ReleaseKeyPin
+    pub expected_app_id: str = SELF_UPGRADE_APP_ID
+    pub soak_secs: u64 = DEFAULT_SOAK_SECS
+    pub ant_network: x0x_base.ant.AntNetwork = .ArbitrumOne
+    pub allow_devnet: bool = false
+    pub devnet_manifest: Option<str> = .None
+    pub watchdog_timeout_secs: u64 = x0x_base.upgrade.HEALTH_CHECK_TIMEOUT_SECS
+    /// Unattended auto-apply is disabled in Slice 7 (requires pinned release key + soak + fresh reviewer).
+    pub allow_unattended_apply: bool = false
+}
+
+/// Shipped production policy: compiled-in `ReleaseKeyPin.UnsetPreAlpha`, 86400s soak,
+/// `ArbitrumOne` only, `allow_devnet: false`, `allow_unattended_apply: false`.
+/// Reads ZERO environment variables, CLI flags, or config files.
+pub fn production_policy() -> SelfUpgradePolicy {
+    SelfUpgradePolicy {
+        release_key_pin: PRODUCTION_RELEASE_KEY_PIN
+        expected_app_id: SELF_UPGRADE_APP_ID
+        soak_secs: DEFAULT_SOAK_SECS
+        ant_network: .ArbitrumOne
+        allow_devnet: false
+        devnet_manifest: .None
+        watchdog_timeout_secs: x0x_base.upgrade.HEALTH_CHECK_TIMEOUT_SECS
+        allow_unattended_apply: false
+    }
+}
+
+/// Non-shipping devnet policy builder for `devnet_runner` (additionally gated on
+/// `X0X_DEVNET_PROOF_OPT_IN=1` in `env_vars`). Never called by shipped UI code.
+pub fn build_devnet_test_policy(
+    release_agent_id: str,
+    soak_secs: u64,
+    devnet_manifest: str,
+    watchdog_timeout_secs: u64,
+    env_vars: Vec<(str, str)>,
+) -> Result<SelfUpgradePolicy, SelfUpgradeError> {
+    let opted_in = false
+    for pair in env_vars {
+        let (k, v) = pair
+        if k == DEVNET_OPT_IN_ENV && v == "1" {
+            opted_in = true
+            break
+        }
+    }
+    if !opted_in {
+        return .Err(.PinUnsetPreAlpha(
+            "devnet self-upgrade policy refused: X0X_DEVNET_PROOF_OPT_IN=1 is required"
+        ))
+    }
+    if !x0x_app_store.manifest.is_64_lower_hex(release_agent_id) {
+        return .Err(.InvalidManifest("release_agent_id must be 64 lowercase hex"))
+    }
+    if devnet_manifest.trim().is_empty() {
+        return .Err(.InvalidManifest("devnet_manifest path must not be empty"))
+    }
+    let wd = if watchdog_timeout_secs == 0 || watchdog_timeout_secs > x0x_base.upgrade.HEALTH_CHECK_TIMEOUT_SECS {
+        x0x_base.upgrade.HEALTH_CHECK_TIMEOUT_SECS
+    } else {
+        watchdog_timeout_secs
+    }
+    .Ok(SelfUpgradePolicy {
+        release_key_pin: .Pinned(release_agent_id.clone())
+        expected_app_id: SELF_UPGRADE_APP_ID
+        soak_secs
+        ant_network: .LocalDevnet
+        allow_devnet: true
+        devnet_manifest: .Some(devnet_manifest.clone())
+        watchdog_timeout_secs: wd
+        allow_unattended_apply: false
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub enum ApplyMode {
+    UserConfirmed
+    Unattended
+}
+
+@derive(Eq, Show)
+pub enum SelfUpgradeError {
+    PinUnsetPreAlpha(str)
+    UnsupportedHost(str)
+    InvalidManifest(str)
+    InvalidEnvelope(str)
+    SignatureRejected(str)
+    ConflictingReleaseDigest { seq: u64 }
+    BlockedTrustIncomplete(str)
+    BlockedReleaseKeyRevoked
+    BlockedBadSeq { seq: u64 }
+    BlockedExpired { seq: u64, expiry: u64 }
+    BlockedScamVeto { seq: u64, scam_count: u64 }
+    BlockedSoaking { seq: u64, remaining_secs: u64 }
+    BlockedUnconfirmed(str)
+    UnresolvedJournal(str)
+    NotWritable(str)
+    LockBusy(str)
+    DownloadFailed(str)
+    HashMismatch
+    ArchiveInvalid(x0x_base.archive.ArchiveError)
+    CodesignFailed(str)
+    UpgradeFailed(x0x_base.upgrade.UpgradeError)
+    IoError(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum SoakState {
+    Soaking { first_seen_at: u64, remaining_secs: u64 }
+    SoakComplete { first_seen_at: u64 }
+}
+
+@derive(Eq, Show)
+pub struct DiscoveredRelease {
+    pub manifest: SelfUpgradeManifest
+    pub source_topic: str
+    pub soak: SoakState
+    pub wot: x0x_base.wot.WotEvaluation
+}
+
+@derive(Eq, Show)
+pub enum CheckOutcome {
+    DisabledPinUnset(str)
+    UnsupportedHost(str)
+    UpToDate { installed_seq: u64 }
+    CandidateReady(DiscoveredRelease)
+    CandidateSoaking(DiscoveredRelease)
+}
+
+@derive(Eq, Show)
+pub struct StagedSelfUpgrade {
+    pub manifest: SelfUpgradeManifest
+    pub swap_unit: x0x_base.upgrade.SwapUnit
+    pub staged_path: str
+    pub archive_path: str
+    pub soak: SoakState
+}
+
+@derive(std.Json, Eq, Show)
+priv struct SeenEntry {
+    pub key: str
+    pub first_seen_at: u64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct SeenStore {
+    pub entries: Vec<SeenEntry> = []
+}
+
+// ============================================================================
+// Key grammar, manifest & envelope parsing / signing / verification
+// ============================================================================
+
+/// Builds the canonical self-upgrade store key `<release_agent64>/self-upgrade/<target>`.
+pub fn self_upgrade_store_key(release_agent_id: str, target: str) -> Result<str, SelfUpgradeError> {
+    if !x0x_app_store.manifest.is_64_lower_hex(release_agent_id) {
+        return .Err(.InvalidManifest("release_agent_id must be 64 lowercase hex"))
+    }
+    if !(x0x_app_store.manifest.check_target(target) is .Supported(_)) {
+        return .Err(.UnsupportedHost("unsupported self-upgrade target '$target'"))
+    }
+    .Ok("$release_agent_id/self-upgrade/$target")
+}
+
+/// Parses a store key against `<release_agent64>/self-upgrade/<target>`.
+/// Returns `.Some((release_agent_id, target))` on match, `.None` otherwise.
+/// Note: `x0x_app_store.live.parse_store_key` returns `.Unknown` for these keys so release
+/// records never appear as catalog listings.
+pub fn parse_self_upgrade_key(key: str) -> Option<(str, str)> {
+    if key.len() <= 65 || key.byte(64) != '/' {
+        return .None
+    }
+    let agent_v: view str = key[0..64]
+    let agent = "$agent_v"
+    if !x0x_app_store.manifest.is_64_lower_hex(agent) {
+        return .None
+    }
+    let rest_v: view str = key[65..key.len()]
+    let rest = "$rest_v"
+    let prefix = "self-upgrade/"
+    if !rest.starts_with(prefix) || rest.len() <= prefix.len() {
+        return .None
+    }
+    let tgt_v: view str = rest[prefix.len()..rest.len()]
+    let target = "$tgt_v"
+    for i in 0..target.len() {
+        let b = target.byte(i)
+        if b == '/' || b < 0x20u8 || b == 0x7Fu8 {
+            return .None
+        }
+    }
+    .Some((move agent, move target))
+}
+
+/// Validates a decoded `SelfUpgradeManifest` fail-closed.
+pub fn validate_manifest(
+    move m: SelfUpgradeManifest,
+    expected_app_id: str = SELF_UPGRADE_APP_ID,
+) -> SelfUpgradeManifest fails { SelfUpgradeError } {
+    let app_id = try { x0x_app_store.manifest.validate_app_id(m.app_id)? } catch {
+        _ => fail SelfUpgradeError.InvalidManifest("invalid app_id")
+    }
+    if app_id != expected_app_id {
+        fail SelfUpgradeError.InvalidManifest("manifest app_id '$app_id' does not match expected '$expected_app_id'")
+    }
+    if !x0x_app_store.manifest.is_64_lower_hex(m.release_agent_id) {
+        fail SelfUpgradeError.InvalidManifest("release_agent_id must be 64 lowercase hex")
+    }
+    let version = try { x0x_app_store.manifest.validate_version(m.version)? } catch {
+        _ => fail SelfUpgradeError.InvalidManifest("invalid version")
+    }
+    if m.seq == 0 {
+        fail SelfUpgradeError.InvalidManifest("seq must be >= 1")
+    }
+    if m.byte_size == 0 || m.byte_size > x0x_base.ant.MAX_DOWNLOAD_BYTES {
+        fail SelfUpgradeError.InvalidManifest("byte_size must be in 1..=${x0x_base.ant.MAX_DOWNLOAD_BYTES}")
+    }
+    if m.expiry == 0 {
+        fail SelfUpgradeError.InvalidManifest("expiry must be > 0")
+    }
+    let ant_id = try { x0x_app_store.manifest.normalize_ant_id(m.ant_id)? } catch {
+        _ => fail SelfUpgradeError.InvalidManifest("invalid ant_id")
+    }
+    let sha256 = try { x0x_app_store.manifest.validate_sha256(m.sha256)? } catch {
+        _ => fail SelfUpgradeError.InvalidManifest("invalid sha256")
+    }
+    if !(x0x_app_store.manifest.check_target(m.target) is .Supported(_)) {
+        fail SelfUpgradeError.InvalidManifest("unsupported target '${m.target}'")
+    }
+    SelfUpgradeManifest {
+        app_id: move app_id
+        release_agent_id: m.release_agent_id
+        version: move version
+        seq: m.seq
+        target: m.target
+        ant_id: move ant_id
+        sha256: move sha256
+        byte_size: m.byte_size
+        expiry: m.expiry
+    }
+}
+
+/// Parses and validates a `SelfUpgradeManifest` JSON string (`deny_unknown_fields`, <= 4096 B).
+pub fn parse_manifest(
+    text: str,
+    expected_app_id: str = SELF_UPGRADE_APP_ID,
+) -> SelfUpgradeManifest fails { SelfUpgradeError } {
+    if text.is_empty() || text.len() > MAX_SELF_UPGRADE_MANIFEST_BYTES {
+        fail SelfUpgradeError.InvalidManifest(
+            "self-upgrade manifest size ${text.len()} out of bounds (1..=$MAX_SELF_UPGRADE_MANIFEST_BYTES)"
+        )
+    }
+    let decoded = try { std.json.decode<SelfUpgradeManifest>(text)? } catch {
+        b => fail SelfUpgradeError.InvalidManifest("malformed self-upgrade manifest JSON: ${b.format()}")
+    }
+    validate_manifest(move decoded, expected_app_id)?
+}
+
+/// Encodes a validated `SelfUpgradeManifest` into canonical JSON (<= 4096 B).
+pub fn encode_manifest(
+    move m: SelfUpgradeManifest,
+    expected_app_id: str = SELF_UPGRADE_APP_ID,
+) -> (SelfUpgradeManifest, str) fails { SelfUpgradeError } {
+    let valid = validate_manifest(move m, expected_app_id)?
+    let json = std.json.encode<SelfUpgradeManifest>(valid.clone())
+    if json.len() > MAX_SELF_UPGRADE_MANIFEST_BYTES {
+        fail SelfUpgradeError.InvalidManifest("encoded self-upgrade manifest exceeds $MAX_SELF_UPGRADE_MANIFEST_BYTES B")
+    }
+    (move valid, move json)
+}
+
+/// Signs a validated `SelfUpgradeManifest` via loopback `POST /agent/sign` under
+/// `"x0x-app-store.self-upgrade.v1"` (used by tests and non-shipping devnet harness).
+pub fn sign_self_upgrade_manifest(
+    ep: x0x_base.daemon.Endpoint,
+    move m: SelfUpgradeManifest,
+    expected_app_id: str = SELF_UPGRADE_APP_ID,
+) -> (SelfUpgradeManifest, SelfUpgradeEnvelope, str) needs { http.Client } fails { SelfUpgradeError } {
+    let (valid, json) = encode_manifest(move m, expected_app_id)?
+    let payload_buf = std.bytes.Bytes.with_capacity(json.len())
+    payload_buf.push_str(json)
+    let signed = try {
+        x0x_base.identity.sign_payload(
+            ep,
+            SELF_UPGRADE_SIGN_CONTEXT,
+            payload_buf.view_of(),
+            .Some(valid.release_agent_id.clone()),
+        )?
+    } catch {
+        err => fail SelfUpgradeError.SignatureRejected("sign_payload failed: ${std.text.show(err)}")
+    }
+    let env = SelfUpgradeEnvelope {
+        payload_b64: signed.payload_b64
+        public_key_b64: signed.public_key_b64
+        signature_b64: signed.signature_b64
+        context: SELF_UPGRADE_SIGN_CONTEXT
+    }
+    let env_json = std.json.encode<SelfUpgradeEnvelope>(env.clone())
+    if env_json.len() > x0x_base.stores.MAX_SIGNED_ENVELOPE_BYTES {
+        fail SelfUpgradeError.InvalidEnvelope("signed self-upgrade envelope exceeds store ceiling")
+    }
+    (move valid, move env, move env_json)
+}
+
+/// Verifies a signed `SelfUpgradeEnvelope` JSON string fail-closed:
+/// - `deny_unknown_fields` on both envelope and inner `SelfUpgradeManifest`
+/// - `context == "x0x-app-store.self-upgrade.v1"` (blocks cross-context catalog listing replay)
+/// - exact ML-DSA-65 pubkey (1952 B) and signature (3309 B) lengths under strict base64
+/// - local constant-time `agent_id` derivation matching `pinned_release_id == key_prefix == manifest.release_agent_id`
+/// - `app_id == expected_app_id` and `target == expected_target`
+/// - cryptographic verification via `x0x_base.identity.verify_signed_record` (`POST /agent/verify`).
+pub fn verify_signed_envelope(
+    ep: x0x_base.daemon.Endpoint,
+    env_json: str,
+    pinned_release_id: str,
+    key_prefix: str,
+    expected_target: str,
+    expected_app_id: str = SELF_UPGRADE_APP_ID,
+) -> SelfUpgradeManifest needs { http.Client } fails { SelfUpgradeError } {
+    if env_json.is_empty() || env_json.len() > x0x_base.stores.MAX_SIGNED_ENVELOPE_BYTES {
+        fail SelfUpgradeError.InvalidEnvelope("envelope size out of bounds")
+    }
+    if !x0x_app_store.manifest.is_64_lower_hex(pinned_release_id) || key_prefix != pinned_release_id {
+        fail SelfUpgradeError.SignatureRejected("release key prefix does not match pinned release agent ID")
+    }
+    let env = try { std.json.decode<SelfUpgradeEnvelope>(env_json)? } catch {
+        b => fail SelfUpgradeError.InvalidEnvelope("malformed self-upgrade envelope JSON: ${b.format()}")
+    }
+    if env.context != SELF_UPGRADE_SIGN_CONTEXT {
+        fail SelfUpgradeError.SignatureRejected(
+            "wrong signing context '${x0x_base.text.clean(env.context, 64)}'; expected '$SELF_UPGRADE_SIGN_CONTEXT'"
+        )
+    }
+    // Exact ML-DSA-65 public key (1952 B) and signature (3309 B) length checks before any network call.
+    let pk_bytes = try { std.enc.base64_decode_vec_with(env.public_key_b64, .Standard, .Strict)? } catch {
+        _ => fail SelfUpgradeError.InvalidEnvelope("invalid base64 in public_key_b64")
+    }
+    if pk_bytes.len() != x0x_base.identity.ML_DSA_65_PUBKEY_LEN {
+        fail SelfUpgradeError.SignatureRejected(
+            "wrong ML-DSA-65 public key length: ${pk_bytes.len()} != ${x0x_base.identity.ML_DSA_65_PUBKEY_LEN}"
+        )
+    }
+    let sig_bytes = try { std.enc.base64_decode_vec_with(env.signature_b64, .Standard, .Strict)? } catch {
+        _ => fail SelfUpgradeError.InvalidEnvelope("invalid base64 in signature_b64")
+    }
+    if sig_bytes.len() != x0x_base.identity.ML_DSA_65_SIG_LEN {
+        fail SelfUpgradeError.SignatureRejected(
+            "wrong ML-DSA-65 signature length: ${sig_bytes.len()} != ${x0x_base.identity.ML_DSA_65_SIG_LEN}"
+        )
+    }
+    // Local agent_id derivation MUST match pinned release key BEFORE any network call.
+    let derived_id = try { x0x_base.identity.agent_id_hex_from_public_key(pk_bytes.view_of())? } catch {
+        _ => fail SelfUpgradeError.SignatureRejected("failed to derive agent_id from ML-DSA-65 public key")
+    }
+    if derived_id != pinned_release_id {
+        fail SelfUpgradeError.SignatureRejected("public key does not derive pinned release agent ID")
+    }
+
+    let max_payload_b64 = ((MAX_SELF_UPGRADE_MANIFEST_BYTES + 2) / 3) * 4
+    if env.payload_b64.is_empty() || env.payload_b64.len() > max_payload_b64 {
+        fail SelfUpgradeError.InvalidManifest("encoded manifest payload exceeds size cap")
+    }
+    let payload_bytes = try { std.enc.base64_decode_vec_with(env.payload_b64, .Standard, .Strict)? } catch {
+        _ => fail SelfUpgradeError.InvalidEnvelope("invalid base64 in payload_b64")
+    }
+    if payload_bytes.is_empty() || payload_bytes.len() > MAX_SELF_UPGRADE_MANIFEST_BYTES {
+        fail SelfUpgradeError.InvalidManifest("decoded manifest payload exceeds $MAX_SELF_UPGRADE_MANIFEST_BYTES B")
+    }
+    let payload_text = try { std.bytes.to_str(payload_bytes.view_of())? } catch {
+        _ => fail SelfUpgradeError.InvalidManifest("manifest payload is not valid UTF-8")
+    }
+    let manifest = parse_manifest(payload_text, expected_app_id)?
+    if manifest.release_agent_id != pinned_release_id {
+        fail SelfUpgradeError.SignatureRejected("manifest release_agent_id does not match pinned release ID")
+    }
+    if manifest.target != expected_target {
+        fail SelfUpgradeError.InvalidManifest("manifest target '${manifest.target}' does not match host target '$expected_target'")
+    }
+    try {
+        x0x_base.identity.verify_signed_record(
+            ep,
+            pinned_release_id.clone(),
+            env.public_key_b64,
+            env.payload_b64,
+            env.signature_b64,
+            SELF_UPGRADE_SIGN_CONTEXT,
+        )?
+    } catch {
+        err => fail SelfUpgradeError.SignatureRejected("ML-DSA-65 verification failed: ${std.text.show(err)}")
+    }
+    move manifest
+}
+
+// ============================================================================
+// Local first_seen_at soak tracking (never touched when pin is unset)
+// ============================================================================
+
+/// Returns the local soak-tracking state path `<data_dir>/app-store/self-upgrade-seen.json`.
+pub fn self_upgrade_seen_path(data_dir: str) -> str {
+    if data_dir.trim().is_empty() { return "" }
+    std.path.join(std.path.join(data_dir, "app-store"), "self-upgrade-seen.json")
+}
+
+priv fn seen_candidate_key(m: SelfUpgradeManifest) -> str {
+    "${m.seq}:${m.ant_id}:${m.sha256}"
+}
+
+/// Records (if not already present) and evaluates local `first_seen_at` soak state for
+/// a verified release candidate. Only called AFTER the release pin is set and signature
+/// verification has passed.
+pub fn record_and_evaluate_soak(
+    data_dir: str,
+    m: SelfUpgradeManifest,
+    now_secs: u64,
+    soak_secs: u64,
+) -> SoakState needs { std.sys.Fs } fails { SelfUpgradeError } {
+    let path = self_upgrade_seen_path(data_dir)
+    if path.is_empty() {
+        return if soak_secs == 0 {
+            .SoakComplete { first_seen_at: now_secs }
+        } else {
+            .Soaking { first_seen_at: now_secs, remaining_secs: soak_secs }
+        }
+    }
+    let store = try {
+        let text = std.sys.Fs.read_text(path.clone())?
+        match try std.json.decode<SeenStore>(text) {
+            .Ok(s) => s
+            .Err(_) => SeenStore {}
+        }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => SeenStore {}
+        std.Malformed { .. } => SeenStore {}
+        std.sys.IoError { .. } => fail SelfUpgradeError.IoError("failed to read self-upgrade soak state")
+    }
+    let key = seen_candidate_key(m)
+    let first_seen: Option<u64> = .None
+    for entry in store.entries.clone() {
+        if entry.key == key && entry.first_seen_at > 0 {
+            first_seen = .Some(entry.first_seen_at)
+            break
+        }
+    }
+    let effective_first = match first_seen {
+        .Some(ts) => ts
+        .None => {
+            store.entries.push(SeenEntry { key: move key, first_seen_at: now_secs })
+            if store.entries.len() > MAX_SEEN_ENTRIES {
+                let start = store.entries.len() - MAX_SEEN_ENTRIES
+                store.entries = store.entries.slice(start, store.entries.len())
+            }
+            let parent = std.path.parent(path.clone()) ?? ""
+            if !parent.is_empty() {
+                try { std.sys.Fs.make_dir_all(parent)? } catch {
+                    _ => fail SelfUpgradeError.IoError("failed to create app-store state directory")
+                }
+            }
+            let encoded = std.json.encode<SeenStore>(store)
+            let bytes = std.bytes.Bytes.with_capacity(encoded.len())
+            bytes.push_str(encoded)
+            try { std.sys.Fs.write_atomic(path, bytes.view_of())? } catch {
+                _ => fail SelfUpgradeError.IoError("failed to persist self-upgrade soak state")
+            }
+            now_secs
+        }
+    }
+    let elapsed = if now_secs >= effective_first { now_secs - effective_first } else { 0u64 }
+    if elapsed >= soak_secs {
+        .SoakComplete { first_seen_at: effective_first }
+    } else {
+        .Soaking { first_seen_at: effective_first, remaining_secs: soak_secs - elapsed }
+    }
+}
+
+// ============================================================================
+// Discovery, verification, Scam veto, bad_seq/expiry/soak gating
+// ============================================================================
+
+priv fn decode_utf8_opt(bytes: [u8]) -> Option<str> {
+    match try std.bytes.to_str(bytes) {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+priv fn parse_self_keyed_attestation(
+    entry: x0x_base.stores.StoreEntry,
+    json_text: str,
+    key_prefix: str,
+    key_ant_id: str,
+    key_sha256: str,
+) -> Option<x0x_base.wot.Attestation> {
+    if entry.value_bytes.len() > x0x_app_store.live.MAX_ATTESTATION_BYTES {
+        return .None
+    }
+    let wire = match try std.json.decode<x0x_app_store.live.AttestationWire>(json_text) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let rating = match x0x_base.wot.parse_rating(wire.rating) {
+        .Some(r) => r
+        .None => return .None
+    }
+    let norm_ant = match try x0x_app_store.manifest.normalize_ant_id(wire.ant_id) {
+        .Ok(a) => a
+        .Err(_) => return .None
+    }
+    if norm_ant != key_ant_id || wire.sha256 != key_sha256 {
+        return .None
+    }
+    let attester = if entry.writer_verified {
+        match entry.writer_agent {
+            .Some(a) => if a == key_prefix { a.clone() } else { return .None }
+            .None => return .None
+        }
+    } else {
+        key_prefix.clone()
+    }
+    .Some(x0x_base.wot.Attestation {
+        attester_agent_id: move attester
+        writer_verified: true
+        ant_id: move norm_ant
+        sha256: wire.sha256
+        rating
+        funded_by: x0x_base.wot.parse_funded_by(wire.funded_by)
+        created_at: wire.created_at ?? 0
+    })
+}
+
+priv struct VerifiedSelfCandidate {
+    manifest: SelfUpgradeManifest
+    topic: str
+}
+
+/// Checks joined `self_keyed` `x0x/app-store/*` stores on local `x0xd` for a verified
+/// self-upgrade release matching `policy` and `host_target`:
+/// - While `policy.release_key_pin` is `UnsetPreAlpha`: returns `DisabledPinUnset`
+///   immediately with ZERO network calls and ZERO filesystem reads/writes.
+/// - On unsupported host targets (including Linux arm64 where `host_target == ""`):
+///   returns `UnsupportedHost` with ZERO network calls.
+/// - Verifies bare unauthenticated `GET /health` first, complete `/contacts` &
+///   `/identity/revocations` (failing closed on error or incomplete), release key not revoked,
+///   exact ML-DSA-65 signature + local `agent_id` derivation, conflicting-digest refusal on
+///   equal `seq`, monotonic `seq` + `bad_seq` floor / `bad_seqs` list, expiry, Scam veto on
+///   exact `(ant_id, sha256)`, and 24h local `first_seen_at` soak state.
+pub fn discover_self_upgrade(
+    ep: x0x_base.daemon.Endpoint,
+    policy: SelfUpgradePolicy,
+    installed_seq: u64,
+    host_target: str,
+    data_dir: str,
+    live_path: str,
+    now_secs: u64,
+    ignored_topics: Vec<str> = [],
+) -> CheckOutcome needs { http.Client, std.sys.Fs } fails { SelfUpgradeError } {
+    let pinned_release_id = match policy.release_key_pin {
+        .UnsetPreAlpha => return .DisabledPinUnset(PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE)
+        .Pinned(id) => {
+            if !x0x_app_store.manifest.is_64_lower_hex(id) {
+                fail SelfUpgradeError.PinUnsetPreAlpha("compiled release key pin is malformed")
+            }
+            id
+        }
+    }
+    // Linux arm64 has host_target == "" -> fails closed cleanly before any network call.
+    if !(x0x_app_store.manifest.check_target(host_target) is .Supported(_)) {
+        return .UnsupportedHost(
+            "App Store self-upgrade is not supported on this host target ('${x0x_base.text.clean(host_target, 32)}'; no v1 manifest target)"
+        )
+    }
+
+    // Check local upgrade journal before network work (if journal exists and is unresolved, fail closed).
+    let journal_path = x0x_app_store.startup.self_upgrade_journal_path(data_dir)
+    let existing_journal: Option<x0x_base.upgrade.UpgradeJournal> = if !journal_path.is_empty() {
+        match try x0x_base.upgrade.read_journal(journal_path.clone()) {
+            .Ok(.Some(j)) => {
+                if !live_path.is_empty() {
+                    try { x0x_base.upgrade.validate_journal_for_live_path(j.clone(), live_path)? } catch {
+                        err => fail SelfUpgradeError.UpgradeFailed(err)
+                    }
+                }
+                if j.status == "prepared" || j.status == "pending_health" {
+                    fail SelfUpgradeError.UnresolvedJournal(
+                        "unresolved self-upgrade journal (status '${j.status}'); restart to complete recovery"
+                    )
+                }
+                .Some(move j)
+            }
+            .Ok(.None) => .None
+            .Err(err) => fail SelfUpgradeError.UpgradeFailed(err)
+        }
+    } else {
+        .None
+    }
+
+    // Bare unauthenticated GET /health BEFORE sending bearer token.
+    if (try x0x_base.daemon.health(ep.clone())).is_err() {
+        fail SelfUpgradeError.BlockedTrustIncomplete("local x0xd /health verification failed")
+    }
+
+    let contacts = try { x0x_base.stores.list_contacts(ep.clone())? } catch {
+        _ => fail SelfUpgradeError.BlockedTrustIncomplete("failed to read /contacts from local x0xd")
+    }
+    let rev_resp = try { x0x_base.stores.list_revocations_checked(ep.clone())? } catch {
+        _ => fail SelfUpgradeError.BlockedTrustIncomplete("failed to read /identity/revocations from local x0xd")
+    }
+    if !rev_resp.complete {
+        fail SelfUpgradeError.BlockedTrustIncomplete(
+            "local x0xd revocations response is incomplete (unsendable_records=${rev_resp.unsendable_records})"
+        )
+    }
+    let trusted_ids = x0x_base.stores.trusted_contact_ids(contacts)
+    let revoked_ids = x0x_base.stores.revoked_agent_ids(rev_resp.records)
+    let trusted_set = std.BTreeSet.new<str>()
+    for t in trusted_ids.clone() { let _ = trusted_set.insert(t.clone()) }
+    let revoked_set = std.BTreeSet.new<str>()
+    for r in revoked_ids.clone() { let _ = revoked_set.insert(r.clone()) }
+
+    if revoked_set.contains(pinned_release_id) {
+        fail SelfUpgradeError.BlockedReleaseKeyRevoked
+    }
+
+    let stores = try { x0x_base.stores.list_stores(ep.clone())? } catch {
+        _ => fail SelfUpgradeError.BlockedTrustIncomplete("failed to list /stores from local x0xd")
+    }
+    let ignored_set = std.BTreeSet.new<str>()
+    for ig in ignored_topics { let _ = ignored_set.insert(ig.clone()) }
+
+    let self_keyed_stores: Vec<x0x_base.stores.StoreSummary> = []
+    for st in stores {
+        if x0x_app_store.live.is_app_store_topic(st.topic)
+            && st.policy == "self_keyed"
+            && !ignored_set.contains(st.topic)
+        {
+            self_keyed_stores.push(st.clone())
+        }
+    }
+    self_keyed_stores.sort_by({ a, b =>
+        std.num.by_key(a, b, { s => s.topic.clone() })
+            .then(std.num.by_key(a, b, { s => s.id.clone() }))
+    })
+    if self_keyed_stores.len() > x0x_app_store.live.MAX_STORES_TO_SCAN {
+        fail SelfUpgradeError.BlockedTrustIncomplete("too many app-store topics to scan completely")
+    }
+
+    let target_release_key = match self_upgrade_store_key(pinned_release_id.clone(), host_target.clone()) {
+        .Ok(k) => k
+        .Err(e) => fail e
+    }
+
+    let verified_candidates: Vec<VerifiedSelfCandidate> = []
+    let attestations: Vec<x0x_base.wot.Attestation> = []
+    let att_gets: u64 = 0
+
+    for st in self_keyed_stores {
+        let keys = try { x0x_base.stores.list_keys(ep.clone(), st.topic.clone())? } catch {
+            _ => fail SelfUpgradeError.BlockedTrustIncomplete(
+                "failed to list keys for store '${x0x_base.text.clean(st.topic, 64)}'"
+            )
+        }
+        if keys.len() > x0x_app_store.live.MAX_PARSED_KEY_ROWS {
+            fail SelfUpgradeError.BlockedTrustIncomplete("store key list exceeded complete-scan ceiling")
+        }
+        keys.sort_by({ a, b => std.num.by_key(a, b, { k => k.key.clone() }) })
+
+        for km in keys {
+            // 1. Self-upgrade release key matching exact pinned release key and host target.
+            if km.key == target_release_key {
+                if km.size > x0x_base.stores.MAX_SIGNED_ENVELOPE_BYTES {
+                    continue
+                }
+                let entry = match try x0x_base.stores.get_value_with_limit(
+                    ep.clone(),
+                    st.topic.clone(),
+                    km.key.clone(),
+                    x0x_base.stores.MAX_SIGNED_ENVELOPE_BYTES,
+                ) {
+                    .Ok(v) => v
+                    .Err(_) => fail SelfUpgradeError.BlockedTrustIncomplete("failed to fetch release record")
+                }
+                let json_text = match decode_utf8_opt(entry.value_bytes.view_of()) {
+                    .Some(s) => s
+                    .None => continue
+                }
+                if (try verify_signed_envelope(
+                    ep.clone(),
+                    json_text,
+                    pinned_release_id.clone(),
+                    pinned_release_id.clone(),
+                    host_target.clone(),
+                    policy.expected_app_id.clone(),
+                )) is .Ok(manifest) {
+                    verified_candidates.push(VerifiedSelfCandidate {
+                        manifest: move manifest
+                        topic: st.topic.clone()
+                    })
+                }
+                continue
+            }
+
+            // 2. Trusted, non-revoked reviewer attestations (used strictly for Scam veto).
+            if x0x_app_store.live.parse_store_key(km.key.clone()) is .Attestation { agent, ant_id, sha256 } {
+                if km.size > x0x_app_store.live.MAX_ATTESTATION_BYTES { continue }
+                if revoked_set.contains(agent) || !trusted_set.contains(agent) { continue }
+                if att_gets >= x0x_app_store.live.MAX_TIER1_TASKS {
+                    fail SelfUpgradeError.BlockedTrustIncomplete("trusted reviewer attestation fetch budget exceeded")
+                }
+                att_gets += 1
+                let entry = match try x0x_base.stores.get_value_with_limit(
+                    ep.clone(),
+                    st.topic.clone(),
+                    km.key.clone(),
+                    x0x_app_store.live.MAX_ATTESTATION_BYTES,
+                ) {
+                    .Ok(v) => v
+                    .Err(_) => fail SelfUpgradeError.BlockedTrustIncomplete("failed to fetch trusted reviewer attestation")
+                }
+                let json_text = match decode_utf8_opt(entry.value_bytes.view_of()) {
+                    .Some(s) => s
+                    .None => fail SelfUpgradeError.BlockedTrustIncomplete("non-UTF-8 trusted reviewer attestation")
+                }
+                if parse_self_keyed_attestation(entry, json_text, agent, ant_id, sha256) is .Some(att) {
+                    attestations.push(move att)
+                }
+            }
+        }
+    }
+
+    if verified_candidates.is_empty() {
+        return .UpToDate { installed_seq }
+    }
+
+    // Choose highest valid `seq`. Refuse if two valid records at that `seq` disagree on digest!
+    let best_seq: u64 = 0
+    for c in verified_candidates.clone() {
+        if c.manifest.seq > best_seq {
+            best_seq = c.manifest.seq
+        }
+    }
+    let winner_opt: Option<VerifiedSelfCandidate> = .None
+    for c in verified_candidates {
+        if c.manifest.seq != best_seq { continue }
+        match winner_opt.clone() {
+            .None => {
+                winner_opt = .Some(c.clone())
+            }
+            .Some(prev) => {
+                if prev.manifest.ant_id != c.manifest.ant_id
+                    || prev.manifest.sha256 != c.manifest.sha256
+                    || prev.manifest.byte_size != c.manifest.byte_size
+                {
+                    fail SelfUpgradeError.ConflictingReleaseDigest { seq: best_seq }
+                }
+            }
+        }
+    }
+    let winner = match winner_opt {
+        .Some(w) => w
+        .None => return .UpToDate { installed_seq }
+    }
+    let m = winner.manifest
+
+    // Monotonic seq (> installed_seq).
+    if !x0x_base.upgrade.accept_seq(m.seq, installed_seq) {
+        return .UpToDate { installed_seq }
+    }
+
+    // bad_seq floor + bad_seqs history gate (a later rollback never re-admits an earlier bad seq).
+    if existing_journal is .Some(prev_j) {
+        if x0x_base.upgrade.is_seq_blocked(prev_j.clone(), m.seq) {
+            fail SelfUpgradeError.BlockedBadSeq { seq: m.seq }
+        }
+    }
+
+    // Expiry gate.
+    if now_secs >= m.expiry {
+        fail SelfUpgradeError.BlockedExpired { seq: m.seq, expiry: m.expiry }
+    }
+
+    // Scam veto check on exact (ant_id, sha256) by chosen trusted non-revoked reviewers.
+    // Note: Good votes / fresh reviewer heartbeats are NOT required for user-confirmed apply;
+    // empty heartbeat map still evaluates Scam/Caution vetoes regardless of heartbeat freshness.
+    let wot_eval = x0x_base.wot.evaluate(
+        m.ant_id.clone(),
+        m.sha256.clone(),
+        trusted_ids,
+        revoked_ids,
+        attestations,
+        std.BTreeMap.new<str, u64>(),
+        now_secs,
+        "",
+    )
+    if wot_eval.verdict == .Scam || wot_eval.trusted_scam_count > 0 {
+        fail SelfUpgradeError.BlockedScamVeto { seq: m.seq, scam_count: wot_eval.trusted_scam_count }
+    }
+
+    // Local 24h soak (measured from local first_seen_at).
+    let soak = record_and_evaluate_soak(data_dir, m.clone(), now_secs, policy.soak_secs)?
+    let disc = DiscoveredRelease {
+        manifest: move m
+        source_topic: winner.topic
+        soak
+        wot: move wot_eval
+    }
+    match soak {
+        .SoakComplete { .. } => .CandidateReady(move disc)
+        .Soaking { .. } => .CandidateSoaking(move disc)
+    }
+}
+
+/// Shipped discovery entry point: hardcodes `production_policy()` (`ReleaseKeyPin.UnsetPreAlpha`).
+/// Ignores all environment variables (never accepts any override) and performs ZERO network
+/// or filesystem operations while the pin is unset.
+pub fn discover_self_upgrade_shipped(
+    ep: x0x_base.daemon.Endpoint,
+    installed_seq: u64,
+    host_target: str,
+    data_dir: str,
+    live_path: str,
+    now_secs: u64,
+    ignored_topics: Vec<str> = [],
+) -> CheckOutcome needs { http.Client, std.sys.Fs } fails { SelfUpgradeError } {
+    discover_self_upgrade(
+        ep,
+        production_policy(),
+        installed_seq,
+        host_target,
+        data_dir,
+        live_path,
+        now_secs,
+        ignored_topics,
+    )?
+}
+
+// ============================================================================
+// Staging (exact download binding, re-hash, single-root unwrap, codesign)
+// ============================================================================
+
+priv fn self_upgrade_download_path(data_dir: str, m: SelfUpgradeManifest, os: std.os.Os) -> str {
+    let ext = if os == .Windows { "zip" } else { "tar.gz" }
+    let base = std.path.join(std.path.join(data_dir, "app-store"), "self-upgrade-downloads")
+    std.path.join(base, "app-store-seq-${m.seq}-${m.target}.$ext")
+}
+
+priv fn expected_archive_format_for_os(os: std.os.Os) -> x0x_base.archive.ArchiveFormat {
+    if os == .Windows { .Zip } else { .TarGz }
+}
+
+priv fn move_single_binary_from_unwrapped(
+    unwrap_dir: str,
+    staged_path: str,
+    expected_exe_name: str,
+    os: std.os.Os,
+) needs { std.sys.Fs, std.sys.Clock } fails { SelfUpgradeError } {
+    let cand = std.path.join(unwrap_dir, expected_exe_name)
+    let st = try { std.sys.Fs.lstat(cand.clone())? } catch {
+        _ => fail SelfUpgradeError.InvalidManifest(
+            "unwrapped archive missing expected executable '$expected_exe_name'"
+        )
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail SelfUpgradeError.InvalidManifest("expected executable '$expected_exe_name' is not a regular file")
+    }
+    try { x0x_base.upgrade.rename_with_retry(cand, staged_path, os)? } catch {
+        err => fail SelfUpgradeError.UpgradeFailed(err)
+    }
+}
+
+/// Stages a verified `DiscoveredRelease` from a local archive file (already downloaded or
+/// verified via `ant`), re-hashing constant-time SHA-256 + exact `byte_size` BEFORE
+/// unwrapping its single top-level folder into a validated sibling staging path of `swap_unit`.
+/// Runs parent writability preflight and (on macOS `.app`) `/usr/bin/codesign --verify --strict`.
+pub fn stage_verified_archive_file(
+    archive_path: str,
+    candidate: DiscoveredRelease,
+    policy: SelfUpgradePolicy,
+    swap_unit: x0x_base.upgrade.SwapUnit,
+    installed_seq: u64,
+    data_dir: str,
+    nonce: str,
+    now_secs: u64,
+    os: std.os.Os,
+) -> StagedSelfUpgrade needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { SelfUpgradeError } {
+    if policy.release_key_pin is .UnsetPreAlpha {
+        fail SelfUpgradeError.PinUnsetPreAlpha(PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE)
+    }
+    let m = candidate.manifest.clone()
+    if !x0x_base.upgrade.accept_seq(m.seq, installed_seq) {
+        fail SelfUpgradeError.InvalidManifest("candidate seq ${m.seq} is not > installed seq $installed_seq")
+    }
+    if now_secs >= m.expiry {
+        fail SelfUpgradeError.BlockedExpired { seq: m.seq, expiry: m.expiry }
+    }
+    if candidate.wot.verdict == .Scam || candidate.wot.trusted_scam_count > 0 {
+        fail SelfUpgradeError.BlockedScamVeto { seq: m.seq, scam_count: candidate.wot.trusted_scam_count }
+    }
+    if os == .MacOs && x0x_base.upgrade.is_app_translocation_path(swap_unit.live_path) {
+        fail SelfUpgradeError.UpgradeFailed(.GateRefused("refusing self-upgrade from macOS App Translocation path"))
+    }
+    try { x0x_base.upgrade.check_parent_writable(swap_unit.parent_dir)? } catch {
+        x0x_base.upgrade.UpgradeError.NotWritable(msg) => fail SelfUpgradeError.NotWritable(msg)
+        err => fail SelfUpgradeError.UpgradeFailed(err)
+    }
+
+    let journal_path = x0x_app_store.startup.self_upgrade_journal_path(data_dir)
+    if !journal_path.is_empty() {
+        let prev_opt = try { x0x_base.upgrade.read_journal(journal_path)? } catch {
+            err => fail SelfUpgradeError.UpgradeFailed(err)
+        }
+        if prev_opt is .Some(prev_j) {
+            try { x0x_base.upgrade.validate_journal_for_live_path(prev_j.clone(), swap_unit.live_path)? } catch {
+                err => fail SelfUpgradeError.UpgradeFailed(err)
+            }
+            if prev_j.status == "prepared" || prev_j.status == "pending_health" {
+                fail SelfUpgradeError.UnresolvedJournal("unresolved journal status '${prev_j.status}'")
+            }
+            if x0x_base.upgrade.is_seq_blocked(prev_j, m.seq) {
+                fail SelfUpgradeError.BlockedBadSeq { seq: m.seq }
+            }
+        }
+    }
+
+    // Re-stat and re-hash the archive bytes BEFORE decompression/extract.
+    let st = try { std.sys.Fs.lstat(archive_path)? } catch {
+        _ => fail SelfUpgradeError.IoError("cannot stat downloaded release archive")
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail SelfUpgradeError.IoError("downloaded release archive is not a regular file")
+    }
+    if st.len != m.byte_size || st.len > x0x_base.ant.MAX_DOWNLOAD_BYTES {
+        fail SelfUpgradeError.HashMismatch
+    }
+    let bytes = try { std.sys.Fs.read(archive_path)? } catch {
+        _ => fail SelfUpgradeError.IoError("failed to read downloaded release archive")
+    }
+    if bytes.len() != m.byte_size {
+        fail SelfUpgradeError.HashMismatch
+    }
+    if !x0x_base.bootstrap.verify_sha256(bytes.view_of(), m.sha256) {
+        fail SelfUpgradeError.HashMismatch
+    }
+
+    let fmt = expected_archive_format_for_os(os)
+    let detected = x0x_base.archive.detect_format_bytes(bytes.view_of())
+    if detected != .Some(fmt) {
+        fail SelfUpgradeError.ArchiveInvalid(.UnsupportedArchiveFormat)
+    }
+
+    let staged_path = x0x_base.upgrade.sibling_staging_dir(swap_unit.live_path, m.seq, nonce)
+    if !x0x_base.upgrade.is_valid_sibling_staging_path(staged_path, swap_unit.live_path) {
+        fail SelfUpgradeError.UpgradeFailed(.GateRefused("invalid sibling staging path"))
+    }
+    // Remove any leftover staging path from a prior cancelled stage attempt.
+    if (try std.sys.Fs.lstat(staged_path.clone())) is .Ok(existing) {
+        if existing.kind == std.sys.FileKind.Dir {
+            let _ = try std.sys.Fs.remove_tree(staged_path.clone())
+        } else {
+            let _ = try std.sys.Fs.remove(staged_path.clone())
+        }
+    }
+
+    match swap_unit.kind {
+        .MacAppBundle => {
+            let _ = try { x0x_base.archive.extract_archive_unwrap_root_bytes(fmt, bytes.view_of(), staged_path.clone())? } catch {
+                err => {
+                    let _ = try std.sys.Fs.remove_tree(staged_path.clone())
+                    fail SelfUpgradeError.ArchiveInvalid(err)
+                }
+            }
+            let exe_inside = std.path.join(staged_path.clone(), swap_unit.executable_rel_path)
+            let plist_inside = std.path.join(std.path.join(staged_path.clone(), "Contents"), "Info.plist")
+            let exe_ok = match try std.sys.Fs.lstat(exe_inside) {
+                .Ok(s) => s.kind == std.sys.FileKind.File
+                .Err(_) => false
+            }
+            let plist_ok = match try std.sys.Fs.lstat(plist_inside) {
+                .Ok(s) => s.kind == std.sys.FileKind.File
+                .Err(_) => false
+            }
+            if !exe_ok || !plist_ok {
+                let _ = try std.sys.Fs.remove_tree(staged_path.clone())
+                fail SelfUpgradeError.InvalidManifest("unwrapped macOS .app bundle missing Info.plist or executable")
+            }
+            if os == .MacOs {
+                if (try x0x_base.upgrade.verify_macos_codesign(staged_path.clone())) is .Err(err) {
+                    let _ = try std.sys.Fs.remove_tree(staged_path.clone())
+                    fail SelfUpgradeError.CodesignFailed(std.text.show(err))
+                }
+            }
+        }
+        .LinuxPackageDir => {
+            let _ = try { x0x_base.archive.extract_archive_unwrap_root_bytes(fmt, bytes.view_of(), staged_path.clone())? } catch {
+                err => {
+                    let _ = try std.sys.Fs.remove_tree(staged_path.clone())
+                    fail SelfUpgradeError.ArchiveInvalid(err)
+                }
+            }
+            let exe_inside = std.path.join(staged_path.clone(), swap_unit.executable_rel_path)
+            let lib_inside = std.path.join(std.path.join(staged_path.clone(), "lib"), "libwgpu_native.so")
+            let exe_ok = match try std.sys.Fs.lstat(exe_inside) {
+                .Ok(s) => s.kind == std.sys.FileKind.File
+                .Err(_) => false
+            }
+            let lib_ok = match try std.sys.Fs.lstat(lib_inside) {
+                .Ok(s) => s.kind == std.sys.FileKind.File
+                .Err(_) => false
+            }
+            if !exe_ok || !lib_ok {
+                let _ = try std.sys.Fs.remove_tree(staged_path.clone())
+                fail SelfUpgradeError.InvalidManifest("unwrapped Linux package missing executable or lib/libwgpu_native.so")
+            }
+        }
+        .SingleBinary => {
+            let unwrap_tmp = x0x_base.upgrade.sibling_staging_dir(swap_unit.live_path, m.seq, "u-$nonce")
+            let _ = try std.sys.Fs.remove_tree(unwrap_tmp.clone())
+            let _ = try { x0x_base.archive.extract_archive_unwrap_root_bytes(fmt, bytes.view_of(), unwrap_tmp.clone())? } catch {
+                err => {
+                    let _ = try std.sys.Fs.remove_tree(unwrap_tmp.clone())
+                    fail SelfUpgradeError.ArchiveInvalid(err)
+                }
+            }
+            let exe_name = x0x_base.upgrade.swap_unit_file_name(swap_unit.live_path)
+            if exe_name.is_empty() {
+                let _ = try std.sys.Fs.remove_tree(unwrap_tmp.clone())
+                fail SelfUpgradeError.InvalidManifest("cannot determine single-binary executable filename")
+            }
+            match try move_single_binary_from_unwrapped(unwrap_tmp.clone(), staged_path.clone(), exe_name, os) {
+                .Ok(()) => {
+                    let _ = try std.sys.Fs.remove_tree(unwrap_tmp)
+                }
+                .Err(err) => {
+                    let _ = try std.sys.Fs.remove_tree(unwrap_tmp)
+                    let _ = try std.sys.Fs.remove(staged_path.clone())
+                    fail err
+                }
+            }
+        }
+    }
+
+    StagedSelfUpgrade {
+        manifest: move m
+        swap_unit: swap_unit.clone()
+        staged_path: move staged_path
+        archive_path: archive_path.clone()
+        soak: candidate.soak
+    }
+}
+
+/// Downloads a verified release archive via `x0x_base.ant.download_verified_with_env`
+/// bound strictly to `(ant_id, sha256, byte_size)`, re-hashes before extract, unwraps,
+/// and stages into a validated sibling directory. Refuses immediately when pin is unset.
+pub fn download_and_stage_self_upgrade(
+    ant_program: str,
+    candidate: DiscoveredRelease,
+    policy: SelfUpgradePolicy,
+    swap_unit: x0x_base.upgrade.SwapUnit,
+    installed_seq: u64,
+    data_dir: str,
+    nonce: str,
+    now_secs: u64,
+    os: std.os.Os,
+    env_vars: Vec<(str, str)>,
+) -> StagedSelfUpgrade needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { SelfUpgradeError } {
+    if policy.release_key_pin is .UnsetPreAlpha {
+        fail SelfUpgradeError.PinUnsetPreAlpha(PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE)
+    }
+    // Check writability BEFORE downloading anything.
+    try { x0x_base.upgrade.check_parent_writable(swap_unit.parent_dir)? } catch {
+        x0x_base.upgrade.UpgradeError.NotWritable(msg) => fail SelfUpgradeError.NotWritable(msg)
+        err => fail SelfUpgradeError.UpgradeFailed(err)
+    }
+    let dl_path = self_upgrade_download_path(data_dir, candidate.manifest.clone(), os)
+    let dl_parent = std.path.parent(dl_path.clone()) ?? ""
+    if !dl_parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(dl_parent)? } catch {
+            _ => fail SelfUpgradeError.IoError("failed to create self-upgrade download directory")
+        }
+    }
+    let _ = try {
+        x0x_base.ant.download_verified_with_env(
+            ant_program,
+            candidate.manifest.ant_id.clone(),
+            dl_path.clone(),
+            candidate.manifest.sha256.clone(),
+            candidate.manifest.byte_size,
+            env_vars,
+            policy.ant_network,
+            policy.allow_devnet,
+            policy.devnet_manifest.clone(),
+        )?
+    } catch {
+        x0x_base.ant.AntError.HashMismatch { .. } => fail SelfUpgradeError.HashMismatch
+        err => fail SelfUpgradeError.DownloadFailed(x0x_base.text.clean(std.text.show(err), 160))
+    }
+    stage_verified_archive_file(
+        dl_path,
+        candidate,
+        policy,
+        swap_unit,
+        installed_seq,
+        data_dir,
+        nonce,
+        now_secs,
+        os,
+    )?
+}
+
+/// Applies a staged self-upgrade under the exclusive non-blocking lock, releases the lock
+/// BEFORE launching v2, and supervises v2 via the 60s v1 watchdog (rolling back + recording
+/// `bad_seq`/`bad_seqs` + relaunching v1 on early exit or timeout).
+/// Enforces:
+/// - `ReleaseKeyPin.UnsetPreAlpha` refused fail-closed.
+/// - `ApplyMode.Unattended`: blocked unless `policy.allow_unattended_apply` AND `soak` is complete.
+/// - `ApplyMode.UserConfirmed`: requires `user_confirmed == true` (soak does not block explicit
+///   user confirmation; UI reports "soaking").
+pub fn apply_staged_self_upgrade_and_supervise(
+    staged: StagedSelfUpgrade,
+    policy: SelfUpgradePolicy,
+    apply_mode: ApplyMode,
+    user_confirmed: bool,
+    installed_seq: u64,
+    data_dir: str,
+    now_secs: u64,
+    os: std.os.Os,
+    v2_args: Vec<str> = [],
+    v1_relaunch_args: Option<Vec<str>> = .None,
+) -> x0x_base.upgrade.WatchdogOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { SelfUpgradeError } {
+    if policy.release_key_pin is .UnsetPreAlpha {
+        fail SelfUpgradeError.PinUnsetPreAlpha(PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE)
+    }
+    match apply_mode {
+        .UserConfirmed => {
+            if !user_confirmed {
+                fail SelfUpgradeError.BlockedUnconfirmed("self-upgrade apply requires explicit user confirmation")
+            }
+        }
+        .Unattended => {
+            if !policy.allow_unattended_apply {
+                fail SelfUpgradeError.BlockedUnconfirmed("unattended self-upgrade apply is disabled")
+            }
+            if staged.soak is .Soaking { remaining_secs, .. } {
+                fail SelfUpgradeError.BlockedSoaking { seq: staged.manifest.seq, remaining_secs }
+            }
+        }
+    }
+    if now_secs >= staged.manifest.expiry {
+        fail SelfUpgradeError.BlockedExpired { seq: staged.manifest.seq, expiry: staged.manifest.expiry }
+    }
+    try { x0x_base.upgrade.check_parent_writable(staged.swap_unit.parent_dir)? } catch {
+        x0x_base.upgrade.UpgradeError.NotWritable(msg) => fail SelfUpgradeError.NotWritable(msg)
+        err => fail SelfUpgradeError.UpgradeFailed(err)
+    }
+
+    let lock_path = x0x_base.upgrade.self_upgrade_lock_path(data_dir)
+    let lock = try { x0x_base.upgrade.acquire_upgrade_lock(lock_path)? } catch {
+        x0x_base.upgrade.UpgradeError.LockBusy(msg) => fail SelfUpgradeError.LockBusy(msg)
+        err => fail SelfUpgradeError.UpgradeFailed(err)
+    }
+
+    let journal_path = x0x_app_store.startup.self_upgrade_journal_path(data_dir)
+    let swap_res = try x0x_base.upgrade.swap_staged_for_restart(
+        staged.staged_path.clone(),
+        staged.manifest.seq,
+        installed_seq,
+        staged.manifest.sha256.clone(),
+        staged.manifest.expiry,
+        staged.swap_unit.live_path.clone(),
+        journal_path.clone(),
+        now_secs,
+        os,
+        policy.watchdog_timeout_secs,
+    )
+    // Release exclusive lock BEFORE spawning v2 so v2 is never blocked by v1's lock.
+    x0x_base.upgrade.release_upgrade_lock(move lock)
+
+    let _ = match swap_res {
+        .Ok(j) => j
+        .Err(err) => fail SelfUpgradeError.UpgradeFailed(err)
+    }
+
+    let exe_path = staged.swap_unit.executable_path()
+    let v2_cmd = std.sys.command(exe_path.clone())
+    for a in v2_args { std.sys.arg(mut v2_cmd, a) }
+
+    let relaunch_cmd: Option<std.sys.Command> = match v1_relaunch_args {
+        .Some(args) => {
+            let cmd = std.sys.command(exe_path)
+            for a in args { std.sys.arg(mut cmd, a) }
+            .Some(move cmd)
+        }
+        .None => .None
+    }
+
+    try {
+        x0x_base.upgrade.supervise_restarted_v2(
+            v2_cmd,
+            relaunch_cmd,
+            journal_path,
+            staged.swap_unit.live_path,
+            staged.manifest.seq,
+            installed_seq,
+            os,
+            policy.watchdog_timeout_secs,
+            "rb-${staged.manifest.seq}",
+        )?
+    } catch {
+        err => fail SelfUpgradeError.UpgradeFailed(err)
+    }
+}
+
+/// Shipped download+stage entry point: hardcodes `production_policy()` (`UnsetPreAlpha`).
+/// Refuses immediately with ZERO network or disk side effects while the release pin is unset.
+pub fn download_and_stage_self_upgrade_shipped(
+    ant_program: str,
+    candidate: DiscoveredRelease,
+    swap_unit: x0x_base.upgrade.SwapUnit,
+    installed_seq: u64,
+    data_dir: str,
+    nonce: str,
+    now_secs: u64,
+    os: std.os.Os,
+    env_vars: Vec<(str, str)>,
+) -> StagedSelfUpgrade needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { SelfUpgradeError } {
+    download_and_stage_self_upgrade(
+        ant_program,
+        candidate,
+        production_policy(),
+        swap_unit,
+        installed_seq,
+        data_dir,
+        nonce,
+        now_secs,
+        os,
+        env_vars,
+    )?
+}
+
+/// Shipped apply+supervise entry point: hardcodes `production_policy()` (`UnsetPreAlpha`).
+/// Refuses immediately with ZERO filesystem or process side effects while the release pin is unset.
+pub fn apply_staged_self_upgrade_shipped(
+    staged: StagedSelfUpgrade,
+    apply_mode: ApplyMode,
+    user_confirmed: bool,
+    installed_seq: u64,
+    data_dir: str,
+    now_secs: u64,
+    os: std.os.Os,
+    v2_args: Vec<str> = [],
+    v1_relaunch_args: Option<Vec<str>> = .None,
+) -> x0x_base.upgrade.WatchdogOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { SelfUpgradeError } {
+    apply_staged_self_upgrade_and_supervise(
+        staged,
+        production_policy(),
+        apply_mode,
+        user_confirmed,
+        installed_seq,
+        data_dir,
+        now_secs,
+        os,
+        v2_args,
+        v1_relaunch_args,
+    )?
+}

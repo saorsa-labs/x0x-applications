@@ -15,9 +15,12 @@
 
 ## What is live
 
-- **Startup journal recovery & health confirmation (`packages/x0x_base/upgrade.blood`, `apps/app-store/startup.blood`, `main.blood`):**
-  - App Store's own self-upgrade journal lives at `<x0x-data-dir>/app-store/self-upgrade.journal.json`
-    and validates against the running executable path (`std.sys.Process.self_path()`). When no
+- **Startup journal recovery, health confirmation & core self-upgrade engine (`packages/x0x_base/upgrade.blood`, `packages/x0x_base/archive.blood`, `apps/app-store/startup.blood`, `apps/app-store/self_upgrade.blood`, `main.blood`):**
+  - App Store resolves its atomic swap unit once at startup from `std.sys.Process.self_path()` + OS
+    (macOS `.app` bundle, refusing App Translocation paths; Linux package dir when
+    `lib/libwgpu_native.so` is present and never swapping shared parent dirs like `~/.local/bin`,
+    falling back to single binary; Windows `.exe`) and validates the self-upgrade journal at
+    `<x0x-data-dir>/app-store/self-upgrade.journal.json` against that resolved swap unit. When no
     journal exists, both recovery and confirmation are pure no-ops that create nothing on disk.
   - On normal launches, `upgrade.recover_startup_journal` runs synchronously **before** opening
     the window (immediately restoring `.previous -> live` when `live` is missing during
@@ -25,9 +28,27 @@
     display a warning banner while still opening the window; rollbacks display a restart-required
     banner.
   - After the first rendered frame (independent of `x0xd` availability), `upgrade.confirm_startup_health`
-    validates paths/seq/deadline/`sha256_hex` (refusing `bad_seq == seq` even if the wall clock
-    steps backwards) and atomically transitions a matching `pending_health` journal for the
-    running build sequence to `applied` while preserving `bad_seq` history.
+    validates paths/seq/deadline/`sha256_hex` (refusing `bad_seq == seq` or membership in `bad_seqs`
+    even if the wall clock steps backwards) and atomically transitions a matching `pending_health`
+    journal for the running build sequence to `applied` while preserving `bad_seq` floor + `bad_seqs`
+    history.
+  - **Core self-upgrade engine (Slice 7a — inactive in shipped builds, NO UI apply action yet):**
+    `apps/app-store/self_upgrade.blood` implements distinct `SelfUpgradeManifest` (`deny_unknown_fields`,
+    <= 4096 B) signed under context `"x0x-app-store.self-upgrade.v1"`, discovery at
+    `<release_agent64>/self-upgrade/<target>` across joined `self_keyed` `x0x/app-store/*` stores
+    (ignored by `live.parse_store_key`, refusing conflicting digests at the same `seq`), exact
+    3309 B ML-DSA-65 verification + local `agent_id` derivation + complete revocation check,
+    Scam veto on exact `(ant_id, sha256)`, 24 h local `first_seen_at` soak, single-root ustar/zip
+    unwrap, macOS `codesign --verify --strict`, parent writability preflight (never elevates),
+    exclusive non-blocking `<data_dir>/app-store/self-upgrade.lock`, `swap_staged_for_restart`
+    (Windows running-`.exe` rename + `.stale-<nonce>` rename-aside rollback), and a 60 s v1
+    watchdog via detached `std.sys.spawn_io`.
+  - In shipped builds, the compiled-in release key pin is `ReleaseKeyPin.UnsetPreAlpha` (pre-alpha /
+    pre-launch test; zero env/CLI/file override; zero network calls, joins, downloads, staging, or
+    writes while unset), and there is **no UI apply action yet** (the shipped app cannot apply a
+    self-upgrade in Slice 7a). Linux arm64 fails closed cleanly (`manifest.host_target_for` returns
+    `""`; no v1 manifest target). Mandatory auto-upgrade is **not yet met** for the App Store
+    itself until Slice 7b wires the UI and live proof and a production release key is pinned.
   - `--help` / `-h` prints usage and exits with zero filesystem, network, journal, window, or
     daemon work. `--picture <png>` (CI smoke) is strictly passive and offline (no journal writes
     or recovery, no auto-install, no daemon start, no `ant` bootstrap; loopback GET-only probes).
@@ -144,11 +165,16 @@
     bounded 6 s polling ONLY while the DM panel is open, plus refresh on open, after send, and
     on manual Refresh; stops immediately when closed), and held stranger replies via
     `GET /direct/requests?sender_agent_id=<dev>` with **Accept Once** (`trust_sender: false,
-    accept_all_from_sender: false`) and **Drop** (`block_sender: false`). Contact trust is
-    **never** escalated from the DM panel (in x0x, `trusted` also makes an agent a WoT reviewer).
-    `POST /agents/connect` is never called automatically.
+    accept_all_from_sender: false`) and **Drop** (`block_sender: false`). Both a successful DM
+    send and an **Accept Once** create a local contact record for the peer in `x0xd` at trust
+    level `Unknown` — contact trust is **never** raised from the DM panel (in x0x, `trusted`
+    also makes an agent a WoT reviewer). Held replies (and therefore **Accept Once**) can only
+    appear when owner identity has been announced on both sides (via `POST /announce` with owner
+    identity); otherwise `x0xd` may refuse unverified senders with `reject_unverified_sender`,
+    so stranger replies never appear as held. `POST /agents/connect` is never called automatically.
   - Zero local DM thread storage in App Store; if local `x0xd` history is disabled/ephemeral
-    (HTTP 503), the panel reports that honestly.
+    (HTTP 503), the panel reports that honestly. The thread view shows the latest 8 messages
+    and displays a `"Showing latest 8 of N messages"` hint when more than 8 exist.
   - Recipient is locked to the selected live listing's verified `dev_agent_id` (no free-form
     recipient; disabled for seeded fixtures, revoked developers, and self).
   - Two-step **Preview -> Confirm** off the UI thread: Preview shows verbatim message bytes
@@ -157,15 +183,18 @@
     always matches the sent bytes verbatim), recipient `agent_id`, `logical_id` (fixed at
     preview, reused on retry and unchanged re-preview after Queued/Held/504, fresh after edit,
     recipient change, delivery, cancellation, or 409 conflict), and explicitly discloses that
-    sending reveals your `agent_id` and that the developer's `x0xd` may hold or refuse stranger
-    DMs. Pending confirmation is cleared on any edit, selection change, agent change, or change
-    to the target listing's identity/trust/digest/revocation; worker re-checks confirmation,
-    5-minute preview freshness, bare `GET /health`, live `/agent` matching the preview's
-    `sender_agent_id`, and live `/identity/revocations` before sending.
+    sending reveals your `agent_id`, that a successful send or accept-once creates a local
+    contact record at `Unknown` trust (never raising trust), and that the developer's `x0xd`
+    may hold or refuse stranger DMs. Pending confirmation, draft message text, and prior receipt
+    status are cleared on selection change (and receipt/preview/thread state are cleared on local
+    agent change); worker re-checks confirmation, 5-minute preview freshness, bare `GET /health`,
+    live `/agent` matching the preview's `sender_agent_id`, live `/identity/revocations`, and
+    parsed incident report fields matching the selected listing before sending.
   - Honest delivery statuses: HTTP 200 delivered to recipient's `x0xd`; HTTP 202 queued locally
     (not delivered yet, cancellable); HTTP 403 `queued_pending_approval` held by stranger gate
     (do not resend); HTTP 403 `reject_unverified_sender` refused; HTTP 409 `idempotency_conflict`;
-    HTTP 504 delivery outcome unknown (check receipt or retry with same `logical_id`).
+    HTTP 504 or transport/timeout error reported as delivery outcome unknown (Check Receipt or
+    retry with the same `logical_id`).
   - **Opt-in incident reports (`x0x-app-store.incident.v1`):** sent strictly as a confirmed DM
     (never a public store key, never gossip, never Autonomi, zero WoT rank effect) to either the
     listing's developer or a chosen trusted contact already reported by local `x0xd` (read-only;
@@ -282,11 +311,16 @@
 
 ## What comes in next slices
 
-- **App Store self-upgrade apply (Slice 7):** applying a newly downloaded App Store build
-  (pinned release & recovery keys, signed self-upgrade release manifest, external swap helper
-  for macOS `.dmg`/bundle and Windows running-exe swap, 60 s health rollback with `bad_seq`,
-  soak and scam veto). Today, startup journal recovery and post-render health confirmation are
-  wired, and `packages/x0x_base/upgrade.blood` provides the staging/swap library.
+- **App Store self-upgrade UI & live `studio1` proof (Slice 7b):** Slice 7a ships the core
+  self-upgrade engine (`apps/app-store/self_upgrade.blood`, `packages/x0x_base/upgrade.blood`)
+  and real-process CI swap/detach/rollback tests across all four CI legs (`macos-arm64`,
+  `linux-x64`, `linux-arm64`, `windows-x64`), but the engine is **inactive in shipped builds**
+  (`ReleaseKeyPin.UnsetPreAlpha`, zero runtime override) with **no UI apply action yet**.
+  Slice 7b will wire automatic check/download/verify/stage + explicit "Apply & Restart" UI
+  confirmation and run the live `studio1` macOS arm64 devnet proof (Linux and Windows have
+  real-process CI swap tests but no live-network proof; Linux arm64 fails closed cleanly because
+  there is no `linux-aarch64` manifest target). Mandatory auto-upgrade is **not yet met** for
+  the App Store itself until UI wiring, live proof, and production release key pinning land.
 - **Cross-OS sandboxing & app launching (remaining before public/third-party gate):** fail-closed
   macOS Seatbelt and Linux `bwrap` CLI sandboxing, `join_store` UI, local crash-history warnings,
   and the `studio1` sandboxed devnet E2E harness are wired, gated behind an empty compiled-in
@@ -313,6 +347,7 @@ with local Autonomi devnet binaries (`studio1`):
 mkdir -p dist/fixtures
 (cd fixtures/toy-hello && blood check && blood build toy_hello.main -o ../../dist/fixtures/toy.hello)
 (cd fixtures/hostile-probe && blood check && blood build hostile_probe.main -o ../../dist/fixtures/hostile.probe)
+(cd fixtures/upgrade-probe && blood check && blood build upgrade_probe.main -o ../../dist/fixtures/upgrade.probe)
 blood build x0x_app_store.devnet_runner.main -o dist/app-store-devnet-runner
 ```
 
@@ -353,8 +388,10 @@ Options: `app-store [data-dir] [--picture file.png]` (or `app-store --help` / `-
 
 | File | Holds |
 |---|---|
-| `startup.blood` | CLI option parsing (`--help`, `--picture`, normal), pre-window startup journal recovery, post-render health confirmation, and deterministic `x0x`/`ant` bootstrap state machines |
-| `startup_tests.blood` | offline cross-platform tests for recovery ordering, confirmation, once-per-launch guards, Cancel/Retry, and `--picture`/`--help` passivity |
+| `startup.blood` | CLI option parsing (`--help`, `--picture`, normal), swap-unit `live_path` resolution, pre-window startup journal recovery, post-render health confirmation, and deterministic `x0x`/`ant` bootstrap state machines |
+| `startup_tests.blood` | offline cross-platform tests for swap-unit resolution, recovery ordering, confirmation, once-per-launch guards, Cancel/Retry, and `--picture`/`--help` passivity |
+| `self_upgrade.blood` | core App Store self-upgrade engine (Slice 7a, inactive in shipped builds with `ReleaseKeyPin.UnsetPreAlpha`, no UI apply action yet): `SelfUpgradeManifest` under `x0x-app-store.self-upgrade.v1`, discovery in joined `self_keyed` stores, exact 3309 B ML-DSA-65 + revocation + Scam veto + 24 h soak gates, single-root unwrap + `codesign --verify --strict`, exclusive lock, writability preflight, swap-for-restart, and 60 s v1 watchdog |
+| `self_upgrade_tests.blood` | offline/stubbed unit tests for manifest/envelope/pin/soak/Scam/equivocation/Linux-arm64 fail-closed gates plus real-process CI tests across all 4 legs (`fixtures/upgrade-probe`: detached child survival, cross-process lock & writability preflight, real OS swap + health confirm + crash/timeout rollback) |
 | `manifest.blood` | `AppManifest` v1 parser, 64 KiB cap, strict field/hex validation, Windows reserved name rejection, canonical bare-hex `ant_id`, and host-aware fail-closed `decide_install` / `decide_auto_apply` |
 | `manifest_tests.blood` | unit tests for v1 manifest schema, field rules, reserved names, and host-aware target decisions |
 | `catalog.blood` | `AppListing` types, canonical bare-hex `ant_id` validation + `"ant::"` display helpers, and seeded pre-alpha fallback toy apps |

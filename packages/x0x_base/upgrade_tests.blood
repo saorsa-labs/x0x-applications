@@ -1139,3 +1139,148 @@ test "PR5 carryovers: confirm_startup_health refuses bad_seq == seq (clock step 
         }
     }
 }
+
+test "Slice 7a: swap-unit resolver handles macOS .app + App Translocation refusal, Linux package dir vs shared dir fallback, and Windows .exe" {
+    provide { std.sys.MemFs } {
+        // 1. macOS .app bundle resolves to whole .app bundle.
+        let mac_u = resolve_swap_unit_for_os("/Users/alice/Apps/App Store.app/Contents/MacOS/app-store", .MacOs)?
+        assert mac_u.kind == .MacAppBundle
+        assert mac_u.live_path == "/Users/alice/Apps/App Store.app"
+        assert mac_u.executable_rel_path == "Contents/MacOS/app-store"
+        assert mac_u.parent_dir == "/Users/alice/Apps"
+        assert mac_u.executable_path() == "/Users/alice/Apps/App Store.app/Contents/MacOS/app-store"
+
+        // 2. macOS App Translocation path is refused fail-closed.
+        let trans = "/private/var/folders/ab/cd/T/AppTranslocation/1234-5678/d/App Store.app/Contents/MacOS/app-store"
+        assert is_app_translocation_path(trans)
+        assert (try resolve_swap_unit_for_os(trans, .MacOs)) is .Err(UpgradeError.GateRefused(_))
+
+        // 3. Linux package directory with lib/libwgpu_native.so resolves to package dir.
+        std.sys.Fs.make_dir_all("/opt/x0x-apps/app-store-0.1.0-linux-x86_64/lib")?
+        std.sys.write_text("/opt/x0x-apps/app-store-0.1.0-linux-x86_64/app-store", "elf")?
+        std.sys.write_text("/opt/x0x-apps/app-store-0.1.0-linux-x86_64/lib/libwgpu_native.so", "so")?
+        let lin_pkg = resolve_swap_unit_for_os("/opt/x0x-apps/app-store-0.1.0-linux-x86_64/app-store", .Linux)?
+        assert lin_pkg.kind == .LinuxPackageDir
+        assert lin_pkg.live_path == "/opt/x0x-apps/app-store-0.1.0-linux-x86_64"
+        assert lin_pkg.executable_rel_path == "app-store"
+        assert lin_pkg.parent_dir == "/opt/x0x-apps"
+
+        // 4. Linux shared parent dir (~/.local/bin) MUST NEVER be swapped even if lib/libwgpu_native.so exists!
+        std.sys.Fs.make_dir_all("/home/alice/.local/bin/lib")?
+        std.sys.write_text("/home/alice/.local/bin/app-store", "elf")?
+        std.sys.write_text("/home/alice/.local/bin/lib/libwgpu_native.so", "so")?
+        assert is_forbidden_shared_dir("/home/alice/.local/bin")
+        assert is_forbidden_shared_dir("/usr/local/bin")
+        let lin_shared = resolve_swap_unit_for_os("/home/alice/.local/bin/app-store", .Linux)?
+        assert lin_shared.kind == .SingleBinary
+        assert lin_shared.live_path == "/home/alice/.local/bin/app-store"
+        assert lin_shared.executable_rel_path.is_empty()
+        assert lin_shared.parent_dir == "/home/alice/.local/bin"
+
+        // 5. Linux single binary without lib/ falls back to SingleBinary.
+        std.sys.Fs.make_dir_all("/home/alice/apps/solo")?
+        std.sys.write_text("/home/alice/apps/solo/app-store", "elf")?
+        let lin_solo = resolve_swap_unit_for_os("/home/alice/apps/solo/app-store", .Linux)?
+        assert lin_solo.kind == .SingleBinary
+        assert lin_solo.live_path == "/home/alice/apps/solo/app-store"
+
+        // 6. Windows .exe resolves to SingleBinary.
+        let win_u = resolve_swap_unit_for_os("C:\\Users\\alice\\Apps\\app-store.exe", .Windows)?
+        assert win_u.kind == .SingleBinary
+        assert win_u.live_path == "C:\\Users\\alice\\Apps\\app-store.exe"
+        assert win_u.parent_dir == "C:\\Users\\alice\\Apps"
+    }
+}
+
+test "Slice 7a: bad_seq floor + bad_seqs list never re-admit earlier rolled-back seq, and swap_staged_for_restart leaves pending_health" {
+    let now: u64 = 1_700_900_000
+    let (f1, l1) = record_bad_seq(.None, [], 3)
+    assert f1 == .Some(3) && l1 == [3]
+    let (f2, l2) = record_bad_seq(f1, l1, 5)
+    assert f2 == .Some(5) && l2 == [3, 5]
+    // Even if a lower seq were recorded later, floor stays at max(5, 2) == 5 and all seqs stay in list!
+    let (f3, l3) = record_bad_seq(f2, l2, 2)
+    assert f3 == .Some(5) && l3 == [2, 3, 5]
+
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/apps")?
+        let live = "/apps/app-store"
+        let staged2 = sibling_staging_dir(live, 2, "s2")
+        let staged3 = sibling_staging_dir(live, 3, "s3")
+        let staged4 = sibling_staging_dir(live, 4, "s4")
+        let jpath = "/apps/state/self-upgrade.journal.json"
+        std.sys.write_text(live, "v1")?
+        std.sys.write_text(staged3, "v3-bad")?
+
+        // Swap seq 3 -> leaves pending_health.
+        let j_pend = swap_staged_for_restart(
+            staged3,
+            3,
+            1,
+            VALID_SHA256,
+            now + 3600,
+            live,
+            jpath,
+            now,
+            .Linux,
+        )?
+        assert j_pend.status == "pending_health"
+        assert std.sys.Fs.read_text(live)? == "v3-bad"
+        assert std.sys.Fs.read_text(previous_backup_path(live))? == "v1"
+
+        // Rollback seq 3 -> restores v1, records bad_seq=Some(3), bad_seqs=[3].
+        let j_rb3 = rollback_pending_restart(jpath, live, .Linux, "v3 crashed", "rb3")?
+        assert j_rb3.status == "rolled_back"
+        assert j_rb3.bad_seq == .Some(3)
+        assert j_rb3.bad_seqs == [3]
+        assert std.sys.Fs.read_text(live)? == "v1"
+
+        // Attempting seq 2 (<= bad_seq floor 3!) or seq 3 MUST be refused!
+        std.sys.write_text(staged2, "v2")?
+        assert (try swap_staged_for_restart(staged2, 2, 1, VALID_SHA256, now + 3600, live, jpath, now + 5, .Linux)) is .Err(UpgradeError.GateRefused(_))
+        std.sys.write_text(staged3, "v3-retry")?
+        assert (try swap_staged_for_restart(staged3, 3, 1, VALID_SHA256, now + 3600, live, jpath, now + 5, .Linux)) is .Err(UpgradeError.GateRefused(_))
+
+        // Higher seq 4 succeeds, rolls back too -> preserves 3 AND records 4 in bad_seqs=[3, 4], bad_seq=Some(4).
+        std.sys.write_text(staged4, "v4-bad")?
+        let _ = swap_staged_for_restart(staged4, 4, 1, VALID_SHA256, now + 3600, live, jpath, now + 10, .Linux)?
+        let j_rb4 = rollback_pending_restart(jpath, live, .Windows, "v4 timed out", "rb4")?
+        assert j_rb4.status == "rolled_back"
+        assert j_rb4.bad_seq == .Some(4)
+        assert j_rb4.bad_seqs == [3, 4]
+        assert std.sys.Fs.read_text(live)? == "v1"
+
+        // rollback_pending_restart refuses non-pending_health journals (rolled_back or applied) without mutating disk or bad_seq.
+        assert (try rollback_pending_restart(jpath, live, .Linux, "duplicate rollback", "dup")) is .Err(UpgradeError.GateRefused(_))
+        let staged5 = sibling_staging_dir(live, 5, "s5")
+        std.sys.write_text(staged5, "v5-ok")?
+        let _ = swap_staged_for_restart(staged5, 5, 1, VALID_SHA256, now + 3600, live, jpath, now + 20, .Linux)?
+        let confirmed5 = confirm_startup_health(jpath, live, 5, now + 25)?
+        assert confirmed5 == .Some(.Applied { seq: 5, previous_seq: 1 })
+        assert (try rollback_pending_restart(jpath, live, .Linux, "late watchdog race", "late")) is .Err(UpgradeError.GateRefused(_))
+        assert std.sys.Fs.read_text(live)? == "v5-ok"
+        let j5 = read_journal(jpath)?
+        assert j5.is_some()
+        if j5 is .Some(jv) {
+            assert jv.status == "applied"
+            assert jv.bad_seq == .Some(4)
+            assert jv.bad_seqs == [3, 4]
+        }
+
+        // confirm_startup_health uses is_seq_blocked (refuses seq < bad_seq floor, not just equality).
+        write_journal_atomic(jpath, UpgradeJournal {
+            status: "pending_health"
+            seq: 2
+            previous_seq: 1
+            live_path: live.clone()
+            previous_path: previous_backup_path(live.clone())
+            staged_path: sibling_staging_dir(live.clone(), 2, "floor")
+            sha256_hex: VALID_SHA256
+            started_at: now + 30
+            deadline: now + 30 + HEALTH_CHECK_TIMEOUT_SECS
+            bad_seq: .Some(4)
+            bad_seqs: [3, 4]
+        })?
+        assert (try confirm_startup_health(jpath, live, 2, now + 35)) is .Err(UpgradeError.GateRefused(_))
+    }
+}

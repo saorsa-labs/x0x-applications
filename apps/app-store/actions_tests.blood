@@ -902,3 +902,106 @@ test "execute_send_dm and incident report DM enforce confirmation, eligibility, 
         assert snap.history is .Some(.Disabled(_))
     }
 }
+
+test "PR #10 carryovers: DM transport error reports outcome unknown, accept-once checks sender match, incident fields checked against listing, disclosure mentions Unknown contact" {
+    assert DM_PREVIEW_DISCLOSURE.contains("Unknown trust")
+    assert DM_PREVIEW_DISCLOSURE.contains("never raised")
+
+    let con_id = "2222222222222222222222222222222222222222222222222222222222222222"
+    let other_dev = "3333333333333333333333333333333333333333333333333333333333333333"
+    let target = x0x_app_store.manifest.TARGET_MACOS_AARCH64
+    let sha = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    let app = make_listing_full(DEV_ID, "toy.hello", target, VALID_ANT, .Good, sha, 4096, .LiveStore)
+    app.source_topic = "x0x/app-store/dir"
+    app.source_policy = "self_keyed"
+    let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: "tok-carryover" }
+    let now_ts: u64 = 1_700_000_000
+
+    let dm_prev = match build_developer_dm_preview(app.clone(), "Hello dev", "dm-trans-1", now_ts, con_id.clone(), []) {
+        .Ok(p) => p
+        .Err(_) => { assert false; return }
+    }
+
+    // 1. Transport error on POST /direct/send (unregistered stub route -> TransportError):
+    //    must report "outcome unknown" (not "DM send failed") and set outcome_unknown=true + logical_id + recipient_agent_id.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+        http.ClientStubCtrl.on_get("/agent", 200, "{\"agent_id\":\"$con_id\",\"machine_id\":\"m0\"}")
+        http.ClientStubCtrl.on_get("/identity/revocations", 200, r#"{"revocations":[],"unsendable_records":0}"#)
+        let res = execute_send_dm(.Some(ep.clone()), app.clone(), dm_prev, [], [], true, now_ts)
+        match res {
+            .SendFailed { logical_id, recipient_agent_id, outcome_unknown, summary } => {
+                assert logical_id == "dm-trans-1"
+                assert recipient_agent_id == DEV_ID
+                assert outcome_unknown
+                assert summary.contains("outcome unknown")
+                assert !summary.contains("DM send failed")
+            }
+            _ => assert false
+        }
+    }
+
+    // 2. Accept-once refuses when accept response sender_agent_id != peer_agent_id (or empty).
+    let req_id = "0123456789abcdef0123456789abcdef"
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+        http.ClientStubCtrl.on_post(
+            "/direct/requests/$req_id/accept",
+            200,
+            "{\"ok\":true,\"accepted_ids\":[\"$req_id\"],\"accepted_count\":1,\"sender_agent_id\":\"$other_dev\",\"trusted_sender\":false}",
+        )
+        let mismatch = execute_accept_held_dm_once(.Some(ep.clone()), req_id.clone(), DEV_ID)
+        assert mismatch is .Failed(_)
+        assert dm_result_summary(mismatch).contains("sender did not match")
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+        http.ClientStubCtrl.on_post(
+            "/direct/requests/$req_id/accept",
+            200,
+            "{\"ok\":true,\"accepted_ids\":[\"$req_id\"],\"accepted_count\":1,\"sender_agent_id\":\"\",\"trusted_sender\":false}",
+        )
+        let empty_sender = execute_accept_held_dm_once(.Some(ep.clone()), req_id, DEV_ID)
+        assert empty_sender is .Failed(_)
+    }
+
+    // 3. Incident report worker compares parsed incident JSON fields against selected listing `app`
+    //    even if `DmPreview` envelope fields match `app`.
+    let (_, mismatched_json) = match try x0x_app_store.incident.build_incident_report_json(
+        app.id.clone(),
+        app.dev_agent_id.clone(),
+        app.seq + 1,
+        app.target.clone(),
+        app.ant_id.clone(),
+        app.sha256.clone(),
+        "code",
+        42i32,
+        "macos",
+        "aarch64",
+        "mismatched seq inside json",
+    ) {
+        .Ok(pair) => pair
+        .Err(_) => { assert false; return }
+    }
+    let forged_prev = DmPreview {
+        kind: .IncidentReport
+        sender_agent_id: con_id.clone()
+        recipient_agent_id: app.dev_agent_id.clone()
+        recipient_label: "Developer"
+        logical_id: "inc-forged-1"
+        message_bytes: move mismatched_json
+        created_at: now_ts
+        is_trusted_contact_recipient: false
+        app_id: app.id.clone()
+        listing_dev_agent_id: app.dev_agent_id.clone()
+        listing_seq: app.seq
+        listing_ant_id: app.ant_id.clone()
+        listing_sha256: app.sha256.clone()
+    }
+    provide { http.Client.Stub(.empty()) } {
+        let res = execute_send_dm(.Some(ep), app, forged_prev, [], [], true, now_ts)
+        assert res is .Blocked(_)
+        assert dm_result_summary(res).contains("do not match the selected listing")
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
