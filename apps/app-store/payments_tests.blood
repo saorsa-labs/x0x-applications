@@ -181,16 +181,19 @@ test "compare_payout_addr and payout-pins persistence handle case-insensitive un
             current_addr: PAY_ADDR_LOWER
         }
 
-        // Corrupt JSON -> CorruptOrUnreadable, empty store, treated as FirstSeen (never Unchanged).
+        // Corrupt JSON -> CorruptOrUnreadable, empty store, treated as FirstSeen (never Unchanged),
+        // AND record_seen_payout_addr MUST refuse to overwrite the corrupt file (PR #13 Fable 8 / Helium 5).
         let corrupt_p = payout_pins_path("/data-corrupt")
         std.sys.Fs.make_dir_all(std.path.parent(corrupt_p.clone()) ?? "")?
-        std.sys.write_text(corrupt_p, "{not valid json")?
+        std.sys.write_text(corrupt_p.clone(), "{not valid json")?
         let c_res = load_payout_pins("/data-corrupt")
         assert c_res.status == .CorruptOrUnreadable
         assert c_res.store.entries.is_empty()
         assert compare_listing_payout(c_res.store, PAY_DEV_A, "toy.hello", .Some(PAY_ADDR_LOWER)) == .FirstSeen {
             current_addr: PAY_ADDR_LOWER
         }
+        assert (try record_seen_payout_addr("/data-corrupt", PAY_DEV_A, "toy.hello", PAY_ADDR_LOWER, 100)) is .Err(.StorageError(_))
+        assert std.sys.Fs.read_text(corrupt_p)? == "{not valid json"
 
         // Unknown field (deny_unknown_fields) -> CorruptOrUnreadable.
         let unk_p = payout_pins_path("/data-unk")
@@ -290,14 +293,18 @@ test "simulated tip preview and confirm enforce full refusal matrix, payout-chan
     let no_payout = make_tippable_listing(.None)
     assert (try build_tip_preview(no_payout, true, [], empty_pins.clone(), "1", false)) == .Err(.NoPayoutAddress)
 
-    // 3. Odd/malformed/private-key payout_addr refused without echoing the secret.
+    // 3. Odd/malformed/private-key payout_addr refused without echoing the secret
+    //    AND using consumer-facing wording (PR #13 Fable 10: never tells tipper to "enter a public 0x payout address").
     let odd_secret = "0xdeadbeefcafebabe0123456789abcdef0123456789abcdefdeadbeefcafebabe"
     let odd_listing = make_tippable_listing(.Some(odd_secret.clone()))
     let odd_res = try build_tip_preview(odd_listing, true, [], empty_pins.clone(), "1", false)
     assert odd_res == .Err(.InvalidPayoutAddress(.PrivateKeyRefused))
     if odd_res is .Err(r) {
-        assert !tip_refusal_message(r).contains("deadbeef")
+        let msg = tip_refusal_message(r)
+        assert !msg.contains("deadbeef")
         assert !std.text.show(r).contains("deadbeef")
+        assert msg.contains("listing declares an invalid payout address")
+        assert !msg.contains("enter a public")
     }
 
     // 4. Scam/Flagged WoT tone refused.
@@ -500,4 +507,64 @@ test "inspect_local_archive, bound cost quote expiry/mutation checks, and displa
     let n_meta = build_external_upload_notice(.Some("/tmp/toy;rm -rf /"))
     assert n_meta.never_executed
     assert n_meta.display_only_command.is_none()
+
+    // PR #13 Fable 9 / Helium 4: backslash, !, and % also refused in display-only command.
+    assert build_external_upload_notice(.Some("/tmp/toy\\")).display_only_command.is_none()
+    assert build_external_upload_notice(.Some("/tmp/toy!1.tar.gz")).display_only_command.is_none()
+    assert build_external_upload_notice(.Some("/tmp/toy%PATH%.tar.gz")).display_only_command.is_none()
+}
+
+test "pair-bound PayoutChangeAck, corrupt pin refusal, and rebuild_and_confirm_simulated_tip catch mid-flight Scam/revocation/payout changes" {
+    let empty_pins = PayoutPinStore {}
+    let pinned_old = upsert_seen_payout_addr(empty_pins.clone(), PAY_DEV_A, "toy.hello", PAY_ADDR_OTHER, 1_700_000_000)?
+    let listing_v2 = make_tippable_listing(.Some(PAY_ADDR_MIXED))
+
+    // 1. Corrupt pin file fails closed even for a valid listing.
+    assert (try build_tip_preview_checked(listing_v2.clone(), true, [], empty_pins.clone(), .CorruptOrUnreadable, "1", .None)) == .Err(.PayoutPinsCorrupt)
+
+    // 2. Pair-bound ack: wrong previous or wrong current is void.
+    let wrong_ack = PayoutChangeAck {
+        dev_agent_id: PAY_DEV_A
+        app_id: "toy.hello"
+        previous_addr: PAY_ADDR_OTHER
+        current_addr: PAY_ADDR_LOWER
+    }
+    assert (try build_tip_preview_checked(listing_v2.clone(), true, [], pinned_old.clone(), .Loaded, "1", .Some(wrong_ack))) is .Err(.PayoutAddressChangedNeedsAck { .. })
+
+    let exact_ack = PayoutChangeAck {
+        dev_agent_id: PAY_DEV_A
+        app_id: "toy.hello"
+        previous_addr: PAY_ADDR_OTHER
+        current_addr: PAY_ADDR_MIXED
+    }
+    let prev = build_tip_preview_checked(listing_v2.clone(), true, [], pinned_old.clone(), .Loaded, "2.5", .Some(exact_ack.clone()))?
+
+    // 3. Mid-flight Scam flag between preview and confirm -> caught by rebuild_and_confirm_simulated_tip.
+    let scam_now = listing_v2.clone()
+    scam_now.wot_tone = .Flagged
+    assert (try rebuild_and_confirm_simulated_tip(prev.clone(), scam_now, true, [], pinned_old.clone(), .Loaded, .Some(exact_ack.clone()), true)) == .Err(.ScamFlagged)
+
+    // 4. Mid-flight revocation between preview and confirm -> caught.
+    assert (try rebuild_and_confirm_simulated_tip(prev.clone(), listing_v2.clone(), true, [PAY_DEV_A], pinned_old.clone(), .Loaded, .Some(exact_ack.clone()), true)) == .Err(.DeveloperRevoked)
+
+    // 5. Mid-flight payout address change between preview and confirm -> exact_ack is now void!
+    let rotated = listing_v2.clone()
+    rotated.payout_addr = .Some(PAY_ADDR_LOWER)
+    assert (try rebuild_and_confirm_simulated_tip(prev.clone(), rotated, true, [], pinned_old.clone(), .Loaded, .Some(exact_ack.clone()), true)) is .Err(.PayoutAddressChangedNeedsAck { .. })
+
+    // 6. Clean confirm succeeds and produces explicit simulation receipt.
+    let rcpt = rebuild_and_confirm_simulated_tip(prev, listing_v2.clone(), true, [], pinned_old, .Loaded, .Some(exact_ack), true)?
+    assert rcpt.is_simulation && rcpt.nothing_sent && rcpt.store_cut_percent == 0 && rcpt.totals_hidden
+
+    // 7. Over-long junk tip amount returns InvalidFormat, not Overflow.
+    let long_junk = ""
+    for _ in 0..140 { long_junk.push("a") }
+    assert (try parse_tip_amount(long_junk)) == .Err(.InvalidFormat)
+
+    // 8. clean_recovery_key bounds and cleans bidi/control chars; validated_listing_payout_addr never returns raw bad strings.
+    assert clean_recovery_key(.Some("  rec\u{202E}key  ")) == .Some("reckey")
+    assert clean_recovery_key(.Some("   ")) == .None
+    assert validated_listing_payout_addr(make_tippable_listing(.None)) == .Ok(.None)
+    assert validated_listing_payout_addr(make_tippable_listing(.Some(PAY_ADDR_MIXED))) == .Ok(.Some(PAY_ADDR_MIXED))
+    assert validated_listing_payout_addr(make_tippable_listing(.Some("bad\u{202E}addr"))) == .Err(.Malformed)
 }

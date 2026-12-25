@@ -24,9 +24,14 @@ Blood library packages live in `packages/` (starting with `packages/x0x_base`).
   manual heartbeat publishing, a Developer DM panel with held-request Accept Once / Drop and
   opt-in crash incident reports (`apps/app-store/incident.blood`), fail-closed OS-sandboxed CLI
   launching (`packages/x0x_base/sandbox.blood`, `apps/app-store/launch.blood`, empty shipped
-  first-party allowlist), and a non-shipping local devnet proof harness
-  (`fixtures/toy-hello/`, `fixtures/hostile-probe/`, `fixtures/upgrade-probe/`,
-  `apps/app-store/devnet_runner.blood`, `scripts/devnet-proof.sh`).
+  first-party allowlist), payments core + UI (`apps/app-store/payments.blood`,
+  `apps/app-store/payments_tests.blood`: Publish panel optional `payout_addr`/`recovery_key`
+  inputs, off-UI-thread local archive inspect, 5-minute bound read-only ANT/ETH cost estimates,
+  display-only external upload notice; Tip Developer POC simulation replacing the Donations stub
+  with pair-bound changed-payout acknowledgement, fail-closed `payout-pins.json`, 0% cut, hidden
+  totals, zero copy/QR/wallet/upload affordances), and a non-shipping local devnet proof harness
+  (`fixtures/toy-hello/`, `fixtures/toy-calc/`, `fixtures/toy-notes/`, `fixtures/hostile-probe/`,
+  `fixtures/upgrade-probe/`, `apps/app-store/devnet_runner.blood`, `scripts/devnet-proof.sh`).
 - The Blood version is pinned in `workspace.blood` and `scripts/toolchain.env`; change both, then
   run `blood pkg update`.
 - Pictures committed here come from `smoke.py`, never from a live network: real agent and space

@@ -22,14 +22,16 @@
 #   DEVNET_START_BIN   Path to start-local-devnet (default: ~/x0x-review/app-store-gates/ant-target/release/examples/start-local-devnet)
 #   X0XD_BIN           Path to x0xd daemon (default: ~/.local/bin/x0xd)
 #   ANVIL_BIN          Path to anvil (default: /opt/homebrew/bin/anvil)
-#   BLOOD              Path to blood compiler (optional if DEVNET_RUNNER, TOY_BIN, HOSTILE_PROBE_BIN, and UPGRADE_PROBE_BIN are prebuilt)
+#   BLOOD              Path to blood compiler (optional if DEVNET_RUNNER, TOY_BIN, TOY_CALC_BIN, TOY_NOTES_BIN, HOSTILE_PROBE_BIN, and UPGRADE_PROBE_BIN are prebuilt)
 #   DEVNET_RUNNER      Path to prebuilt app-store-devnet-runner binary (from Mac or built via BLOOD)
 #   TOY_BIN            Path to prebuilt toy.hello binary (from Mac or built via BLOOD)
+#   TOY_CALC_BIN       Path to prebuilt toy.calc binary (from Mac or built via BLOOD)
+#   TOY_NOTES_BIN      Path to prebuilt toy.notes binary (from Mac or built via BLOOD)
 #   HOSTILE_PROBE_BIN  Path to prebuilt hostile.probe binary (from Mac or built via BLOOD)
 #   UPGRADE_PROBE_BIN  Path to prebuilt upgrade.probe binary (from Mac or built via BLOOD; packaged into macOS .app probe bundles)
-#   APP_STORE_BIN      Required packaged App Store binary (default: dist/App Store.app/Contents/MacOS/app-store if present; verified in passive --picture and brief normal mode with fake override env vars)
+#   APP_STORE_BIN      Required packaged App Store binary (default: dist/App Store.app/Contents/MacOS/app-store if present; verified in passive --help/--picture and brief normal mode with fake override env vars and stripped wallet keys)
 #   GIT_SHA            Optional explicit 40-hex git commit SHA (validated & cross-checked vs .git)
-#   EVIDENCE_DIR       Output directory outside git (default: ~/x0x-review/app-store-gates/slice7b/devnet-evidence/<run-id>)
+#   EVIDENCE_DIR       Output directory outside git (default: ~/x0x-review/app-store-gates/slice8b/devnet-evidence/<run-id>)
 #   SYNC_TIMEOUT_SECS  Catalog sync timeout in seconds (default: 90)
 set -euo pipefail
 
@@ -56,6 +58,8 @@ ANVIL_BIN="${ANVIL_BIN:-/opt/homebrew/bin/anvil}"
 BLOOD="${BLOOD:-}"
 DEVNET_RUNNER="${DEVNET_RUNNER:-}"
 TOY_BIN="${TOY_BIN:-}"
+TOY_CALC_BIN="${TOY_CALC_BIN:-}"
+TOY_NOTES_BIN="${TOY_NOTES_BIN:-}"
 HOSTILE_PROBE_BIN="${HOSTILE_PROBE_BIN:-}"
 UPGRADE_PROBE_BIN="${UPGRADE_PROBE_BIN:-}"
 APP_STORE_BIN="${APP_STORE_BIN:-}"
@@ -63,7 +67,7 @@ GIT_SHA="${GIT_SHA:-}"
 SYNC_TIMEOUT_SECS="${SYNC_TIMEOUT_SECS:-90}"
 
 RUN_ID="$(date -u +%Y%m%dt%H%M%Sz)-$$"
-EVIDENCE_BASE="${EVIDENCE_DIR:-$HOME/x0x-review/app-store-gates/slice7b/devnet-evidence/$RUN_ID}"
+EVIDENCE_BASE="${EVIDENCE_DIR:-$HOME/x0x-review/app-store-gates/slice8b/devnet-evidence/$RUN_ID}"
 
 # Validate GIT_SHA (Fable 6 / PR #9 Fable 5): resolve from git when unset, require exact 40 lowercase hex,
 # cross-check against `git rev-parse HEAD`, and refuse a dirty tracked working tree whenever .git exists.
@@ -327,6 +331,30 @@ if [[ -z "$TOY_BIN" ]]; then
   TOY_BIN="$RUN_DIR/work/toy.hello"
   (cd "$ROOT/fixtures/toy-hello" && "$BLOOD" build toy_hello.main -o "$TOY_BIN")
 fi
+if [[ -z "$TOY_CALC_BIN" ]]; then
+  if [[ -z "$BLOOD" ]]; then
+    if command -v blood >/dev/null 2>&1; then
+      BLOOD="$(command -v blood)"
+    else
+      echo "ERROR: neither TOY_CALC_BIN nor BLOOD is set; pass prebuilt TOY_CALC_BIN or set BLOOD=/path/to/blood" >&2
+      exit 1
+    fi
+  fi
+  TOY_CALC_BIN="$RUN_DIR/work/toy.calc"
+  (cd "$ROOT/fixtures/toy-calc" && "$BLOOD" build toy_calc.main -o "$TOY_CALC_BIN")
+fi
+if [[ -z "$TOY_NOTES_BIN" ]]; then
+  if [[ -z "$BLOOD" ]]; then
+    if command -v blood >/dev/null 2>&1; then
+      BLOOD="$(command -v blood)"
+    else
+      echo "ERROR: neither TOY_NOTES_BIN nor BLOOD is set; pass prebuilt TOY_NOTES_BIN or set BLOOD=/path/to/blood" >&2
+      exit 1
+    fi
+  fi
+  TOY_NOTES_BIN="$RUN_DIR/work/toy.notes"
+  (cd "$ROOT/fixtures/toy-notes" && "$BLOOD" build toy_notes.main -o "$TOY_NOTES_BIN")
+fi
 if [[ -z "$HOSTILE_PROBE_BIN" ]]; then
   if [[ -z "$BLOOD" ]]; then
     if command -v blood >/dev/null 2>&1; then
@@ -364,9 +392,17 @@ if [[ -z "$DEVNET_RUNNER" ]]; then
   (cd "$ROOT" && "$BLOOD" build x0x_app_store.devnet_runner.main -o "$DEVNET_RUNNER")
 fi
 [[ -x "$TOY_BIN" ]] || { echo "ERROR: TOY_BIN not executable: $TOY_BIN" >&2; exit 1; }
+[[ -x "$TOY_CALC_BIN" ]] || { echo "ERROR: TOY_CALC_BIN not executable: $TOY_CALC_BIN" >&2; exit 1; }
+[[ -x "$TOY_NOTES_BIN" ]] || { echo "ERROR: TOY_NOTES_BIN not executable: $TOY_NOTES_BIN" >&2; exit 1; }
 [[ -x "$HOSTILE_PROBE_BIN" ]] || { echo "ERROR: HOSTILE_PROBE_BIN not executable: $HOSTILE_PROBE_BIN" >&2; exit 1; }
 [[ -x "$UPGRADE_PROBE_BIN" ]] || { echo "ERROR: UPGRADE_PROBE_BIN not executable: $UPGRADE_PROBE_BIN" >&2; exit 1; }
 [[ -x "$DEVNET_RUNNER" ]] || { echo "ERROR: DEVNET_RUNNER not executable: $DEVNET_RUNNER" >&2; exit 1; }
+
+# Negative control: devnet_runner MUST refuse to execute without X0X_DEVNET_PROOF_OPT_IN=1.
+if env -u X0X_DEVNET_PROOF_OPT_IN "$DEVNET_RUNNER" >/dev/null 2>&1; then
+  echo "ERROR: NEGATIVE CHECK FAILED: devnet_runner exited 0 without X0X_DEVNET_PROOF_OPT_IN=1" >&2
+  exit 1
+fi
 
 if [[ -z "$APP_STORE_BIN" && -x "$ROOT/dist/App Store.app/Contents/MacOS/app-store" ]]; then
   APP_STORE_BIN="$ROOT/dist/App Store.app/Contents/MacOS/app-store"
@@ -376,18 +412,29 @@ if [[ -z "$APP_STORE_BIN" || ! -x "$APP_STORE_BIN" ]]; then
   exit 1
 fi
 TOY_BIN_SHA="$(sha256_file "$TOY_BIN")"
+TOY_CALC_BIN_SHA="$(sha256_file "$TOY_CALC_BIN")"
+TOY_NOTES_BIN_SHA="$(sha256_file "$TOY_NOTES_BIN")"
 HOSTILE_PROBE_BIN_SHA="$(sha256_file "$HOSTILE_PROBE_BIN")"
 UPGRADE_PROBE_BIN_SHA="$(sha256_file "$UPGRADE_PROBE_BIN")"
 DEVNET_RUNNER_SHA="$(sha256_file "$DEVNET_RUNNER")"
 APP_STORE_BIN_SHA="$(sha256_file "$APP_STORE_BIN")"
 TOY_OUT="$("$TOY_BIN")"
+TOY_CALC_OUT="$("$TOY_CALC_BIN")"
 echo "toy-hello output: $TOY_OUT"
+echo "toy-calc output: $TOY_CALC_OUT"
 
-# Step 2: Deterministically package toy.hello (bin/toy.hello), hostile.probe (bin/hostile.probe),
-# scam negative-control archive, and Slice 7b macOS .app probe bundles (v1, v2-good, v2-crash,
-# v2-hang, v2-scam) as plain USTAR .tar.gz archives (zero PAX / AppleDouble entries).
+# Step 2: Deterministically package toy.hello (bin/toy.hello), toy.calc (bin/toy.calc),
+# toy.notes (bin/toy.notes), hostile.probe (bin/hostile.probe), scam negative-control archive,
+# and Slice 7b macOS .app probe bundles (v1, v2-good, v2-crash, v2-hang, v2-scam) as plain
+# USTAR .tar.gz archives (zero PAX / AppleDouble entries).
 TOY_ARCHIVE="$RUN_DIR/work/toy-hello-0.1.0-$TARGET.tar.gz"
 python3 "$HELPERS" pack-ustar "$TOY_BIN" "bin/toy.hello" "$TOY_ARCHIVE" "0755" > "$EVIDENCE_BASE/toy-archive.json"
+
+TOY_CALC_ARCHIVE="$RUN_DIR/work/toy-calc-0.1.0-$TARGET.tar.gz"
+python3 "$HELPERS" pack-ustar "$TOY_CALC_BIN" "bin/toy.calc" "$TOY_CALC_ARCHIVE" "0755" > "$EVIDENCE_BASE/toy-calc-archive.json"
+
+TOY_NOTES_ARCHIVE="$RUN_DIR/work/toy-notes-0.1.0-$TARGET.tar.gz"
+python3 "$HELPERS" pack-ustar "$TOY_NOTES_BIN" "bin/toy.notes" "$TOY_NOTES_ARCHIVE" "0755" > "$EVIDENCE_BASE/toy-notes-archive.json"
 
 HOSTILE_ARCHIVE="$RUN_DIR/work/hostile-probe-0.1.0-$TARGET.tar.gz"
 python3 "$HELPERS" pack-ustar "$HOSTILE_PROBE_BIN" "bin/hostile.probe" "$HOSTILE_ARCHIVE" "0755" > "$EVIDENCE_BASE/hostile-archive.json"
@@ -561,12 +608,19 @@ STORE_TOPIC="x0x/app-store/devnet-$RUN_ID"
 python3 "$HELPERS" setup-cluster "$RUN_DIR/x0x-dev" "$RUN_DIR/x0x-rev" "$RUN_DIR/x0x-con" "$STORE_TOPIC" \
   > "$EVIDENCE_BASE/cluster.json"
 
-# Step 5: Write RunnerSpec JSON (contains paths only — zero tokens or wallet keys) and run the real Blood runner.
+# Step 5: Query public loopback Anvil RPC URL + public wallet address (zero private keys)
+# and write RunnerSpec JSON (contains paths and public addresses only — zero tokens or wallet keys).
+ANVIL_INFO_JSON="$(python3 "$HELPERS" anvil-info "$DEVNET_MANIFEST")"
+ANVIL_RPC_URL="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["rpc_url"])' "$ANVIL_INFO_JSON")"
+ANVIL_WALLET_ADDR="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["wallet_addr"])' "$ANVIL_INFO_JSON")"
+
 SPEC_FILE="$RUN_DIR/work/spec.json"
 python3 - "$SPEC_FILE" "$ANT_BIN" "$DEVNET_MANIFEST" "$STORE_TOPIC" "$TARGET" \
   "$RUN_DIR/x0x-dev" "$RUN_DIR/x0x-rev" "$RUN_DIR/x0x-con" \
-  "$TOY_ARCHIVE" "$HOSTILE_ARCHIVE" "$SCAM_ARCHIVE" "$TOY_BIN_SHA" "$TOY_OUT" "$RUN_DIR/work" "$SYNC_TIMEOUT_SECS" \
-  "$SU_V1_BUNDLE" "$SU_V2_GOOD_ARCHIVE" "$SU_V2_CRASH_ARCHIVE" "$SU_V2_HANG_ARCHIVE" "$SU_V2_SCAM_ARCHIVE" "$APP_STORE_BIN" <<'PY'
+  "$TOY_ARCHIVE" "$TOY_CALC_ARCHIVE" "$TOY_NOTES_ARCHIVE" "$HOSTILE_ARCHIVE" "$SCAM_ARCHIVE" \
+  "$TOY_BIN_SHA" "$TOY_CALC_BIN_SHA" "$TOY_NOTES_BIN_SHA" "$TOY_OUT" "$RUN_DIR/work" "$SYNC_TIMEOUT_SECS" \
+  "$SU_V1_BUNDLE" "$SU_V2_GOOD_ARCHIVE" "$SU_V2_CRASH_ARCHIVE" "$SU_V2_HANG_ARCHIVE" "$SU_V2_SCAM_ARCHIVE" \
+  "$APP_STORE_BIN" "$ANVIL_RPC_URL" "$ANVIL_WALLET_ADDR" <<'PY'
 import json, sys
 spec = {
     "ant_bin": sys.argv[2],
@@ -577,24 +631,30 @@ spec = {
     "rev_data_dir": sys.argv[7],
     "con_data_dir": sys.argv[8],
     "toy_archive_path": sys.argv[9],
-    "hostile_archive_path": sys.argv[10],
-    "scam_archive_path": sys.argv[11],
-    "expected_binary_sha256": sys.argv[12],
-    "expected_toy_output": sys.argv[13],
-    "work_dir": sys.argv[14],
-    "sync_timeout_secs": int(sys.argv[15]),
-    "su_v1_bundle_path": sys.argv[16],
-    "su_v2_good_archive_path": sys.argv[17],
-    "su_v2_crash_archive_path": sys.argv[18],
-    "su_v2_hang_archive_path": sys.argv[19],
-    "su_v2_scam_archive_path": sys.argv[20],
-    "app_store_bin": sys.argv[21],
+    "toy_calc_archive_path": sys.argv[10],
+    "toy_notes_archive_path": sys.argv[11],
+    "hostile_archive_path": sys.argv[12],
+    "scam_archive_path": sys.argv[13],
+    "expected_binary_sha256": sys.argv[14],
+    "expected_calc_binary_sha256": sys.argv[15],
+    "expected_notes_binary_sha256": sys.argv[16],
+    "expected_toy_output": sys.argv[17],
+    "work_dir": sys.argv[18],
+    "sync_timeout_secs": int(sys.argv[19]),
+    "su_v1_bundle_path": sys.argv[20],
+    "su_v2_good_archive_path": sys.argv[21],
+    "su_v2_crash_archive_path": sys.argv[22],
+    "su_v2_hang_archive_path": sys.argv[23],
+    "su_v2_scam_archive_path": sys.argv[24],
+    "app_store_bin": sys.argv[25],
+    "anvil_rpc_url": sys.argv[26],
+    "anvil_wallet_addr": sys.argv[27],
 }
 with open(sys.argv[1], "w", encoding="utf-8") as f:
     json.dump(spec, f, indent=2)
 PY
 
-echo "Running x0x_app_store.devnet_runner (Phase 1: online 4b/5b/6a/6b/7b proofs)..."
+echo "Running x0x_app_store.devnet_runner (Phase 1: online 4b/5b/6a/6b/7b/8b proofs)..."
 if ! python3 "$HELPERS" run-runner "$DEVNET_RUNNER" "$SPEC_FILE" "$REPORT_FILE" "$DEVNET_MANIFEST"; then
   PROOF_EXIT=1
   echo "ERROR: devnet_runner Phase 1 failed (see $REPORT_FILE)" >&2
@@ -635,11 +695,17 @@ if ! python3 "$HELPERS" verify-report "$REPORT_FILE"; then
   exit 1
 fi
 
-# Step 7 (optional): Run packaged App Store binary in passive --picture mode against consumer node.
+# Step 7 (optional): Run packaged App Store binary in passive --picture mode against consumer node
+# and verify zero payout-pins.json file was created.
 UI_PICTURE_CAPTURED=false
 if [[ -n "$APP_STORE_BIN" && -x "$APP_STORE_BIN" ]]; then
   if "$APP_STORE_BIN" "$RUN_DIR/x0x-con" --picture "$EVIDENCE_BASE/consumer-app-store.png"; then
     [[ -f "$EVIDENCE_BASE/consumer-app-store.png" ]] && UI_PICTURE_CAPTURED=true
+  fi
+  if [[ -e "$RUN_DIR/x0x-con/app-store/payout-pins.json" ]]; then
+    PROOF_EXIT=1
+    echo "ERROR: passive --picture mode unexpectedly created payout-pins.json" >&2
+    exit 1
   fi
 fi
 
@@ -654,10 +720,13 @@ cat > "$EVIDENCE_BASE/summary.json" <<JSON
   "zero_real_spend": true,
   "store_topic": "$STORE_TOPIC",
   "toy_binary_sha256": "$TOY_BIN_SHA",
+  "toy_calc_binary_sha256": "$TOY_CALC_BIN_SHA",
+  "toy_notes_binary_sha256": "$TOY_NOTES_BIN_SHA",
   "hostile_probe_binary_sha256": "$HOSTILE_PROBE_BIN_SHA",
   "upgrade_probe_binary_sha256": "$UPGRADE_PROBE_BIN_SHA",
   "devnet_runner_binary_sha256": "$DEVNET_RUNNER_SHA",
   "app_store_binary_sha256": "$APP_STORE_BIN_SHA",
+  "runner_refused_without_opt_in": true,
   "consumer_joined_store_verified": true,
   "cross_writer_refused_http_403": true,
   "reviewer_ui_path_good_trusted": true,
@@ -688,8 +757,17 @@ cat > "$EVIDENCE_BASE/summary.json" <<JSON
   "su_neg_unconfirmed_apply_noop": true,
   "su_pos_v2_applied_and_confirmed": true,
   "su_rollback_crash_restores_v1_and_blocks_retry": true,
+  "su_rollback_crash_restores_prior_and_blocks_retry": true,
   "su_rollback_hang_aborts_and_restores": true,
   "su_cleanup_artifacts_verified": true,
+  "s8b_inspect_and_bound_quote_ok": true,
+  "s8b_anvil_unchanged_across_quote_and_tip": true,
+  "s8b_toys_uploaded_readback_and_published": true,
+  "s8b_toys_discovered_installed_and_launched_sandboxed": true,
+  "s8b_simulated_tip_ok_and_no_side_effects": true,
+  "s8b_payout_change_warn_block_and_ack_ok": true,
+  "s8b_negative_controls_ok": true,
+  "s8b_shipped_passive_and_env_stripped_ok": true,
   "ui_picture_captured": $UI_PICTURE_CAPTURED,
   "runner_report": "runner-report.json",
   "teardown_report": "teardown.json"

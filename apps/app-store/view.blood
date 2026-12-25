@@ -26,10 +26,18 @@ pub enum Msg {
     SetPublishAntId(str)
     SetPublishSha256(str)
     SetPublishByteSize(str)
+    SetPublishPayoutAddr(str)
+    SetPublishRecoveryKey(str)
     SetPublishArchivePath(str)
+    InspectPublishArchive
     PreviewPublishManifest
     QuotePublishCost
     ConfirmPublishListing
+    SetTipAmount(str)
+    AcknowledgePayoutChange
+    PreviewSimulatedTip
+    ConfirmSimulatedTip
+    CancelTipPreview
     ToggleJoinStorePanel
     SetJoinStoreTopic(str)
     PickJoinStoreSuggestion(str)
@@ -117,6 +125,8 @@ pub struct SelfUpgradePreview {
 
 pub struct SelfUpgradeDraft {
     pub status: SelfUpgradeStatus = .UnpinnedPreAlpha(x0x_app_store.self_upgrade.PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE)
+    pub is_pinned: bool = false
+    pub probing_preview: bool = false
     pub pending_preview: Option<SelfUpgradePreview> = .None
     pub preview_error: str = ""
     pub last_rollback_notice: str = ""
@@ -126,10 +136,23 @@ pub struct SelfUpgradeDraft {
 }
 
 pub fn clear_self_upgrade_preview(mut d: SelfUpgradeDraft) {
+    d.probing_preview = false
     d.pending_preview = .None
     d.preview_error = ""
     d.verifying_apply = false
     d.pending_apply_staged = .None
+}
+
+/// Returns true iff the "Re-Check Updates" button should be rendered in the Self-Upgrade panel.
+/// Hidden on unpinned pre-alpha builds even after a rollback (PR #12 Fable 6).
+pub fn show_self_upgrade_recheck_button(
+    d: SelfUpgradeDraft,
+    recovery: x0x_app_store.startup.StartupRecoveryOutcome,
+) -> bool {
+    !recovery.self_upgrade_disabled
+        && d.is_pinned
+        && !(d.status is .UnpinnedPreAlpha(_))
+        && !(d.status is .UnsupportedHost(_))
 }
 
 priv fn format_rollback_notice(r: x0x_app_store.startup.StartupRecoveryOutcome) -> str {
@@ -162,8 +185,10 @@ pub fn init_self_upgrade_draft(
     if mode != .Normal {
         return SelfUpgradeDraft {
             status: .UnpinnedPreAlpha(x0x_app_store.self_upgrade.PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE)
+            is_pinned: false
         }
     }
+    let pinned_flag = pin is .Pinned(_)
     let apply_err = match post_close_apply_error {
         .Some(msg) => x0x_base.text.clean(msg, 220)
         .None => ""
@@ -176,6 +201,7 @@ pub fn init_self_upgrade_draft(
         }
         return SelfUpgradeDraft {
             status: .DisabledRecoveryError(move msg)
+            is_pinned: pinned_flag
             last_rollback_notice: move rb_notice
             last_apply_error: move apply_err
         }
@@ -183,6 +209,7 @@ pub fn init_self_upgrade_draft(
     if !(x0x_app_store.manifest.check_target(host_target) is .Supported(_)) {
         return SelfUpgradeDraft {
             status: .UnsupportedHost("Host target '${x0x_base.text.clean(host_target, 32)}' has no v1 self-upgrade target (Linux arm64 fails closed).")
+            is_pinned: pinned_flag
             last_rollback_notice: move rb_notice
             last_apply_error: move apply_err
         }
@@ -197,6 +224,7 @@ pub fn init_self_upgrade_draft(
                 bad_seq
                 reason: x0x_base.text.clean(recovery.prior_rollback_reason, 120)
             }
+            is_pinned: pinned_flag
             last_rollback_notice: move rb_notice
             last_apply_error: move apply_err
         }
@@ -207,6 +235,7 @@ pub fn init_self_upgrade_draft(
     }
     SelfUpgradeDraft {
         status: move initial_status
+        is_pinned: pinned_flag
         last_rollback_notice: move rb_notice
         last_apply_error: move apply_err
     }
@@ -218,6 +247,8 @@ priv fn soak_identity_matches(
 ) -> bool {
     match (a, b) {
         (.Soaking { first_seen_at: fa, .. }, .Soaking { first_seen_at: fb, .. }) => fa == fb
+        // PR #12 Fable 7 / Helium 3b: keep open preview when soak completes for the same release.
+        (.Soaking { first_seen_at: fa, .. }, .SoakComplete { first_seen_at: fb }) => fa == fb
         (.SoakComplete { first_seen_at: fa }, .SoakComplete { first_seen_at: fb }) => fa == fb
         _ => false
     }
@@ -336,15 +367,53 @@ pub fn apply_self_upgrade_check_result(
     }
 }
 
-/// Builds the explicit two-step preview for a staged self-upgrade candidate.
-/// Checks passive mode, recovery state, trust completeness, Scam veto, and install-folder
-/// writability (never elevates). Soaking is displayed honestly and does NOT block user preview.
-pub fn prepare_self_upgrade_preview(
+/// Begins an off-UI-thread writability probe for `PreviewSelfUpgrade` (PR #12 Fable 5).
+/// Returns `.Some(staged)` to dispatch to `self_upgrade_worker` without touching disk on the UI thread.
+pub fn begin_self_upgrade_preview_probe(
     mut d: SelfUpgradeDraft,
     mode: x0x_app_store.startup.StartupMode,
     recovery: x0x_app_store.startup.StartupRecoveryOutcome,
     trust_complete: bool,
-) -> bool needs { std.sys.Fs, std.sys.Process } {
+) -> Option<x0x_app_store.self_upgrade.StagedSelfUpgrade> {
+    clear_self_upgrade_preview(mut d)
+    if mode != .Normal {
+        d.preview_error = "Self-upgrade preview is disabled in passive mode."
+        return .None
+    }
+    if recovery.self_upgrade_disabled {
+        d.preview_error = "Self-upgrade is disabled due to a startup recovery error."
+        return .None
+    }
+    if !trust_complete {
+        d.preview_error = "Cannot preview self-upgrade while trust data is incomplete."
+        return .None
+    }
+    let (release, staged) = match d.status.clone() {
+        .StagedReady { release, staged } => (release, staged)
+        .StagedSoaking { release, staged, .. } => (release, staged)
+        _ => {
+            d.preview_error = "No verified staged self-upgrade is ready to preview."
+            return .None
+        }
+    }
+    if release.wot.verdict == .Scam || release.wot.trusted_scam_count > 0 {
+        d.preview_error = "Self-upgrade blocked: trusted reviewer flagged this release as Scam."
+        return .None
+    }
+    d.probing_preview = true
+    .Some(move staged)
+}
+
+/// Pure UI-thread builder for `SelfUpgradePreview` using an off-UI-thread writability check
+/// result (ZERO filesystem/process calls on the UI thread — PR #12 Fable 5).
+pub fn prepare_self_upgrade_preview_with_writability(
+    mut d: SelfUpgradeDraft,
+    mode: x0x_app_store.startup.StartupMode,
+    recovery: x0x_app_store.startup.StartupRecoveryOutcome,
+    trust_complete: bool,
+    parent_writable: bool,
+    writability_summary: str,
+) -> bool {
     clear_self_upgrade_preview(mut d)
     if mode != .Normal {
         d.preview_error = "Self-upgrade preview is disabled in passive mode."
@@ -370,10 +439,6 @@ pub fn prepare_self_upgrade_preview(
         d.preview_error = "Self-upgrade blocked: trusted reviewer flagged this release as Scam."
         return false
     }
-    let (writable, write_sum) = match try x0x_base.upgrade.check_parent_writable(staged.swap_unit.parent_dir.clone()) {
-        .Ok(()) => (true, "Install folder: writable (no administrator elevation)")
-        .Err(err) => (false, "Install folder NOT writable (refused; never elevates): ${x0x_base.text.clean(std.text.show(err), 120)}")
-    }
     let m = release.manifest.clone()
     let short_signer = "${x0x_base.text.short_id(m.release_agent_id, 12)}..."
     d.pending_preview = .Some(SelfUpgradePreview {
@@ -387,11 +452,31 @@ pub fn prepare_self_upgrade_preview(
         soak: release.soak
         scam_veto_clear: true
         scam_veto_summary: "Reviewer Scam veto: clear (0 Scam flags)"
-        parent_writable: writable
-        writability_summary: move write_sum
+        parent_writable
+        writability_summary: x0x_base.text.clean(writability_summary, 180)
         staged: move staged
     })
     true
+}
+
+/// Builds the explicit two-step preview for a staged self-upgrade candidate (synchronous helper
+/// used by tests and `devnet_runner`; the desktop UI uses `begin_self_upgrade_preview_probe`
+/// + `prepare_self_upgrade_preview_with_writability` off the UI thread).
+pub fn prepare_self_upgrade_preview(
+    mut d: SelfUpgradeDraft,
+    mode: x0x_app_store.startup.StartupMode,
+    recovery: x0x_app_store.startup.StartupRecoveryOutcome,
+    trust_complete: bool,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let staged = match begin_self_upgrade_preview_probe(mut d, mode, recovery.clone(), trust_complete) {
+        .Some(st) => st
+        .None => return false
+    }
+    let (writable, write_sum) = match try x0x_base.upgrade.check_parent_writable(staged.swap_unit.parent_dir.clone()) {
+        .Ok(()) => (true, "Install folder: writable (no administrator elevation)")
+        .Err(err) => (false, "Install folder NOT writable (refused; never elevates): ${x0x_base.text.clean(std.text.show(err), 120)}")
+    }
+    prepare_self_upgrade_preview_with_writability(mut d, mode, recovery, trust_complete, writable, write_sum)
 }
 
 /// Validates and consumes the single explicit "Apply & Restart" confirmation.
@@ -1177,7 +1262,13 @@ pub struct PublishDraft {
     pub ant_id: str = ""
     pub sha256: str = ""
     pub byte_size: str = ""
+    pub payout_addr: str = ""
+    pub recovery_key: str = ""
     pub archive_path: str = ""
+    pub inspected_archive: Option<x0x_app_store.payments.ArchiveInspection> = .None
+    pub inspect_error: str = ""
+    pub bound_quote: Option<x0x_app_store.payments.BoundCostQuote> = .None
+    pub quote_error: str = ""
     pub preview_manifest: Option<x0x_app_store.manifest.AppManifest> = .None
     pub preview_json: str = ""
     pub preview_error: str = ""
@@ -1189,15 +1280,117 @@ pub fn clear_publish_preview(mut d: PublishDraft) {
     d.preview_error = ""
 }
 
+pub fn clear_publish_quote(mut d: PublishDraft) {
+    d.bound_quote = .None
+    d.quote_error = ""
+}
+
+/// Applies an off-UI-thread local archive inspection result to `PublishDraft`.
+/// Fills `sha256` and `byte_size` from the inspected local file; `ant_id` stays manual.
+/// Rejects/clears any bound cost quote that no longer matches or has expired.
+pub fn apply_publish_archive_inspection(
+    mut d: PublishDraft,
+    info: x0x_app_store.payments.ArchiveInspection,
+    now_secs: u64,
+) {
+    if d.archive_path.trim() != info.path {
+        return
+    }
+    d.sha256 = info.sha256.clone()
+    d.byte_size = "${info.byte_size}"
+    d.inspected_archive = .Some(info.clone())
+    d.inspect_error = ""
+    clear_publish_preview(mut d)
+    if d.bound_quote is .Some(bq) {
+        if x0x_app_store.payments.validate_bound_cost_quote(bq, info, now_secs) is .Err(err) {
+            d.bound_quote = .None
+            d.quote_error = match err {
+                .Expired { .. } => "Cost estimate expired (5-minute limit); re-quote for a fresh estimate."
+                .ArchiveChanged(_) => "Cost estimate cleared because the archive changed; re-quote for a fresh estimate."
+                _ => "Cost estimate invalidated; re-quote for a fresh estimate."
+            }
+        }
+    }
+}
+
+/// Applies an off-UI-thread bound read-only cost quote to `PublishDraft`.
+/// Rejects stale/mismatched quotes and synchronizes inspected `sha256`/`byte_size` (never `ant_id`).
+pub fn apply_publish_cost_quote(
+    mut d: PublishDraft,
+    bound: x0x_app_store.payments.BoundCostQuote,
+    now_secs: u64,
+) {
+    if d.archive_path.trim() != bound.archive_path {
+        return
+    }
+    let info = x0x_app_store.payments.ArchiveInspection {
+        path: bound.archive_path.clone()
+        sha256: bound.sha256.clone()
+        byte_size: bound.byte_size
+    }
+    if x0x_app_store.payments.validate_bound_cost_quote(bound.clone(), info.clone(), now_secs) is .Err(err) {
+        d.bound_quote = .None
+        d.quote_error = match err {
+            .Expired { .. } => "Cost estimate expired (5-minute limit); re-quote for a fresh estimate."
+            .ArchiveChanged(_) => "Cost estimate cleared because the archive changed; re-quote for a fresh estimate."
+            _ => "Cost estimate invalidated; re-quote for a fresh estimate."
+        }
+        return
+    }
+    let changed = match d.inspected_archive {
+        .Some(prev) => prev.path != info.path || prev.sha256 != info.sha256 || prev.byte_size != info.byte_size
+        .None => true
+    }
+    if changed {
+        d.inspected_archive = .Some(move info)
+        d.sha256 = bound.sha256.clone()
+        d.byte_size = "${bound.byte_size}"
+        clear_publish_preview(mut d)
+    }
+    d.bound_quote = .Some(bound.clone())
+    d.quote_error = ""
+}
+
+/// Checks whether `d.bound_quote` still matches the current `(archive_path, sha256, byte_size)`
+/// and 5-minute TTL; clears it immediately on archive change or expiry.
+pub fn refresh_publish_bound_quote(mut d: PublishDraft, now_secs: u64) {
+    let bq = match d.bound_quote.clone() {
+        .Some(q) => q
+        .None => return
+    }
+    let cur_path = d.archive_path.trim()
+    let cur_sha = d.sha256.trim()
+    let cur_size_opt: Option<u64> = try std.num.parse_u64(d.byte_size.trim())
+    let cur_size = cur_size_opt ?? 0u64
+    let cur_info = x0x_app_store.payments.ArchiveInspection {
+        path: move cur_path
+        sha256: move cur_sha
+        byte_size: cur_size
+    }
+    if x0x_app_store.payments.validate_bound_cost_quote(bq, cur_info, now_secs) is .Err(err) {
+        d.bound_quote = .None
+        d.quote_error = match err {
+            .Expired { .. } => "Cost estimate expired (5-minute limit); re-quote for a fresh estimate."
+            .ArchiveChanged(_) => "Cost estimate cleared because the archive fields changed; re-quote for a fresh estimate."
+            _ => "Cost estimate invalidated; re-quote for a fresh estimate."
+        }
+    }
+}
+
 /// Formats all 11 fields of a validated `AppManifest` for the Publish confirmation preview
 /// with no fixed truncation cutoff that could hide trailing fields (`sha256`, `byte_size`, `expiry`, etc.).
+/// `payout_addr` is rendered ONLY through `payments.validate_payout_addr` (never raw);
+/// `recovery_key` is cleaned and bounded via `payments.clean_recovery_key`.
 pub fn format_publish_preview_fields(m: x0x_app_store.manifest.AppManifest) -> Vec<str> {
-    let rec = match m.recovery_key {
-        .Some(k) => x0x_base.text.clean(k, 256)
+    let rec = match x0x_app_store.payments.clean_recovery_key(m.recovery_key.clone()) {
+        .Some(k) => k
         .None => "(none)"
     }
     let pay = match m.payout_addr {
-        .Some(p) => x0x_base.text.clean(p, 256)
+        .Some(raw) => match try x0x_app_store.payments.validate_payout_addr(raw) {
+            .Ok(valid) => valid
+            .Err(_) => "(invalid)"
+        }
         .None => "(none)"
     }
     [
@@ -1212,8 +1405,9 @@ pub fn format_publish_preview_fields(m: x0x_app_store.manifest.AppManifest) -> V
     ]
 }
 
-/// Validates all Publish POC draft fields against `publish.validate_topic` and `manifest.validate`
-/// and populates `d.preview_manifest` + `d.preview_json` for explicit user confirmation.
+/// Validates all Publish POC draft fields against `publish.validate_topic`, `payments.validate_payout_addr`
+/// (never echoing rejected payout input), cleaned/bounded `recovery_key`, and `manifest.validate`,
+/// then populates `d.preview_manifest` + `d.preview_json` for explicit user confirmation.
 pub fn build_publish_preview(
     mut d: PublishDraft,
     dev_agent_id: str,
@@ -1244,6 +1438,21 @@ pub fn build_publish_preview(
             return false
         }
     }
+    let payout_opt: Option<str> = if d.payout_addr.trim().is_empty() {
+        .None
+    } else {
+        match try x0x_app_store.payments.validate_payout_addr(d.payout_addr.trim()) {
+            .Ok(valid) => .Some(move valid)
+            .Err(err) => {
+                // Never echo rejected payout input.
+                d.preview_error = x0x_app_store.payments.payout_addr_error_message(err)
+                return false
+            }
+        }
+    }
+    let recovery_opt = x0x_app_store.payments.clean_recovery_key(
+        if d.recovery_key.trim().is_empty() { .None } else { .Some(d.recovery_key.clone()) }
+    )
     let expiry: u64 = if now_secs > 0 { now_secs + 2_592_000u64 } else { 1_900_000_000u64 }
     let built = match try x0x_app_store.publish.build_canonical_manifest(
         d.app_id.trim(),
@@ -1255,15 +1464,25 @@ pub fn build_publish_preview(
         d.sha256.trim(),
         size_num,
         expiry,
+        recovery_opt,
+        payout_opt,
     ) {
-        .Ok(m) => m
+        .Ok(m) => m.clone()
+        .Err(.InvalidPayoutAddr(perr)) => {
+            d.preview_error = x0x_app_store.payments.payout_addr_error_message(perr)
+            return false
+        }
         .Err(err) => {
             d.preview_error = "Manifest invalid: ${x0x_base.text.clean(std.text.show(err), 120)}"
             return false
         }
     }
     let json_text = match try x0x_app_store.publish.canonical_manifest_json(built.clone()) {
-        .Ok(j) => j
+        .Ok(j) => j.clone()
+        .Err(.InvalidPayoutAddr(perr)) => {
+            d.preview_error = x0x_app_store.payments.payout_addr_error_message(perr)
+            return false
+        }
         .Err(err) => {
             d.preview_error = "Manifest encode error: ${x0x_base.text.clean(std.text.show(err), 120)}"
             return false
@@ -1272,6 +1491,170 @@ pub fn build_publish_preview(
     d.preview_manifest = .Some(move built)
     d.preview_json = move json_text
     true
+}
+
+/// Interactive Tip Developer POC state (PRE-ALPHA SIMULATION ONLY — nothing sent).
+/// - Strictly disabled/inert in `--picture`/`--help` (zero pin file read/write, zero tip work).
+/// - Records seen payout addresses ONLY on explicit user action (confirmed simulated tip),
+///   never on passive viewing or selection (PR #13 Fable 6).
+/// - Ties changed-payout acknowledgement to the exact `(previous, current)` pair (PR #13 Fable 7).
+/// - Rebuilds preview from current listing/trust state right before confirm.
+/// - Fails closed on corrupt/unreadable `payout-pins.json` without overwriting it (PR #13 Fable 8).
+pub struct TipDraft {
+    pub amount_input: str = ""
+    pub pin_store: x0x_app_store.payments.PayoutPinStore = x0x_app_store.payments.PayoutPinStore {}
+    pub pin_status: x0x_app_store.payments.PayoutPinFileStatus = .Missing
+    pub pins_loaded: bool = false
+    pub acknowledged_change: Option<x0x_app_store.payments.PayoutChangeAck> = .None
+    pub pending_preview: Option<x0x_app_store.payments.SimulatedTipPreview> = .None
+    pub pending_target: Option<x0x_app_store.catalog.AppListing> = .None
+    pub preview_error: str = ""
+    pub last_receipt: Option<x0x_app_store.payments.SimulatedTipReceipt> = .None
+    pub pin_warning: str = ""
+}
+
+pub fn clear_tip_preview(mut d: TipDraft) {
+    d.pending_preview = .None
+    d.pending_target = .None
+    d.preview_error = ""
+}
+
+pub fn reset_tip_on_selection_change(mut d: TipDraft) {
+    d.amount_input = ""
+    d.acknowledged_change = .None
+    clear_tip_preview(mut d)
+    d.last_receipt = .None
+}
+
+/// Applies off-UI-thread `payout-pins.json` load result. Fails closed on `CorruptOrUnreadable`.
+pub fn apply_payout_pins_loaded(
+    mut d: TipDraft,
+    res: x0x_app_store.payments.PayoutPinLoadResult,
+) {
+    d.pin_store = res.store.clone()
+    d.pin_status = res.status
+    d.pins_loaded = true
+    if res.status == .CorruptOrUnreadable {
+        d.pin_warning = "Warning: local payout-pins.json is corrupt or unreadable. Simulated tipping is blocked fail-closed and the file will NOT be overwritten."
+        d.acknowledged_change = .None
+        clear_tip_preview(mut d)
+    } else {
+        d.pin_warning = ""
+    }
+}
+
+/// Records an explicit user acknowledgement tied to the exact `(previous, current)` payout
+/// address pair for `app`. Void immediately if either address changes.
+pub fn acknowledge_listing_payout_change(
+    mut d: TipDraft,
+    app: x0x_app_store.catalog.AppListing,
+    mode: x0x_app_store.startup.StartupMode,
+) -> bool {
+    if mode != .Normal || !d.pins_loaded || d.pin_status == .CorruptOrUnreadable || app.source != .LiveStore {
+        return false
+    }
+    let change = x0x_app_store.payments.compare_listing_payout(
+        d.pin_store.clone(),
+        app.dev_agent_id.clone(),
+        app.id.clone(),
+        app.payout_addr.clone(),
+    )
+    match change {
+        .Changed { previous_addr, current_addr } => {
+            d.acknowledged_change = .Some(x0x_app_store.payments.PayoutChangeAck {
+                dev_agent_id: app.dev_agent_id.clone()
+                app_id: app.id.clone()
+                previous_addr: move previous_addr
+                current_addr: move current_addr
+            })
+            d.preview_error = ""
+            true
+        }
+        _ => false
+    }
+}
+
+/// Builds a simulated tip preview bound strictly to `app`'s validated `payout_addr`.
+pub fn prepare_tip_preview(
+    mut d: TipDraft,
+    app: x0x_app_store.catalog.AppListing,
+    mode: x0x_app_store.startup.StartupMode,
+    trust_complete: bool,
+    revoked_ids: Vec<str>,
+) -> bool {
+    clear_tip_preview(mut d)
+    if mode != .Normal {
+        d.preview_error = "Tip Developer POC is disabled in passive mode."
+        return false
+    }
+    if !d.pins_loaded {
+        d.preview_error = "Loading local payout-pins.json; please wait a moment and try again."
+        return false
+    }
+    match try x0x_app_store.payments.build_tip_preview_checked(
+        app.clone(),
+        trust_complete,
+        revoked_ids,
+        d.pin_store.clone(),
+        d.pin_status,
+        d.amount_input.clone(),
+        d.acknowledged_change.clone(),
+    ) {
+        .Ok(prev) => {
+            d.pending_preview = .Some(move prev)
+            d.pending_target = .Some(app.clone())
+            true
+        }
+        .Err(refusal) => {
+            d.preview_error = x0x_app_store.payments.tip_refusal_message(refusal)
+            false
+        }
+    }
+}
+
+/// Rebuilds the tip preview from the CURRENT listing/trust/revocation/pin state right before
+/// confirming, returning an in-memory `SimulatedTipReceipt` (nothing sent) on success.
+pub fn confirm_tip_poc(
+    mut d: TipDraft,
+    current_app: x0x_app_store.catalog.AppListing,
+    mode: x0x_app_store.startup.StartupMode,
+    trust_complete: bool,
+    revoked_ids: Vec<str>,
+) -> Option<x0x_app_store.payments.SimulatedTipReceipt> {
+    if mode != .Normal || !d.pins_loaded {
+        clear_tip_preview(mut d)
+        d.preview_error = "Tip Developer POC is disabled in passive mode."
+        return .None
+    }
+    let expected = match d.pending_preview.clone() {
+        .Some(p) => p
+        .None => {
+            d.preview_error = "Preview the simulated tip before confirming."
+            return .None
+        }
+    }
+    match try x0x_app_store.payments.rebuild_and_confirm_simulated_tip(
+        expected,
+        current_app,
+        trust_complete,
+        revoked_ids,
+        d.pin_store.clone(),
+        d.pin_status,
+        d.acknowledged_change.clone(),
+        true,
+    ) {
+        .Ok(rcpt) => {
+            d.last_receipt = .Some(rcpt.clone())
+            d.acknowledged_change = .None
+            clear_tip_preview(mut d)
+            .Some(move rcpt)
+        }
+        .Err(refusal) => {
+            clear_tip_preview(mut d)
+            d.preview_error = x0x_app_store.payments.tip_refusal_message(refusal)
+            .None
+        }
+    }
 }
 
 @derive(Eq, Show)
@@ -1392,6 +1775,7 @@ pub struct State {
     pub review: ReviewDraft = ReviewDraft {}
     pub dm: DmDraft = DmDraft {}
     pub publish: PublishDraft = PublishDraft {}
+    pub tip: TipDraft = TipDraft {}
     pub live_mode: bool = false
     pub stores_scanned: u64 = 0
     pub catalog_truncated: bool = false
@@ -1488,6 +1872,10 @@ pub fn apply_catalog_update(mut s: State, cat: x0x_app_store.live.LiveCatalogRes
         .Some(app) => list_contains_str(s.revoked_ids.clone(), app.dev_agent_id)
         .None => false
     }
+    let prev_tip_revoked = match s.tip.pending_target {
+        .Some(app) => list_contains_str(s.revoked_ids.clone(), app.dev_agent_id)
+        .None => false
+    }
 
     if cat.transient_error && s.live_mode && !s.apps.is_empty() {
         s.trust_complete = false
@@ -1496,6 +1884,7 @@ pub fn apply_catalog_update(mut s: State, cat: x0x_app_store.live.LiveCatalogRes
         }
         clear_review_previews(mut s.review)
         clear_dm_preview(mut s.dm)
+        clear_tip_preview(mut s.tip)
         clear_self_upgrade_preview(mut s.self_upgrade)
         return
     }
@@ -1602,6 +1991,50 @@ pub fn apply_catalog_update(mut s: State, cat: x0x_app_store.live.LiveCatalogRes
         }
         if !target_ok || !recipient_ok {
             clear_dm_preview(mut s.dm)
+        }
+    }
+    if s.tip.pending_target is .Some(tip_app) {
+        let base_ok = confirm_card_target_unchanged(
+            tip_app.clone(),
+            prev_live_mode,
+            prev_trust_complete,
+            prev_tip_revoked,
+            s.live_mode,
+            s.trust_complete,
+            s.apps.clone(),
+            s.revoked_ids.clone(),
+        )
+        let payout_same = false
+        for cur in s.apps {
+            if cur.id == tip_app.id && cur.dev_agent_id == tip_app.dev_agent_id && cur.target == tip_app.target {
+                if cur.payout_addr == tip_app.payout_addr {
+                    payout_same = true
+                }
+                break
+            }
+        }
+        if !base_ok || !payout_same {
+            clear_tip_preview(mut s.tip)
+        }
+    }
+    if s.tip.acknowledged_change is .Some(ack) {
+        let ack_still_valid = false
+        for cur in s.apps {
+            if cur.source == .LiveStore && cur.dev_agent_id == ack.dev_agent_id && cur.id == ack.app_id {
+                let ch = x0x_app_store.payments.compare_listing_payout(
+                    s.tip.pin_store.clone(),
+                    cur.dev_agent_id.clone(),
+                    cur.id.clone(),
+                    cur.payout_addr.clone(),
+                )
+                if x0x_app_store.payments.payout_change_ack_matches(.Some(ack.clone()), cur.dev_agent_id.clone(), cur.id.clone(), ch) {
+                    ack_still_valid = true
+                }
+                break
+            }
+        }
+        if !ack_still_valid {
+            s.tip.acknowledged_change = .None
         }
     }
 
@@ -1974,6 +2407,17 @@ priv fn detail_panel(s: State, mut v: ui.View<Msg>) {
             v.text("l-auto", "WoT Auto-Apply: $auto_lbl  |  Size: ${app.byte_size} B", label_st)
             v.text("l-ant", "Content Address (canonical bare hex, displayed with ant::)", label_st)
             v.text_box("v-ant", ant_disp, .Fill, .Hug, val_st)
+            let payout_disp = match x0x_app_store.payments.validated_listing_payout_addr(app.clone()) {
+                .Ok(.Some(valid)) => valid
+                .Ok(.None) => "None declared"
+                .Err(_) => "Invalid (listing declares an invalid payout address)"
+            }
+            v.text("l-payout", "Developer Payout Address (validated public 0x)", label_st)
+            v.text_box("v-payout", payout_disp, .Fill, .Hug, val_st)
+            if x0x_app_store.payments.clean_recovery_key(app.recovery_key.clone()) is .Some(rec_k) {
+                v.text("l-rec", "Developer Recovery Key", label_st)
+                v.text_box("v-rec", rec_k, .Fill, .Hug, val_st)
+            }
             if s.startup.mode == .Normal && app.source == .LiveStore {
                 let cs = x0x_app_store.launch.summarize_crash_history_from_records(
                     s.launch_records.clone(),
@@ -2783,11 +3227,64 @@ priv fn publish_panel(s: State, mut v: ui.View<Msg>) {
                 v.field("f-sha", "SHA-256", s.publish.sha256, fspec, { move t => .SetPublishSha256(move t) })
                 v.text("l-sz", "Archive Byte Size", dim_st)
                 v.field("f-sz", "Byte Size", s.publish.byte_size, fspec, { move t => .SetPublishByteSize(move t) })
-                v.text("l-arch", "Optional Local Archive Path (read-only ant file cost)", dim_st)
+                v.text("l-pay", "Optional Public Payout Address (0x + 40 hex; NEVER a private key)", dim_st)
+                v.field("f-pay", "0x...", s.publish.payout_addr, fspec, { move t => .SetPublishPayoutAddr(move t) })
+                v.text("l-rec", "Optional Recovery Key (cleaned, <= 128 chars)", dim_st)
+                v.field("f-rec", "Optional recovery key", s.publish.recovery_key, fspec, { move t => .SetPublishRecoveryKey(move t) })
+                v.text("l-arch", "Optional Local Archive Path (Inspect fills sha256/size; Quote is read-only)", dim_st)
                 v.field("f-arch", "Archive Path", s.publish.archive_path, fspec, { move t => .SetPublishArchivePath(move t) })
-                v.row("pub-btns", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    action_button(mut v, "pub-prev", "Preview Manifest", .PreviewPublishManifest, 0x1d2b53u32, 0x283c72u32, 0xb8ccffu32)
+                v.row("pub-btns", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    action_button(mut v, "pub-inspect", "Inspect Archive", .InspectPublishArchive, 0x262e4au32, 0x354066u32, 0xdbe5ffu32)
                     action_button(mut v, "pub-quote", "Quote Cost", .QuotePublishCost, 0x262e4au32, 0x354066u32, 0xdbe5ffu32)
+                    action_button(mut v, "pub-prev", "Preview Manifest", .PreviewPublishManifest, 0x1d2b53u32, 0x283c72u32, 0xb8ccffu32)
+                }
+                if !s.publish.inspect_error.is_empty() {
+                    v.text_box("pub-ierr", x0x_base.text.clean(s.publish.inspect_error, 180), .Fill, .Hug, warn_st)
+                }
+                if !s.publish.quote_error.is_empty() {
+                    v.text_box("pub-qerr", x0x_base.text.clean(s.publish.quote_error, 180), .Fill, .Hug, warn_st)
+                }
+                if s.publish.bound_quote is .Some(bq) {
+                    let q_box_st = v.style(ui.Style {
+                        pad: ui.Insets.all(8.0)
+                        radius: 8.0
+                        corners: .Squircle
+                        bg: .Some(ink(0x0d152cu32, 1.0))
+                        border_w: 1.0
+                        border: .Some(ink(0x3b4d85u32, 1.0))
+                    })
+                    let q_sha = x0x_base.text.short_id(bq.sha256.clone(), 12)
+                    v.col("pub-qbox", ui.Box { gap: 3.0, style: q_box_st }) { mut v =>
+                        v.text("pq-h", "Read-Only Cost Estimate (bound to archive, 5 min expiry)", ok_st)
+                        v.text_box(
+                            "pq-vals",
+                            "Storage: ${bq.formatted.storage_ant} ANT  |  Gas: ${bq.formatted.gas_eth} ETH  |  Listing fee: ${bq.formatted.listing_fee_ant} ANT (${bq.formatted.store_cut_percent}% store cut)",
+                            .Fill,
+                            .Hug,
+                            body_st,
+                        )
+                        v.text_box(
+                            "pq-bind",
+                            "Bound to: ${bq.byte_size} B, ${bq.formatted.chunk_count} chunk(s), sha256 $q_sha...",
+                            .Fill,
+                            .Hug,
+                            dim_st,
+                        )
+                        v.text_box("pq-note", x0x_app_store.payments.COST_ESTIMATE_NOTICE, .Fill, .Hug, dim_st)
+                    }
+                }
+                let ext_notice = x0x_app_store.payments.build_external_upload_notice(
+                    if s.publish.archive_path.trim().is_empty() { .None } else { .Some(s.publish.archive_path.trim()) }
+                )
+                v.text_box("pub-ext-notice", ext_notice.notice, .Fill, .Hug, dim_st)
+                if ext_notice.display_only_command is .Some(cmd_ex) {
+                    v.text_box(
+                        "pub-ext-cmd",
+                        "Display-only external upload command (never executed by App Store): $cmd_ex",
+                        .Fill,
+                        .Hug,
+                        dim_st,
+                    )
                 }
                 if !s.publish.preview_error.is_empty() {
                     v.text_box("pub-err", x0x_base.text.clean(s.publish.preview_error, 160), .Fill, .Hug, warn_st)
@@ -2881,13 +3378,20 @@ priv fn self_upgrade_panel(s: State, mut v: ui.View<Msg>) {
             )
         }
         if !s.recovery.self_upgrade_disabled && !(s.self_upgrade.status is .UnsupportedHost(_)) {
-            v.row("su-acts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                if !(s.self_upgrade.status is .UnpinnedPreAlpha(_)) {
-                    action_button(mut v, "su-check", "Re-Check Updates", .CheckSelfUpgrade, 0x262e4au32, 0x354066u32, 0xdbe5ffu32)
+            let show_recheck = show_self_upgrade_recheck_button(s.self_upgrade.clone(), s.recovery.clone())
+            let show_preview = is_staged && s.self_upgrade.pending_preview.is_none() && !s.self_upgrade.probing_preview
+            if show_recheck || show_preview {
+                v.row("su-acts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    if show_recheck {
+                        action_button(mut v, "su-check", "Re-Check Updates", .CheckSelfUpgrade, 0x262e4au32, 0x354066u32, 0xdbe5ffu32)
+                    }
+                    if show_preview {
+                        action_button(mut v, "su-prev", "Preview Self-Upgrade", .PreviewSelfUpgrade, 0x1d2b53u32, 0x283c72u32, 0xb8ccffu32)
+                    }
                 }
-                if is_staged && s.self_upgrade.pending_preview.is_none() {
-                    action_button(mut v, "su-prev", "Preview Self-Upgrade", .PreviewSelfUpgrade, 0x1d2b53u32, 0x283c72u32, 0xb8ccffu32)
-                }
+            }
+            if s.self_upgrade.probing_preview {
+                v.text_box("su-probing", "Checking install folder writability off UI thread...", .Fill, .Hug, caution_st)
             }
         }
         if !s.self_upgrade.preview_error.is_empty() {
@@ -2921,7 +3425,7 @@ priv fn self_upgrade_panel(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn donations_panel(mut v: ui.View<Msg>) {
+priv fn tip_developer_panel(s: State, mut v: ui.View<Msg>) {
     let panel_st = v.style(ui.Style {
         pad: ui.Insets.all(16.0)
         radius: 14.0
@@ -2932,16 +3436,172 @@ priv fn donations_panel(mut v: ui.View<Msg>) {
     })
     let head_st = v.style(ui.Style { color: .Some(ink(0xffffffu32, 1.0)), font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD) })
     let body_st = v.style(ui.Style { color: .Some(ink(0xcfd7f5u32, 0.92)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
-    let dim_st = v.style(ui.Style { color: .Some(ink(0x8c97beu32, 1.0)), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let dim_st = v.style(ui.Style { color: .Some(ink(0x8c97beu32, 1.0)), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let caution_st = v.style(ui.Style { color: .Some(ink(0xffd166u32, 1.0)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
+    let warn_st = v.style(ui.Style { color: .Some(ink(0xff8a94u32, 1.0)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
+    let ok_st = v.style(ui.Style { color: .Some(ink(0x7ef0b4u32, 1.0)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
+    let box_st = v.style(ui.Style {
+        pad: ui.Insets.all(10.0)
+        radius: 8.0
+        corners: .Squircle
+        bg: .Some(ink(0x0d152cu32, 1.0))
+        border_w: 1.0
+        border: .Some(ink(0x3b4d85u32, 1.0))
+    })
+    let field_st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 5.0)
+        radius: 6.0
+        corners: .Squircle
+        bg: .Some(ink(0x0b1020u32, 1.0))
+        border_w: 1.0
+        border: .Some(ink(0x2f3d6au32, 1.0))
+        color: .Some(ink(0xe8ecffu32, 1.0))
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
+    let fspec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: field_st }
 
-    v.col("donations", ui.Box { gap: 8.0, style: panel_st }) { mut v =>
+    v.col("tip-dev", ui.Box { gap: 8.0, style: panel_st }) { mut v =>
         v.row("hrow", ui.Box { align: .Center }) { mut v =>
-            v.text("h", "Donations", head_st)
+            v.text("h", "Tip Developer (PRE-ALPHA POC)", head_st)
             v.space()
-            badge(mut v, "later", "LATER", 0x262e4au32, 0x9aa5ccu32)
+            badge(mut v, "sim", "SIMULATION ONLY", 0x423012u32, 0xffd166u32)
         }
-        v.text_box("msg", "Donations: optional tips (coming later)", .Fill, .Hug, body_st)
-        v.text_box("net", "Planned settlement target: Arbitrum One. No wallet or payment flow is active in pre-alpha.", .Fill, .Hug, dim_st)
+        v.text_box(
+            "sim-notice",
+            "PRE-ALPHA POC / SIMULATION: nothing sent. 0% store cut; totals hidden; no wallet, signer, copy button, QR code, or payment link.",
+            .Fill,
+            .Hug,
+            dim_st,
+        )
+        // Strictly inert in --picture / --help: zero pin IO, zero tip controls.
+        if s.startup.mode != .Normal {
+            v.text_box("passive", "Disabled in passive mode (zero disk/network activity).", .Fill, .Hug, dim_st)
+            return
+        }
+        if s.tip.pin_status == .CorruptOrUnreadable || !s.tip.pin_warning.is_empty() {
+            let wmsg = if s.tip.pin_warning.is_empty() {
+                "Warning: local payout-pins.json is corrupt or unreadable; refusing to overwrite it."
+            } else {
+                s.tip.pin_warning.clone()
+            }
+            v.text_box("pin-warn", x0x_base.text.clean(wmsg, 220), .Fill, .Hug, warn_st)
+            return
+        }
+        if s.selection_cleared || s.selected >= s.apps.len() {
+            v.text_box("none", "Select a live listing to inspect its validated payout address or preview a simulated tip.", .Fill, .Hug, dim_st)
+            return
+        }
+        let app = s.apps[s.selected]
+        if app.source != .LiveStore {
+            v.text_box("seeded", x0x_app_store.payments.tip_refusal_message(.SeededListingNotTippable), .Fill, .Hug, dim_st)
+            return
+        }
+        if app.wot_tone == .Flagged {
+            v.text_box("scam", x0x_app_store.payments.tip_refusal_message(.ScamFlagged), .Fill, .Hug, warn_st)
+            return
+        }
+        if !s.trust_complete {
+            v.text_box("trust", x0x_app_store.payments.tip_refusal_message(.IncompleteTrust), .Fill, .Hug, warn_st)
+            return
+        }
+        if list_contains_str(s.revoked_ids.clone(), app.dev_agent_id) {
+            v.text_box("rev", x0x_app_store.payments.tip_refusal_message(.DeveloperRevoked), .Fill, .Hug, warn_st)
+            return
+        }
+        let valid_addr = match x0x_app_store.payments.validated_listing_payout_addr(app.clone()) {
+            .Ok(.Some(valid)) => valid
+            .Ok(.None) => {
+                v.text_box("nopay", x0x_app_store.payments.tip_refusal_message(.NoPayoutAddress), .Fill, .Hug, dim_st)
+                return
+            }
+            .Err(perr) => {
+                // Never display raw unvalidated payout_addr; consumer-facing refusal only.
+                v.text_box("badpay", x0x_app_store.payments.tip_refusal_message(.InvalidPayoutAddress(perr)), .Fill, .Hug, warn_st)
+                return
+            }
+        }
+        // Display ONLY the validated payout_addr (never raw) and cleaned recovery_key (if present).
+        // Intentionally NO copy button, NO QR code, NO payment link.
+        v.text("l-addr", "Validated Developer Payout Address (read-only)", dim_st)
+        v.text_box("v-addr", valid_addr.clone(), .Fill, .Hug, body_st)
+        if x0x_app_store.payments.clean_recovery_key(app.recovery_key.clone()) is .Some(rec_k) {
+            v.text_box("v-rec", "Recovery key: $rec_k", .Fill, .Hug, dim_st)
+        }
+        if !s.tip.pins_loaded {
+            v.text_box("loading-pins", "Loading local payout-pins.json...", .Fill, .Hug, dim_st)
+            return
+        }
+
+        let change = x0x_app_store.payments.compare_listing_payout(
+            s.tip.pin_store.clone(),
+            app.dev_agent_id.clone(),
+            app.id.clone(),
+            .Some(valid_addr.clone()),
+        )
+        let blocked_by_change = false
+        if change.clone() is .Changed { previous_addr, current_addr } {
+            let acked = x0x_app_store.payments.payout_change_ack_matches(
+                s.tip.acknowledged_change.clone(),
+                app.dev_agent_id.clone(),
+                app.id.clone(),
+                change,
+            )
+            v.col("tip-chg-box", ui.Box { gap: 4.0, style: box_st }) { mut v =>
+                v.text("tc-h", "WARNING: Payout Address Changed", warn_st)
+                v.text_box("tc-prev", "Previously seen: $previous_addr", .Fill, .Hug, caution_st)
+                v.text_box("tc-cur", "Current listing: $current_addr", .Fill, .Hug, caution_st)
+                if !acked {
+                    v.text_box(
+                        "tc-msg",
+                        "Simulated tip is blocked until you explicitly acknowledge this exact (previous, current) change.",
+                        .Fill,
+                        .Hug,
+                        body_st,
+                    )
+                    action_button(mut v, "tc-ack", "Acknowledge Payout Change", .AcknowledgePayoutChange, 0x423012u32, 0x574018u32, 0xffd166u32)
+                } else {
+                    v.text_box("tc-ok", "Change acknowledged for this exact address pair.", .Fill, .Hug, ok_st)
+                }
+            }
+            if !acked {
+                blocked_by_change = true
+            }
+        }
+
+        if !blocked_by_change {
+            v.text("tip-l-amt", "Simulated Tip Amount (ANT, exact decimal)", dim_st)
+            v.field("tip-f-amt", "e.g. 2.5", s.tip.amount_input, fspec, { move t => .SetTipAmount(move t) })
+            v.row("tip-btns", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                action_button(mut v, "tip-prev", "Preview Simulated Tip", .PreviewSimulatedTip, 0x1d2b53u32, 0x283c72u32, 0xb8ccffu32)
+            }
+        }
+        if !s.tip.preview_error.is_empty() {
+            v.text_box("tip-err", x0x_base.text.clean(s.tip.preview_error, 200), .Fill, .Hug, warn_st)
+        }
+        if s.tip.pending_preview is .Some(prev) {
+            v.col("tip-pv-box", ui.Box { gap: 4.0, style: box_st }) { mut v =>
+                v.text("tp-h", "Simulated Tip Preview (nothing will be sent)", caution_st)
+                v.text_box("tp-app", "Listing: ${x0x_base.text.clean(prev.app_name, 48)} (${x0x_base.text.clean(prev.app_id, 48)}, seq ${prev.seq})", .Fill, .Hug, body_st)
+                v.text_box("tp-addr", "Payout: ${prev.payout_addr}", .Fill, .Hug, body_st)
+                v.text_box("tp-amt", "Amount: ${prev.amount.display_ant} ANT (${prev.amount.atto_ant} atto-ANT)", .Fill, .Hug, body_st)
+                v.text_box("tp-cut", "Store cut: ${prev.store_cut_percent}%  |  Totals: hidden  |  No tx hash", .Fill, .Hug, dim_st)
+                v.text_box("tp-not", prev.simulation_notice, .Fill, .Hug, caution_st)
+                v.row("tp-btns", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    action_button(mut v, "tp-go", "Confirm Simulated Tip", .ConfirmSimulatedTip, 0x163829u32, 0x1f4f3au32, 0x7ef0b4u32)
+                    action_button(mut v, "tp-no", "Cancel", .CancelTipPreview, 0x262e4au32, 0x354066u32, 0xb8c4eeu32)
+                }
+            }
+        }
+        if s.tip.last_receipt is .Some(rcpt) {
+            v.col("tip-rcpt-box", ui.Box { gap: 4.0, style: box_st }) { mut v =>
+                v.text("tr-h", "Simulated Tip Receipt (PRE-ALPHA POC)", ok_st)
+                v.text_box("tr-not", rcpt.notice, .Fill, .Hug, caution_st)
+                v.text_box("tr-app", "Listing: ${x0x_base.text.clean(rcpt.app_id, 48)} (seq ${rcpt.seq})", .Fill, .Hug, body_st)
+                v.text_box("tr-addr", "Payout: ${rcpt.payout_addr}", .Fill, .Hug, body_st)
+                v.text_box("tr-amt", "Amount: ${rcpt.amount.display_ant} ANT  |  Store cut: ${rcpt.store_cut_percent}%  |  Totals: hidden", .Fill, .Hug, body_st)
+                v.text_box("tr-notx", "No transaction hash (simulation only; nothing sent).", .Fill, .Hug, dim_st)
+            }
+        }
     }
 }
 
@@ -2991,7 +3651,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 dm_panel(s, mut v)
                 join_store_panel(s, mut v)
                 publish_panel(s, mut v)
-                donations_panel(mut v)
+                tip_developer_panel(s, mut v)
             }
         }
     }
@@ -3003,6 +3663,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if i < s.apps.len() {
                 if i != s.selected || s.selection_cleared {
                     reset_dm_on_selection_change(mut s.dm)
+                    reset_tip_on_selection_change(mut s.tip)
                     clear_self_upgrade_preview(mut s.self_upgrade)
                 }
                 s.selected = i
@@ -3021,6 +3682,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
             clear_review_previews(mut s.review)
             reset_dm_on_selection_change(mut s.dm)
+            reset_tip_on_selection_change(mut s.tip)
             clear_self_upgrade_preview(mut s.self_upgrade)
         }
         .CancelLaunchCard => {
@@ -3038,9 +3700,70 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .SetPublishVersion(t) => { s.publish.version = move t; clear_publish_preview(mut s.publish) }
         .SetPublishSeq(t) => { s.publish.seq = move t; clear_publish_preview(mut s.publish) }
         .SetPublishAntId(t) => { s.publish.ant_id = move t; clear_publish_preview(mut s.publish) }
-        .SetPublishSha256(t) => { s.publish.sha256 = move t; clear_publish_preview(mut s.publish) }
-        .SetPublishByteSize(t) => { s.publish.byte_size = move t; clear_publish_preview(mut s.publish) }
-        .SetPublishArchivePath(t) => { s.publish.archive_path = move t }
+        .SetPublishSha256(t) => {
+            s.publish.sha256 = move t
+            clear_publish_preview(mut s.publish)
+            if s.publish.bound_quote is .Some(bq) {
+                if s.publish.sha256.trim() != bq.sha256 {
+                    s.publish.bound_quote = .None
+                    s.publish.quote_error = "Cost estimate cleared because archive sha256 changed; re-quote for a fresh estimate."
+                }
+            }
+        }
+        .SetPublishByteSize(t) => {
+            s.publish.byte_size = move t
+            clear_publish_preview(mut s.publish)
+            if s.publish.bound_quote is .Some(bq) {
+                if s.publish.byte_size.trim() != "${bq.byte_size}" {
+                    s.publish.bound_quote = .None
+                    s.publish.quote_error = "Cost estimate cleared because archive byte_size changed; re-quote for a fresh estimate."
+                }
+            }
+        }
+        .SetPublishPayoutAddr(t) => {
+            if s.startup.mode == .Normal {
+                s.publish.payout_addr = move t
+                clear_publish_preview(mut s.publish)
+            }
+        }
+        .SetPublishRecoveryKey(t) => {
+            if s.startup.mode == .Normal {
+                s.publish.recovery_key = move t
+                clear_publish_preview(mut s.publish)
+            }
+        }
+        .SetPublishArchivePath(t) => {
+            if s.startup.mode == .Normal {
+                let changed = t != s.publish.archive_path
+                s.publish.archive_path = move t
+                if changed {
+                    s.publish.inspected_archive = .None
+                    s.publish.inspect_error = ""
+                    clear_publish_quote(mut s.publish)
+                }
+            }
+        }
+        .SetTipAmount(t) => {
+            if s.startup.mode == .Normal {
+                s.tip.amount_input = move t
+                clear_tip_preview(mut s.tip)
+            }
+        }
+        .AcknowledgePayoutChange => {
+            if s.startup.mode == .Normal && !s.selection_cleared && s.selected < s.apps.len() {
+                let app = s.apps[s.selected].clone()
+                let _ = acknowledge_listing_payout_change(mut s.tip, app, s.startup.mode)
+            }
+        }
+        .PreviewSimulatedTip => {
+            if s.startup.mode == .Normal && !s.selection_cleared && s.selected < s.apps.len() {
+                let app = s.apps[s.selected].clone()
+                let _ = prepare_tip_preview(mut s.tip, app, s.startup.mode, s.trust_complete, s.revoked_ids.clone())
+            }
+        }
+        .CancelTipPreview => {
+            clear_tip_preview(mut s.tip)
+        }
         .ToggleJoinStorePanel => {
             if s.startup.mode == .Normal {
                 s.join_store.open = !s.join_store.open
@@ -3154,9 +3877,11 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         | .CancelX0xBootstrap
         | .ConfirmInstallAnt
         | .CancelAntInstall
+        | .InspectPublishArchive
         | .PreviewPublishManifest
         | .QuotePublishCost
         | .ConfirmPublishListing
+        | .ConfirmSimulatedTip
         | .ConfirmJoinStore
         | .PreviewAttestation
         | .ConfirmPublishAttestation

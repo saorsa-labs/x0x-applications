@@ -96,7 +96,14 @@ pub enum ActionRequest {
     DownloadAndVerify { app: x0x_app_store.catalog.AppListing, trust_complete: bool = true }
     InstallVerified { app: x0x_app_store.catalog.AppListing, archive_path: str, trust_complete: bool = true }
     CheckUpdatesAndAutoInstallX0x
-    QuoteArchiveCost { archive_path: str }
+    InspectLocalArchive { archive_path: str }
+    QuoteArchiveCost { archive_path: str, quoted_at: u64 = 0 }
+    RecordSeenPayoutAddr {
+        dev_agent_id: str
+        app_id: str
+        payout_addr: str
+        seen_at: u64
+    }
     PublishListingPoc {
         topic: str
         manifest: x0x_app_store.manifest.AppManifest
@@ -174,6 +181,23 @@ pub enum ActionStatus {
         key: str
         summary: str
     }
+    ArchiveInspected {
+        inspection: x0x_app_store.payments.ArchiveInspection
+        summary: str
+    }
+    CostQuoted {
+        bound: x0x_app_store.payments.BoundCostQuote
+        summary: str
+    }
+    PayoutPinRecorded {
+        store: x0x_app_store.payments.PayoutPinStore
+        status: x0x_app_store.payments.PayoutPinFileStatus
+        summary: str
+    }
+    PayoutPinRecordFailed {
+        status: x0x_app_store.payments.PayoutPinFileStatus
+        summary: str
+    }
     DmAction(DmActionResult)
     Blocked(str)
     Info(str)
@@ -212,6 +236,10 @@ pub fn status_line(status: ActionStatus) -> str {
         .StoreJoined { summary, .. } => x0x_base.text.clean(summary, 180)
         .AttestationPublished { summary, .. } => x0x_base.text.clean(summary, 180)
         .HeartbeatPublished { summary, .. } => x0x_base.text.clean(summary, 180)
+        .ArchiveInspected { summary, .. } => x0x_base.text.clean(summary, 180)
+        .CostQuoted { summary, .. } => x0x_base.text.clean(summary, 220)
+        .PayoutPinRecorded { summary, .. } => x0x_base.text.clean(summary, 180)
+        .PayoutPinRecordFailed { summary, .. } => x0x_base.text.clean(summary, 180)
         .DmAction(res) => dm_result_summary(res)
         .Blocked(msg) => x0x_base.text.clean(msg, 180)
         .Info(msg) => x0x_base.text.clean(msg, 180)
@@ -620,6 +648,74 @@ pub fn execute_check_updates_and_x0x(os: std.os.Os, arch: Option<x0x_base.bootst
     ActionStatus.Info("$x0x_msg | ${x0x_app_store.self_upgrade.PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE} (pre-alpha)")
 }
 
+priv fn format_archive_inspect_error(err: x0x_app_store.payments.PaymentError) -> str {
+    match err {
+        .ArchiveInvalidPath => "archive path is invalid or unsafe."
+        .ArchiveMissing => "archive file was not found."
+        .ArchiveNotRegularFile => "archive path is not a regular file (symlinks and directories are refused)."
+        .ArchiveEmpty => "archive file is empty."
+        .ArchiveTooLarge { actual, limit } => "archive file is too large ($actual B; max $limit B)."
+        .ArchiveReadFailed => "failed to read local archive file."
+        .QuoteInvalid(why) => x0x_base.text.clean(why, 140)
+        _ => "archive inspection failed."
+    }
+}
+
+/// Inspects a local regular archive file off the UI thread (`payments.inspect_local_archive`),
+/// returning its `sha256` and `byte_size`. `ant_id` stays manual; zero network calls.
+pub fn execute_inspect_local_archive(archive_path: str) -> ActionStatus needs { std.sys.Fs } {
+    let trimmed = archive_path.trim()
+    if trimmed.is_empty() {
+        return ActionStatus.Blocked("Provide a local archive path to inspect.")
+    }
+    match try x0x_app_store.payments.inspect_local_archive(trimmed) {
+        .Ok(info) => {
+            let short_sha = x0x_base.text.short_id(info.sha256.clone(), 12)
+            ActionStatus.ArchiveInspected {
+                inspection: info.clone()
+                summary: "Archive inspected locally (ant_id stays manual): ${info.byte_size} B, sha256 $short_sha..."
+            }
+        }
+        .Err(err) => ActionStatus.Failed("Inspect archive failed: ${format_archive_inspect_error(err)}")
+    }
+}
+
+/// Executes read-only `ant file cost` for the Publish POC panel, binding the quote to the
+/// inspected `(path, sha256, byte_size)` and `quoted_at` timestamp (5-minute TTL).
+/// Never uploads, scrubs wallet/EVM env vars, and spends nothing.
+pub fn execute_quote_archive_cost_bound(
+    archive_path: str,
+    ant_program: str,
+    env_vars: Vec<(str, str)>,
+    quoted_at: u64,
+) -> ActionStatus needs { std.sys.Fs, std.sys.Process } {
+    let trimmed = archive_path.trim()
+    if trimmed.is_empty() {
+        return ActionStatus.Blocked("Provide a local archive path for read-only cost quote.")
+    }
+    if quoted_at == 0u64 {
+        return ActionStatus.Failed("Cost quote refused: system clock unavailable for 5-minute quote expiry.")
+    }
+    let inspected = match try x0x_app_store.payments.inspect_local_archive(trimmed.clone()) {
+        .Ok(info) => info
+        .Err(err) => return ActionStatus.Failed("Cost quote failed during local archive inspect: ${format_archive_inspect_error(err)}")
+    }
+    let quote = match try x0x_app_store.publish.quote_archive_cost_readonly(ant_program, trimmed, env_vars) {
+        .Ok(q) => q
+        .Err(err) => return ActionStatus.Failed("Cost quote failed: ${x0x_base.text.clean(std.text.show(err), 110)}")
+    }
+    match try x0x_app_store.payments.bind_cost_quote(inspected, quote, quoted_at) {
+        .Ok(bound) => {
+            let sum = bound.formatted.summary_line.clone()
+            ActionStatus.CostQuoted {
+                bound: move bound
+                summary: move sum
+            }
+        }
+        .Err(err) => ActionStatus.Failed("Cost quote binding failed: ${format_archive_inspect_error(err)}")
+    }
+}
+
 /// Executes read-only `ant file cost` for the Publish POC panel (never uploads, never spends).
 pub fn execute_quote_archive_cost(
     archive_path: str,
@@ -632,6 +728,37 @@ pub fn execute_quote_archive_cost(
     match try x0x_app_store.publish.quote_archive_cost_readonly(ant_program, archive_path.trim(), env_vars) {
         .Ok(q) => ActionStatus.Info(x0x_app_store.publish.format_cost_quote_summary(q))
         .Err(err) => ActionStatus.Failed("Cost quote failed: ${x0x_base.text.clean(std.text.show(err), 110)}")
+    }
+}
+
+/// Persists a seen payout address atomically to `<data_dir>/app-store/payout-pins.json` off the UI thread.
+/// Called ONLY on explicit user action (confirmed simulated tip or explicit acknowledgement),
+/// never on passive viewing. Refuses to overwrite a corrupt/unreadable pin file.
+pub fn execute_record_seen_payout_addr(
+    data_dir: str,
+    dev_agent_id: str,
+    app_id: str,
+    payout_addr: str,
+    seen_at: u64,
+) -> ActionStatus needs { std.sys.Fs } {
+    match try x0x_app_store.payments.record_seen_payout_addr(data_dir.clone(), dev_agent_id, app_id, payout_addr, seen_at) {
+        .Ok(store) => ActionStatus.PayoutPinRecorded {
+            store: move store
+            status: .Loaded
+            summary: "Saved payout address locally to payout-pins.json."
+        }
+        .Err(_) => {
+            let cur_status = x0x_app_store.payments.load_payout_pins(data_dir).status
+            let msg = if cur_status == .CorruptOrUnreadable {
+                "Warning: payout-pins.json is corrupt or unreadable and was NOT overwritten."
+            } else {
+                "Could not save payout-pins.json locally."
+            }
+            ActionStatus.PayoutPinRecordFailed {
+                status: cur_status
+                summary: move msg
+            }
+        }
     }
 }
 
@@ -966,9 +1093,19 @@ pub fn run_action(
         .CheckUpdatesAndAutoInstallX0x => {
             execute_check_updates_and_x0x(os, arch)
         }
-        .QuoteArchiveCost { archive_path } => {
+        .InspectLocalArchive { archive_path } => {
+            execute_inspect_local_archive(archive_path)
+        }
+        .QuoteArchiveCost { archive_path, quoted_at } => {
             let prog = resolve_ant_program(ant_fallback, env_vars.clone())
-            execute_quote_archive_cost(archive_path, prog, env_vars)
+            if quoted_at > 0u64 {
+                execute_quote_archive_cost_bound(archive_path, prog, env_vars, quoted_at)
+            } else {
+                execute_quote_archive_cost(archive_path, prog, env_vars)
+            }
+        }
+        .RecordSeenPayoutAddr { dev_agent_id, app_id, payout_addr, seen_at } => {
+            execute_record_seen_payout_addr(data_dir, dev_agent_id, app_id, payout_addr, seen_at)
         }
         .PublishListingPoc { .. }
         | .JoinStore { .. }

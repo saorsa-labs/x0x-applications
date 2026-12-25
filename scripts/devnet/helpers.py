@@ -559,8 +559,17 @@ REQUIRED_REPORT_BOOLS = (
     "su_neg_unconfirmed_apply_noop",
     "su_pos_v2_applied_and_confirmed",
     "su_rollback_crash_restores_v1_and_blocks_retry",
+    "su_rollback_crash_restores_prior_and_blocks_retry",
     "su_rollback_hang_aborts_and_restores",
     "su_cleanup_artifacts_verified",
+    "s8b_inspect_and_bound_quote_ok",
+    "s8b_anvil_unchanged_across_quote_and_tip",
+    "s8b_toys_uploaded_readback_and_published",
+    "s8b_toys_discovered_installed_and_launched_sandboxed",
+    "s8b_simulated_tip_ok_and_no_side_effects",
+    "s8b_payout_change_warn_block_and_ack_ok",
+    "s8b_negative_controls_ok",
+    "s8b_shipped_passive_and_env_stripped_ok",
 )
 
 
@@ -613,6 +622,37 @@ def cmd_check_ports_closed(*port_strs: str) -> int:
     return 0 if not still_open else 1
 
 
+def cmd_anvil_info(devnet_manifest: str) -> int:
+    """Extracts ONLY the loopback Anvil RPC URL and public funded wallet address
+    from devnet-manifest.json / Anvil eth_accounts. NEVER reads or prints any private key."""
+    with open(devnet_manifest, "r", encoding="utf-8") as mf:
+        manifest = json.load(mf)
+    evm = manifest.get("evm") or {}
+    rpc_url = evm.get("rpc_url") or manifest.get("rpc_url") or ""
+    if not isinstance(rpc_url, str) or not (
+        rpc_url.startswith("http://127.0.0.1:") or rpc_url.startswith("http://localhost:")
+    ):
+        print(f"anvil-info: missing or non-loopback evm.rpc_url: {rpc_url!r}", file=sys.stderr)
+        return 1
+    addr = evm.get("wallet_address") or evm.get("deployer_address") or ""
+    if not (isinstance(addr, str) and re.match(r"^0x[0-9a-fA-F]{40}$", addr)):
+        st, resp = http_json(
+            "POST",
+            rpc_url,
+            token=None,
+            payload={"jsonrpc": "2.0", "id": 1, "method": "eth_accounts", "params": []},
+            timeout=5.0,
+        )
+        accounts = resp.get("result") if st == 200 and isinstance(resp, dict) else None
+        if isinstance(accounts, list) and accounts and isinstance(accounts[0], str):
+            addr = accounts[0]
+    if not (isinstance(addr, str) and re.match(r"^0x[0-9a-fA-F]{40}$", addr)):
+        print("anvil-info: could not determine public Anvil wallet address", file=sys.stderr)
+        return 1
+    print(json.dumps({"rpc_url": rpc_url, "wallet_addr": addr}))
+    return 0
+
+
 def cmd_spawn_pgrp(log_path: str, *argv: str) -> int:
     with open(log_path, "ab") as lf:
         proc = subprocess.Popen(
@@ -650,6 +690,8 @@ def main() -> int:
         return cmd_verify_report(*args)
     if sub == "check-ports-closed":
         return cmd_check_ports_closed(*args)
+    if sub == "anvil-info":
+        return cmd_anvil_info(*args)
     if sub == "spawn-pgrp":
         return cmd_spawn_pgrp(*args)
     print(f"unknown subcommand: {sub}", file=sys.stderr)
