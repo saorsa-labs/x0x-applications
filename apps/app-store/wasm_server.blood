@@ -1,0 +1,1206 @@
+/// Hardened loopback static HTTP server and `--wasm-serve-helper` tokenless helper mode
+/// for v1.1 `wasm-web` apps (Slice 11b).
+///
+/// Security properties (all fail-closed):
+/// - Early CLI branch before UI init, `parse_options`, journal recovery, self-upgrade, `x0xd`
+///   discovery, token loading, wallet, or keystore access.
+/// - Dual-stack loopback-only bind: `127.0.0.1` first, then `::1` on the exact same port.
+///   Fixed non-zero port conflicts on either family refuse to start (never moves port).
+///   Falls back to IPv4-only ONLY when `::1` is proven unavailable on the host (ephemeral `::1`
+///   probe also fails with `EAFNOSUPPORT`/`EPROTONOSUPPORT`/`EADDRNOTAVAIL`); never uses `127.0.0.1`
+///   as an origin.
+/// - Blood 0.0.22's `std.sys.Net` does not expose `getpeername` without FFI; loopback-only bind
+///   (`127.0.0.1` + `::1`) enforces loopback-only peer reachability.
+/// - Bundle is verified after bind via `wasm_bundle` (`wasm-app.json` parsed ONLY through
+///   `wasm_policy.parse_wasm_app_json`; CSP built ONLY through `wasm_policy.build_csp`).
+///   Refuses `connectivity: "x0x"` and `target: "wasm-wasi"` (never serves an app the planner
+///   would refuse).
+/// - Strict HTTP hardening on every connection:
+///   - Bounded request header size (16 KiB) and bounded read/write timeouts (slow client cannot hang).
+///   - Exactly one `Host` header matching `<52-char-base32>.localhost:<bound-port>` -> else `421`.
+///   - `GET` and `HEAD` only -> else `405` with `Allow: GET, HEAD`.
+///   - `Service-Worker` header refused -> `403`.
+///   - `Sec-Fetch-Site`, if present, must be `none` or `same-origin` -> else `403`.
+///   - Single-pass percent decoding; rejects `%00`, `%2e`, `%2f`, `%5c`, mixed-case variants,
+///     double-encoding, `..`, backslashes, NUL, non-ASCII, symlinks, hardlinks, and root escape.
+///   - Serves ONLY files verified at load time (files added post-load return `404`; post-load
+///     tamper or symlink swap returns `403`).
+///   - Security headers emitted on EVERY response including errors; COOP/COEP emitted iff
+///     `cross_origin_isolated == true`. Never echoes request data or environment secrets.
+/// - Parent-death shutdown: dedicated stdin reader task exits cleanly on stdin EOF (control pipe
+///   closed) or explicit `QUIT`/`SHUTDOWN` line on macOS, Linux, and Windows without busy-looping.
+namespace x0x_app_store.wasm_server
+
+pub const HELPER_FLAG: str = "--wasm-serve-helper"
+pub const READY_PREFIX: str = "WASM_SERVE_READY "
+pub const MAX_REQUEST_HEAD_BYTES: u64 = 16_384
+pub const CLIENT_READ_TIMEOUT_NS: u64 = 2_000_000_000u64   // 2 s
+pub const CLIENT_WRITE_TIMEOUT_NS: u64 = 5_000_000_000u64  // 5 s
+pub const POLL_SLICE_TIMEOUT_NS: u64 = 250_000_000u64      // 250 ms (woken immediately by Waker)
+const EPHEMERAL_DUAL_STACK_RETRIES: u64 = 8u64
+
+const TOKEN_V4: std.sys.Token = std.sys.Token { raw: 1u64 }
+const TOKEN_V6: std.sys.Token = std.sys.Token { raw: 2u64 }
+const TOKEN_WAKE: std.sys.Token = std.sys.Token { raw: 3u64 }
+const TOKEN_CLIENT: std.sys.Token = std.sys.Token { raw: 4u64 }
+
+@derive(Eq, Show)
+pub struct HelperCliArgs {
+    pub bundle_dir: str
+    pub ant_id: str
+    pub requested_port: u16 = 0u16
+    pub target: str = x0x_app_store.wasm_policy.TARGET_WASM_WEB
+    pub archive_path: Option<str> = .None
+    pub expected_sha256: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum WasmServerError {
+    InvalidArgs(str)
+    RefusedTarget(str)
+    X0xConnectivityRefused
+    PortConflict(u16)
+    BindFailed(str)
+    BundleInvalid(x0x_app_store.wasm_bundle.WasmBundleError)
+    OriginError(x0x_app_store.wasm_policy.WasmPolicyError)
+    IoError(str)
+}
+
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub reason: str
+    pub content_type: str
+    pub content_length: u64
+    pub allow_header: Option<str>
+    pub body: Vec<u8>
+}
+
+pub struct BoundWasmServer {
+    pub v4_fd: std.os.Fd
+    pub v6_fd: Option<std.os.Fd>
+    pub bound_port: u16
+    pub ipv6_bound: bool
+    pub ipv6_unavailable_reason: str
+    pub origin_url: str
+    pub expected_host_port: str
+    pub bundle: x0x_app_store.wasm_bundle.VerifiedBundle
+}
+
+// ============================================================================
+// CLI flag detection and parsing (early branch before parse_options)
+// ============================================================================
+
+/// Returns `true` iff `args` starts with `--wasm-serve-helper`.
+pub fn is_wasm_serve_helper_args(args: Vec<str>) -> bool {
+    !args.is_empty() && args[0] == HELPER_FLAG
+}
+
+priv fn parse_u16_decimal(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 5u64 { return .None }
+    if s.len() > 1u64 && s.byte(0) == '0' { return .None }
+    let acc: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    if acc > 65_535u64 { return .None }
+    .Some(acc.to_u16())
+}
+
+/// Parses `--wasm-serve-helper` CLI arguments fail-closed (no unknown or duplicate flags).
+///
+/// Contract:
+/// `app-store --wasm-serve-helper --bundle-dir <dir> --ant-id <64-lower-hex> [--port <0..65535>] [--target <wasm-web>] [--archive <path> --expected-sha256 <64-lower-hex>]`
+pub fn parse_helper_args(args: Vec<str>) -> HelperCliArgs fails { WasmServerError } {
+    if !is_wasm_serve_helper_args(args) {
+        fail WasmServerError.InvalidArgs("missing --wasm-serve-helper mode flag")
+    }
+    let bundle_dir = ""
+    let seen_bundle = false
+    let ant_id = ""
+    let seen_ant_id = false
+    let port: u16 = 0u16
+    let seen_port = false
+    let target = x0x_app_store.wasm_policy.TARGET_WASM_WEB
+    let seen_target = false
+    let archive_path: Option<str> = .None
+    let expected_sha256: Option<str> = .None
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--bundle-dir" {
+            if seen_bundle { fail WasmServerError.InvalidArgs("duplicate --bundle-dir") }
+            if i + 1u64 >= args.len() { fail WasmServerError.InvalidArgs("--bundle-dir requires a value") }
+            seen_bundle = true
+            bundle_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--ant-id" {
+            if seen_ant_id { fail WasmServerError.InvalidArgs("duplicate --ant-id") }
+            if i + 1u64 >= args.len() { fail WasmServerError.InvalidArgs("--ant-id requires a value") }
+            seen_ant_id = true
+            ant_id = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--port" {
+            if seen_port { fail WasmServerError.InvalidArgs("duplicate --port") }
+            if i + 1u64 >= args.len() { fail WasmServerError.InvalidArgs("--port requires a value") }
+            seen_port = true
+            port = match parse_u16_decimal(args[i + 1u64]) {
+                .Some(p) => p
+                .None => fail WasmServerError.InvalidArgs("--port must be an integer 0..=65535")
+            }
+            i += 2u64
+        } else if flag == "--target" {
+            if seen_target { fail WasmServerError.InvalidArgs("duplicate --target") }
+            if i + 1u64 >= args.len() { fail WasmServerError.InvalidArgs("--target requires a value") }
+            seen_target = true
+            target = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--archive" {
+            if archive_path.is_some() { fail WasmServerError.InvalidArgs("duplicate --archive") }
+            if i + 1u64 >= args.len() { fail WasmServerError.InvalidArgs("--archive requires a value") }
+            archive_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if flag == "--expected-sha256" {
+            if expected_sha256.is_some() { fail WasmServerError.InvalidArgs("duplicate --expected-sha256") }
+            if i + 1u64 >= args.len() { fail WasmServerError.InvalidArgs("--expected-sha256 requires a value") }
+            expected_sha256 = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            fail WasmServerError.InvalidArgs("unknown argument in --wasm-serve-helper mode")
+        }
+    }
+
+    if !seen_bundle || bundle_dir.trim().is_empty() {
+        fail WasmServerError.InvalidArgs("--bundle-dir is required")
+    }
+    if !seen_ant_id || ant_id.trim().is_empty() {
+        fail WasmServerError.InvalidArgs("--ant-id is required")
+    }
+    if archive_path.is_some() != expected_sha256.is_some() {
+        fail WasmServerError.InvalidArgs("--archive and --expected-sha256 must be provided together")
+    }
+
+    HelperCliArgs {
+        bundle_dir: move bundle_dir
+        ant_id: move ant_id
+        requested_port: port
+        target: move target
+        archive_path: move archive_path
+        expected_sha256: move expected_sha256
+    }
+}
+
+// ============================================================================
+// Dual-stack loopback binding (127.0.0.1 + ::1 on the exact same port)
+// ============================================================================
+
+priv fn is_addr_in_use_kind(k: std.sys.IoKind) -> bool {
+    k == std.sys.io_of(std.os.EADDRINUSE, "").kind
+}
+
+priv fn is_ipv6_unavailable_kind(k: std.sys.IoKind) -> bool {
+    k == std.sys.io_of(std.os.EAFNOSUPPORT, "").kind
+        || k == std.sys.io_of(std.os.EPROTONOSUPPORT, "").kind
+        || k == std.sys.io_of(std.os.EADDRNOTAVAIL, "").kind
+}
+
+priv fn bind_dual_stack_loopback(
+    requested_port: u16,
+) -> (std.os.Fd, Option<std.os.Fd>, u16, bool, str) needs { std.sys.Net } fails { WasmServerError } {
+    // Note on Windows: Blood 0.0.22's `win_net_bind_listen_sa` always sets `SO_EXCLUSIVEADDRUSE`
+    // and never Winsock `SO_REUSEADDR` on Windows listeners, so `reuse_addr: true` preserves
+    // POSIX TIME_WAIT reuse while refusing port hijacking / active-listener conflicts on Windows.
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true
+        reuse_port: false
+        backlog: 128
+    }
+    let max_attempts = if requested_port == 0u16 { EPHEMERAL_DUAL_STACK_RETRIES } else { 1u64 }
+
+    for attempt in 0..max_attempts {
+        let v4_fd = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(requested_port), opts) {
+            .Ok(fd) => fd
+            .Err(err) => {
+                if is_addr_in_use_kind(err.kind) {
+                    fail WasmServerError.PortConflict(requested_port)
+                }
+                fail WasmServerError.BindFailed("failed to bind IPv4 loopback: ${std.text.show(err.kind)}")
+            }
+        }
+        let port = match try std.sys.Net.local_port(v4_fd) {
+            .Ok(p) => p
+            .Err(err) => {
+                std.sys.Net.close_quiet(move v4_fd)
+                fail WasmServerError.BindFailed("failed to read bound IPv4 port: ${std.text.show(err.kind)}")
+            }
+        }
+        if port == 0u16 {
+            std.sys.Net.close_quiet(move v4_fd)
+            fail WasmServerError.BindFailed("kernel returned port 0")
+        }
+        if (try std.sys.Net.set_nonblocking(v4_fd, true)) is .Err(err) {
+            std.sys.Net.close_quiet(move v4_fd)
+            fail WasmServerError.BindFailed("failed to set IPv4 listener non-blocking: ${std.text.show(err.kind)}")
+        }
+
+        match try std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(port), opts) {
+            .Ok(v6_fd) => {
+                if (try std.sys.Net.set_nonblocking(v6_fd, true)) is .Err(err) {
+                    std.sys.Net.close_quiet(move v6_fd)
+                    std.sys.Net.close_quiet(move v4_fd)
+                    fail WasmServerError.BindFailed("failed to set IPv6 listener non-blocking: ${std.text.show(err.kind)}")
+                }
+                return (move v4_fd, .Some(move v6_fd), port, true, "")
+            }
+            .Err(err) => {
+                if is_ipv6_unavailable_kind(err.kind) {
+                    // Prove ::1 is genuinely unavailable on this host rather than squatted on `port`.
+                    match try std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0u16), opts) {
+                        .Ok(probe_fd) => {
+                            std.sys.Net.close_quiet(move probe_fd)
+                            std.sys.Net.close_quiet(move v4_fd)
+                            if requested_port == 0u16 && attempt + 1u64 < max_attempts {
+                                continue
+                            }
+                            fail WasmServerError.PortConflict(port)
+                        }
+                        .Err(probe_err) => {
+                            if is_ipv6_unavailable_kind(probe_err.kind) {
+                                return (
+                                    move v4_fd,
+                                    .None,
+                                    port,
+                                    false,
+                                    "IPv6 loopback ::1 unavailable on host (${std.text.show(probe_err.kind)})",
+                                )
+                            }
+                            std.sys.Net.close_quiet(move v4_fd)
+                            fail WasmServerError.BindFailed("IPv6 loopback probe failed unexpectedly: ${std.text.show(probe_err.kind)}")
+                        }
+                    }
+                }
+                // Port squatted / EADDRINUSE or other error on ::1: close v4 immediately.
+                std.sys.Net.close_quiet(move v4_fd)
+                if requested_port == 0u16 && is_addr_in_use_kind(err.kind) && attempt + 1u64 < max_attempts {
+                    continue
+                }
+                if is_addr_in_use_kind(err.kind) {
+                    fail WasmServerError.PortConflict(port)
+                }
+                fail WasmServerError.BindFailed("failed to bind IPv6 loopback on port $port: ${std.text.show(err.kind)}")
+            }
+        }
+    }
+    fail WasmServerError.PortConflict(requested_port)
+}
+
+/// Closes a `BoundWasmServer`'s listening sockets cleanly.
+pub fn close_server(move srv: BoundWasmServer) needs { std.sys.Net } {
+    let BoundWasmServer { v4_fd, v6_fd, .. } = move srv
+    std.sys.Net.close_quiet(move v4_fd)
+    match move v6_fd {
+        .Some(v6) => std.sys.Net.close_quiet(move v6)
+        .None => {}
+    }
+}
+
+priv fn close_listener_pair(move v4_fd: std.os.Fd, move v6_fd: Option<std.os.Fd>) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move v4_fd)
+    match move v6_fd {
+        .Some(v6) => std.sys.Net.close_quiet(move v6)
+        .None => {}
+    }
+}
+
+/// Binds loopback sockets first, then loads and verifies the `wasm-web` bundle, enforces
+/// target & policy refusal guards (`wasm-wasi` and `connectivity: "x0x"` refused), and
+/// returns a ready-to-serve `BoundWasmServer`.
+pub fn bind_and_prepare_server(
+    cfg: HelperCliArgs,
+    os: std.os.Os,
+    limits: x0x_app_store.wasm_bundle.WasmBundleLimits = x0x_app_store.wasm_bundle.DEFAULT_BUNDLE_LIMITS,
+) -> BoundWasmServer needs { std.sys.Fs, std.sys.Net } fails { WasmServerError } {
+    if cfg.target == x0x_app_store.wasm_policy.TARGET_WASM_WASI {
+        fail WasmServerError.RefusedTarget("target 'wasm-wasi' is refused in v1.1")
+    }
+    if cfg.target != x0x_app_store.wasm_policy.TARGET_WASM_WEB {
+        fail WasmServerError.RefusedTarget("only target 'wasm-web' is supported by --wasm-serve-helper")
+    }
+
+    // Validate ant_id early before binding sockets.
+    let _ = try { x0x_app_store.wasm_policy.format_origin_host(cfg.ant_id)? } catch {
+        err => fail WasmServerError.OriginError(err)
+    }
+
+    let (v4_fd, v6_fd, bound_port, ipv6_bound, ipv6_reason) = bind_dual_stack_loopback(cfg.requested_port)?
+
+    let bundle_res = match (cfg.archive_path.clone(), cfg.expected_sha256.clone()) {
+        (.Some(arch_p), .Some(exp_sha)) => try x0x_app_store.wasm_bundle.verify_bundle_dir_with_archive_file(
+            cfg.bundle_dir,
+            cfg.ant_id,
+            arch_p,
+            exp_sha,
+            os,
+            limits,
+        )
+        _ => try x0x_app_store.wasm_bundle.verify_bundle_dir(cfg.bundle_dir, cfg.ant_id, os, limits)
+    }
+    let bundle = match bundle_res {
+        .Ok(b) => b
+        .Err(err) => {
+            close_listener_pair(move v4_fd, move v6_fd)
+            fail WasmServerError.BundleInvalid(err)
+        }
+    }
+
+    // Refuse to serve any app that wasm_policy.plan_launch would refuse for target/connectivity.
+    let plan_check = x0x_app_store.wasm_policy.plan_launch(x0x_app_store.wasm_policy.LaunchPlanInput {
+        bundle_target: cfg.target.clone()
+        policy: bundle.policy.clone()
+        os: .Linux
+        macos_major_version: 0u32
+        webview_runtime_present: false
+        windows_host_landed: false
+        macos_origin_probe: .NotProbed
+        browser_isolation: .Pass
+        user_prefers_browser: false
+    })
+    match plan_check {
+        .Refuse { reason: .X0xConnectivityNotSupportedInV1_1, .. } => {
+            close_listener_pair(move v4_fd, move v6_fd)
+            fail WasmServerError.X0xConnectivityRefused
+        }
+        .Refuse { reason: .WasiNotSupportedInV1_1, message }
+        | .Refuse { reason: .UnsupportedTarget, message } => {
+            close_listener_pair(move v4_fd, move v6_fd)
+            fail WasmServerError.RefusedTarget(message)
+        }
+        _ => {}
+    }
+
+    let origin_url = match try x0x_app_store.wasm_policy.format_origin_url(bundle.ant_id, bound_port) {
+        .Ok(u) => u
+        .Err(err) => {
+            close_listener_pair(move v4_fd, move v6_fd)
+            fail WasmServerError.OriginError(err)
+        }
+    }
+    let expected_host_port = "${bundle.origin_host}:$bound_port"
+
+    BoundWasmServer {
+        v4_fd: move v4_fd
+        v6_fd: move v6_fd
+        bound_port
+        ipv6_bound
+        ipv6_unavailable_reason: move ipv6_reason
+        origin_url: move origin_url
+        expected_host_port: move expected_host_port
+        bundle: move bundle
+    }
+}
+
+/// Formats the single stdout readiness line printed once the server is bound and verified.
+/// Always uses the `*.localhost` origin URL and never `127.0.0.1`.
+pub fn format_readiness_line(origin_url: str) -> str {
+    "$READY_PREFIX$origin_url\n"
+}
+
+// ============================================================================
+// Strict HTTP request validation, path decoding, MIME, and response building
+// ============================================================================
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ascii_to_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        buf.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    try { buf.to_str()? } catch { _ => s.clone() }
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'a' && b <= 'f' {
+        10u8 + (b - 'a')
+    } else {
+        10u8 + (b - 'A')
+    }
+}
+
+priv fn trim_ows(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end && (s.byte(start) == ' ' || s.byte(start) == '\t') {
+        start += 1u64
+    }
+    while end > start && (s.byte(end - 1u64) == ' ' || s.byte(end - 1u64) == '\t') {
+        end -= 1u64
+    }
+    let v: view str = s[start..end]
+    "$v"
+}
+
+priv fn is_valid_token_byte(b: u8) -> bool {
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+        return true
+    }
+    b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*'
+        || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+priv fn ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if ascii_lower_byte(s.byte(off + i)) != ascii_lower_byte(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns the accurate MIME Content-Type for a verified bundle asset path.
+pub fn mime_type_for_path(rel_path: str) -> str {
+    if ends_with_ci(rel_path, ".wasm") { return "application/wasm" }
+    if ends_with_ci(rel_path, ".html") || ends_with_ci(rel_path, ".htm") { return "text/html; charset=utf-8" }
+    if ends_with_ci(rel_path, ".js") || ends_with_ci(rel_path, ".mjs") { return "text/javascript; charset=utf-8" }
+    if ends_with_ci(rel_path, ".css") { return "text/css; charset=utf-8" }
+    if ends_with_ci(rel_path, ".json") { return "application/json" }
+    if ends_with_ci(rel_path, ".png") { return "image/png" }
+    if ends_with_ci(rel_path, ".svg") { return "image/svg+xml" }
+    if ends_with_ci(rel_path, ".webp") { return "image/webp" }
+    if ends_with_ci(rel_path, ".woff2") { return "font/woff2" }
+    "application/octet-stream"
+}
+
+priv fn make_error_response(
+    status: u16,
+    reason: str,
+    body_text: str,
+    is_head: bool,
+    allow_header: Option<str> = .None,
+) -> HttpResponse {
+    let b = std.bytes.Bytes.with_capacity(body_text.len())
+    b.push_str(body_text)
+    let len = b.len()
+    let body: Vec<u8> = if is_head { [] } else { b.into_vec() }
+    HttpResponse {
+        status
+        reason: reason.clone()
+        content_type: "text/plain; charset=utf-8"
+        content_length: len
+        allow_header: allow_header.clone()
+        body: move body
+    }
+}
+
+/// Validates and decodes an HTTP request target to a safe relative bundle path.
+///
+/// Rules:
+/// - Rejects non-ASCII, control chars, NUL, backslash, non-leading-'/' targets.
+/// - Strips query (`?`) and fragment (`#`) safely so they cannot alter the selected file.
+/// - Percent-decodes **once**: rejects malformed `%`, any `%XX` decoding to NUL (`%00`),
+///   `/` (`%2f`), `\` (`%5c`), `.` (`%2e`), control/non-ASCII, and rejects any `%` remaining
+///   after single-pass decoding (blocks all double-encoding such as `%252e%252e%252f`).
+/// - Maps `/` to `entry_path`.
+/// - Validates the resulting relative path via `x0x_base.archive.validate_path`.
+pub fn resolve_request_target_to_rel_path(raw_target: str, entry_path: str) -> Result<str, str> {
+    if raw_target.is_empty() {
+        return .Err("empty request target")
+    }
+    for i in 0..raw_target.len() {
+        let b = raw_target.byte(i)
+        if b < 0x20u8 || b >= 0x7Fu8 || b == '\\' {
+            return .Err("forbidden character in request target")
+        }
+    }
+    if raw_target.byte(0) != '/' {
+        return .Err("request target must be origin-form starting with '/'")
+    }
+
+    // Strip query string and fragment safely.
+    let path_end = raw_target.len()
+    for i in 0..raw_target.len() {
+        let b = raw_target.byte(i)
+        if b == '?' || b == '#' {
+            path_end = i
+            break
+        }
+    }
+    let raw_path_v: view str = raw_target[0..path_end]
+    let raw_path = "$raw_path_v"
+
+    // Decode percent-encoding exactly once, rejecting encoded NUL/dot/slash/backslash/control
+    // and refusing any remaining '%' (blocks double-encoding).
+    let decoded = std.bytes.Bytes.with_capacity(raw_path.len())
+    let idx: u64 = 0u64
+    while idx < raw_path.len() {
+        let b = raw_path.byte(idx)
+        if b == '%' {
+            if idx + 2u64 >= raw_path.len() {
+                return .Err("truncated percent-encoding")
+            }
+            let h1 = raw_path.byte(idx + 1u64)
+            let h2 = raw_path.byte(idx + 2u64)
+            if !is_ascii_hex(h1) || !is_ascii_hex(h2) {
+                return .Err("invalid hex in percent-encoding")
+            }
+            let val: u8 = (hex_val(h1) << 4u8) | hex_val(h2)
+            if val == 0x00u8 || val == '/' || val == '\\' || val == '.' || val < 0x20u8 || val >= 0x7Fu8 {
+                return .Err("encoded separator, dot, NUL, or control byte refused")
+            }
+            if val == '%' {
+                return .Err("double-encoded percent sequence refused")
+            }
+            decoded.push_byte(val)
+            idx += 3u64
+        } else {
+            decoded.push_byte(b)
+            idx += 1u64
+        }
+    }
+    let decoded_path = try { decoded.to_str()? } catch {
+        _ => return .Err("decoded path is not valid UTF-8")
+    }
+
+    if decoded_path == "/" {
+        return .Ok(entry_path.clone())
+    }
+    if decoded_path.starts_with("//") {
+        return .Err("leading double slash refused")
+    }
+    let rel_v: view str = decoded_path[1..decoded_path.len()]
+    let rel = "$rel_v"
+
+    if (try x0x_base.archive.validate_path(rel)).is_err() {
+        return .Err("path failed archive path safety validation")
+    }
+    .Ok(move rel)
+}
+
+priv fn find_crlf(data: [u8], from: u64) -> Option<u64> {
+    if from + 1u64 >= data.len { return .None }
+    let i = from
+    while i + 1u64 < data.len {
+        if data[i] == '\r' && data[i + 1u64] == '\n' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_header_terminator(data: [u8]) -> Option<u64> {
+    if data.len < 4u64 { return .None }
+    let i: u64 = 0u64
+    while i + 3u64 < data.len {
+        if data[i] == '\r' && data[i + 1u64] == '\n' && data[i + 2u64] == '\r' && data[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn slice_ascii_str(data: [u8], start: u64, end: u64) -> Option<str> {
+    for i in start..end {
+        if data[i] >= 0x80u8 || data[i] == 0u8 {
+            return .None
+        }
+    }
+    let sl: [u8] = data[start..end]
+    try std.bytes.to_str(sl)
+}
+
+/// Evaluates a raw HTTP request header block (up through `\r\n\r\n`) against all Slice 11b
+/// hardening rules and returns the fail-closed `HttpResponse`.
+pub fn evaluate_http_request(
+    raw_head: [u8],
+    expected_host_port: str,
+    bundle: x0x_app_store.wasm_bundle.VerifiedBundle,
+    os: std.os.Os,
+) -> HttpResponse needs { std.sys.Fs } {
+    if raw_head.len == 0u64 || raw_head.len > MAX_REQUEST_HEAD_BYTES {
+        return make_error_response(400u16, "Bad Request", "bad request\n", false)
+    }
+    for i in 0..raw_head.len {
+        if raw_head[i] == 0u8 {
+            return make_error_response(400u16, "Bad Request", "bad request\n", false)
+        }
+    }
+
+    let req_line_end = match find_crlf(raw_head, 0u64) {
+        .Some(pos) => pos
+        .None => return make_error_response(400u16, "Bad Request", "bad request\n", false)
+    }
+    // Reject bare CR or LF inside the request line.
+    for i in 0..req_line_end {
+        let b = raw_head[i]
+        if b < 0x20u8 || b >= 0x7Fu8 {
+            return make_error_response(400u16, "Bad Request", "bad request\n", false)
+        }
+    }
+    let req_line = match slice_ascii_str(raw_head, 0u64, req_line_end) {
+        .Some(s) => s
+        .None => return make_error_response(400u16, "Bad Request", "bad request\n", false)
+    }
+
+    // Parse exact `<METHOD> <TARGET> <VERSION>` with exactly two single spaces.
+    let sp1: Option<u64> = .None
+    let sp2: Option<u64> = .None
+    for i in 0..req_line.len() {
+        if req_line.byte(i) == ' ' {
+            if sp1.is_none() {
+                sp1 = .Some(i)
+            } else if sp2.is_none() {
+                sp2 = .Some(i)
+            } else {
+                return make_error_response(400u16, "Bad Request", "bad request\n", false)
+            }
+        }
+    }
+    let (s1, s2) = match (sp1, sp2) {
+        (.Some(a), .Some(b)) => (a, b)
+        _ => return make_error_response(400u16, "Bad Request", "bad request\n", false)
+    }
+    if s1 == 0u64 || s2 <= s1 + 1u64 || s2 + 1u64 >= req_line.len() {
+        return make_error_response(400u16, "Bad Request", "bad request\n", false)
+    }
+    let method_v: view str = req_line[0..s1]
+    let target_v: view str = req_line[(s1 + 1u64)..s2]
+    let version_v: view str = req_line[(s2 + 1u64)..req_line.len()]
+    let method = "$method_v"
+    let raw_target = "$target_v"
+    let version = "$version_v"
+
+    for i in 0..method.len() {
+        if !is_valid_token_byte(method.byte(i)) {
+            return make_error_response(400u16, "Bad Request", "bad request\n", false)
+        }
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return make_error_response(505u16, "HTTP Version Not Supported", "unsupported version\n", method == "HEAD")
+    }
+    let is_head = method == "HEAD"
+
+    // Parse all headers up to the empty line.
+    let host_count: u64 = 0u64
+    let host_val = ""
+    let sfs_count: u64 = 0u64
+    let sfs_val = ""
+    let saw_service_worker = false
+    let saw_transfer_encoding = false
+    let cl_count: u64 = 0u64
+    let has_nonzero_cl = false
+
+    let pos = req_line_end + 2u64
+    let saw_end = false
+    while pos < raw_head.len {
+        let line_end = match find_crlf(raw_head, pos) {
+            .Some(p) => p
+            .None => return make_error_response(400u16, "Bad Request", "bad request\n", is_head)
+        }
+        if line_end == pos {
+            saw_end = true
+            break
+        }
+        // Reject bare CR or LF inside header line.
+        for i in pos..line_end {
+            let b = raw_head[i]
+            if b == '\r' || b == '\n' || b == 0u8 {
+                return make_error_response(400u16, "Bad Request", "bad request\n", is_head)
+            }
+        }
+        // Reject obs-fold (leading space/tab).
+        if raw_head[pos] == ' ' || raw_head[pos] == '\t' {
+            return make_error_response(400u16, "Bad Request", "bad request\n", is_head)
+        }
+        // Split on first ':'
+        let colon_opt: Option<u64> = .None
+        for i in pos..line_end {
+            if raw_head[i] == ':' {
+                colon_opt = .Some(i)
+                break
+            }
+        }
+        let colon = match colon_opt {
+            .Some(c) => c
+            .None => return make_error_response(400u16, "Bad Request", "bad request\n", is_head)
+        }
+        if colon == pos {
+            return make_error_response(400u16, "Bad Request", "bad request\n", is_head)
+        }
+        for i in pos..colon {
+            if !is_valid_token_byte(raw_head[i]) {
+                return make_error_response(400u16, "Bad Request", "bad request\n", is_head)
+            }
+        }
+        for i in (colon + 1u64)..line_end {
+            let b = raw_head[i]
+            if (b < 0x20u8 && b != '\t') || b >= 0x7Fu8 {
+                return make_error_response(400u16, "Bad Request", "bad request\n", is_head)
+            }
+        }
+        let name_raw = match slice_ascii_str(raw_head, pos, colon) {
+            .Some(s) => s
+            .None => return make_error_response(400u16, "Bad Request", "bad request\n", is_head)
+        }
+        let val_raw = match slice_ascii_str(raw_head, colon + 1u64, line_end) {
+            .Some(s) => s
+            .None => return make_error_response(400u16, "Bad Request", "bad request\n", is_head)
+        }
+        let name = ascii_to_lower(name_raw)
+        let val = trim_ows(val_raw)
+
+        if name == "host" {
+            host_count += 1u64
+            host_val = move val
+        } else if name == "sec-fetch-site" {
+            sfs_count += 1u64
+            sfs_val = move val
+        } else if name == "service-worker" {
+            saw_service_worker = true
+        } else if name == "transfer-encoding" {
+            saw_transfer_encoding = true
+        } else if name == "content-length" {
+            cl_count += 1u64
+            if val != "0" {
+                has_nonzero_cl = true
+            }
+        }
+        pos = line_end + 2u64
+    }
+
+    if !saw_end {
+        return make_error_response(400u16, "Bad Request", "bad request\n", is_head)
+    }
+
+    // 1. Strict Host header allowlist (anti DNS rebinding): exactly one exact match.
+    if host_count != 1u64 || ascii_to_lower(host_val) != expected_host_port {
+        return make_error_response(421u16, "Misdirected Request", "misdirected request\n", is_head)
+    }
+
+    // 2. Method allowlist: GET and HEAD only.
+    if method != "GET" && method != "HEAD" {
+        return make_error_response(405u16, "Method Not Allowed", "method not allowed\n", false, .Some("GET, HEAD"))
+    }
+
+    // 3. Reject unexpected body framing or duplicate Content-Length on GET/HEAD.
+    if saw_transfer_encoding || has_nonzero_cl || cl_count > 1u64 {
+        return make_error_response(400u16, "Bad Request", "bad request\n", is_head)
+    }
+
+    // 4. Reject Service-Worker: script (and any Service-Worker header).
+    if saw_service_worker {
+        return make_error_response(403u16, "Forbidden", "service worker refused\n", is_head)
+    }
+
+    // 5. Sec-Fetch-Site, if present, must be "none" or "same-origin".
+    if sfs_count > 1u64 {
+        return make_error_response(403u16, "Forbidden", "forbidden\n", is_head)
+    }
+    if sfs_count == 1u64 {
+        let sfs_lower = ascii_to_lower(sfs_val)
+        if sfs_lower != "none" && sfs_lower != "same-origin" {
+            return make_error_response(403u16, "Forbidden", "forbidden\n", is_head)
+        }
+    }
+
+    // 6. Target path decoding and safety validation.
+    let rel_path = match resolve_request_target_to_rel_path(raw_target, bundle.policy.entry) {
+        .Ok(r) => r
+        .Err(_) => return make_error_response(400u16, "Bad Request", "invalid path\n", is_head)
+    }
+
+    // 7. Serve ONLY files verified at load time, re-checking regular non-symlink + digest on disk.
+    let data = match try x0x_app_store.wasm_bundle.read_verified_file(bundle, rel_path, os) {
+        .Ok(d) => d.clone()
+        .Err(.NotInVerifiedBundle(_)) => return make_error_response(404u16, "Not Found", "not found\n", is_head)
+        .Err(_) => return make_error_response(403u16, "Forbidden", "forbidden\n", is_head)
+    }
+    let content_length = data.len()
+    let mime = mime_type_for_path(rel_path)
+    let body: Vec<u8> = if is_head { [] } else { move data }
+
+    HttpResponse {
+        status: 200u16
+        reason: "OK"
+        content_type: move mime
+        content_length
+        allow_header: .None
+        body: move body
+    }
+}
+
+/// Serializes an `HttpResponse` onto the wire with ALL mandatory security headers present
+/// on every response (including errors). Never emits a `Server` banner or echoes request data.
+pub fn serialize_http_response(
+    resp: HttpResponse,
+    policy: x0x_app_store.wasm_policy.WasmAppPolicy,
+    csp: str,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512u64 + resp.body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(resp.status.to_u64())
+    out.push_byte(' ')
+    out.push_str(resp.reason)
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(resp.content_type)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(resp.content_length)
+    out.push_str("\r\nContent-Security-Policy: ")
+    out.push_str(csp)
+    out.push_str("\r\nX-Content-Type-Options: nosniff")
+    out.push_str("\r\nReferrer-Policy: no-referrer")
+    out.push_str("\r\nCross-Origin-Resource-Policy: same-origin")
+    out.push_str("\r\nCache-Control: no-store")
+    if policy.cross_origin_isolated {
+        out.push_str("\r\nCross-Origin-Opener-Policy: same-origin")
+        out.push_str("\r\nCross-Origin-Embedder-Policy: require-corp")
+    }
+    if resp.allow_header is .Some(allow) {
+        out.push_str("\r\nAllow: ")
+        out.push_str(allow)
+    }
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    if !resp.body.is_empty() {
+        out.push_bytes(resp.body.view_of())
+    }
+    out.into_vec()
+}
+
+// ============================================================================
+// Non-blocking connection I/O with strict timeouts & server event loop
+// ============================================================================
+
+priv fn now_mono_u64() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+priv fn send_all_nonblocking(
+    fd: std.os.Fd,
+    data: Vec<u8>,
+    timeout_ns: u64,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if data.is_empty() { return }
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data.view_of())
+    let sent: u64 = 0u64
+    let deadline = now_mono_u64() + timeout_ns
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p
+        .Err(_) => return
+    }
+    let reg_ok = (try std.sys.Poll.register_fd(mut poller, fd.borrow(), TOKEN_CLIENT, std.sys.Interest.of(.Writable))).is_ok()
+    let events: Vec<std.sys.PollEvent> = []
+    while sent < tx.len() {
+        if stop_flag.with({ a => a.load(.Acquire) }) { break }
+        match try std.sys.Net.send_from(fd, tx, sent) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                sent += n
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now = now_mono_u64()
+                if now >= deadline || !reg_ok { break }
+                let rem = std.num.min(deadline - now, 100_000_000u64)
+                let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(rem))
+            }
+            .Err(_) => break
+        }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+priv fn drain_client_unread_briefly(
+    fd: std.os.Fd,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // Briefly drain unread client bytes (bounded at 64 KiB and 150 ms) after shutdown_write so
+    // closing after an early error reply (e.g. 431) emits a clean FIN rather than a TCP RST that
+    // could discard the unread response on Windows.
+    let deadline = now_mono_u64() + 150_000_000u64
+    let drained: u64 = 0u64
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p
+        .Err(_) => return
+    }
+    let reg_ok = (try std.sys.Poll.register_fd(mut poller, fd.borrow(), TOKEN_CLIENT, std.sys.Interest.of(.Readable))).is_ok()
+    let events: Vec<std.sys.PollEvent> = []
+    let scratch = std.bytes.Bytes.with_capacity(4096u64)
+    while drained < 65_536u64 && !stop_flag.with({ a => a.load(.Acquire) }) {
+        scratch.clear()
+        match try std.sys.Net.recv_upto(fd, mut scratch, 4096u64) {
+            .Ok(0u64) => break
+            .Ok(n) => {
+                drained += n
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now = now_mono_u64()
+                if now >= deadline || !reg_ok { break }
+                let rem = std.num.min(deadline - now, 25_000_000u64)
+                let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(rem))
+            }
+            .Err(_) => break
+        }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+priv fn handle_client_socket(
+    move cfd: std.os.Fd,
+    expected_host_port: str,
+    bundle: x0x_app_store.wasm_bundle.VerifiedBundle,
+    os: std.os.Os,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req_buf = std.bytes.Bytes.with_capacity(1024u64)
+    let deadline = now_mono_u64() + CLIENT_READ_TIMEOUT_NS
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p
+        .Err(_) => {
+            std.sys.Net.close_quiet(move cfd)
+            return
+        }
+    }
+    let reg_ok = (try std.sys.Poll.register_fd(mut poller, cfd.borrow(), TOKEN_CLIENT, std.sys.Interest.of(.Readable))).is_ok()
+    let events: Vec<std.sys.PollEvent> = []
+
+    let head_end: Option<u64> = .None
+    let too_large = false
+    let timed_out = false
+    let peer_closed = false
+
+    while !stop_flag.with({ a => a.load(.Acquire) }) {
+        if now_mono_u64() >= deadline {
+            timed_out = true
+            break
+        }
+        let cap_left = (MAX_REQUEST_HEAD_BYTES + 1u64) - req_buf.len()
+        match try std.sys.Net.recv_upto(cfd, mut req_buf, cap_left) {
+            .Ok(0u64) => {
+                peer_closed = true
+                break
+            }
+            .Ok(_) => {
+                if find_header_terminator(req_buf.view_of()) is .Some(end_pos) {
+                    if end_pos > MAX_REQUEST_HEAD_BYTES {
+                        too_large = true
+                    } else {
+                        head_end = .Some(end_pos)
+                    }
+                    break
+                }
+                if req_buf.len() > MAX_REQUEST_HEAD_BYTES {
+                    too_large = true
+                    break
+                }
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now = now_mono_u64()
+                if now >= deadline || !reg_ok {
+                    timed_out = true
+                    break
+                }
+                let rem = std.num.min(deadline - now, 100_000_000u64)
+                let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(rem))
+            }
+            .Err(_) => {
+                peer_closed = true
+                break
+            }
+        }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+
+    if !stop_flag.with({ a => a.load(.Acquire) }) {
+        let resp = if too_large {
+            make_error_response(431u16, "Request Header Fields Too Large", "request headers too large\n", false)
+        } else if timed_out {
+            make_error_response(408u16, "Request Timeout", "request timeout\n", false)
+        } else if head_end is .Some(end_pos) {
+            let head_slice: [u8] = req_buf.view_of()[0..end_pos]
+            evaluate_http_request(head_slice, expected_host_port, bundle, os)
+        } else if peer_closed && req_buf.is_empty() {
+            // Peer closed without sending anything; just close quietly.
+            std.sys.Net.close_quiet(move cfd)
+            return
+        } else {
+            make_error_response(400u16, "Bad Request", "bad request\n", false)
+        }
+        let is_err_resp = resp.status >= 400u16
+        let wire = serialize_http_response(resp, bundle.policy, bundle.csp)
+        send_all_nonblocking(cfd, wire, CLIENT_WRITE_TIMEOUT_NS, stop_flag)
+        let _ = try std.sys.Net.shutdown_write(cfd)
+        if too_large || is_err_resp {
+            drain_client_unread_briefly(cfd, stop_flag)
+        }
+    }
+    std.sys.Net.close_quiet(move cfd)
+}
+
+priv fn drain_accepts(
+    listener: std.os.Fd,
+    expected_host_port: str,
+    bundle: x0x_app_store.wasm_bundle.VerifiedBundle,
+    os: std.os.Os,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        if stop_flag.with({ a => a.load(.Acquire) }) { break }
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(cfd) => {
+                handle_client_socket(move cfd, expected_host_port, bundle, os, stop_flag)
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break
+            .Err(_) => break
+        }
+    }
+}
+
+/// Runs the server accept loop until `stop_flag` becomes `true` (woken promptly via `waker`).
+/// Consumes and closes the server sockets cleanly before returning.
+pub fn serve_until_stopped(
+    move srv: BoundWasmServer,
+    os: std.os.Os,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try std.sys.Poll.register_fd(mut poller, srv.v4_fd.borrow(), TOKEN_V4, std.sys.Interest.of(.Readable))
+    if srv.v6_fd is .Some(v6_ref) {
+        let _ = try std.sys.Poll.register_fd(mut poller, v6_ref.borrow(), TOKEN_V6, std.sys.Interest.of(.Readable))
+    }
+
+    let events: Vec<std.sys.PollEvent> = []
+    while !stop_flag.with({ a => a.load(.Acquire) }) {
+        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(POLL_SLICE_TIMEOUT_NS))
+        if stop_flag.with({ a => a.load(.Acquire) }) { break }
+        for ev in events {
+            if ev.token == TOKEN_WAKE {
+                continue
+            } else if ev.token == TOKEN_V4 {
+                drain_accepts(srv.v4_fd, srv.expected_host_port, srv.bundle, os, stop_flag)
+            } else if ev.token == TOKEN_V6 {
+                if srv.v6_fd is .Some(v6_ref) {
+                    drain_accepts(v6_ref, srv.expected_host_port, srv.bundle, os, stop_flag)
+                }
+            }
+        }
+    }
+
+    let _ = try std.sys.Poll.close(mut poller)
+    close_server(move srv)
+}
+
+// ============================================================================
+// `--wasm-serve-helper` entrypoint (zero token, zero UI, zero journal/x0xd)
+// ============================================================================
+
+/// Entrypoint invoked from the very start of `x0x_app_store.main` when `--wasm-serve-helper`
+/// is passed. Touches NO `HOME`, NO data directory, NO journal, NO `x0xd`, NO tokens, NO UI.
+/// Exits cleanly with code `0` when stdin reaches EOF (parent death / control pipe closed)
+/// or receives a `QUIT`/`SHUTDOWN` line.
+pub fn run_helper_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let os = std.os.target()
+    let cfg = match try parse_helper_args(args) {
+        .Ok(c) => c
+        .Err(err) => {
+            std.sys.Stdio.eprintln("wasm-serve-helper: ${std.text.show(err)}")
+            return 2u8
+        }
+    }
+
+    let srv = match try bind_and_prepare_server(cfg, os) {
+        .Ok(s) => s
+        .Err(err) => {
+            std.sys.Stdio.eprintln("wasm-serve-helper: ${std.text.show(err)}")
+            return 1u8
+        }
+    }
+    if !srv.ipv6_bound {
+        std.sys.Stdio.eprintln("wasm-serve-helper: IPv4-only fallback (${srv.ipv6_unavailable_reason})")
+    }
+
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p
+        .Err(err) => {
+            close_server(move srv)
+            std.sys.Stdio.eprintln("wasm-serve-helper: poller open failed (${std.text.show(err.kind)})")
+            return 1u8
+        }
+    }
+    let waker = match try poller.waker(TOKEN_WAKE) {
+        .Ok(w) => w
+        .Err(err) => {
+            let _ = try std.sys.Poll.close(mut poller)
+            close_server(move srv)
+            std.sys.Stdio.eprintln("wasm-serve-helper: waker setup failed (${std.text.show(err.kind)})")
+            return 1u8
+        }
+    }
+
+    // Print readiness line (unbuffered stdout write) ONLY after bind + verification succeed.
+    let ready_line = format_readiness_line(srv.origin_url)
+    let ready_bytes = std.bytes.Bytes.with_capacity(ready_line.len())
+    ready_bytes.push_str(ready_line)
+    if (try std.sys.Stdio.write_out(ready_bytes.view_of())).is_err() {
+        waker.release()
+        let _ = try std.sys.Poll.close(mut poller)
+        close_server(move srv)
+        return 1u8
+    }
+
+    // Run accept loop alongside a dedicated stdin EOF / QUIT watcher task.
+    // Works identically on macOS, Linux, and Windows (blocking OS read_in on a PoolTasks worker
+    // thread returns 0 immediately on control-pipe EOF with zero busy-looping).
+    let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move stop_flag)
+
+    scope {
+        let stdin_task = fork {
+            let stop_stdin = stop_flag.share()
+            defer std.sync.Shared.release_atomic(move stop_stdin)
+            let waker_stdin = waker.share()
+            defer waker_stdin.release()
+            let buf = std.bytes.Bytes.with_capacity(128u64)
+            loop {
+                if stop_stdin.with({ a => a.load(.Acquire) }) { break }
+                buf.clear()
+                let n = match try std.sys.Stdio.read_in(mut buf) {
+                    .Ok(count) => count
+                    .Err(_) => 0u64
+                }
+                if n == 0u64 {
+                    stop_stdin.with({ a => a.store(true, .Release) })
+                    waker_stdin.wake()
+                    break
+                }
+                if (try buf.to_str()) is .Ok(txt) {
+                    let trimmed = txt.trim()
+                    if trimmed == "QUIT" || trimmed == "SHUTDOWN" {
+                        stop_stdin.with({ a => a.store(true, .Release) })
+                        waker_stdin.wake()
+                        break
+                    }
+                }
+            }
+        }
+
+        serve_until_stopped(move srv, os, stop_flag, mut poller)
+        std.tasks.Task.join_ok(move stdin_task)
+    }
+    waker.release()
+    0u8
+}

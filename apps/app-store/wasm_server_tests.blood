@@ -1,0 +1,706 @@
+namespace x0x_app_store.wasm_server
+
+const SRV_ANT_ID_A: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+const SRV_ANT_HOST_A: str = "xj4bnp4pahh6uqkbidpf3lrceoyagyndsylxvhfucd7wd4qacwwq.localhost"
+const SRV_ANT_ID_B: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+const SRV_ANT_HOST_B: str = "4oymiquy7qobjgx36tejs35zeqt24qpemsnzgtfeswmrw6csxbkq.localhost"
+
+priv fn ws_str_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.into_vec()
+}
+
+priv fn ws_min_wasm_bytes() -> Vec<u8> {
+    [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+}
+
+priv fn ws_temp_dir(prefix: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let tmp_base = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMP") ?? "/tmp"))
+    let (pid_i, seed) = std.sys.Fs.temp_seed(prefix)
+    let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+    let root = std.path.join(tmp_base, "$prefix-$pid_u-$seed")
+    std.sys.Fs.make_dir_all(root.clone())?
+    move root
+}
+
+priv fn ws_locate_toy_fixture() -> str needs { std.sys.Fs } {
+    for cand in ["fixtures/wasm-web-toy", "../../fixtures/wasm-web-toy"] {
+        if (std.sys.Fs.exists(cand) ?? false) {
+            return std.sys.Fs.resolve(cand) ?? cand.clone()
+        }
+    }
+    ""
+}
+
+priv fn ws_locate_repo_root() -> str needs { std.sys.Fs } {
+    for cand in [".", "../.."] {
+        let ws = std.path.join(cand, "workspace.blood")
+        if (std.sys.Fs.exists(ws) ?? false) {
+            return std.sys.Fs.resolve(cand) ?? cand.clone()
+        }
+    }
+    ""
+}
+
+priv fn ws_send_raw_http(addr: std.sys.SocketAddr, raw_req: str) -> (str, Vec<u8>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 3i64, nsec: 0i64 }))?
+    let req_bytes = ws_str_bytes(raw_req)
+    // On early-reject responses (e.g. 431), the peer may reply and close before a huge write
+    // finishes; still attempt to read any complete HTTP response before failing.
+    let send_res = try std.sys.Net.send(fd, req_bytes.view_of())
+    let _ = try std.sys.Net.shutdown_write(fd)
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let n = match try std.sys.Net.recv_upto(fd, mut out, 65_536u64) {
+            .Ok(c) => c
+            .Err(_) => 0u64
+        }
+        if n == 0u64 { break }
+    }
+    std.sys.Net.close_quiet(move fd)
+    let all = out.into_vec()
+    if all.is_empty() {
+        if send_res is .Err(e) {
+            fail e
+        }
+    }
+    let split_at: u64 = all.len()
+    let i: u64 = 0u64
+    while i + 3u64 < all.len() {
+        if all[i] == '\r' && all[i + 1u64] == '\n' && all[i + 2u64] == '\r' && all[i + 3u64] == '\n' {
+            split_at = i + 4u64
+            break
+        }
+        i += 1u64
+    }
+    let head_sl: [u8] = all.view_of()[0..split_at]
+    let head_str = try { std.bytes.to_str(head_sl)? } catch { _ => "" }
+    let body_buf = std.bytes.Bytes.with_capacity(all.len() - split_at)
+    if split_at < all.len() {
+        let body_sl: [u8] = all.view_of()[split_at..all.len()]
+        body_buf.push_bytes(body_sl)
+    }
+    (move head_str, body_buf.into_vec())
+}
+
+priv fn ws_assert_security_headers(head: str, expect_coi: bool) {
+    assert head.contains("Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval';")
+    assert head.contains("X-Content-Type-Options: nosniff\r\n")
+    assert head.contains("Referrer-Policy: no-referrer\r\n")
+    assert head.contains("Cross-Origin-Resource-Policy: same-origin\r\n")
+    assert head.contains("Cache-Control: no-store\r\n")
+    assert !head.contains("Server:")
+    if expect_coi {
+        assert head.contains("Cross-Origin-Opener-Policy: same-origin\r\n")
+        assert head.contains("Cross-Origin-Embedder-Policy: require-corp\r\n")
+    } else {
+        assert !head.contains("Cross-Origin-Opener-Policy:")
+        assert !head.contains("Cross-Origin-Embedder-Policy:")
+    }
+}
+
+priv fn ws_wait_ready_line(mut child: std.sys.IoChild, max_ms: u64) -> Option<str> needs { std.sys.Clock } {
+    let acc = std.bytes.Bytes.with_capacity(256u64)
+    let waited: u64 = 0u64
+    while waited < max_ms {
+        let chunk = std.bytes.Bytes.with_capacity(256u64)
+        let n = match try child.read_stdout_within(mut chunk, 100_000_000u64) {
+            .Ok(c) => c
+            .Err(_) => 0u64
+        }
+        if n > 0u64 {
+            acc.push_bytes(chunk.view_of())
+            if (try acc.to_str()) is .Ok(s) {
+                if s.contains("\n") {
+                    return .Some(move s)
+                }
+            }
+        } else if (try child.try_wait()) is .Ok(.Some(_)) {
+            return .None
+        }
+        waited += 100u64
+    }
+    .None
+}
+
+priv fn ws_signal_stop_and_release(
+    move stop_cli: std.sync.Shared<std.sync.Atomic<bool>>,
+    move waker_cli: std.sys.Waker,
+) {
+    stop_cli.with({ a => a.store(true, .Release) })
+    waker_cli.wake()
+    waker_cli.release()
+    std.sync.Shared.release_atomic(move stop_cli)
+}
+
+priv fn ws_expect_bind_err(cfg: HelperCliArgs, os: std.os.Os) -> WasmServerError needs { std.sys.Fs, std.sys.Net } {
+    match try bind_and_prepare_server(cfg, os) {
+        .Ok(srv) => {
+            close_server(move srv)
+            assert false
+            WasmServerError.BindFailed("unexpected bind success")
+        }
+        .Err(err) => err
+    }
+}
+
+// ============================================================================
+// 1. CLI argument parsing, MIME mapping, and target / connectivity refusals
+// ============================================================================
+
+test "wasm_server CLI parser, MIME table, and refusal of wasm-wasi and connectivity x0x" {
+    assert is_wasm_serve_helper_args([HELPER_FLAG, "--bundle-dir", "/tmp/b", "--ant-id", SRV_ANT_ID_A])
+    assert !is_wasm_serve_helper_args(["--help"])
+    assert !is_wasm_serve_helper_args(["/tmp/data-dir", HELPER_FLAG])
+
+    let ok_args = parse_helper_args([HELPER_FLAG, "--bundle-dir", "/tmp/b", "--ant-id", SRV_ANT_ID_A, "--port", "41234"])?
+    assert ok_args.bundle_dir == "/tmp/b"
+    assert ok_args.ant_id == SRV_ANT_ID_A
+    assert ok_args.requested_port == 41234u16
+    assert ok_args.target == x0x_app_store.wasm_policy.TARGET_WASM_WEB
+
+    // Missing required flags, unknown flags, unpaired archive/sha256, invalid port rejected
+    assert (try parse_helper_args([HELPER_FLAG, "--ant-id", SRV_ANT_ID_A])) is .Err(.InvalidArgs(_))
+    assert (try parse_helper_args([HELPER_FLAG, "--bundle-dir", "/tmp/b"])) is .Err(.InvalidArgs(_))
+    assert (try parse_helper_args([HELPER_FLAG, "--bundle-dir", "/tmp/b", "--ant-id", SRV_ANT_ID_A, "--bogus", "1"])) is .Err(.InvalidArgs(_))
+    assert (try parse_helper_args([HELPER_FLAG, "--bundle-dir", "/tmp/b", "--ant-id", SRV_ANT_ID_A, "--port", "70000"])) is .Err(.InvalidArgs(_))
+    assert (try parse_helper_args([HELPER_FLAG, "--bundle-dir", "/tmp/b", "--ant-id", SRV_ANT_ID_A, "--archive", "/tmp/a.tar.gz"])) is .Err(.InvalidArgs(_))
+
+    // MIME table
+    assert mime_type_for_path("app.wasm") == "application/wasm"
+    assert mime_type_for_path("index.html") == "text/html; charset=utf-8"
+    assert mime_type_for_path("page.HTM") == "text/html; charset=utf-8"
+    assert mime_type_for_path("app.js") == "text/javascript; charset=utf-8"
+    assert mime_type_for_path("mod.mjs") == "text/javascript; charset=utf-8"
+    assert mime_type_for_path("style.css") == "text/css; charset=utf-8"
+    assert mime_type_for_path("data.json") == "application/json"
+    assert mime_type_for_path("logo.png") == "image/png"
+    assert mime_type_for_path("icon.svg") == "image/svg+xml"
+    assert mime_type_for_path("img.webp") == "image/webp"
+    assert mime_type_for_path("font.woff2") == "font/woff2"
+    assert mime_type_for_path("blob.bin") == "application/octet-stream"
+
+    // Refuse wasm-wasi target and connectivity: "x0x" before serving
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live } {
+        let os = std.os.target()
+        let toy = ws_locate_toy_fixture()
+        assert !toy.is_empty()
+
+        let wasi_cfg = HelperCliArgs {
+            bundle_dir: toy.clone()
+            ant_id: SRV_ANT_ID_A
+            requested_port: 0u16
+            target: x0x_app_store.wasm_policy.TARGET_WASM_WASI
+        }
+        assert ws_expect_bind_err(wasi_cfg, os) is .RefusedTarget(_)
+
+        let x0x_dir = ws_temp_dir("wasm-srv-x0x")?
+        defer { let _ = try std.sys.Fs.remove_tree(x0x_dir.clone()) }
+        std.sys.Fs.write(std.path.join(x0x_dir, "wasm-app.json"), ws_str_bytes("{\"format_version\":1,\"entry\":\"index.html\",\"connectivity\":\"x0x\",\"declared_endpoints\":[]}"))?
+        std.sys.Fs.write(std.path.join(x0x_dir, "index.html"), ws_str_bytes("<h1>x0x</h1>"))?
+        let x0x_cfg = HelperCliArgs {
+            bundle_dir: x0x_dir.clone()
+            ant_id: SRV_ANT_ID_A
+            requested_port: 0u16
+        }
+        assert ws_expect_bind_err(x0x_cfg, os) == .X0xConnectivityRefused
+    }
+}
+
+// ============================================================================
+// 2. Real loopback HTTP hardening suite (COOP/COEP true + false, Host, methods,
+//    traversal, percent-encoding, query/fragment, Service-Worker, Sec-Fetch-Site,
+//    HEAD, post-load extra file, post-load symlink replacement, dual-stack & port conflict)
+// ============================================================================
+
+test "real loopback HTTP server enforces Host, methods, CSP, COOP/COEP, traversal, Service-Worker, Sec-Fetch-Site, HEAD, and post-load allowlist" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let os = std.os.target()
+        let root = ws_temp_dir("wasm-srv-live")?
+        defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
+
+        let bundle_coi = std.path.join(root, "bundle-coi")
+        std.sys.Fs.make_dir_all(bundle_coi.clone())?
+        std.sys.Fs.write(std.path.join(bundle_coi, "wasm-app.json"), ws_str_bytes("{\"format_version\":1,\"entry\":\"index.html\",\"connectivity\":\"none\",\"declared_endpoints\":[],\"cross_origin_isolated\":true,\"media\":[]}"))?
+        std.sys.Fs.write(std.path.join(bundle_coi, "index.html"), ws_str_bytes("<!doctype html><script src=\"./app.js\"></script>"))?
+        std.sys.Fs.write(std.path.join(bundle_coi, "app.js"), ws_str_bytes("window.ok = true;\n"))?
+        std.sys.Fs.write(std.path.join(bundle_coi, "app.wasm"), ws_min_wasm_bytes())?
+        std.sys.Fs.write(std.path.join(bundle_coi, "swap.txt"), ws_str_bytes("original"))?
+        let outside = std.path.join(root, "outside-secret.txt")
+        std.sys.Fs.write(outside.clone(), ws_str_bytes("TOP-SECRET"))?
+
+        let poller = std.sys.Poll.open()?
+        let waker = poller.waker(TOKEN_WAKE)?
+
+        let cfg = HelperCliArgs {
+            bundle_dir: bundle_coi.clone()
+            ant_id: SRV_ANT_ID_A
+            requested_port: 0u16
+        }
+        let srv = match try bind_and_prepare_server(cfg, os) {
+            .Ok(s) => s
+            .Err(err) => {
+                waker.release()
+                let _ = try std.sys.Poll.close(mut poller)
+                fail err
+            }
+        }
+        let port = srv.bound_port
+        let ipv6_bound = srv.ipv6_bound
+        let valid_host = "$SRV_ANT_HOST_A:$port"
+        assert srv.origin_url == "http://$valid_host/"
+        assert !srv.origin_url.contains("127.0.0.1")
+
+        // Blood 0.0.22's `win_net_bind_listen_sa` sets `SO_EXCLUSIVEADDRUSE` on Windows listeners,
+        // so `reuse_addr: true` still rejects conflicting active binds on Windows.
+        match try std.sys.Net.listen(
+            std.sys.SocketAddr.localhost_v6(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 },
+        ) {
+            .Ok(squat_fd) => {
+                let squat_port = std.sys.Net.local_port(squat_fd) ?? 0u16
+                if squat_port > 0u16 {
+                    // Only [::1]:squat_port is held (127.0.0.1:squat_port is free): server MUST refuse to start.
+                    let squat_cfg = HelperCliArgs {
+                        bundle_dir: bundle_coi.clone()
+                        ant_id: SRV_ANT_ID_A
+                        requested_port: squat_port
+                    }
+                    let squat_err = ws_expect_bind_err(squat_cfg, os)
+                    std.sys.Net.close_quiet(move squat_fd)
+                    assert squat_err is .PortConflict(_)
+                } else {
+                    std.sys.Net.close_quiet(move squat_fd)
+                }
+            }
+            .Err(_) => {}
+        }
+
+        // Port conflict on the bound fixed port MUST refuse to start (never move port).
+        let conflict_cfg = HelperCliArgs {
+            bundle_dir: bundle_coi.clone()
+            ant_id: SRV_ANT_ID_A
+            requested_port: port
+        }
+        assert ws_expect_bind_err(conflict_cfg, os) is .PortConflict(_)
+
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+
+        let cli1_res = scope {
+            let client_task = fork {
+                let stop_cli = stop_flag.share()
+                let waker_cli = waker.share()
+                // Always signal stop + wake on any early `?` or assertion exit so
+                // `serve_until_stopped` cannot hang until the job timeout.
+                defer ws_signal_stop_and_release(move stop_cli, move waker_cli)
+                let addr4 = std.sys.SocketAddr.localhost(port)
+
+                // 1. GET / -> 200 index.html, text/html; charset=utf-8, CSP + COOP/COEP + security headers
+                let (h_idx, b_idx) = ws_send_raw_http(addr4, "GET / HTTP/1.1\r\nHost: $valid_host\r\nSec-Fetch-Site: none\r\n\r\n")?
+                assert h_idx.starts_with("HTTP/1.1 200 OK\r\n")
+                assert h_idx.contains("Content-Type: text/html; charset=utf-8\r\n")
+                ws_assert_security_headers(h_idx, true)
+                assert (std.bytes.to_str(b_idx.view_of()) ?? "") == "<!doctype html><script src=\"./app.js\"></script>"
+
+                // Uppercase Host header is accepted (RFC 9110 case-insensitive host comparison)
+                let upper_host = "XJ4BNP4PAHH6UQKBIDPF3LRCEOYAGYNDSYLXVHFUCD7WD4QACWWQ.LOCALHOST:$port"
+                let (h_up, _) = ws_send_raw_http(addr4, "GET / HTTP/1.1\r\nHost: $upper_host\r\n\r\n")?
+                assert h_up.starts_with("HTTP/1.1 200 OK\r\n")
+                ws_assert_security_headers(h_up, true)
+
+                // Also verify ::1 serves the exact same app when IPv6 loopback is bound
+                if ipv6_bound {
+                    let addr6 = std.sys.SocketAddr.localhost_v6(port)
+                    let (h6, b6) = ws_send_raw_http(addr6, "GET /app.wasm HTTP/1.1\r\nHost: $valid_host\r\n\r\n")?
+                    assert h6.starts_with("HTTP/1.1 200 OK\r\n")
+                    assert b6 == ws_min_wasm_bytes()
+                }
+
+                // 2. GET /app.wasm -> 200 application/wasm + exact fixture bytes (and query/fragment stripped safely)
+                let (h_wasm, b_wasm) = ws_send_raw_http(addr4, "GET /app.wasm?v=1&x=../etc/passwd HTTP/1.1\r\nHost: $valid_host\r\nSec-Fetch-Site: same-origin\r\n\r\n")?
+                assert h_wasm.starts_with("HTTP/1.1 200 OK\r\n")
+                assert h_wasm.contains("Content-Type: application/wasm\r\n")
+                assert h_wasm.contains("Content-Length: 8\r\n")
+                ws_assert_security_headers(h_wasm, true)
+                assert b_wasm == ws_min_wasm_bytes()
+
+                // Fragment and root query do not change selected file
+                let (h_frag, b_frag) = ws_send_raw_http(addr4, "GET /index.html#../outside-secret.txt HTTP/1.1\r\nHost: $valid_host\r\n\r\n")?
+                assert h_frag.starts_with("HTTP/1.1 200 OK\r\n")
+                assert (std.bytes.to_str(b_frag.view_of()) ?? "") == "<!doctype html><script src=\"./app.js\"></script>"
+
+                let (h_qroot, b_qroot) = ws_send_raw_http(addr4, "GET /?path=../outside-secret.txt HTTP/1.1\r\nHost: $valid_host\r\n\r\n")?
+                assert h_qroot.starts_with("HTTP/1.1 200 OK\r\n")
+                assert (std.bytes.to_str(b_qroot.view_of()) ?? "") == "<!doctype html><script src=\"./app.js\"></script>"
+
+                // Partial/split TCP writes assemble cleanly
+                let pfd = std.sys.Net.connect(addr4, .Some(std.os.Timespec { sec: 3i64, nsec: 0i64 }))?
+                let part1 = ws_str_bytes("GET /app.js HTTP/1.1\r\nHo")
+                let part2 = ws_str_bytes("st: $valid_host\r\n\r\n")
+                let _ = try std.sys.Net.send(pfd, part1.view_of())
+                std.sys.Clock.sleep(std.time.millis(20))
+                let _ = try std.sys.Net.send(pfd, part2.view_of())
+                let _ = try std.sys.Net.shutdown_write(pfd)
+                let pbuf = std.bytes.Bytes.new()
+                loop {
+                    let pn = match try std.sys.Net.recv_upto(pfd, mut pbuf, 8192u64) {
+                        .Ok(c) => c
+                        .Err(_) => 0u64
+                    }
+                    if pn == 0u64 { break }
+                }
+                std.sys.Net.close_quiet(move pfd)
+                let p_str = std.bytes.to_str(pbuf.view_of()) ?? ""
+                assert p_str.starts_with("HTTP/1.1 200 OK\r\n")
+                assert p_str.contains("Content-Type: text/javascript; charset=utf-8\r\n")
+                assert p_str.contains("window.ok = true;")
+
+                // Oversized request headers (> 16 KiB) rejected with 431 + security headers
+                let big_hdr = std.bytes.Bytes.with_capacity(17_000u64)
+                big_hdr.push_str("GET / HTTP/1.1\r\nHost: $valid_host\r\nX-Pad: ")
+                for _ in 0..16_600u64 { big_hdr.push_byte('a') }
+                big_hdr.push_str("\r\n\r\n")
+                let big_req = std.bytes.to_str(big_hdr.view_of()) ?? ""
+                let (h_big, _) = ws_send_raw_http(addr4, big_req)?
+                assert h_big.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n")
+                ws_assert_security_headers(h_big, true)
+
+                // 3. HEAD /app.wasm -> 200, Content-Length: 8, empty body
+                let (h_head, b_head) = ws_send_raw_http(addr4, "HEAD /app.wasm HTTP/1.1\r\nHost: $valid_host\r\n\r\n")?
+                assert h_head.starts_with("HTTP/1.1 200 OK\r\n")
+                assert h_head.contains("Content-Length: 8\r\n")
+                assert b_head.is_empty()
+                ws_assert_security_headers(h_head, true)
+
+                // 4. Host mismatch refused with 421 + full security headers
+                let wrong_port = if port == 65_535u16 { 65_534u16 } else { port + 1u16 }
+                let bad_host_reqs: Vec<str> = [
+                    "GET / HTTP/1.1\r\n\r\n",                                                               // missing Host
+                    "GET / HTTP/1.1\r\nHost: $valid_host\r\nHost: $valid_host\r\n\r\n",                     // duplicate Host
+                    "GET / HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n",                                      // raw 127.0.0.1
+                    "GET / HTTP/1.1\r\nHost: [::1]:$port\r\n\r\n",                                          // raw [::1]
+                    "GET / HTTP/1.1\r\nHost: localhost:$port\r\n\r\n",                                      // bare localhost
+                    "GET / HTTP/1.1\r\nHost: evil.localhost:$port\r\n\r\n",                                 // wrong subdomain
+                    "GET / HTTP/1.1\r\nHost: $SRV_ANT_HOST_B:$port\r\n\r\n",                                // other ant_id label
+                    "GET / HTTP/1.1\r\nHost: $SRV_ANT_HOST_A:$wrong_port\r\n\r\n",                          // wrong port
+                    "GET / HTTP/1.1\r\nHost: $SRV_ANT_HOST_A\r\n\r\n",                                      // missing port
+                    "GET / HTTP/1.1\r\nHost: $SRV_ANT_HOST_A.:$port\r\n\r\n",                               // trailing dot
+                    "GET / HTTP/1.1\r\nHost: user@$valid_host\r\n\r\n",                                     // userinfo
+                ]
+                for req in bad_host_reqs {
+                    let (h_bad, _) = ws_send_raw_http(addr4, req)?
+                    assert h_bad.starts_with("HTTP/1.1 421 Misdirected Request\r\n")
+                    ws_assert_security_headers(h_bad, true)
+                }
+
+                // 5. POST and PUT -> 405 with Allow: GET, HEAD
+                for m in ["POST", "PUT", "DELETE", "OPTIONS"] {
+                    let (h_m, _) = ws_send_raw_http(addr4, "$m / HTTP/1.1\r\nHost: $valid_host\r\n\r\n")?
+                    assert h_m.starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
+                    assert h_m.contains("Allow: GET, HEAD\r\n")
+                    ws_assert_security_headers(h_m, true)
+                }
+
+                // 6. Service-Worker: script refused (403); Sec-Fetch-Site: cross-site / same-site / duplicate refused (403)
+                let (h_sw, _) = ws_send_raw_http(addr4, "GET /app.js HTTP/1.1\r\nHost: $valid_host\r\nService-Worker: script\r\n\r\n")?
+                assert h_sw.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                ws_assert_security_headers(h_sw, true)
+
+                for bad_sfs in ["cross-site", "same-site", "evil"] {
+                    let (h_sfs, _) = ws_send_raw_http(addr4, "GET / HTTP/1.1\r\nHost: $valid_host\r\nSec-Fetch-Site: $bad_sfs\r\n\r\n")?
+                    assert h_sfs.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                    ws_assert_security_headers(h_sfs, true)
+                }
+
+                let (h_dup_sfs, _) = ws_send_raw_http(addr4, "GET / HTTP/1.1\r\nHost: $valid_host\r\nSec-Fetch-Site: none\r\nSec-Fetch-Site: same-origin\r\n\r\n")?
+                assert h_dup_sfs.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                ws_assert_security_headers(h_dup_sfs, true)
+
+                // 6b. Transfer-Encoding, non-zero Content-Length, duplicate Content-Length -> 400; unsupported HTTP version -> 505
+                for bad_framing in [
+                    "GET / HTTP/1.1\r\nHost: $valid_host\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    "GET / HTTP/1.1\r\nHost: $valid_host\r\nContent-Length: 5\r\n\r\n",
+                    "GET / HTTP/1.1\r\nHost: $valid_host\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+                ] {
+                    let (h_fr, _) = ws_send_raw_http(addr4, bad_framing)?
+                    assert h_fr.starts_with("HTTP/1.1 400 Bad Request\r\n")
+                    ws_assert_security_headers(h_fr, true)
+                }
+
+                let (h_ver, _) = ws_send_raw_http(addr4, "GET / HTTP/2.0\r\nHost: $valid_host\r\n\r\n")?
+                assert h_ver.starts_with("HTTP/1.1 505 HTTP Version Not Supported\r\n")
+                ws_assert_security_headers(h_ver, true)
+
+                // 7. Traversal, backslash, NUL, encoded separators, mixed case, double-encoding -> 400
+                let bad_targets: Vec<str> = [
+                    "/../outside-secret.txt",
+                    "/%2e%2e%2foutside-secret.txt",
+                    "/%2E%2e/outside-secret.txt",
+                    "/%2e%2e/outside-secret.txt",
+                    "/%252e%252e%252foutside-secret.txt",
+                    "/a\\b",
+                    "/%5coutside-secret.txt",
+                    "/%5Coutside-secret.txt",
+                    "/app.wasm%00.html",
+                    "/%2findex.html",
+                    "//index.html",
+                ]
+                for tgt in bad_targets {
+                    let (h_t, b_t) = ws_send_raw_http(addr4, "GET $tgt HTTP/1.1\r\nHost: $valid_host\r\n\r\n")?
+                    assert h_t.starts_with("HTTP/1.1 400 Bad Request\r\n")
+                    assert !(std.bytes.to_str(b_t.view_of()) ?? "").contains("TOP-SECRET")
+                    ws_assert_security_headers(h_t, true)
+                }
+
+                // 8. File added AFTER bundle load is NOT served (404)
+                std.sys.Fs.write(std.path.join(bundle_coi, "late-added.txt"), ws_str_bytes("should-not-serve"))?
+                let (h_late, _) = ws_send_raw_http(addr4, "GET /late-added.txt HTTP/1.1\r\nHost: $valid_host\r\n\r\n")?
+                assert h_late.starts_with("HTTP/1.1 404 Not Found\r\n")
+                ws_assert_security_headers(h_late, true)
+
+                // 9. Post-load symlink replacement (on POSIX; on Windows tamper content) fails closed (403)
+                if os != .Windows {
+                    std.sys.Fs.remove(std.path.join(bundle_coi, "swap.txt"))?
+                    std.sys.Fs.symlink(outside.clone(), std.path.join(bundle_coi, "swap.txt"))?
+                } else {
+                    std.sys.Fs.write(std.path.join(bundle_coi, "swap.txt"), ws_str_bytes("tampered-after-load"))?
+                }
+                let (h_swap, b_swap) = ws_send_raw_http(addr4, "GET /swap.txt HTTP/1.1\r\nHost: $valid_host\r\n\r\n")?
+                assert h_swap.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                assert !(std.bytes.to_str(b_swap.view_of()) ?? "").contains("TOP-SECRET")
+                ws_assert_security_headers(h_swap, true)
+            }
+
+            serve_until_stopped(move srv, os, stop_flag, mut poller)
+            std.tasks.Task.join(move client_task)
+        }
+        waker.release()
+        cli1_res?
+
+        // 10. Separate bundle with cross_origin_isolated: false omits COOP/COEP headers
+        let bundle_nocoi = std.path.join(root, "bundle-nocoi")
+        std.sys.Fs.make_dir_all(bundle_nocoi.clone())?
+        std.sys.Fs.write(std.path.join(bundle_nocoi, "wasm-app.json"), ws_str_bytes("{\"format_version\":1,\"entry\":\"index.html\",\"connectivity\":\"none\",\"declared_endpoints\":[],\"cross_origin_isolated\":false,\"media\":[]}"))?
+        std.sys.Fs.write(std.path.join(bundle_nocoi, "index.html"), ws_str_bytes("<h1>no-coi</h1>"))?
+
+        let poller2 = std.sys.Poll.open()?
+        let waker2 = poller2.waker(TOKEN_WAKE)?
+        let srv2 = match try bind_and_prepare_server(HelperCliArgs {
+            bundle_dir: bundle_nocoi
+            ant_id: SRV_ANT_ID_B
+            requested_port: 0u16
+        }, os) {
+            .Ok(s) => s
+            .Err(err) => {
+                waker2.release()
+                let _ = try std.sys.Poll.close(mut poller2)
+                fail err
+            }
+        }
+        let port2 = srv2.bound_port
+        let host2 = "$SRV_ANT_HOST_B:$port2"
+        let stop2 = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop2)
+
+        let cli2_res = scope {
+            let cli2 = fork {
+                let stop2_cli = stop2.share()
+                let waker2_cli = waker2.share()
+                defer ws_signal_stop_and_release(move stop2_cli, move waker2_cli)
+                let (h2, _) = ws_send_raw_http(std.sys.SocketAddr.localhost(port2), "GET / HTTP/1.1\r\nHost: $host2\r\n\r\n")?
+                assert h2.starts_with("HTTP/1.1 200 OK\r\n")
+                ws_assert_security_headers(h2, false)
+            }
+            serve_until_stopped(move srv2, os, stop2, mut poller2)
+            std.tasks.Task.join(move cli2)
+        }
+        waker2.release()
+        cli2_res?
+    }
+}
+
+// ============================================================================
+// 3. Real-process test of `--wasm-serve-helper` (uses lightweight `--dev` helper
+//    entrypoint reusing `blood test`'s compiled objects so every CI leg finishes
+//    comfortably under the 30 s per-test timeout; `apps/app-store/smoke.py` also
+//    tests the full packaged `app-store` binary in `--wasm-serve-helper` mode)
+// ============================================================================
+
+priv fn ws_build_helper_binary(out_path: str, os: std.os.Os) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.test.Asserts } {
+    let repo_root = ws_locate_repo_root()
+    if repo_root.is_empty() {
+        std.test.fail_msg("could not locate workspace root for helper build")
+    }
+
+    let blood_prog = "blood"
+    let home = if os == .Windows {
+        std.sys.Env.var("USERPROFILE") ?? (std.sys.Env.var("HOME") ?? "")
+    } else {
+        std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    }
+    let exe = if os == .Windows { ".exe" } else { "" }
+    if !home.is_empty() {
+        let pinned = std.path.join(std.path.join(std.path.join(std.path.join(home, ".blood"), "toolchains"), "v0.0.22"), "blood$exe")
+        if (std.sys.Fs.exists(pinned) ?? false) {
+            blood_prog = pinned
+        }
+    }
+
+    let cmd = std.sys.Command {
+        program: blood_prog
+        args: ["build", "--dev", "x0x_app_store.wasm_serve_entry.main", "-o", out_path.clone()]
+        cwd: repo_root
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 22_000_000_000u64
+    }
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o
+        .Err(err) => {
+            std.test.fail_msg("failed to build x0x_app_store.wasm_serve_entry.main within 22 s: ${std.text.show(err.kind)}")
+            return ""
+        }
+    }
+    let ok_exit = out.status == .Code { code: 0u8 }
+    if !ok_exit {
+        std.test.fail_msg("blood build --dev x0x_app_store.wasm_serve_entry.main failed (${std.text.show(out.status)}): ${out.stderr}")
+        return ""
+    }
+    out_path.clone()
+}
+
+test "real built --wasm-serve-helper prints *.localhost readiness, serves toy fixture, touches no data dir/secrets, and exits cleanly on stdin EOF" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Clock.Live } {
+        let os = std.os.target()
+        let toy = ws_locate_toy_fixture()
+        assert !toy.is_empty()
+
+        let tmp = ws_temp_dir("wasm-srv-proc")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp.clone()) }
+
+        let exe = if os == .Windows { ".exe" } else { "" }
+        let bin_path = ws_build_helper_binary(std.path.join(tmp, "app-store-helper$exe"), os)
+        assert !bin_path.is_empty()
+
+        // Isolated empty HOME / APPDATA / XDG_DATA_HOME + decoy secret env var.
+        // Helper mode MUST NOT create any journal/data files and MUST NOT print secrets.
+        let fake_home = std.path.join(tmp, "fake-home")
+        std.sys.Fs.make_dir_all(fake_home.clone())?
+        let secret_val = "X0X_DECOY_SECRET_TOKEN_9f8e7d6c5b4a"
+        let child_env: Vec<str> = [
+            "HOME=$fake_home",
+            "USERPROFILE=$fake_home",
+            "XDG_DATA_HOME=$fake_home",
+            "APPDATA=$fake_home",
+            "LOCALAPPDATA=$fake_home",
+            "X0X_API_TOKEN=$secret_val",
+            "X0X_WALLET_SECRET=$secret_val",
+        ]
+        // Preserve PATH / SystemRoot on Windows and LD_LIBRARY_PATH (+ /usr/local/lib for wgpu) on Linux.
+        if std.sys.Env.var("PATH") is .Some(p) { child_env.push("PATH=$p") }
+        if std.sys.Env.var("SystemRoot") is .Some(sr) { child_env.push("SystemRoot=$sr") }
+        if std.sys.Env.var("SYSTEMROOT") is .Some(sr2) { child_env.push("SYSTEMROOT=$sr2") }
+        if std.sys.Env.var("WINDIR") is .Some(wd) { child_env.push("WINDIR=$wd") }
+        if std.sys.Env.var("windir") is .Some(wd2) { child_env.push("windir=$wd2") }
+        if os == .Linux {
+            let ld = match std.sys.Env.var("LD_LIBRARY_PATH") {
+                .Some(existing) => if existing.is_empty() { "/usr/local/lib" } else { "$existing:/usr/local/lib" }
+                .None => "/usr/local/lib"
+            }
+            child_env.push("LD_LIBRARY_PATH=$ld")
+        }
+
+        let cmd = std.sys.Command {
+            program: bin_path
+            args: [HELPER_FLAG, "--bundle-dir", toy, "--ant-id", SRV_ANT_ID_A, "--port", "0"]
+            cwd: tmp.clone()
+            env: .Some(move child_env)
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 0u64
+        }
+        let spawn_opts = std.sys.SpawnOptions.piped()
+        let child = std.sys.spawn_io(cmd, spawn_opts)?
+
+        let ready_opt = ws_wait_ready_line(mut child, 4_000u64)
+        let ready_raw = match ready_opt {
+            .Some(line) => line
+            .None => {
+                let err_buf = std.bytes.Bytes.new()
+                let _ = try child.read_stderr_within(mut err_buf, 200_000_000u64)
+                let err_txt = std.bytes.to_str(err_buf.view_of()) ?? ""
+                child.abort()
+                std.test.fail_msg("helper did not emit WASM_SERVE_READY within 4 s; stderr: $err_txt")
+                return
+            }
+        }
+        let first_line = ready_raw.trim()
+        assert first_line.starts_with(READY_PREFIX)
+        assert !first_line.contains("127.0.0.1")
+        assert !first_line.contains(secret_val)
+
+        let url_v: view str = first_line[READY_PREFIX.len()..first_line.len()]
+        let origin_url = "$url_v"
+        let bound_port = match try x0x_app_store.wasm_browser.validate_canonical_origin_url(origin_url) {
+            .Ok(p) => p
+            .Err(_) => {
+                child.abort()
+                std.test.fail_msg("helper emitted invalid canonical origin URL: $origin_url")
+                return
+            }
+        }
+        assert origin_url == "http://$SRV_ANT_HOST_A:$bound_port/"
+
+        // Issue real HTTP requests against the spawned helper process (without early-return leaks).
+        let addr = std.sys.SocketAddr.localhost(bound_port)
+        let host_hdr = "$SRV_ANT_HOST_A:$bound_port"
+
+        let r_root = try ws_send_raw_http(addr, "GET / HTTP/1.1\r\nHost: $host_hdr\r\n\r\n")
+        let r_wasm = try ws_send_raw_http(addr, "GET /app.wasm HTTP/1.1\r\nHost: $host_hdr\r\n\r\n")
+        let r_bad = try ws_send_raw_http(addr, "GET / HTTP/1.1\r\nHost: 127.0.0.1:$bound_port\r\n\r\n")
+
+        // Close stdin (simulating parent death / control pipe close) -> clean exit 0 within 3 s
+        child.close_stdin()
+        let exit_opt: Option<std.sys.Exit> = match try child.wait_within(3_000_000_000u64) {
+            .Ok(v) => v
+            .Err(_) => .None
+        }
+        let stderr_buf = std.bytes.Bytes.new()
+        let _ = try child.read_stderr_within(mut stderr_buf, 100_000_000u64)
+        let stderr_txt = try { stderr_buf.to_str()? } catch { _ => "" }
+
+        let exited_cleanly = match exit_opt {
+            .Some(exit_status) => {
+                let final_res = try child.close_exit()
+                exit_status == .Code { code: 0u8 } && final_res == .Ok(.Code { code: 0u8 })
+            }
+            .None => {
+                child.abort()
+                false
+            }
+        }
+
+        assert !stderr_txt.contains(secret_val)
+        assert exited_cleanly
+
+        let (h_root, b_root) = r_root?
+        assert h_root.starts_with("HTTP/1.1 200 OK\r\n")
+        assert h_root.contains("Content-Type: text/html; charset=utf-8\r\n")
+        ws_assert_security_headers(h_root, true)
+        assert (std.bytes.to_str(b_root.view_of())?).contains("app.js")
+
+        let (h_wasm, b_wasm) = r_wasm?
+        assert h_wasm.starts_with("HTTP/1.1 200 OK\r\n")
+        assert h_wasm.contains("Content-Type: application/wasm\r\n")
+        assert b_wasm == ws_min_wasm_bytes()
+
+        let (h_bad, _) = r_bad?
+        assert h_bad.starts_with("HTTP/1.1 421 Misdirected Request\r\n")
+
+        // Verify fake_home remained completely empty (no journal, no x0x data dir created)
+        let home_entries = std.sys.Fs.list(fake_home)?
+        assert home_entries.is_empty()
+    }
+}

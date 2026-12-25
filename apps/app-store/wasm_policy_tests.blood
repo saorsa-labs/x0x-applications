@@ -403,11 +403,13 @@ test "hostile schemes, syntax, wildcards, userinfo, CSP injection, paths, and ba
         "https://example.com\r",
         "https://example.com\t",
         "https://example.com'unsafe-eval'",
-        // Query and fragment
+        // Query and fragment (including RFC 7065 turn ?transport=..., rejected in v1.1)
         "https://example.com?foo=bar",
         "https://example.com/?foo=bar",
         "https://example.com#frag",
         "https://example.com/#frag",
+        "turn:turn.example.org:3478?transport=tcp",
+        "turns:turn.example.org:5349?transport=udp",
         // Paths other than empty or "/"
         "https://example.com/api",
         "https://example.com/ws/v1",
@@ -503,6 +505,10 @@ test "loopback, private, link-local, ULA, CGNAT, trailing-dot, non-canonical num
         "https://[::ffff:6440:0001]",
         "https://[::ffff:0.0.0.0]",
         "https://[::ffff:0177.0.0.1]",
+        // All IPv4-mapped IPv6 (::ffff:0:0/96) rejected unconditionally in v1.1, including public mapped IPv4
+        "https://[::ffff:8.8.8.8]",
+        "https://[::ffff:0808:0808]",
+        "https://[::ffff:1.1.1.1]",
         // Deprecated IPv4-compatible, IPv4-translated, and NAT64 private/loopback IPv6
         "https://[::127.0.0.1]",
         "https://[::7f00:1]",
@@ -573,6 +579,67 @@ test "build_csp emits exact amended spec CSP for empty connect-src, https/wss en
     let stun_only_json = "{\"format_version\":1,\"entry\":\"index.html\",\"connectivity\":\"external\",\"declared_endpoints\":[\"stun:stun.example.org:3478\",\"turns:turns.example.org:5349\"]}"
     let p_stun_only = parse_wasm_app_json(stun_only_json)?
     assert build_csp(p_stun_only) == expected_empty
+
+    // IP-literal https/wss CSP golden (documented in spec §5.2: parser emits canonical IP literals,
+    // though CSP3 host-source grammar fails closed on unmatched IP literals in browsers)
+    let ip_json = "{\"format_version\":1,\"entry\":\"index.html\",\"connectivity\":\"external\",\"declared_endpoints\":[\"https://8.8.8.8:443\",\"wss://[2001:4860:4860:0:0:0:0:8888]:8443\"]}"
+    let p_ip = parse_wasm_app_json(ip_json)?
+    let expected_ip_csp = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; media-src 'self' blob:; worker-src 'self'; connect-src 'self' https://8.8.8.8 wss://[2001:4860:4860::8888]:8443; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    assert build_csp(p_ip) == expected_ip_csp
+}
+
+test "build_csp defensively drops tainted or non-network hand-built endpoints and pretty-printed JSON parses cleanly" {
+    let expected_empty = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; media-src 'self' blob:; worker-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    let tainted = WasmAppPolicy {
+        format_version: 1
+        entry: "index.html"
+        connectivity: .External
+        declared_endpoints: [
+            CanonicalEndpoint {
+                scheme: .Https
+                kind: .Network
+                host: "evil.example"
+                port: .None
+                canonical: "https://evil.example; script-src 'unsafe-inline'"
+            }
+            CanonicalEndpoint {
+                scheme: .Https
+                kind: .Network
+                host: "evil2.example"
+                port: .None
+                canonical: "https://a.example, https://b.example"
+            }
+            CanonicalEndpoint {
+                scheme: .Stun
+                kind: .Network
+                host: "stun.example.org"
+                port: .Some(3478u16)
+                canonical: "stun:stun.example.org:3478"
+            }
+            CanonicalEndpoint {
+                scheme: .Https
+                kind: .Network
+                host: "ok.example.com"
+                port: .None
+                canonical: "https://ok.example.com"
+            }
+        ]
+        cross_origin_isolated: false
+        media: []
+    }
+    let csp = build_csp(tainted)
+    assert csp == "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; media-src 'self' blob:; worker-src 'self'; connect-src 'self' https://ok.example.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    assert !csp.contains("unsafe-inline")
+    assert !csp.contains("stun:")
+
+    // Pretty-printed JSON with spaces/newlines after colons parses cleanly.
+    let pretty = "{\n  \"format_version\": 1,\n  \"entry\": \"index.html\",\n  \"connectivity\": \"none\",\n  \"declared_endpoints\": [],\n  \"cross_origin_isolated\": true,\n  \"media\": [ \"camera\" ]\n}\n"
+    let parsed = parse_wasm_app_json(pretty)?
+    assert parsed.format_version == 1
+    assert parsed.entry == "index.html"
+    assert parsed.cross_origin_isolated
+    assert parsed.media == [.Camera]
+    assert build_csp(parsed) == expected_empty
 }
 
 // ============================================================================
@@ -941,55 +1008,61 @@ test "launch planner on macOS handles version < 14, runtime missing, origin prob
         }) is .Refuse { reason: .BrowserIsolationUnknown, .. }
     }
 
-    // macOS < 14 -> browser path
-    assert plan_launch(LaunchPlanInput {
-        bundle_target: TARGET_WASM_WEB
-        policy: pol.clone()
-        os: .MacOs
-        macos_major_version: 13u32
-        webview_runtime_present: true
-        windows_host_landed: false
-        macos_origin_probe: .Works
-        browser_isolation: .Pass
-        user_prefers_browser: false
-    }) == .SystemBrowser
+    // macOS < 14 -> browser path (§4.7 wins even under LocalhostFallback)
+    for probe in [MacOsOriginProbe.Works, MacOsOriginProbe.LocalhostFallback] {
+        for pref in [false, true] {
+            assert plan_launch(LaunchPlanInput {
+                bundle_target: TARGET_WASM_WEB
+                policy: pol.clone()
+                os: .MacOs
+                macos_major_version: 13u32
+                webview_runtime_present: true
+                windows_host_landed: false
+                macos_origin_probe: probe
+                browser_isolation: .Pass
+                user_prefers_browser: pref
+            }) == .SystemBrowser
 
-    assert plan_launch(LaunchPlanInput {
-        bundle_target: TARGET_WASM_WEB
-        policy: pol.clone()
-        os: .MacOs
-        macos_major_version: 13u32
-        webview_runtime_present: true
-        windows_host_landed: false
-        macos_origin_probe: .Works
-        browser_isolation: .Fail
-        user_prefers_browser: false
-    }) is .Refuse { reason: .BrowserIsolationFailed, .. }
+            assert plan_launch(LaunchPlanInput {
+                bundle_target: TARGET_WASM_WEB
+                policy: pol.clone()
+                os: .MacOs
+                macos_major_version: 13u32
+                webview_runtime_present: true
+                windows_host_landed: false
+                macos_origin_probe: probe
+                browser_isolation: .Fail
+                user_prefers_browser: pref
+            }) is .Refuse { reason: .BrowserIsolationFailed, .. }
+        }
+    }
 
-    // macOS 15 with runtime missing -> browser path
-    assert plan_launch(LaunchPlanInput {
-        bundle_target: TARGET_WASM_WEB
-        policy: pol.clone()
-        os: .MacOs
-        macos_major_version: 15u32
-        webview_runtime_present: false
-        windows_host_landed: false
-        macos_origin_probe: .Works
-        browser_isolation: .Pass
-        user_prefers_browser: false
-    }) == .SystemBrowser
+    // macOS 15 with runtime missing -> browser path (§4.7 wins even under LocalhostFallback)
+    for probe in [MacOsOriginProbe.Works, MacOsOriginProbe.LocalhostFallback] {
+        assert plan_launch(LaunchPlanInput {
+            bundle_target: TARGET_WASM_WEB
+            policy: pol.clone()
+            os: .MacOs
+            macos_major_version: 15u32
+            webview_runtime_present: false
+            windows_host_landed: false
+            macos_origin_probe: probe
+            browser_isolation: .Pass
+            user_prefers_browser: false
+        }) == .SystemBrowser
 
-    assert plan_launch(LaunchPlanInput {
-        bundle_target: TARGET_WASM_WEB
-        policy: pol
-        os: .MacOs
-        macos_major_version: 15u32
-        webview_runtime_present: false
-        windows_host_landed: false
-        macos_origin_probe: .Works
-        browser_isolation: .Fail
-        user_prefers_browser: false
-    }) is .Refuse { reason: .BrowserIsolationFailed, .. }
+        assert plan_launch(LaunchPlanInput {
+            bundle_target: TARGET_WASM_WEB
+            policy: pol.clone()
+            os: .MacOs
+            macos_major_version: 15u32
+            webview_runtime_present: false
+            windows_host_landed: false
+            macos_origin_probe: probe
+            browser_isolation: .Fail
+            user_prefers_browser: true
+        }) is .Refuse { reason: .BrowserIsolationFailed, .. }
+    }
 }
 
 // ============================================================================

@@ -10,6 +10,7 @@ import http.server
 import json
 import os
 import pathlib
+import socket
 import struct
 import subprocess
 import sys
@@ -23,6 +24,9 @@ import window_picture
 TOKEN = "app-store-smoke-token"
 AGENT_ID = "a1" * 32
 MACHINE_ID = "b1" * 32
+WASM_SMOKE_ANT_ID = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+WASM_SMOKE_HOST = "xj4bnp4pahh6uqkbidpf3lrceoyagyndsylxvhfucd7wd4qacwwq.localhost"
+WASM_SMOKE_SECRET = "X0X_SMOKE_DECOY_SECRET_8a7b6c5d"
 REQUIRED_PATHS = ("/health", "/agent")
 state_lock = threading.Lock()
 bad = []
@@ -192,6 +196,144 @@ def photograph(picture, run):
         run.wait()
 
 
+def send_raw_http(port, raw_req):
+    with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
+        sock.settimeout(3.0)
+        sock.sendall(raw_req.encode("ascii"))
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        chunks = []
+        while True:
+            try:
+                chunk = sock.recv(65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+    raw = b"".join(chunks)
+    sep = raw.find(b"\r\n\r\n")
+    if sep < 0:
+        return raw.decode("latin-1"), b""
+    return raw[: sep + 4].decode("latin-1"), raw[sep + 4 :]
+
+
+def check_wasm_serve_helper(program):
+    """Proves the real packaged app-store binary runs --wasm-serve-helper cleanly."""
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
+    toy_dir = repo_root / "fixtures" / "wasm-web-toy"
+    if not toy_dir.is_dir():
+        return [f"missing wasm-web-toy fixture at {toy_dir}"]
+
+    errs = []
+    with tempfile.TemporaryDirectory() as tmp:
+        fake_home = pathlib.Path(tmp, "fake-home")
+        fake_home.mkdir()
+        env = {
+            "HOME": str(fake_home),
+            "USERPROFILE": str(fake_home),
+            "XDG_DATA_HOME": str(fake_home),
+            "APPDATA": str(fake_home),
+            "LOCALAPPDATA": str(fake_home),
+            "X0X_API_TOKEN": WASM_SMOKE_SECRET,
+            "X0X_WALLET_SECRET": WASM_SMOKE_SECRET,
+        }
+        for key in ("PATH", "SystemRoot", "SYSTEMROOT", "WINDIR", "windir", "LD_LIBRARY_PATH"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+
+        proc = subprocess.Popen(
+            [
+                program,
+                "--wasm-serve-helper",
+                "--bundle-dir",
+                str(toy_dir),
+                "--ant-id",
+                WASM_SMOKE_ANT_ID,
+                "--port",
+                "0",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=tmp,
+            env=env,
+        )
+        ready_line = ""
+        stderr_txt = ""
+        try:
+            # Bounded wait for single readiness line (never hang)
+            line_box = []
+
+            def read_line():
+                if proc.stdout is not None:
+                    line_box.append(proc.stdout.readline().decode("utf-8", errors="replace"))
+
+            reader = threading.Thread(target=read_line, daemon=True)
+            reader.start()
+            reader.join(timeout=5.0)
+            if not line_box or not line_box[0]:
+                errs.append("wasm-serve-helper did not emit WASM_SERVE_READY within 5s")
+            else:
+                ready_line = line_box[0].strip()
+                prefix = f"WASM_SERVE_READY http://{WASM_SMOKE_HOST}:"
+                if not ready_line.startswith(prefix) or not ready_line.endswith("/"):
+                    errs.append(f"unexpected readiness line: {ready_line!r}")
+                elif "127.0.0.1" in ready_line or WASM_SMOKE_SECRET in ready_line:
+                    errs.append("readiness line leaked 127.0.0.1 or secret")
+                else:
+                    port = int(ready_line[len(prefix) : -1])
+                    host_hdr = f"{WASM_SMOKE_HOST}:{port}"
+                    h_idx, b_idx = send_raw_http(port, f"GET / HTTP/1.1\r\nHost: {host_hdr}\r\n\r\n")
+                    if not h_idx.startswith("HTTP/1.1 200 OK\r\n"):
+                        errs.append(f"wasm-serve-helper GET / failed: {h_idx[:80]!r}")
+                    if "Content-Security-Policy: default-src 'none';" not in h_idx:
+                        errs.append("wasm-serve-helper missing CSP header")
+                    if "Cross-Origin-Opener-Policy: same-origin\r\n" not in h_idx:
+                        errs.append("wasm-serve-helper missing COOP header")
+                    if "Server:" in h_idx:
+                        errs.append("wasm-serve-helper emitted Server banner")
+                    if b"app.js" not in b_idx:
+                        errs.append("wasm-serve-helper GET / missing app.js reference")
+
+                    h_wasm, b_wasm = send_raw_http(port, f"GET /app.wasm HTTP/1.1\r\nHost: {host_hdr}\r\n\r\n")
+                    if not h_wasm.startswith("HTTP/1.1 200 OK\r\n") or b_wasm != b"\x00asm\x01\x00\x00\x00":
+                        errs.append("wasm-serve-helper GET /app.wasm mismatch")
+
+                    h_bad, _ = send_raw_http(port, f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                    if not h_bad.startswith("HTTP/1.1 421 Misdirected Request\r\n"):
+                        errs.append(f"wasm-serve-helper failed to reject 127.0.0.1 Host: {h_bad[:80]!r}")
+
+            if proc.stdin is not None:
+                proc.stdin.close()
+            try:
+                code = proc.wait(timeout=5.0)
+                if code != 0:
+                    errs.append(f"wasm-serve-helper exited with code {code} on stdin EOF")
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3.0)
+                errs.append("wasm-serve-helper did not exit within 5s after stdin EOF")
+            if proc.stderr is not None:
+                stderr_txt = proc.stderr.read().decode("utf-8", errors="replace")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3.0)
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+
+        if WASM_SMOKE_SECRET in stderr_txt:
+            errs.append("wasm-serve-helper leaked decoy secret to stderr")
+        if list(fake_home.iterdir()):
+            errs.append("wasm-serve-helper created files in isolated HOME")
+    return errs
+
+
 def main():
     program = str(pathlib.Path(sys.argv[1]).resolve())
     out = pathlib.Path(sys.argv[2]).resolve()
@@ -216,15 +358,17 @@ def main():
             with state_lock:
                 bad.append("passive --picture mode created app-store state directory")
 
+    helper_failures = check_wasm_serve_helper(program)
     with state_lock:
         for required in REQUIRED_PATHS:
             if required not in seen:
                 bad.append(f"never requested {required}")
+        bad.extend(helper_failures)
         failures = list(dict.fromkeys(bad))
         seen_count = len(seen)
     if failures:
         sys.exit("smoke failed:\n  " + "\n  ".join(failures))
-    print(f"smoke passed: {seen_count} paths read, bare /health verified, all GET; picture at {picture}")
+    print(f"smoke passed: {seen_count} paths read, bare /health verified, all GET, --wasm-serve-helper verified; picture at {picture}")
 
 
 main()
