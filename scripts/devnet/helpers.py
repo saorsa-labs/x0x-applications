@@ -295,7 +295,7 @@ def cmd_setup_cluster(dev_dir: str, rev_dir: str, con_dir: str, topic: str) -> i
     return 0
 
 
-def cmd_run_runner(runner_bin: str, spec_path: str, out_path: str, devnet_manifest: str) -> int:
+def cmd_run_runner(runner_bin: str, spec_path: str, out_path: str, devnet_manifest: str, *extra_args: str) -> int:
     # Extract the Anvil devnet test wallet key in memory ONLY for the child process.
     # Never print, log, or copy the key or manifest.
     manifest = json.load(open(devnet_manifest, "r", encoding="utf-8"))
@@ -317,7 +317,7 @@ def cmd_run_runner(runner_bin: str, spec_path: str, out_path: str, devnet_manife
     child_env["X0X_DEVNET_PROOF_OPT_IN"] = "1"
     child_env["SECRET_KEY"] = wallet_key
 
-    proc = subprocess.run([runner_bin, "--spec", spec_path, "--out", out_path], env=child_env)
+    proc = subprocess.run([runner_bin, *extra_args, "--spec", spec_path, "--out", out_path], env=child_env)
     return proc.returncode
 
 
@@ -325,20 +325,34 @@ def cmd_redact_file(src_path: str, dst_path: str, *secret_files: str) -> int:
     secrets = []
     for sf in secret_files:
         if not sf or not os.path.isfile(sf):
-            continue
-        raw = open(sf, "r", encoding="utf-8", errors="replace").read().strip()
+            print(f"redact-file failed: expected secret file missing: {sf!r}", file=sys.stderr)
+            return 1
+        try:
+            raw = open(sf, "r", encoding="utf-8", errors="replace").read().strip()
+        except OSError as exc:
+            print(f"redact-file failed: could not read secret file {sf!r}: {exc}", file=sys.stderr)
+            return 1
         if sf.endswith(".json"):
             try:
                 obj = json.loads(raw)
-                evm = obj.get("evm") or {}
-                for cand in (evm.get("wallet_private_key"), obj.get("wallet_private_key")):
-                    if isinstance(cand, str) and len(cand) >= 16:
-                        secrets.append(cand)
-                        if cand.startswith("0x"):
-                            secrets.append(cand[2:])
-            except Exception:
-                pass
-        elif len(raw) >= 8:
+            except Exception as exc:
+                print(f"redact-file failed: unparseable manifest JSON {sf!r}: {exc}", file=sys.stderr)
+                return 1
+            evm = obj.get("evm") or {}
+            found_key = False
+            for cand in (evm.get("wallet_private_key"), obj.get("wallet_private_key")):
+                if isinstance(cand, str) and len(cand) >= 16:
+                    secrets.append(cand)
+                    if cand.startswith("0x"):
+                        secrets.append(cand[2:])
+                    found_key = True
+            if not found_key:
+                print(f"redact-file failed: manifest {sf!r} yielded no wallet key", file=sys.stderr)
+                return 1
+        else:
+            if len(raw) < 8:
+                print(f"redact-file failed: secret file {sf!r} yielded secret shorter than 8 chars", file=sys.stderr)
+                return 1
             secrets.append(raw)
 
     text = open(src_path, "r", encoding="utf-8", errors="replace").read()
@@ -348,9 +362,16 @@ def cmd_redact_file(src_path: str, dst_path: str, *secret_files: str) -> int:
     text = re.sub(r"(?i)(Wallet key:\s*)\S+", r"\1[REDACTED]", text)
     text = re.sub(r"(?i)(SECRET_KEY=)\S+", r"\1[REDACTED]", text)
     tmp_dst = f"{dst_path}.redact.tmp.{os.getpid()}"
-    with open(tmp_dst, "w", encoding="utf-8") as out_f:
-        out_f.write(text)
-    os.replace(tmp_dst, dst_path)
+    try:
+        with open(tmp_dst, "w", encoding="utf-8") as out_f:
+            out_f.write(text)
+        os.replace(tmp_dst, dst_path)
+    except Exception:
+        try:
+            os.unlink(tmp_dst)
+        except OSError:
+            pass
+        raise
     return 0
 
 
@@ -390,6 +411,15 @@ REQUIRED_REPORT_BOOLS = (
     "hostile_sandboxed_denied_real_con_token_and_port",
     "crash_probe_recorded",
     "crash_history_warning_reported",
+    "neg_unconfirmed_dm_and_incident_no_send",
+    "neg_incident_report_secret_refused",
+    "neg_stranger_gating_honest",
+    "dm_consumer_to_dev_delivered_and_receipt_ok",
+    "neg_reused_logical_id_409",
+    "neg_accept_once_leaves_not_trusted",
+    "dm_dev_reply_read_via_history",
+    "incident_report_delivered_verbatim_clean",
+    "neg_queued_offline_send_cancels",
 )
 
 
@@ -401,7 +431,7 @@ def cmd_verify_report(report_path: str) -> int:
     failed = [k for k in REQUIRED_REPORT_BOOLS if report.get(k) is not True]
     if failed:
         print(
-            f"runner-report.json failed required Slice 6a assertions: {', '.join(failed)} "
+            f"runner-report.json failed required Slice 6b assertions: {', '.join(failed)} "
             f"(error={report.get('error')!r})",
             file=sys.stderr,
         )
