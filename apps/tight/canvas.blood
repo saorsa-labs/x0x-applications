@@ -1,0 +1,226 @@
+/// Block-level CRDT Shared Project Canvas (A10 scratch store, 32 KiB block cap, 400ms save debounce, writer provenance).
+namespace x0x_tight.canvas
+
+pub const MAX_BLOCK_BYTES: u64 = 32768
+pub const SAVE_DEBOUNCE_MS: u64 = 400
+pub const MAX_SELF_KEYED_BYTES: u64 = 262144
+
+@derive(Copy, Eq, Show)
+pub enum SyncState { Synced, Dirty { pending_ms: u64 } }
+
+pub fn SyncState.label(s: SyncState) -> str {
+    match s {
+        .Synced => "Synced"
+        .Dirty { pending_ms } => "Saving (${pending_ms}ms)"
+    }
+}
+
+pub fn SyncState.is_dirty(s: SyncState) -> bool {
+    match s {
+        .Synced => false
+        .Dirty { .. } => true
+    }
+}
+
+pub struct CanvasBlock {
+    pub id: str
+    pub title: str
+    pub body: str
+    pub provenance: x0x_tight.model.WriterProvenance
+    pub rev: u64
+    pub updated_by: str
+    pub editing_peer: str
+}
+
+@derive(Eq, Show)
+pub struct ConflictBanner {
+    pub block_id: str
+    pub updated_by: str
+    pub summary: str
+}
+
+pub struct CanvasDoc {
+    pub store_name: str = "scratch"
+    pub title: str = "Launch Runbook Canvas"
+    pub blocks: Vec<CanvasBlock> = []
+    pub selected_block: u64 = 0
+    pub draft_body: str = ""
+    pub sync: SyncState = .Synced
+    pub conflict: Option<ConflictBanner> = .None
+    pub next_block_seq: u64 = 10
+}
+
+/// Sanitizes network text (keeping space/tab/newline, dropping control & BiDi/BOM chars) and clamps UTF-8 length to MAX_BLOCK_BYTES.
+pub fn clamp_block_body(body: str) -> str {
+    let out = ""
+    for c in body.chars() {
+        let control = (c < 32 && c != 9 && c != 10) || (c >= 127 && c < 160)
+        let bidi_bom = (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) || c == 0xfeff
+        if control || bidi_bom { continue }
+        let cb: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        if out.len() + cb > MAX_BLOCK_BYTES { break }
+        std.text.push_scalar(mut out, c)
+    }
+    out.trim()
+}
+
+/// Selects block index `idx`, committing any pending debounce on block-switch and loading its body into `draft_body`.
+pub fn CanvasDoc.select_block(mut d: CanvasDoc, idx: u64) {
+    if idx < d.blocks.len() {
+        d.sync = .Synced
+        d.selected_block = idx
+        d.draft_body = d.blocks[idx].body.clone()
+    }
+}
+
+/// Appends a new CRDT block to the canvas, sanitizing and clamping its body to MAX_BLOCK_BYTES.
+pub fn CanvasDoc.add_block(mut d: CanvasDoc, title: str, body: str, move writer: x0x_tight.model.WriterProvenance) -> bool {
+    let clean_title = x0x_tight.model.clean_to(title, 64)
+    if clean_title.is_empty() { return false }
+    let clean_body = clamp_block_body(body)
+    let id = "blk-${d.next_block_seq}"
+    d.next_block_seq += 1
+    let who = writer.author_or_unknown()
+    d.blocks.push(CanvasBlock {
+        id
+        title: clean_title
+        body: clean_body.clone()
+        provenance: writer
+        rev: 1
+        updated_by: who
+        editing_peer: ""
+    })
+    d.selected_block = d.blocks.len() - 1
+    d.draft_body = clean_body
+    d.sync = .Dirty { pending_ms: SAVE_DEBOUNCE_MS }
+    true
+}
+
+/// Edits the currently selected block's body and arms the 400ms save debounce timer.
+pub fn CanvasDoc.edit_selected_body(mut d: CanvasDoc, body: str) {
+    if d.selected_block >= d.blocks.len() { return }
+    let clamped = clamp_block_body(body)
+    d.draft_body = clamped.clone()
+    d.blocks[d.selected_block].body = clamped
+    d.blocks[d.selected_block].rev += 1
+    d.blocks[d.selected_block].updated_by = "Maya Lin"
+    d.blocks[d.selected_block].provenance = .Verified { agent: "Maya Lin" }
+    d.sync = .Dirty { pending_ms: SAVE_DEBOUNCE_MS }
+}
+
+/// Advances the debounced save timer by `elapsed_ms`. Returns `true` when it transitions from Dirty to Synced.
+pub fn CanvasDoc.tick_debounce(mut d: CanvasDoc, elapsed_ms: u64) -> bool {
+    match d.sync {
+        .Synced => false
+        .Dirty { pending_ms } => {
+            if elapsed_ms >= pending_ms {
+                d.sync = .Synced
+                true
+            } else {
+                d.sync = .Dirty { pending_ms: pending_ms - elapsed_ms }
+                false
+            }
+        }
+    }
+}
+
+/// Immediately flushes debounced edits to Synced state (e.g. on blur or explicit Sync Now).
+pub fn CanvasDoc.mark_synced(mut d: CanvasDoc) {
+    d.sync = .Synced
+}
+
+/// Applies a remote CRDT KV update; surfaces a visible conflict banner instead of silently swallowing concurrent LWW edits.
+pub fn CanvasDoc.apply_remote_update(
+    mut d: CanvasDoc,
+    block_id: str,
+    remote_body: str,
+    updated_by: str,
+    move provenance: x0x_tight.model.WriterProvenance,
+) -> bool {
+    let clean_who = if provenance.is_verified() {
+        x0x_tight.model.clean_to(updated_by, 32)
+    } else {
+        "Unknown writer"
+    }
+    if clean_who.is_empty() { clean_who = "Unknown writer" }
+    let clamped = clamp_block_body(remote_body)
+    for i in 0..d.blocks.len() {
+        if d.blocks[i].id == block_id {
+            let local_dirty = d.sync.is_dirty() && d.selected_block == i
+            d.blocks[i].body = clamped.clone()
+            d.blocks[i].provenance = provenance
+            d.blocks[i].rev += 1
+            d.blocks[i].updated_by = clean_who.clone()
+            if d.selected_block == i {
+                if local_dirty {
+                    d.conflict = .Some(ConflictBanner {
+                        block_id: block_id.clone()
+                        updated_by: clean_who.clone()
+                        summary: "Updated by $clean_who while you edited"
+                    })
+                } else {
+                    d.draft_body = clamped
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Dismisses the active conflict banner.
+pub fn CanvasDoc.dismiss_conflict(mut d: CanvasDoc) {
+    d.conflict = .None
+}
+
+/// Total UTF-8 bytes stored across all canvas blocks (compared against 256 KiB SelfKeyed cap).
+pub fn CanvasDoc.total_bytes(d: CanvasDoc) -> u64 {
+    let total: u64 = 0
+    for b in d.blocks {
+        total += b.body.len()
+    }
+    total
+}
+
+/// Sample fictional Shared Project CRDT Canvas for offline demo startup.
+pub fn CanvasDoc.demo() -> CanvasDoc {
+    let first_body = "1. Hydrate once on startup, then consume /ws deltas.\n2. Subscribe explicitly to public Space topics.\n3. Reconcile only affected resources on resync / WS 1013."
+    CanvasDoc {
+        store_name: "scratch"
+        title: "Launch Runbook Canvas"
+        blocks: [
+            CanvasBlock {
+                id: "blk-1"
+                title: "Push Architecture Checklist"
+                body: first_body.clone()
+                provenance: .Verified { agent: "Sora Takahashi" }
+                rev: 4
+                updated_by: "Sora Takahashi"
+                editing_peer: ""
+            },
+            CanvasBlock {
+                id: "blk-2"
+                title: "Rider Scratch Store Notes"
+                body: "AI riders read/write only `scratch` (32 KiB/block cap, 400ms commit debounce)."
+                provenance: .Verified { agent: "Atlas-Reviewer" }
+                rev: 2
+                updated_by: "Atlas-Reviewer"
+                editing_peer: "Atlas-Reviewer"
+            },
+            CanvasBlock {
+                id: "blk-3"
+                title: "Field Telemetry Snippet"
+                body: "Relay mirror observed 0 dropped envelopes over local loopback test."
+                provenance: x0x_tight.model.WriterProvenance.from_raw(.Unsigned)
+                rev: 1
+                updated_by: "Unknown writer"
+                editing_peer: ""
+            },
+        ]
+        selected_block: 0
+        draft_body: first_body
+        sync: .Synced
+        conflict: .None
+        next_block_seq: 10
+    }
+}
