@@ -2581,18 +2581,120 @@ static int32_t run_handle_to_completion(
     }
 }
 
+static bool is_safe_ascii_canary_rel_w(const WCHAR *rel)
+{
+    if (rel == NULL || rel[0] == L'\0') {
+        return false;
+    }
+    for (size_t i = 0u; rel[i] != L'\0'; ++i) {
+        WCHAR c = rel[i];
+        /* Require strictly printable ASCII without spaces, quotes, wildcards, '/', or ':' so
+         * ANSI/OEM CRT utilities (findstr.exe) never mangle or glob the relative argument under
+         * any Windows code page (including when data_dir contains CJK or other non-ASCII chars). */
+        if (c <= 0x20u || c >= 0x7Fu || c == L'"' || c == L'\'' ||
+            c == L'*' || c == L'?' || c == L':' || c == L'/') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool path_is_equal_ci_w(const WCHAR *a, const WCHAR *b)
+{
+    size_t alen = wcslen(a);
+    size_t blen = wcslen(b);
+    if (alen != blen) {
+        return false;
+    }
+    for (size_t i = 0u; i < alen; ++i) {
+        if (ascii_lower_w(a[i]) != ascii_lower_w(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Proves from the host process before launching findstr.exe that `<data_dir_final>\<rel_path>`
+ * is strictly ASCII and resolves via Win32 relative-path normalization to the exact real
+ * file at `expected_file_w` inside `probe_root_final` (no reparse points or hard links).
+ * Prevents a mismatched relative path from making the negative or LPAC canaries pass vacuously. */
+static int32_t verify_relative_canary_target_w(
+    const WCHAR *data_dir_final,
+    const WCHAR *rel_path,
+    const WCHAR *expected_file_w,
+    const WCHAR *probe_root_final,
+    DWORD *out_winerr)
+{
+    if (out_winerr != NULL) {
+        *out_winerr = ERROR_SUCCESS;
+    }
+    if (!is_safe_ascii_canary_rel_w(rel_path)) {
+        return X0X_WIN_ERR_UNSAFE_PATH;
+    }
+    WCHAR combined[X0X_MAX_EXT_PATH_CHARS + 2u];
+    if (!join_win_paths_limit_w(data_dir_final, rel_path, X0X_MAX_EXT_PATH_CHARS,
+                                combined, sizeof(combined) / sizeof(combined[0]))) {
+        return X0X_WIN_ERR_UNSAFE_PATH;
+    }
+    WCHAR normalized[X0X_MAX_EXT_PATH_CHARS + 2u];
+    DWORD n = GetFullPathNameW(
+        combined, (DWORD)(sizeof(normalized) / sizeof(normalized[0])), normalized, NULL);
+    if (n == 0u || n >= (DWORD)(sizeof(normalized) / sizeof(normalized[0])) || n > X0X_MAX_PATH_CHARS) {
+        if (out_winerr != NULL) {
+            *out_winerr = (n == 0u) ? GetLastError() : ERROR_FILENAME_EXCED_RANGE;
+        }
+        return X0X_WIN_ERR_UNSAFE_PATH;
+    }
+
+    HANDLE hTarget = INVALID_HANDLE_VALUE;
+    WCHAR actual_final[X0X_MAX_PATH_CHARS + 2u];
+    int32_t rc = open_verified_handle_w(
+        normalized, 0u, false, true, probe_root_final,
+        &hTarget, actual_final, sizeof(actual_final) / sizeof(actual_final[0]), out_winerr);
+    if (hTarget != INVALID_HANDLE_VALUE) {
+        CloseHandle(hTarget);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+
+    HANDLE hExpected = INVALID_HANDLE_VALUE;
+    WCHAR expected_final[X0X_MAX_PATH_CHARS + 2u];
+    rc = open_verified_handle_w(
+        expected_file_w, 0u, false, true, probe_root_final,
+        &hExpected, expected_final, sizeof(expected_final) / sizeof(expected_final[0]), out_winerr);
+    if (hExpected != INVALID_HANDLE_VALUE) {
+        CloseHandle(hExpected);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+
+    if (!path_is_equal_ci_w(actual_final, expected_final)) {
+        return X0X_WIN_ERR_PROBE_FAILED;
+    }
+    return 0;
+}
+
 static int32_t run_canary_for_mode_w(
     uint32_t mode,
     const WCHAR *findstr_exe,
     const WCHAR *data_dir,
-    const WCHAR *allowed_file,
-    const WCHAR *outside_file,
-    const WCHAR *all_app_pkg_file,
+    const WCHAR *allowed_rel,
+    const WCHAR *outside_rel,
+    const WCHAR *all_app_pkg_rel,
     char *reason_out, size_t reason_cap)
 {
     static const char *POS_TOKEN = "X0X_CANARY_ALLOW_OK";
     static const char *NEG_SECRET = "X0X_CANARY_OUTSIDE_SECRET_9A";
     static const char *LPAC_SECRET = "X0X_CANARY_ALLAPPPKG_SECRET_9A";
+
+    if (!is_safe_ascii_canary_rel_w(allowed_rel) ||
+        !is_safe_ascii_canary_rel_w(outside_rel) ||
+        (all_app_pkg_rel != NULL && !is_safe_ascii_canary_rel_w(all_app_pkg_rel))) {
+        snprintf(reason_out, reason_cap, "canary relative path failed ASCII validation");
+        return X0X_WIN_ERR_UNSAFE_PATH;
+    }
 
     LONG seq = InterlockedIncrement(&g_probe_seq);
     WCHAR profile[X0X_MAX_PROFILE_CHARS + 1u];
@@ -2620,7 +2722,9 @@ static int32_t run_canary_for_mode_w(
         return X0X_WIN_ERR_IO;
     }
 
-    /* 1. Positive canary: findstr.exe reads allowed_file inside private data dir */
+    /* 1. Positive canary: findstr.exe reads allowed_rel (`allowed.txt`) from cwd = data_dir.
+     *    ASCII relative paths keep findstr's ANSI/OEM CRT argv independent of non-ASCII/CJK
+     *    characters in the probe root while Win32 resolves them against the UTF-16 PEB CWD. */
     {
         WCHAR pos_cmd[1024];
         size_t p = 0u;
@@ -2631,7 +2735,7 @@ static int32_t run_canary_for_mode_w(
             cmd_append_char(pos_cmd, 1024u, &p, L' ') &&
             cmd_append_quoted_arg(pos_cmd, 1024u, &p, L"X0X_CANARY_ALLOW_OK", false) &&
             cmd_append_char(pos_cmd, 1024u, &p, L' ') &&
-            cmd_append_quoted_arg(pos_cmd, 1024u, &p, allowed_file, true);
+            cmd_append_quoted_arg(pos_cmd, 1024u, &p, allowed_rel, true);
         if (!ok) {
             snprintf(reason_out, reason_cap, "failed to build positive canary command");
             goto cleanup_profile;
@@ -2665,7 +2769,8 @@ static int32_t run_canary_for_mode_w(
         }
     }
 
-    /* 2. Negative canary: findstr.exe MUST be denied reading outside_file and secret MUST NOT appear */
+    /* 2. Negative canary: findstr.exe MUST be denied reading outside_rel (`..\outside.secret`)
+     *    and secret MUST NOT appear. */
     {
         WCHAR neg_cmd[1024];
         size_t p = 0u;
@@ -2676,7 +2781,7 @@ static int32_t run_canary_for_mode_w(
             cmd_append_char(neg_cmd, 1024u, &p, L' ') &&
             cmd_append_quoted_arg(neg_cmd, 1024u, &p, L"X0X_CANARY_OUTSIDE_SECRET_9A", false) &&
             cmd_append_char(neg_cmd, 1024u, &p, L' ') &&
-            cmd_append_quoted_arg(neg_cmd, 1024u, &p, outside_file, true);
+            cmd_append_quoted_arg(neg_cmd, 1024u, &p, outside_rel, true);
         if (!ok) {
             snprintf(reason_out, reason_cap, "failed to build negative canary command");
             goto cleanup_profile;
@@ -2713,10 +2818,11 @@ static int32_t run_canary_for_mode_w(
     }
 
     /* 3. ALL_APPLICATION_PACKAGES (S-1-15-2-1) boundary canary:
-     *    - LPAC mode: findstr.exe MUST be DENIED reading all_app_pkg_file (proving LPAC opt-out).
-     *    - AppContainer mode: findstr.exe MUST SUCCEED reading all_app_pkg_file (positive control
+     *    - LPAC mode: findstr.exe MUST be DENIED reading all_app_pkg_rel
+     *      (`..\allapppkg\allapppkg.secret`, proving LPAC opt-out).
+     *    - AppContainer mode: findstr.exe MUST SUCCEED reading all_app_pkg_rel (positive control
      *      proving the S-1-15-2-1 canary file and parent dir are genuinely readable by plain AC). */
-    if (all_app_pkg_file != NULL) {
+    if (all_app_pkg_rel != NULL) {
         WCHAR lpac_cmd[1024];
         size_t p = 0u;
         bool ok =
@@ -2726,7 +2832,7 @@ static int32_t run_canary_for_mode_w(
             cmd_append_char(lpac_cmd, 1024u, &p, L' ') &&
             cmd_append_quoted_arg(lpac_cmd, 1024u, &p, L"X0X_CANARY_ALLAPPPKG_SECRET_9A", false) &&
             cmd_append_char(lpac_cmd, 1024u, &p, L' ') &&
-            cmd_append_quoted_arg(lpac_cmd, 1024u, &p, all_app_pkg_file, true);
+            cmd_append_quoted_arg(lpac_cmd, 1024u, &p, all_app_pkg_rel, true);
         if (!ok) {
             snprintf(reason_out, reason_cap, "failed to build ALL_APPLICATION_PACKAGES canary command");
             goto cleanup_profile;
@@ -2894,7 +3000,10 @@ int32_t x0x_win_sandbox_probe(
         goto cleanup_probe;
     }
 
-    prc = ensure_dir_no_reparse_w(data_dir, probe_root_final, NULL, 0u);
+    WCHAR data_dir_final[X0X_MAX_PATH_CHARS + 2u];
+    data_dir_final[0] = L'\0';
+    prc = ensure_dir_no_reparse_w(data_dir, probe_root_final, data_dir_final,
+                                  sizeof(data_dir_final) / sizeof(data_dir_final[0]));
     if (prc == 0) {
         prc = ensure_dir_no_reparse_w(all_app_pkg_dir, probe_root_final, NULL, 0u);
     }
@@ -2992,11 +3101,47 @@ int32_t x0x_win_sandbox_probe(
         }
     }
 
+    /* Pass strictly ASCII relative paths from cwd = data_dir_final to findstr.exe so its
+     * ANSI/OEM CRT argv conversion never corrupts non-ASCII/CJK probe parent directories.
+     * Verify from the host process first that each relative path resolves to the exact real
+     * canary file so negative/LPAC checks can never pass vacuously. */
+    static const WCHAR *CANARY_ALLOWED_REL = L"allowed.txt";
+    static const WCHAR *CANARY_OUTSIDE_REL = L"..\\outside.secret";
+    static const WCHAR *CANARY_ALL_APP_PKG_REL = L"..\\allapppkg\\allapppkg.secret";
+    {
+        DWORD v_err = ERROR_SUCCESS;
+        int32_t vrc = verify_relative_canary_target_w(
+            data_dir_final, CANARY_ALLOWED_REL, allowed_file, probe_root_final, &v_err);
+        if (vrc != 0) {
+            write_diag_rc_or_winerr("positive canary relative path resolution check failed", vrc, v_err,
+                                    diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            out_mode = vrc;
+            goto cleanup_probe;
+        }
+        vrc = verify_relative_canary_target_w(
+            data_dir_final, CANARY_OUTSIDE_REL, outside_file, probe_root_final, &v_err);
+        if (vrc != 0) {
+            write_diag_rc_or_winerr("negative canary relative path resolution check failed", vrc, v_err,
+                                    diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            out_mode = vrc;
+            goto cleanup_probe;
+        }
+        vrc = verify_relative_canary_target_w(
+            data_dir_final, CANARY_ALL_APP_PKG_REL, all_app_pkg_file, probe_root_final, &v_err);
+        if (vrc != 0) {
+            write_diag_rc_or_winerr("allapppkg canary relative path resolution check failed", vrc, v_err,
+                                    diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            out_mode = vrc;
+            goto cleanup_probe;
+        }
+    }
+
     /* 1. Try LPAC first */
     char lpac_reason[256];
     lpac_reason[0] = '\0';
-    if (run_canary_for_mode_w(X0X_WIN_MODE_LPAC, findstr_exe, data_dir, allowed_file, outside_file,
-                              all_app_pkg_file, lpac_reason, sizeof(lpac_reason)) == 0) {
+    if (run_canary_for_mode_w(X0X_WIN_MODE_LPAC, findstr_exe, data_dir_final,
+                              CANARY_ALLOWED_REL, CANARY_OUTSIDE_REL, CANARY_ALL_APP_PKG_REL,
+                              lpac_reason, sizeof(lpac_reason)) == 0) {
         write_diag_str("windows-lpac canary passed", diag_ptr, diag_len, diag_written_ptr, diag_written_len);
         out_mode = (int32_t)X0X_WIN_MODE_LPAC;
         goto cleanup_probe;
@@ -3006,8 +3151,9 @@ int32_t x0x_win_sandbox_probe(
      *    outside-negative, and S-1-15-2-1 positive-control canaries */
     char ac_reason[256];
     ac_reason[0] = '\0';
-    if (run_canary_for_mode_w(X0X_WIN_MODE_APPCONTAINER, findstr_exe, data_dir, allowed_file, outside_file,
-                              all_app_pkg_file, ac_reason, sizeof(ac_reason)) == 0) {
+    if (run_canary_for_mode_w(X0X_WIN_MODE_APPCONTAINER, findstr_exe, data_dir_final,
+                              CANARY_ALLOWED_REL, CANARY_OUTSIDE_REL, CANARY_ALL_APP_PKG_REL,
+                              ac_reason, sizeof(ac_reason)) == 0) {
         char msg[384];
         snprintf(msg, sizeof(msg), "windows-appcontainer canary passed (lpac failed: %s)", lpac_reason);
         write_diag_str(msg, diag_ptr, diag_len, diag_written_ptr, diag_written_len);

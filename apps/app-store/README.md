@@ -291,8 +291,10 @@
       targeted `/usr/bin/bwrap` AppArmor profile guidance rather than disabling system restrictions).
     - **Windows:** statically linked C11 Win32 AppContainer/LPAC shim in `packages/x0x_win_sandbox/`
       (`packages/x0x_base` stays 100% FFI-free; zero sidecar `.exe`). Runs a live canary self-test
-      (`x0x_win_sandbox.probe`, ephemeral `x0x.probe.*` profile + stock `System32\findstr.exe`)
-      before every launch: tries **LPAC** (`windows-lpac`) first, falls back ONLY to verified
+      (`x0x_win_sandbox.probe`, ephemeral `x0x.probe.*` profile + stock `System32\findstr.exe`
+      invoked with host-verified ASCII relative paths from the UTF-16 probe `data` CWD so
+      Latin/CJK/non-ASCII user profile directories are independent of the Windows ANSI/OEM code
+      page) before every launch: tries **LPAC** (`windows-lpac`) first, falls back ONLY to verified
       zero-capability plain **AppContainer** (`windows-appcontainer`) if LPAC fails its canary AND
       plain AppContainer passes positive, outside-negative, and `S-1-15-2-1` canaries, and fails
       closed if neither passes (NEVER unsandboxed). `spawn` requires a verified `ProbeOutcome`,
