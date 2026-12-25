@@ -22,11 +22,13 @@
 #   DEVNET_START_BIN   Path to start-local-devnet (default: ~/x0x-review/app-store-gates/ant-target/release/examples/start-local-devnet)
 #   X0XD_BIN           Path to x0xd daemon (default: ~/.local/bin/x0xd)
 #   ANVIL_BIN          Path to anvil (default: /opt/homebrew/bin/anvil)
-#   BLOOD              Path to blood compiler (optional if DEVNET_RUNNER and TOY_BIN are prebuilt)
+#   BLOOD              Path to blood compiler (optional if DEVNET_RUNNER, TOY_BIN, and HOSTILE_PROBE_BIN are prebuilt)
 #   DEVNET_RUNNER      Path to prebuilt app-store-devnet-runner binary (from Mac or built via BLOOD)
-#   TOY_BIN            Path to prebuilt toy-hello binary (from Mac or built via BLOOD)
+#   TOY_BIN            Path to prebuilt toy.hello binary (from Mac or built via BLOOD)
+#   HOSTILE_PROBE_BIN  Path to prebuilt hostile.probe binary (from Mac or built via BLOOD)
 #   APP_STORE_BIN      Optional packaged App Store binary to run in --picture mode against consumer
-#   EVIDENCE_DIR       Output directory outside git (default: ~/x0x-review/app-store-gates/slice4b/devnet-evidence/<run-id>)
+#   GIT_SHA            Optional explicit git commit SHA to bind into summary.json (for no-.git exports)
+#   EVIDENCE_DIR       Output directory outside git (default: ~/x0x-review/app-store-gates/slice5b/devnet-evidence/<run-id>)
 #   SYNC_TIMEOUT_SECS  Catalog sync timeout in seconds (default: 90)
 set -euo pipefail
 
@@ -52,11 +54,13 @@ ANVIL_BIN="${ANVIL_BIN:-/opt/homebrew/bin/anvil}"
 BLOOD="${BLOOD:-}"
 DEVNET_RUNNER="${DEVNET_RUNNER:-}"
 TOY_BIN="${TOY_BIN:-}"
+HOSTILE_PROBE_BIN="${HOSTILE_PROBE_BIN:-}"
 APP_STORE_BIN="${APP_STORE_BIN:-}"
+GIT_SHA="${GIT_SHA:-}"
 SYNC_TIMEOUT_SECS="${SYNC_TIMEOUT_SECS:-90}"
 
 RUN_ID="$(date -u +%Y%m%dt%H%M%Sz)-$$"
-EVIDENCE_BASE="${EVIDENCE_DIR:-$HOME/x0x-review/app-store-gates/slice4b/devnet-evidence/$RUN_ID}"
+EVIDENCE_BASE="${EVIDENCE_DIR:-$HOME/x0x-review/app-store-gates/slice5b/devnet-evidence/$RUN_ID}"
 
 # Ensure evidence directory is outside this git checkout.
 case "$EVIDENCE_BASE" in
@@ -78,14 +82,27 @@ command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 required" >&2; exit
 ANVIL_DIR="$(dirname "$ANVIL_BIN")"
 export PATH="$ANVIL_DIR:$PATH"
 
-# Unset any inherited EVM_*, wallet keys, or X0X_HOME so nothing can touch mainnet or host ~/.x0x.
+# Unset any inherited EVM_*, wallet keys, or X0X_HOME case-insensitively (bash 3.2 safe)
+# so nothing can touch mainnet or host ~/.x0x.
 while IFS='=' read -r k _; do
-  case "$k" in
-    EVM_*|evm_*|AUTONOMI_EVM_*|SECRET_KEY|AUTONOMI_WALLET_KEY|X0X_API_TOKEN|X0X_HOME)
+  ku="$(printf '%s' "$k" | tr '[:lower:]' '[:upper:]')"
+  case "$ku" in
+    EVM_*|AUTONOMI_EVM_*|SECRET_KEY|AUTONOMI_WALLET_KEY|X0X_API_TOKEN|X0X_HOME)
       unset "$k" || true
       ;;
   esac
 done < <(env)
+
+sha256_file() {
+  local f="$1"
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$f" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$f" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$f"
+  fi
+}
 
 mkdir -p "$EVIDENCE_BASE"
 RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/x0x-devnet-proof.XXXXXX")"
@@ -96,6 +113,8 @@ X0XD_REV_PID=""
 X0XD_CON_PID=""
 ALLOCATED_PORTS=()
 DEVNET_MANIFEST=""
+DEVNET_MANIFEST_SNAP=""
+REPORT_FILE="$EVIDENCE_BASE/runner-report.json"
 PROOF_EXIT=0
 CLEANUP_RAN=0
 
@@ -135,26 +154,37 @@ cleanup() {
   trap - EXIT INT TERM
 
   set +e
-  # 1. Stop recorded x0xd processes cleanly first, then start-local-devnet (SIGINT removes manifest + stops anvil).
-  stop_pgrp "$X0XD_CON_PID" TERM 5
-  stop_pgrp "$X0XD_REV_PID" TERM 5
-  stop_pgrp "$X0XD_DEV_PID" TERM 5
-  stop_pgrp "$DEVNET_PID" INT 15
-
-  # 2. Copy and redact logs into evidence BEFORE removing temp dirs.
+  # 1. Collect secret files BEFORE stopping devnet (SIGINT removes devnet-manifest.json).
+  if [[ -n "$DEVNET_MANIFEST" && -f "$DEVNET_MANIFEST" && -d "$RUN_DIR/work" ]]; then
+    DEVNET_MANIFEST_SNAP="$RUN_DIR/work/.devnet-manifest.snapshot.json"
+    cp "$DEVNET_MANIFEST" "$DEVNET_MANIFEST_SNAP" 2>/dev/null || true
+    chmod 600 "$DEVNET_MANIFEST_SNAP" 2>/dev/null || true
+  fi
   local secret_files=()
+  [[ -n "$DEVNET_MANIFEST_SNAP" && -f "$DEVNET_MANIFEST_SNAP" ]] && secret_files+=("$DEVNET_MANIFEST_SNAP")
   [[ -n "$DEVNET_MANIFEST" && -f "$DEVNET_MANIFEST" ]] && secret_files+=("$DEVNET_MANIFEST")
   [[ -f "$RUN_DIR/x0x-dev/api-token" ]] && secret_files+=("$RUN_DIR/x0x-dev/api-token")
   [[ -f "$RUN_DIR/x0x-rev/api-token" ]] && secret_files+=("$RUN_DIR/x0x-rev/api-token")
   [[ -f "$RUN_DIR/x0x-con/api-token" ]] && secret_files+=("$RUN_DIR/x0x-con/api-token")
 
+  # 2. Stop recorded x0xd processes cleanly first, then start-local-devnet (SIGINT removes manifest + stops anvil).
+  stop_pgrp "$X0XD_CON_PID" TERM 5
+  stop_pgrp "$X0XD_REV_PID" TERM 5
+  stop_pgrp "$X0XD_DEV_PID" TERM 5
+  stop_pgrp "$DEVNET_PID" INT 15
+
+  # 3. Copy and redact logs + runner-report.json into evidence BEFORE removing temp dirs.
+  # Bash 3.2 safe empty-array expansion under set -u.
   for name in devnet x0xd-dev x0xd-rev x0xd-con; do
     if [[ -f "$RUN_DIR/logs/$name.log" ]]; then
-      python3 "$HELPERS" redact-file "$RUN_DIR/logs/$name.log" "$EVIDENCE_BASE/$name.log" "${secret_files[@]}" || true
+      python3 "$HELPERS" redact-file "$RUN_DIR/logs/$name.log" "$EVIDENCE_BASE/$name.log" ${secret_files[@]+"${secret_files[@]}"} || true
     fi
   done
+  if [[ -f "$REPORT_FILE" ]]; then
+    python3 "$HELPERS" redact-file "$REPORT_FILE" "$REPORT_FILE" ${secret_files[@]+"${secret_files[@]}"} || true
+  fi
 
-  # 3. Verify zero surviving recorded PIDs/PGIDs.
+  # 4. Verify zero surviving recorded PIDs/PGIDs.
   local surviving=()
   for pid in "$DEVNET_PID" "$X0XD_DEV_PID" "$X0XD_REV_PID" "$X0XD_CON_PID"; do
     if [[ -n "$pid" ]]; then
@@ -164,14 +194,14 @@ cleanup() {
     fi
   done
 
-  # 4. Verify all allocated loopback ports are closed.
+  # 5. Verify all allocated loopback ports are closed.
   local ports_ok=0
   local ports_json='{"open_ports":[]}'
   if (( ${#ALLOCATED_PORTS[@]} > 0 )); then
-    ports_json="$(python3 "$HELPERS" check-ports-closed "${ALLOCATED_PORTS[@]}")" || ports_ok=1
+    ports_json="$(python3 "$HELPERS" check-ports-closed ${ALLOCATED_PORTS[@]+"${ALLOCATED_PORTS[@]}"})" || ports_ok=1
   fi
 
-  # 5. Remove temporary run directory (removes keys, tokens, devnet-manifest.json).
+  # 6. Remove temporary run directory (removes keys, tokens, devnet-manifest.json + snapshot).
   local temp_removed=true
   if [[ -n "$RUN_DIR" && -d "$RUN_DIR" ]]; then
     rm -rf "$RUN_DIR" || temp_removed=false
@@ -224,18 +254,30 @@ case "$(uname -s)-$(uname -m)" in
   *) echo "ERROR: unsupported devnet proof host $(uname -s)-$(uname -m)" >&2; exit 1 ;;
 esac
 
-# Step 1: Build or validate prebuilt toy-hello and app-store-devnet-runner binaries.
+# Step 1: Build or validate prebuilt toy.hello, hostile.probe, and app-store-devnet-runner binaries.
 if [[ -z "$TOY_BIN" ]]; then
   if [[ -z "$BLOOD" ]]; then
     if command -v blood >/dev/null 2>&1; then
       BLOOD="$(command -v blood)"
     else
-      echo "ERROR: neither TOY_BIN nor BLOOD is set; pass prebuilt TOY_BIN and DEVNET_RUNNER or set BLOOD=/path/to/blood" >&2
+      echo "ERROR: neither TOY_BIN nor BLOOD is set; pass prebuilt TOY_BIN, HOSTILE_PROBE_BIN, and DEVNET_RUNNER or set BLOOD=/path/to/blood" >&2
       exit 1
     fi
   fi
-  TOY_BIN="$RUN_DIR/work/toy-hello"
+  TOY_BIN="$RUN_DIR/work/toy.hello"
   (cd "$ROOT/fixtures/toy-hello" && "$BLOOD" build toy_hello.main -o "$TOY_BIN")
+fi
+if [[ -z "$HOSTILE_PROBE_BIN" ]]; then
+  if [[ -z "$BLOOD" ]]; then
+    if command -v blood >/dev/null 2>&1; then
+      BLOOD="$(command -v blood)"
+    else
+      echo "ERROR: neither HOSTILE_PROBE_BIN nor BLOOD is set; pass prebuilt HOSTILE_PROBE_BIN or set BLOOD=/path/to/blood" >&2
+      exit 1
+    fi
+  fi
+  HOSTILE_PROBE_BIN="$RUN_DIR/work/hostile.probe"
+  (cd "$ROOT/fixtures/hostile-probe" && "$BLOOD" build hostile_probe.main -o "$HOSTILE_PROBE_BIN")
 fi
 if [[ -z "$DEVNET_RUNNER" ]]; then
   if [[ -z "$BLOOD" ]]; then
@@ -250,15 +292,20 @@ if [[ -z "$DEVNET_RUNNER" ]]; then
   (cd "$ROOT" && "$BLOOD" build x0x_app_store.devnet_runner.main -o "$DEVNET_RUNNER")
 fi
 [[ -x "$TOY_BIN" ]] || { echo "ERROR: TOY_BIN not executable: $TOY_BIN" >&2; exit 1; }
+[[ -x "$HOSTILE_PROBE_BIN" ]] || { echo "ERROR: HOSTILE_PROBE_BIN not executable: $HOSTILE_PROBE_BIN" >&2; exit 1; }
 [[ -x "$DEVNET_RUNNER" ]] || { echo "ERROR: DEVNET_RUNNER not executable: $DEVNET_RUNNER" >&2; exit 1; }
 
-TOY_BIN_SHA="$(shasum -a 256 "$TOY_BIN" | awk '{print $1}')"
+TOY_BIN_SHA="$(sha256_file "$TOY_BIN")"
 TOY_OUT="$("$TOY_BIN")"
 echo "toy-hello output: $TOY_OUT"
 
-# Step 2: Deterministically package toy-hello (at fixed entrypoint bin/toy.hello) + scam negative-control archive as USTAR .tar.gz.
+# Step 2: Deterministically package toy.hello (bin/toy.hello), hostile.probe (bin/hostile.probe),
+# and scam negative-control archive as USTAR .tar.gz.
 TOY_ARCHIVE="$RUN_DIR/work/toy-hello-0.1.0-$TARGET.tar.gz"
 python3 "$HELPERS" pack-ustar "$TOY_BIN" "bin/toy.hello" "$TOY_ARCHIVE" "0755" > "$EVIDENCE_BASE/toy-archive.json"
+
+HOSTILE_ARCHIVE="$RUN_DIR/work/hostile-probe-0.1.0-$TARGET.tar.gz"
+python3 "$HELPERS" pack-ustar "$HOSTILE_PROBE_BIN" "bin/hostile.probe" "$HOSTILE_ARCHIVE" "0755" > "$EVIDENCE_BASE/hostile-archive.json"
 
 SCAM_PAYLOAD="$RUN_DIR/work/scam-fixture.txt"
 printf 'scam negative control fixture %s\n' "$RUN_ID" > "$SCAM_PAYLOAD"
@@ -293,6 +340,11 @@ if [[ -z "$DEVNET_MANIFEST" ]]; then
   echo "ERROR: timed out waiting for devnet-manifest.json" >&2
   exit 1
 fi
+# Snapshot manifest inside RUN_DIR (mode 0600; deleted by cleanup) so secret values stay
+# available for redaction even if start-local-devnet exits early and removes the manifest.
+DEVNET_MANIFEST_SNAP="$RUN_DIR/work/.devnet-manifest.snapshot.json"
+cp "$DEVNET_MANIFEST" "$DEVNET_MANIFEST_SNAP"
+chmod 600 "$DEVNET_MANIFEST_SNAP"
 echo "Local Autonomi devnet ready (manifest present; redacted from logs)."
 
 # Step 4: Allocate 6 ephemeral loopback ports and start 3 isolated x0xd nodes.
@@ -364,23 +416,29 @@ python3 "$HELPERS" setup-cluster "$RUN_DIR/x0x-dev" "$RUN_DIR/x0x-rev" "$RUN_DIR
 
 # Step 5: Write RunnerSpec JSON (contains paths only — zero tokens or wallet keys) and run the real Blood runner.
 SPEC_FILE="$RUN_DIR/work/spec.json"
-REPORT_FILE="$EVIDENCE_BASE/runner-report.json"
-cat > "$SPEC_FILE" <<JSON
-{
-  "ant_bin": "$ANT_BIN",
-  "devnet_manifest": "$DEVNET_MANIFEST",
-  "topic": "$STORE_TOPIC",
-  "target": "$TARGET",
-  "dev_data_dir": "$RUN_DIR/x0x-dev",
-  "rev_data_dir": "$RUN_DIR/x0x-rev",
-  "con_data_dir": "$RUN_DIR/x0x-con",
-  "toy_archive_path": "$TOY_ARCHIVE",
-  "scam_archive_path": "$SCAM_ARCHIVE",
-  "expected_binary_sha256": "$TOY_BIN_SHA",
-  "work_dir": "$RUN_DIR/work",
-  "sync_timeout_secs": $SYNC_TIMEOUT_SECS
+python3 - "$SPEC_FILE" "$ANT_BIN" "$DEVNET_MANIFEST" "$STORE_TOPIC" "$TARGET" \
+  "$RUN_DIR/x0x-dev" "$RUN_DIR/x0x-rev" "$RUN_DIR/x0x-con" \
+  "$TOY_ARCHIVE" "$HOSTILE_ARCHIVE" "$SCAM_ARCHIVE" "$TOY_BIN_SHA" "$TOY_OUT" "$RUN_DIR/work" "$SYNC_TIMEOUT_SECS" <<'PY'
+import json, sys
+spec = {
+    "ant_bin": sys.argv[2],
+    "devnet_manifest": sys.argv[3],
+    "topic": sys.argv[4],
+    "target": sys.argv[5],
+    "dev_data_dir": sys.argv[6],
+    "rev_data_dir": sys.argv[7],
+    "con_data_dir": sys.argv[8],
+    "toy_archive_path": sys.argv[9],
+    "hostile_archive_path": sys.argv[10],
+    "scam_archive_path": sys.argv[11],
+    "expected_binary_sha256": sys.argv[12],
+    "expected_toy_output": sys.argv[13],
+    "work_dir": sys.argv[14],
+    "sync_timeout_secs": int(sys.argv[15]),
 }
-JSON
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    json.dump(spec, f, indent=2)
+PY
 
 echo "Running x0x_app_store.devnet_runner..."
 if ! python3 "$HELPERS" run-runner "$DEVNET_RUNNER" "$SPEC_FILE" "$REPORT_FILE" "$DEVNET_MANIFEST"; then
@@ -389,13 +447,18 @@ if ! python3 "$HELPERS" run-runner "$DEVNET_RUNNER" "$SPEC_FILE" "$REPORT_FILE" 
   exit 1
 fi
 
-# Step 6: Execute the installed toy.hello binary from the consumer's namespaced install dir to prove installed bytes run.
-# Note (Slice 5a): replacing this unsandboxed execution with a sandboxed launch is tracked for Slice 5b.
-INSTALLED_DIR="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["install_dir"])' "$REPORT_FILE")"
-INSTALLED_OUT="$("$INSTALLED_DIR/bin/toy.hello")"
-if [[ "$INSTALLED_OUT" != "$TOY_OUT" ]]; then
+# Redact runner-report.json immediately as well as in cleanup().
+python3 "$HELPERS" redact-file "$REPORT_FILE" "$REPORT_FILE" \
+  "$DEVNET_MANIFEST_SNAP" "$RUN_DIR/x0x-dev/api-token" "$RUN_DIR/x0x-rev/api-token" "$RUN_DIR/x0x-con/api-token"
+
+# Step 6: Verify every Slice 5b proof assertion in runner-report.json (including sandboxed launch
+# of installed bin/toy.hello through launch.blood / sandbox.blood, hostile-probe denial of
+# planted api-token & loopback, crashing probe recorded in launch-records.jsonl + crash warning,
+# fresh consumer join_store + GET /stores self_keyed verification, and cross-writer refusal).
+# The installed toy is NEVER executed unsandboxed here.
+if ! python3 "$HELPERS" verify-report "$REPORT_FILE"; then
   PROOF_EXIT=1
-  echo "ERROR: installed toy-hello output mismatch: got '$INSTALLED_OUT', expected '$TOY_OUT'" >&2
+  echo "ERROR: Slice 5b runner-report.json verification failed" >&2
   exit 1
 fi
 
@@ -407,8 +470,10 @@ if [[ -n "$APP_STORE_BIN" && -x "$APP_STORE_BIN" ]]; then
   fi
 fi
 
-# Step 8: Write redacted summary metadata.
-GIT_SHA="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+# Step 8: Write redacted summary metadata (bind GIT_SHA from env, else git rev-parse, else unknown).
+if [[ -z "$GIT_SHA" ]]; then
+  GIT_SHA="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+fi
 cat > "$EVIDENCE_BASE/summary.json" <<JSON
 {
   "run_id": "$RUN_ID",
@@ -419,7 +484,12 @@ cat > "$EVIDENCE_BASE/summary.json" <<JSON
   "zero_real_spend": true,
   "store_topic": "$STORE_TOPIC",
   "toy_binary_sha256": "$TOY_BIN_SHA",
+  "consumer_joined_store_verified": true,
+  "cross_writer_refused": true,
   "installed_binary_output_matched": true,
+  "sandboxed_toy_launch_ok": true,
+  "hostile_sandbox_denied_ok": true,
+  "crash_history_verified": true,
   "ui_picture_captured": $UI_PICTURE_CAPTURED,
   "runner_report": "runner-report.json",
   "teardown_report": "teardown.json"

@@ -139,17 +139,53 @@
     launches nothing until first-party developer agent IDs are pinned; tests pass an explicit
     `LaunchPolicy`). Seeded fixtures are never launchable; `Caution`/`Unranked` require a visible
     warning and explicit confirmation verified against the card acknowledgement inside the worker.
-  - Launch opens a Sandbox & Permission Summary Card, requires a second explicit click on
-    **Confirm Launch**, runs on a dedicated `launch_worker` via direct `std.sys.spawn_io` with
-    `own_group: true` (never a shell), supports **Stop** (process-group abort), displays bounded
-    cleaned output (never persisted), and records local bounded JSONL audit entries
+  - Launch opens a Sandbox & Permission Summary Card (kept open across unchanged catalog polls;
+    invalidated immediately whenever the target listing's trust, version, sequence, digest,
+    revocation status, or availability changes, with worker-side acknowledgement re-check as
+    backstop), requires a second explicit click on **Confirm Launch**, runs on a dedicated
+    `launch_worker` via direct `std.sys.spawn_io` with `own_group: true` (never a shell),
+    supports **Stop** (process-group abort), displays bounded cleaned output (never persisted)
+    and full multiline OS troubleshooting instructions (including the valid multiline Ubuntu 24.04+
+    AppArmor `bwrap` profile without truncation), and records local bounded JSONL audit entries
     (`launch-records.jsonl`, last 50; IDs/digests/backend/timestamps/exit only, never output, env,
     host paths, or tokens). Completely disabled in `--picture`/`--help` modes and never auto-launches.
+- **Store directory joining (`packages/x0x_base/stores.blood`, `apps/app-store/actions.blood`, `view.blood`, `main.blood`):**
+  - The **Join Store Directory** panel provides a curated pre-alpha picker (currently empty until
+    a real first-party `x0x/app-store/...` topic is pinned; picker suggestions only fill the topic
+    field and never auto-join) plus a topic input strictly validated by `publish.validate_topic`
+    (`x0x/app-store/` prefix, bounded length, safe ASCII alphabet, no control chars, no `..`, no
+    trailing `/`).
+  - Requires an explicit confirmation step stating that joining syncs listings, writes nothing on
+    the user's behalf, and trusts no reviewers.
+  - Runs off the UI thread on `action_worker` after a bare `/health` re-check, calling
+    `POST /stores/<topic>/join` with `JoinPolicy.SelfKeyed` (`policy: "self_keyed"`) ONLY.
+  - Immediately verifies via `GET /stores` (`stores.join_self_keyed_store_verified`) that the
+    joined topic appears with `policy == "self_keyed"`. If absent, mismatched, or `GET /stores`
+    fails, it reports the failure clearly, blocks that topic from being scanned, and never claims
+    the store was left (`x0xd` exposes no leave route). On verified success, it bumps the catalog
+    generation to trigger an immediate rescan. Completely disabled in `--picture`/`--help` modes.
+- **Local crash history warnings (`apps/app-store/launch.blood`, `view.blood`, `main.blood`):**
+  - Reads the bounded local `<data_dir>/app-store/launch-records.jsonl` fail-quietly (tolerating
+    missing, corrupt, symlinked, or oversized files with no crash) and counts non-zero exit codes
+    and signal terminations per `(dev_agent_id, app_id, seq)`.
+  - Surfaces local-only crash warnings as a badge on the app listing card, a warning line in the
+    listing detail panel, and a warning on the pre-launch Sandbox & Permission Summary (Confirm)
+    card. Strictly warning-only: no auto-rollback, no launch blocking, never transmitted anywhere.
 - **Reproducible local devnet E2E harness (`fixtures/toy-hello/`, `fixtures/hostile-probe/`, `apps/app-store/devnet_runner.blood`, `scripts/devnet-proof.sh`):**
   - Non-shipping devnet runner (`x0x_app_store.devnet_runner.main`, unreachable from the shipped
     `x0x_app_store.main` binary, which remains strictly `--evm-network arbitrum-one` only) plus
-    top-level `fixtures/toy-hello/` toy app and `scripts/devnet-proof.sh` for isolated 3-node
-    `x0xd` + local Autonomi devnet verification on `studio1`.
+    `fixtures/toy-hello/` and `fixtures/hostile-probe/` (including `--exit-code <N>` crash mode)
+    and `scripts/devnet-proof.sh` for isolated 3-node `x0xd` + local Autonomi devnet verification
+    on `studio1`.
+  - Proves end-to-end: fresh consumer `join_store` + post-join `GET /stores` `self_keyed` policy
+    check via the same path the UI uses; cross-writer refusal (developer PUT under reviewer prefix
+    refused by `x0xd` and never visible on consumer); `toy.hello` publish/discovery/download/verify/install
+    + negative tampered-sig/wrong-SHA256/scam-WoT/mainnet-guardrail checks; real sandboxed launch
+    of installed `bin/toy.hello` through `launch.blood` / `sandbox.blood` (exit 0, output verified;
+    zero unsandboxed toy execution); installed `bin/hostile.probe` denied planted `api-token` /
+    fake `~/.x0x` and loopback TCP (paired with an unsandboxed positive control); sandboxed
+    crashing probe (`--exit-code 42`) recorded in `launch-records.jsonl` and reported by the
+    crash-history reader; and clean PID/PGID-only teardown with zero real spend.
 - **Untrusted text sanitization (`view.blood`):** every rendered app and status field is passed
   through `x0x_base.text.clean` before drawing.
 
@@ -159,27 +195,31 @@
   macOS `.dmg`/bundle handling, Windows running-exe swap, and signed self-upgrade release manifest)
   is deferred to a next slice. Today, startup journal recovery and post-render health confirmation
   are wired, and `packages/x0x_base/upgrade.blood` provides the paced staging/swap library.
-- **Cross-OS sandboxing & app launching (remaining before public/third-party gate):** Slice 5a
-  ships fail-closed macOS Seatbelt and Linux `bwrap` CLI sandboxing gated behind an empty
-  compiled-in first-party allowlist (`FIRST_PARTY_DEV_AGENTS_COUNT = 0` / `default_launch_policy()`).
-  Lifting the first-party-only gate still requires
-  Windows AppContainer/LPAC, Linux Landlock + seccomp, GUI display containment, a durable-token
-  broker, and a typed capability proxy. `join_store` UI, local crash-history warnings, and
-  `studio1` sandboxed devnet E2E proof come in Slice 5b.
-- **Pinned production checksums, mainnet uploads & donations/tips:** release SHA-256 pins for
-  `x0x` and `ant` remain `ChecksumPin.UnsetPreAlpha` until launch; the shipped App Store binary
-  never invokes `ant file upload` and holds no wallet keys. Optional Arbitrum One tips come later.
+- **Cross-OS sandboxing & app launching (remaining before public/third-party gate):** fail-closed
+  macOS Seatbelt and Linux `bwrap` CLI sandboxing, `join_store` UI, local crash-history warnings,
+  and the `studio1` sandboxed devnet E2E harness are wired, gated behind an empty compiled-in
+  first-party allowlist (`FIRST_PARTY_DEV_AGENTS_COUNT = 0` / `default_launch_policy()`).
+  Lifting the first-party-only gate still requires Windows AppContainer/LPAC, Linux Landlock +
+  seccomp, GUI display containment, a durable-token broker, a typed capability proxy, and a
+  hostile-app suite across all three OSes including GUI.
+- **Pinned production checksums, official store topics, mainnet uploads & donations/tips:**
+  release SHA-256 pins for `x0x` and `ant` remain `ChecksumPin.UnsetPreAlpha`, the curated
+  first-party store picker ships empty (`curated_store_suggestions() == []`) until official
+  `x0x/app-store/...` topics are pinned, and the shipped App Store binary never invokes
+  `ant file upload` and holds no wallet keys. Optional Arbitrum One tips come later.
 
 ## Local devnet E2E proof (`studio1` only)
 
 Never run this on mainnet or a developer's primary workstation. On an isolated macOS arm64 host
 with local Autonomi devnet binaries (`studio1`):
 
-1. Build the non-shipping toy fixture and devnet runner on a machine with Blood 0.0.22 (or pass
+1. Build the non-shipping fixtures and devnet runner on a machine with Blood 0.0.22 (or pass
    `BLOOD=/path/to/blood` on `studio1`):
 
 ```bash
-(cd fixtures/toy-hello && blood build toy_hello.main -o ../../dist/toy-hello)
+mkdir -p dist/fixtures
+(cd fixtures/toy-hello && blood check && blood build toy_hello.main -o ../../dist/fixtures/toy.hello)
+(cd fixtures/hostile-probe && blood check && blood build hostile_probe.main -o ../../dist/fixtures/hostile.probe)
 blood build x0x_app_store.devnet_runner.main -o dist/app-store-devnet-runner
 ```
 
@@ -188,13 +228,16 @@ blood build x0x_app_store.devnet_runner.main -o dist/app-store-devnet-runner
 
 ```bash
 X0X_DEVNET_PROOF_OPT_IN=1 \
-TOY_BIN=/path/to/toy-hello \
+GIT_SHA="$(git rev-parse HEAD)" \
+TOY_BIN=/path/to/toy.hello \
+HOSTILE_PROBE_BIN=/path/to/hostile.probe \
 DEVNET_RUNNER=/path/to/app-store-devnet-runner \
 scripts/devnet-proof.sh
 ```
 
-Evidence (redacted logs, `runner-report.json`, `summary.json`, `teardown.json`) is written outside
-git to `EVIDENCE_DIR` (default `~/x0x-review/app-store-gates/slice4b/devnet-evidence/<run-id>`).
+Evidence (redacted logs, redacted `runner-report.json`, `summary.json`, `teardown.json`) is
+written outside git to `EVIDENCE_DIR` (default
+`~/x0x-review/app-store-gates/slice5b/devnet-evidence/<run-id>`).
 
 ## Run
 
@@ -225,14 +268,14 @@ Options: `app-store [data-dir] [--picture file.png]` (or `app-store --help` / `-
 | `catalog_tests.blood` | unit tests for seeded fixtures and canonical `ant_id` helpers |
 | `live.blood` | live `x0xd` store discovery, pre-GET trust filtering across all key rows, Tier-1 budget + negative cache + non-UTF-8 fail-closed, verification cache, writer + ML-DSA-65 verification, and subjective WoT evaluation |
 | `live_tests.blood` | offline and loopback e2e tests for live store loading, junk-key flood resistance, Tier-1 budget/negative cache/non-UTF-8, caching, and WoT evaluation |
-| `actions.blood` | off-UI-thread manual Download & Verify (`ant` read-only, pre-read `lstat` guard), explicit single-read Install Verified (namespaced paths, unique staging nonce, no clobber, never auto-launched), read-only Publish POC cost quote & confirmed store publish, Scam/seeded/incomplete-trust/target gates, and pre-alpha pin check |
-| `actions_tests.blood` | unit tests for Scam/seeded/incomplete-trust/target blocking, two-developer path isolation, staging nonce isolation, existing-install preservation, and verified download/install flows |
-| `launch.blood` | fail-closed CLI app launcher: fixed `bin/<app_id>` entrypoint validation, pre-launch archive + installed-tree tamper check, strict launch gate + empty compiled-in first-party allowlist, direct `spawn_io` execution with Stop abort, bounded cleaned output, and local bounded JSONL launch records |
-| `launch_tests.blood` | unit and real OS sandboxed-launch tests covering empty allowlist, entrypoint checks, tamper verification, every gate row, bounded records, and real sandboxed `bin/toy.hello` execution |
+| `actions.blood` | off-UI-thread manual Download & Verify (`ant` read-only, pre-read `lstat` guard), explicit single-read Install Verified (namespaced paths, unique staging nonce, no clobber, never auto-launched), confirmed `self_keyed` `join_store` + post-join `GET /stores` verification, read-only Publish POC cost quote & confirmed store publish, Scam/seeded/incomplete-trust/target gates, and pre-alpha pin check |
+| `actions_tests.blood` | unit tests for Scam/seeded/incomplete-trust/target blocking, two-developer path isolation, staging nonce isolation, existing-install preservation, verified download/install flows, and confirmed `join_store` + `GET /stores` policy verification |
+| `launch.blood` | fail-closed CLI app launcher: fixed `bin/<app_id>` entrypoint validation, pre-launch archive + installed-tree tamper check, strict launch gate + empty compiled-in first-party allowlist, direct `spawn_io` execution with Stop abort, bounded cleaned output, local bounded JSONL launch records, and fail-quiet local crash-history warnings |
+| `launch_tests.blood` | unit and real OS sandboxed-launch tests covering empty allowlist, entrypoint checks, tamper verification, every gate row, bounded records, local crash-history reader/warnings, and real sandboxed `bin/toy.hello` execution |
 | `publish.blood` | canonical 11-field `AppManifest` v1 builder, `POST /agent/sign` + self-verify `SignedManifestEnvelope` publishing (`put_signed_envelope`), attestation/heartbeat publishing (`put_value`, requiring `Published`), and read-only `ant file cost` quotes (zero upload) |
 | `publish_tests.blood` | offline unit tests for canonical manifest round-trip, topic/key validation, confirmation gate, `SavedNotPublished` failure handling, and read-only cost quotes |
-| `devnet_runner.blood` | non-shipping `x0x_app_store.devnet_runner.main` CLI called by `scripts/devnet-proof.sh` on `studio1` (opt-in gated, `--evm-network local` + `--devnet-manifest` only, never packaged) |
-| `view.blood` | pure Blood UI layout, pre-alpha banner, startup recovery banners, `x0xd` + `ant` status bar with Cancel/Retry/Start controls, incomplete-trust warning, sanitized catalog cards, on-demand `ant` confirm box, pre-alpha POC Publish panel, and action controls |
-| `view_tests.blood` | unit tests for status formatting, selection preservation & transient `/stores` preservation, recovery/bootstrap rendering, and seeded/incomplete-trust button hiding |
+| `devnet_runner.blood` | non-shipping `x0x_app_store.devnet_runner.main` CLI called by `scripts/devnet-proof.sh` on `studio1` (opt-in gated, `--evm-network local` + `--devnet-manifest` only, fresh consumer `join_store`, cross-writer refusal, real sandboxed `toy.hello` + `hostile.probe` + crash-probe E2E, never packaged) |
+| `view.blood` | pure Blood UI layout, pre-alpha banner, startup recovery banners, `x0xd` + `ant` status bar with Cancel/Retry/Start controls, incomplete-trust warning, sanitized catalog cards + local crash badges, on-demand `ant` confirm box, Join Store (`self_keyed`) panel, pre-alpha POC Publish panel, Sandbox Launch Summary Card (with crash history and multiline AppArmor instructions), and action controls |
+| `view_tests.blood` | unit tests for status formatting, selection preservation & transient `/stores` preservation, recovery/bootstrap rendering, seeded/incomplete-trust button hiding, Join Store UI, crash-history warnings, and ConfirmCard invalidation/preservation |
 | `main.blood` | CLI options (`--help`/`-h`, `--picture`), pre-window recovery, fast `x0xd`/`ant` probe worker, `/health`-re-verified cached live-store worker, guaranteed-delivery action worker, off-UI bootstrap worker, and window runner |
 | `smoke.py` | runs the packaged app against a fake loopback `x0xd`, verifies bare `/health`, auth on other GET routes, GET-only browse, zero passive state writes, and non-blank PNG output |

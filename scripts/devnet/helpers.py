@@ -5,14 +5,18 @@ Provides:
 - pick-ports: allocate 6 free ephemeral loopback TCP/UDP ports on 127.0.0.1
 - pack-ustar: create a deterministic USTAR .tar.gz archive accepted by x0x_base.archive
 - wait-x0xd: wait for /health + /agent on a local x0xd data dir (never prints api-token)
-- setup-cluster: connect reviewer & consumer to developer, create/join self_keyed store,
+- setup-cluster: connect reviewer & consumer to developer, create self_keyed store on
+  developer, join reviewer (leaving consumer fresh so devnet_runner joins via the UI path),
   and mark reviewer as trusted on consumer (all loopback, zero secrets printed)
 - run-runner: read devnet wallet key from devnet-manifest.json into child env ONLY,
   invoke app-store-devnet-runner, never print/copy wallet key or api-tokens
-- redact-file: redact known secrets (wallet key, api-tokens, bearer headers) from a log
+- redact-file: redact known secrets (wallet key, api-tokens, bearer headers) from a log or report
+- verify-report: assert all required Slice 5b boolean fields in runner-report.json are True
 - check-ports-closed: assert all allocated ports have no listener
 - spawn-pgrp: start a command in its own POSIX session/process-group and print its PID
 """
+
+from __future__ import annotations
 
 import gzip
 import hashlib
@@ -250,7 +254,9 @@ def cmd_setup_cluster(dev_dir: str, rev_dir: str, con_dir: str, topic: str) -> i
         )
         return 1
 
-    # Developer creates the self_keyed store; Reviewer and Consumer join it with explicit self_keyed policy.
+    # Developer creates the self_keyed store; Reviewer joins it with explicit self_keyed policy.
+    # Consumer is intentionally left unjoined here so devnet_runner proves the exact UI join_store
+    # + post-join GET /stores policy verification path on a fresh consumer node.
     st_cr, cr_body = http_json(
         "POST",
         f"{dev_base}/stores",
@@ -262,16 +268,15 @@ def cmd_setup_cluster(dev_dir: str, rev_dir: str, con_dir: str, topic: str) -> i
         return 1
 
     enc_topic = urllib.parse.quote(topic, safe="")
-    for label, base, tok in [("reviewer", rev_base, rev_tok), ("consumer", con_base, con_tok)]:
-        st_j, j_body = http_json(
-            "POST",
-            f"{base}/stores/{enc_topic}/join",
-            tok,
-            {"policy": "self_keyed"},
-        )
-        if st_j not in (200, 201) or j_body.get("ok") is not True:
-            print(f"{label} failed to join store: HTTP {st_j} {j_body}", file=sys.stderr)
-            return 1
+    st_j, j_body = http_json(
+        "POST",
+        f"{rev_base}/stores/{enc_topic}/join",
+        rev_tok,
+        {"policy": "self_keyed"},
+    )
+    if st_j not in (200, 201) or j_body.get("ok") is not True:
+        print(f"reviewer failed to join store: HTTP {st_j} {j_body}", file=sys.stderr)
+        return 1
 
     # Brief pause so gossip topic subscriptions propagate across the 3-node mesh.
     time.sleep(2.0)
@@ -342,8 +347,59 @@ def cmd_redact_file(src_path: str, dst_path: str, *secret_files: str) -> int:
     text = re.sub(r"(?i)(Authorization:\s*Bearer\s+)\S+", r"\1[REDACTED]", text)
     text = re.sub(r"(?i)(Wallet key:\s*)\S+", r"\1[REDACTED]", text)
     text = re.sub(r"(?i)(SECRET_KEY=)\S+", r"\1[REDACTED]", text)
-    with open(dst_path, "w", encoding="utf-8") as out_f:
+    tmp_dst = f"{dst_path}.redact.tmp.{os.getpid()}"
+    with open(tmp_dst, "w", encoding="utf-8") as out_f:
         out_f.write(text)
+    os.replace(tmp_dst, dst_path)
+    return 0
+
+
+REQUIRED_REPORT_BOOLS = (
+    "ok",
+    "distinct_agent_ids",
+    "consumer_joined_store_verified",
+    "consumer_replicated_from_dev",
+    "readback_sha256_matched",
+    "manifest_published",
+    "reviewer_heartbeat_published",
+    "reviewer_good_attestation_published",
+    "consumer_discovered_trusted",
+    "installed_binary_sha256_matched",
+    "duplicate_install_refused",
+    "neg_tampered_sig_rejected",
+    "neg_wrong_sha256_rejected_no_file",
+    "neg_scam_blocked_by_wot",
+    "neg_mainnet_devnet_manifest_refused",
+    "neg_cross_writer_refused",
+    "neg_cross_writer_not_visible_on_con",
+    "toy_sandboxed_launch_ok",
+    "toy_sandboxed_output_matched",
+    "hostile_unsandboxed_control_ok",
+    "hostile_sandboxed_denied_token_and_loopback",
+    "crash_probe_recorded",
+    "crash_history_warning_reported",
+)
+
+
+def cmd_verify_report(report_path: str) -> int:
+    if not os.path.isfile(report_path):
+        print(f"runner report missing: {report_path}", file=sys.stderr)
+        return 1
+    report = json.load(open(report_path, "r", encoding="utf-8"))
+    failed = [k for k in REQUIRED_REPORT_BOOLS if report.get(k) is not True]
+    if failed:
+        print(
+            f"runner-report.json failed required Slice 5b assertions: {', '.join(failed)} "
+            f"(error={report.get('error')!r})",
+            file=sys.stderr,
+        )
+        return 1
+    if not isinstance(report.get("toy_sandboxed_backend"), str) or not report["toy_sandboxed_backend"]:
+        print("runner-report.json missing toy_sandboxed_backend", file=sys.stderr)
+        return 1
+    if not isinstance(report.get("crash_history_warning_text"), str) or "crash" not in report["crash_history_warning_text"].lower():
+        print("runner-report.json missing crash_history_warning_text", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -404,6 +460,8 @@ def main() -> int:
         return cmd_run_runner(*args)
     if sub == "redact-file":
         return cmd_redact_file(*args)
+    if sub == "verify-report":
+        return cmd_verify_report(*args)
     if sub == "check-ports-closed":
         return cmd_check_ports_closed(*args)
     if sub == "spawn-pgrp":

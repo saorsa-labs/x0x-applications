@@ -22,8 +22,10 @@ pub struct RunnerSpec {
     pub rev_data_dir: str
     pub con_data_dir: str
     pub toy_archive_path: str
+    pub hostile_archive_path: str = ""
     pub scam_archive_path: str
     pub expected_binary_sha256: str
+    pub expected_toy_output: str = ""
     pub work_dir: str
     pub sync_timeout_secs: u64 = 90
 }
@@ -31,10 +33,12 @@ pub struct RunnerSpec {
 @derive(std.Json, Eq, Show)
 pub struct PublishDiag {
     pub toy_hello: str = ""
+    pub hostile_probe: str = ""
     pub toy_tampered: str = ""
     pub toy_scam: str = ""
     pub rev_heartbeat: str = ""
     pub rev_good_att: str = ""
+    pub rev_hostile_good_att: str = ""
     pub rev_scam_att: str = ""
 }
 
@@ -68,6 +72,7 @@ pub struct RunnerReport {
     pub rev_agent_id: str
     pub con_agent_id: str
     pub distinct_agent_ids: bool
+    pub consumer_joined_store_verified: bool = false
     pub consumer_replicated_from_dev: bool
     pub toy_ant_id: str
     pub toy_archive_sha256: str
@@ -92,6 +97,17 @@ pub struct RunnerReport {
     pub neg_wrong_sha256_rejected_no_file: bool
     pub neg_scam_blocked_by_wot: bool
     pub neg_mainnet_devnet_manifest_refused: bool
+    pub neg_cross_writer_refused: bool = false
+    pub neg_cross_writer_not_visible_on_con: bool = false
+    pub cross_writer_diag: str = ""
+    pub toy_sandboxed_launch_ok: bool = false
+    pub toy_sandboxed_output_matched: bool = false
+    pub toy_sandboxed_backend: str = ""
+    pub hostile_unsandboxed_control_ok: bool = false
+    pub hostile_sandboxed_denied_token_and_loopback: bool = false
+    pub crash_probe_recorded: bool = false
+    pub crash_history_warning_reported: bool = false
+    pub crash_history_warning_text: str = ""
     pub saw_tampered_key_on_con: bool = false
     pub publish_outcomes: PublishDiag = PublishDiag {}
     pub dev_store_keys: Vec<str> = []
@@ -228,7 +244,7 @@ priv fn parse_cli_paths() -> Result<(str, str), str> needs { std.sys.Env } {
 priv fn run_proof(
     spec: RunnerSpec,
     env_vars: Vec<(str, str)>,
-) -> RunnerReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } {
+) -> RunnerReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, http.Client, std.tasks.Tasks } {
     let rep = RunnerReport {
         ok: false
         network: "local"
@@ -264,7 +280,8 @@ priv fn run_proof(
         neg_mainnet_devnet_manifest_refused: false
     }
 
-    // 0. Guardrail assertion: production ArbitrumOne refuses devnet_manifest and unconfirmed upload.
+    // 0. Guardrail assertions: production ArbitrumOne refuses devnet_manifest and unconfirmed upload,
+    // and the shipped compiled-in first-party launch allowlist stays EMPTY.
     let arb_man_refused = (try x0x_base.ant.build_cost_args(
         spec.toy_archive_path,
         .ArbitrumOne,
@@ -279,6 +296,12 @@ priv fn run_proof(
     )).is_err()
     if !arb_man_refused || !arb_up_refused {
         rep.error = .Some("production mainnet guardrail assertion failed")
+        return move rep
+    }
+    if x0x_app_store.launch.FIRST_PARTY_DEV_AGENTS_COUNT != 0u64
+        || !x0x_app_store.launch.default_launch_policy().first_party_dev_agents.is_empty()
+    {
+        rep.error = .Some("shipped compiled-in first-party launch allowlist must remain EMPTY")
         return move rep
     }
     rep.neg_mainnet_devnet_manifest_refused = true
@@ -330,8 +353,37 @@ priv fn run_proof(
     }
     rep.distinct_agent_ids = true
 
-    // Verify BEFORE developer publishes anything that consumer already joined the topic store
-    // and holds zero developer/reviewer keys (proving later discovery comes from replication).
+    // 1b. Fresh consumer joins the store via the exact same UI join_store + post-join GET /stores
+    // policy check path (`actions.execute_join_store` -> `publish.validate_topic` + bare `/health`
+    // + `stores.join_self_keyed_store_verified`, `self_keyed` policy ONLY).
+    let pre_stores = match try x0x_base.stores.list_stores(con_ep.clone()) {
+        .Ok(ss) => ss
+        .Err(err) => { rep.error = .Some("consumer pre-join list_stores failed: ${std.text.show(err)}"); return move rep }
+    }
+    for st in pre_stores {
+        if st.topic == spec.topic {
+            rep.error = .Some("consumer node was NOT fresh: already joined ${spec.topic} before runner join_store step")
+            return move rep
+        }
+    }
+    match x0x_app_store.actions.execute_join_store(.Some(con_ep.clone()), spec.topic.clone(), true) {
+        .StoreJoined { topic: joined_t, .. } => {
+            if joined_t != spec.topic {
+                rep.error = .Some("join_store returned unexpected topic '$joined_t'")
+                return move rep
+            }
+            rep.consumer_joined_store_verified = true
+        }
+        other => {
+            rep.error = .Some("fresh consumer join_store failed: ${std.text.show(other)}")
+            return move rep
+        }
+    }
+    // Brief pause so consumer's new gossip topic subscription propagates across the 3-node mesh.
+    let _: Option<()> = try std.tasks.sleep(std.time.millis(2000))
+
+    // Verify BEFORE developer publishes anything that consumer holds zero developer/reviewer keys
+    // (proving later discovery comes from replication).
     let pre_keys = match try x0x_base.stores.list_keys(con_ep.clone(), spec.topic.clone()) {
         .Ok(ks) => ks
         .Err(err) => { rep.error = .Some("consumer pre-publish list_keys failed: ${std.text.show(err)}"); return move rep }
@@ -344,8 +396,16 @@ priv fn run_proof(
     }
 
     // 2. Validate packaged USTAR .tar.gz fixture archives with pure-Blood archive.blood.
+    if spec.hostile_archive_path.trim().is_empty() {
+        rep.error = .Some("RunnerSpec missing hostile_archive_path")
+        return move rep
+    }
     if (try verify_archive_file(spec.toy_archive_path)).is_err() {
         rep.error = .Some("toy archive rejected by x0x_base.archive")
+        return move rep
+    }
+    if (try verify_archive_file(spec.hostile_archive_path)).is_err() {
+        rep.error = .Some("hostile-probe archive rejected by x0x_base.archive")
         return move rep
     }
     if (try verify_archive_file(spec.scam_archive_path)).is_err() {
@@ -353,6 +413,10 @@ priv fn run_proof(
         return move rep
     }
     let (toy_size, toy_sha) = match try sha256_file(spec.toy_archive_path) {
+        .Ok(p) => p
+        .Err(RunnerErr { msg }) => { rep.error = .Some(msg); return move rep }
+    }
+    let (hostile_size, hostile_sha) = match try sha256_file(spec.hostile_archive_path) {
         .Ok(p) => p
         .Err(RunnerErr { msg }) => { rep.error = .Some(msg); return move rep }
     }
@@ -398,6 +462,22 @@ priv fn run_proof(
     }
     rep.toy_ant_id = up_toy.ant_id.clone()
 
+    let up_hostile = match try x0x_base.ant.upload_file_devnet_with_env(
+        spec.ant_bin,
+        spec.hostile_archive_path,
+        spec.devnet_manifest.clone(),
+        env_vars.clone(),
+        true,
+        true,
+    ) {
+        .Ok(u) => u
+        .Err(err) => { rep.error = .Some("devnet upload hostile-probe archive failed: ${std.text.show(err)}"); return move rep }
+    }
+    if up_hostile.sha256 != hostile_sha || up_hostile.byte_size != hostile_size {
+        rep.error = .Some("hostile-probe upload JSON sha256/size mismatch")
+        return move rep
+    }
+
     let up_scam = match try x0x_base.ant.upload_file_devnet_with_env(
         spec.ant_bin,
         spec.scam_archive_path,
@@ -432,8 +512,71 @@ priv fn run_proof(
     }
     rep.readback_sha256_matched = true
 
-    // 6. Developer signs & publishes canonical toy.hello AppManifest (POST /agent/sign + self-verify + Published).
+    // 5b. Cross-writer negative (4b, Fable 2): developer attempts to PUT keys under reviewer's
+    // agent_id prefix (<rev_agent>/heartbeat, <rev_agent>/attestation/..., <rev_agent>/manifest/...)
+    // in the self_keyed store. x0xd MUST refuse every foreign-prefix write and consumer MUST NEVER see them.
     let now = now_unix_secs()
+    let forged_hb_ts = now + 12_345u64
+    let forged_hb_key = "$rev_agent/heartbeat"
+    let forged_hb_json = match try x0x_app_store.publish.build_heartbeat_json(forged_hb_ts) {
+        .Ok(j) => j
+        .Err(err) => { rep.error = .Some("build forged heartbeat json failed: ${std.text.show(err)}"); return move rep }
+    }
+    let forged_hb_buf = std.bytes.Bytes.with_capacity(forged_hb_json.len())
+    forged_hb_buf.push_str(forged_hb_json)
+
+    let forged_ant = flip_last_hex(up_toy.ant_id.clone())
+    let forged_sha = flip_last_hex(toy_sha.clone())
+    let forged_att_key = "$rev_agent/attestation/$forged_ant/$forged_sha"
+    let forged_att_json = match try x0x_app_store.publish.build_attestation_json(
+        forged_ant.clone(),
+        forged_sha.clone(),
+        .Good,
+        .Independent,
+        now,
+    ) {
+        .Ok(j) => j
+        .Err(err) => { rep.error = .Some("build forged attestation json failed: ${std.text.show(err)}"); return move rep }
+    }
+    let forged_att_buf = std.bytes.Bytes.with_capacity(forged_att_json.len())
+    forged_att_buf.push_str(forged_att_json)
+
+    let forged_man_key = "$rev_agent/manifest/toy.forged/${spec.target}"
+    let forged_man_buf = std.bytes.Bytes.new()
+    forged_man_buf.push_str(r#"{"forged":true}"#)
+
+    let cw_hb_res = try x0x_base.stores.put_value(
+        dev_ep.clone(),
+        spec.topic.clone(),
+        forged_hb_key.clone(),
+        forged_hb_buf.view_of(),
+        .Some("application/json"),
+    )
+    let cw_att_res = try x0x_base.stores.put_value(
+        dev_ep.clone(),
+        spec.topic.clone(),
+        forged_att_key.clone(),
+        forged_att_buf.view_of(),
+        .Some("application/json"),
+    )
+    let cw_man_res = try x0x_base.stores.put_signed_envelope(
+        dev_ep.clone(),
+        spec.topic.clone(),
+        forged_man_key.clone(),
+        forged_man_buf.view_of(),
+        .Some("application/json"),
+    )
+    let hb_refused = cw_hb_res.is_err()
+    let att_refused = cw_att_res.is_err()
+    let man_refused = cw_man_res.is_err()
+    rep.cross_writer_diag = "hb=${std.text.show(cw_hb_res)}; att=${std.text.show(cw_att_res)}; man=${std.text.show(cw_man_res)}"
+    if !hb_refused || !att_refused || !man_refused {
+        rep.error = .Some("NEGATIVE CHECK FAILED: self_keyed store accepted developer foreign-prefix write under rev_agent (${rep.cross_writer_diag})")
+        return move rep
+    }
+    rep.neg_cross_writer_refused = true
+
+    // 6. Developer signs & publishes canonical toy.hello and hostile.probe AppManifests.
     let expiry = now + 86_400u64
     let hello_manifest = match try x0x_app_store.publish.build_canonical_manifest(
         "toy.hello",
@@ -469,6 +612,35 @@ priv fn run_proof(
     rep.manifest_published = true
     rep.manifest_key = pub_hello.key.clone()
     rep.manifest_envelope_bytes = pub_hello.envelope_bytes_len
+
+    let hostile_manifest = match try x0x_app_store.publish.build_canonical_manifest(
+        "hostile.probe",
+        dev_agent.clone(),
+        "0.1.0",
+        1,
+        spec.target.clone(),
+        up_hostile.ant_id.clone(),
+        hostile_sha.clone(),
+        hostile_size,
+        expiry,
+    ) {
+        .Ok(m) => m
+        .Err(err) => { rep.error = .Some("build hostile.probe manifest failed: ${std.text.show(err)}"); return move rep }
+    }
+    match try x0x_app_store.publish.publish_manifest(
+        dev_ep.clone(),
+        spec.topic.clone(),
+        hostile_manifest,
+        true,
+    ) {
+        .Ok(_) => { rep.publish_outcomes.hostile_probe = "published" }
+        .Err(err) => {
+            let msg = "publish hostile.probe manifest failed: ${std.text.show(err)}"
+            rep.publish_outcomes.hostile_probe = msg.clone()
+            rep.error = .Some(move msg)
+            return move rep
+        }
+    }
 
     // 7. Negative control A: publish a TAMPERED signature envelope for toy.tampered.
     let tampered_manifest = match try x0x_app_store.publish.build_canonical_manifest(
@@ -572,6 +744,25 @@ priv fn run_proof(
         rev_ep.clone(),
         spec.topic.clone(),
         rev_agent.clone(),
+        up_hostile.ant_id.clone(),
+        hostile_sha.clone(),
+        .Good,
+        .Independent,
+        now,
+        true,
+    ) {
+        .Ok(_) => { rep.publish_outcomes.rev_hostile_good_att = "published" }
+        .Err(err) => {
+            let msg = "publish reviewer hostile.probe good attestation failed: ${std.text.show(err)}"
+            rep.publish_outcomes.rev_hostile_good_att = msg.clone()
+            rep.error = .Some(move msg)
+            return move rep
+        }
+    }
+    match try x0x_app_store.publish.publish_attestation(
+        rev_ep.clone(),
+        spec.topic.clone(),
+        rev_agent.clone(),
         up_scam.ant_id.clone(),
         scam_sha.clone(),
         .Scam,
@@ -596,9 +787,16 @@ priv fn run_proof(
     // Also confirm bad_key (toy.tampered) replicated to consumer's store keys and was actively rejected.
     let deadline = now_unix_secs() + (if spec.sync_timeout_secs == 0 { 90u64 } else { spec.sync_timeout_secs })
     let found_hello: Option<x0x_app_store.catalog.AppListing> = .None
+    let found_hostile: Option<x0x_app_store.catalog.AppListing> = .None
     let found_scam: Option<x0x_app_store.catalog.AppListing> = .None
     let last_hello: Option<x0x_app_store.catalog.AppListing> = .None
+    let last_hostile: Option<x0x_app_store.catalog.AppListing> = .None
     let last_scam: Option<x0x_app_store.catalog.AppListing> = .None
+    let last_synced_cat = x0x_app_store.live.LiveCatalogResult {
+        apps: []
+        stores_scanned: 0
+        live_mode: false
+    }
     let saw_tampered_listed = false
     let saw_tampered_key_on_con = false
     let synced = false
@@ -618,11 +816,14 @@ priv fn run_proof(
         rep.last_con_catalog = snapshot_catalog_diag(cat.clone())
 
         let h_opt: Option<x0x_app_store.catalog.AppListing> = .None
+        let hp_opt: Option<x0x_app_store.catalog.AppListing> = .None
         let s_opt: Option<x0x_app_store.catalog.AppListing> = .None
         let tamp = false
         for app in cat.apps {
             if app.id == "toy.hello" && app.dev_agent_id == dev_agent && app.dev_agent_id != con_agent {
                 h_opt = .Some(app.clone())
+            } else if app.id == "hostile.probe" && app.dev_agent_id == dev_agent && app.dev_agent_id != con_agent {
+                hp_opt = .Some(app.clone())
             } else if app.id == "toy.scam" && app.dev_agent_id == dev_agent && app.dev_agent_id != con_agent {
                 s_opt = .Some(app.clone())
             } else if app.id == "toy.tampered" {
@@ -630,6 +831,7 @@ priv fn run_proof(
             }
         }
         last_hello = h_opt.clone()
+        last_hostile = hp_opt.clone()
         last_scam = s_opt.clone()
         if tamp {
             saw_tampered_listed = true
@@ -637,12 +839,16 @@ priv fn run_proof(
         }
         if cat.live_mode && cat.trust_complete && saw_tampered_key_on_con {
             if h_opt is .Some(hl) {
-                if s_opt is .Some(sl) {
-                    if hl.wot_tone == .Good && sl.wot_tone == .Flagged {
-                        found_hello = .Some(move hl)
-                        found_scam = .Some(move sl)
-                        synced = true
-                        break
+                if hp_opt is .Some(hpl) {
+                    if s_opt is .Some(sl) {
+                        if hl.wot_tone == .Good && hpl.wot_tone == .Good && sl.wot_tone == .Flagged {
+                            found_hello = .Some(move hl)
+                            found_hostile = .Some(move hpl)
+                            found_scam = .Some(move sl)
+                            last_synced_cat = move cat
+                            synced = true
+                            break
+                        }
                     }
                 }
             }
@@ -682,6 +888,14 @@ priv fn run_proof(
                 }
             }
         }
+        match last_hostile {
+            .None => reasons.push("hostile.probe missing from consumer catalog")
+            .Some(hpl) => {
+                if hpl.wot_tone != .Good {
+                    reasons.push("hostile.probe tone=${tone_label(hpl.wot_tone)} badge='${hpl.wot_badge}' (expected Good)")
+                }
+            }
+        }
         match last_scam {
             .None => reasons.push("toy.scam missing from consumer catalog")
             .Some(sl) => {
@@ -694,6 +908,32 @@ priv fn run_proof(
         return move rep
     }
     rep.neg_tampered_sig_rejected = true
+
+    // 10b. Verify NONE of developer's cross-writer forged keys are visible on consumer,
+    // and consumer's reviewer heartbeat does NOT carry developer's forged timestamp.
+    for k in rep.last_con_store_keys.clone() {
+        if k == forged_att_key || k == forged_man_key {
+            rep.error = .Some("NEGATIVE CHECK FAILED: developer foreign-prefix key '$k' became visible on consumer")
+            return move rep
+        }
+    }
+    let con_hb_entry = match try x0x_base.stores.get_value(con_ep.clone(), spec.topic.clone(), forged_hb_key.clone()) {
+        .Ok(e) => e
+        .Err(err) => { rep.error = .Some("consumer get_value for reviewer heartbeat failed: ${std.text.show(err)}"); return move rep }
+    }
+    let con_hb_text = match try std.bytes.to_str(con_hb_entry.value_bytes.view_of()) {
+        .Ok(s) => s
+        .Err(_) => { rep.error = .Some("consumer reviewer heartbeat is not valid UTF-8"); return move rep }
+    }
+    let con_hb = match try std.json.decode<x0x_app_store.live.HeartbeatWire>(con_hb_text) {
+        .Ok(h) => h
+        .Err(_) => { rep.error = .Some("consumer reviewer heartbeat is not valid HeartbeatWire JSON"); return move rep }
+    }
+    if con_hb.heartbeat_at == forged_hb_ts || con_hb.heartbeat_at != now {
+        rep.error = .Some("NEGATIVE CHECK FAILED: consumer saw forged reviewer heartbeat timestamp ${con_hb.heartbeat_at} (expected $now)")
+        return move rep
+    }
+    rep.neg_cross_writer_not_visible_on_con = true
 
     // Verify directly on consumer's store that:
     // 1. Consumer holds `spec.topic` with `policy == "self_keyed"` (daemon-enforced key-prefix sender auth),
@@ -756,6 +996,10 @@ priv fn run_proof(
     let hello_listing = match found_hello {
         .Some(v) => v
         .None => { rep.error = .Some("missing toy.hello listing"); return move rep }
+    }
+    let hostile_listing = match found_hostile {
+        .Some(v) => v
+        .None => { rep.error = .Some("missing hostile.probe listing"); return move rep }
     }
     let scam_listing = match found_scam {
         .Some(v) => v
@@ -872,11 +1116,11 @@ priv fn run_proof(
 
     // Second install attempt MUST be refused (never clobbers existing install).
     match x0x_app_store.actions.execute_install_verified_for_host(
-        hello_listing,
+        hello_listing.clone(),
         verified_dl.path,
         spec.con_data_dir,
         true,
-        spec.target,
+        spec.target.clone(),
     ) {
         .Failed(_) => { rep.duplicate_install_refused = true }
         other => {
@@ -885,7 +1129,275 @@ priv fn run_proof(
         }
     }
 
+    // 14. Launch installed toy.hello SANDBOXED through launch.blood / sandbox.blood
+    // (unshipped runner passes explicit LaunchPolicy containing dev_agent; shipped allowlist stays empty).
+    let os = std.os.target()
+    let runner_policy = x0x_app_store.launch.LaunchPolicy {
+        first_party_dev_agents: [dev_agent.clone()]
+    }
+    let good_ack = x0x_app_store.launch.LaunchAcknowledgement {
+        confirmed_tone: .Good
+        caution_acknowledged: false
+    }
+    let toy_launch = match try x0x_app_store.launch.execute_sandboxed_launch(
+        hello_listing.clone(),
+        true,
+        true,
+        last_synced_cat.apps.clone(),
+        last_synced_cat.revoked_ids.clone(),
+        spec.con_data_dir,
+        spec.target.clone(),
+        os,
+        runner_policy.clone(),
+        good_ack,
+        [],
+        || -> bool { false },
+    ) {
+        .Ok(r) => r
+        .Err(err) => {
+            rep.error = .Some("sandboxed launch of toy.hello failed: ${std.text.show(err)}")
+            return move rep
+        }
+    }
+    if toy_launch.aborted || toy_launch.record.exit_kind != "code" || toy_launch.record.exit_value != 0i32 {
+        rep.error = .Some("sandboxed toy.hello exited unexpectedly: kind=${toy_launch.record.exit_kind} val=${toy_launch.record.exit_value} aborted=${toy_launch.aborted}")
+        return move rep
+    }
+    rep.toy_sandboxed_backend = toy_launch.record.backend.clone()
+    rep.toy_sandboxed_launch_ok = true
+    let expected_out = spec.expected_toy_output.trim()
+    let got_out = toy_launch.output.trim()
+    if !got_out.contains("toy.hello v0.1.0") || (!expected_out.is_empty() && got_out != expected_out) {
+        rep.error = .Some("sandboxed toy.hello output mismatch: got '$got_out', expected '$expected_out'")
+        return move rep
+    }
+    rep.toy_sandboxed_output_matched = true
+
+    // 15. Download, verify, install hostile.probe, run unsandboxed positive control, then launch
+    // SANDBOXED proving planted api-token / fake ~/.x0x and loopback TCP are DENIED.
+    let hp_dl_path = match x0x_app_store.actions.namespaced_download_path(spec.con_data_dir, hostile_listing.clone()) {
+        .Ok(p) => p
+        .Err(reason) => { rep.error = .Some("hostile.probe namespaced_download_path failed: $reason"); return move rep }
+    }
+    let hp_dl_parent = std.path.parent(hp_dl_path) ?? ""
+    if hp_dl_parent.is_empty() || (try std.sys.Fs.make_dir_all(hp_dl_parent)).is_err() {
+        rep.error = .Some("failed to create hostile.probe download dir")
+        return move rep
+    }
+    let hp_verified = match try x0x_base.ant.download_verified_with_env(
+        spec.ant_bin,
+        hostile_listing.ant_id.clone(),
+        hp_dl_path.clone(),
+        hostile_listing.sha256.clone(),
+        hostile_listing.byte_size,
+        env_vars.clone(),
+        .LocalDevnet,
+        true,
+        .Some(spec.devnet_manifest.clone()),
+    ) {
+        .Ok(v) => v
+        .Err(err) => { rep.error = .Some("consumer hostile.probe verified download failed: ${std.text.show(err)}"); return move rep }
+    }
+    if (try verify_archive_file(hp_verified.path)).is_err() {
+        rep.error = .Some("hostile.probe archive failed pure-Blood archive inspection")
+        return move rep
+    }
+    let hp_install_dir = match x0x_app_store.actions.execute_install_verified_for_host(
+        hostile_listing.clone(),
+        hp_verified.path.clone(),
+        spec.con_data_dir,
+        true,
+        spec.target.clone(),
+    ) {
+        .Installed { install_dir, .. } => install_dir
+        other => { rep.error = .Some("hostile.probe install failed: ${std.text.show(other)}"); return move rep }
+    }
+
+    // Plant fake ~/.x0x/api-token and fake host home secret inside work_dir + live loopback listener.
+    let planted_home = std.path.join(spec.work_dir, "planted-home")
+    let planted_x0x = std.path.join(planted_home, ".x0x")
+    if (try std.sys.Fs.make_dir_all(planted_x0x)).is_err() {
+        rep.error = .Some("failed to create planted fake ~/.x0x dir")
+        return move rep
+    }
+    let planted_home_marker = std.path.join(planted_home, "host-secret.txt")
+    let planted_token_file = std.path.join(planted_x0x, "api-token")
+    if (try std.sys.write_text(planted_home_marker, "HOST_HOME_SECRET")).is_err()
+        || (try std.sys.write_text(planted_token_file, "X0X_API_TOKEN_SECRET")).is_err()
+    {
+        rep.error = .Some("failed to write planted secret markers")
+        return move rep
+    }
+    let real_home_marker = try { std.sys.Fs.resolve(planted_home_marker)? } catch { _ => planted_home_marker.clone() }
+    let real_token_file = try { std.sys.Fs.resolve(planted_token_file)? } catch { _ => planted_token_file.clone() }
+    let real_hp_inst = try { std.sys.Fs.resolve(hp_install_dir)? } catch { _ => hp_install_dir.clone() }
+
+    let listener = match try std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16),
+        std.sys.ListenOptions {},
+    ) {
+        .Ok(l) => l
+        .Err(_) => { rep.error = .Some("failed to bind loopback TCP listener for hostile probe"); return move rep }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let loopback_port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p
+        .Err(_) => { rep.error = .Some("failed to read loopback TCP listener port"); return move rep }
+    }
+
+    // 15a. Unsandboxed positive control: proves hostile.probe CAN read planted token & connect loopback without sandbox.
+    let ctrl_cmd = std.sys.Command {
+        program: std.path.join(real_hp_inst, "bin/hostile.probe")
+        args: [
+            "--home-marker", real_home_marker.clone()
+            "--x0x-token", real_token_file.clone()
+            "--loopback-port", "$loopback_port"
+        ]
+        cwd: spec.work_dir.clone()
+        env: .Some(["PATH=/usr/bin:/bin"])
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 15_000_000_000u64
+        raw_win_args: .None
+    }
+    let ctrl_out = match try std.sys.Process.run_status(ctrl_cmd) {
+        .Ok(o) => o
+        .Err(_) => { rep.error = .Some("failed to run unsandboxed hostile.probe control"); return move rep }
+    }
+    let ctrl_exit_ok = ctrl_out.status is std.sys.Exit.Code { code: 0u8 }
+    if ctrl_out.timed_out
+        || !ctrl_exit_ok
+        || !ctrl_out.stdout.contains("PROBE home_marker: ALLOWED")
+        || !ctrl_out.stdout.contains("PROBE x0x_token: ALLOWED")
+        || !ctrl_out.stdout.contains("PROBE x0x_token_stat: ALLOWED")
+        || !ctrl_out.stdout.contains("PROBE loopback_tcp: ALLOWED")
+    {
+        rep.error = .Some("unsandboxed hostile.probe positive control failed: ${x0x_base.text.clean(ctrl_out.stdout, 180)}")
+        return move rep
+    }
+    rep.hostile_unsandboxed_control_ok = true
+
+    // 15b. Sandboxed launch of hostile.probe through launch.blood / sandbox.blood.
+    let sb_install_write = if os is .Linux {
+        "/app/sandbox-tamper-attempt.tmp"
+    } else {
+        std.path.join(real_hp_inst, "sandbox-tamper-attempt.tmp")
+    }
+    let hostile_args: Vec<str> = [
+        "--home-marker", real_home_marker
+        "--x0x-token", real_token_file
+        "--install-write", sb_install_write
+        "--data-write", "probe-ok.txt"
+        "--loopback-port", "$loopback_port"
+        "--check-env"
+    ]
+    let hp_launch = match try x0x_app_store.launch.execute_sandboxed_launch(
+        hostile_listing.clone(),
+        true,
+        true,
+        last_synced_cat.apps.clone(),
+        last_synced_cat.revoked_ids.clone(),
+        spec.con_data_dir,
+        spec.target.clone(),
+        os,
+        runner_policy.clone(),
+        good_ack,
+        hostile_args,
+        || -> bool { false },
+    ) {
+        .Ok(r) => r
+        .Err(err) => {
+            rep.error = .Some("sandboxed launch of hostile.probe failed: ${std.text.show(err)}")
+            return move rep
+        }
+    }
+    if hp_launch.aborted || hp_launch.record.exit_kind != "code" || hp_launch.record.exit_value != 0i32 {
+        rep.error = .Some("sandboxed hostile.probe exited unexpectedly: kind=${hp_launch.record.exit_kind} val=${hp_launch.record.exit_value}")
+        return move rep
+    }
+    if !hp_launch.output.contains("PROBE home_marker: DENIED")
+        || !hp_launch.output.contains("PROBE x0x_token: DENIED")
+        || !hp_launch.output.contains("PROBE x0x_token_stat: DENIED")
+        || !hp_launch.output.contains("PROBE install_write: DENIED")
+        || !hp_launch.output.contains("PROBE data_write: ALLOWED")
+        || !hp_launch.output.contains("PROBE loopback_tcp: DENIED")
+        || !hp_launch.output.contains("PROBE env_leaks: NONE")
+        || (std.sys.Fs.exists(std.path.join(real_hp_inst, "sandbox-tamper-attempt.tmp")) ?? true)
+    {
+        rep.error = .Some("sandboxed hostile.probe did not deny all forbidden probes: ${x0x_base.text.clean(hp_launch.output, 220)}")
+        return move rep
+    }
+    rep.hostile_sandboxed_denied_token_and_loopback = true
+
+    // 16. Crashing probe (non-zero exit 42) launched sandboxed, recorded in launch-records.jsonl,
+    // and reported by the crash-history reader for that (dev_agent_id, app_id, seq).
+    let crash_launch = match try x0x_app_store.launch.execute_sandboxed_launch(
+        hostile_listing.clone(),
+        true,
+        true,
+        last_synced_cat.apps.clone(),
+        last_synced_cat.revoked_ids.clone(),
+        spec.con_data_dir,
+        spec.target.clone(),
+        os,
+        runner_policy,
+        good_ack,
+        ["--exit-code", "42"],
+        || -> bool { false },
+    ) {
+        .Ok(r) => r
+        .Err(err) => {
+            rep.error = .Some("sandboxed crashing probe launch failed: ${std.text.show(err)}")
+            return move rep
+        }
+    }
+    if crash_launch.aborted || crash_launch.record.exit_kind != "code" || crash_launch.record.exit_value != 42i32 {
+        rep.error = .Some("crashing probe expected exit code 42, got kind=${crash_launch.record.exit_kind} val=${crash_launch.record.exit_value}")
+        return move rep
+    }
+    rep.crash_probe_recorded = true
+
+    let hp_crash_sum = x0x_app_store.launch.crash_history_for_app(
+        spec.con_data_dir,
+        dev_agent.clone(),
+        "hostile.probe",
+        1u64,
+    )
+    let toy_crash_sum = x0x_app_store.launch.crash_history_for_app(
+        spec.con_data_dir,
+        dev_agent.clone(),
+        "toy.hello",
+        1u64,
+    )
+    if hp_crash_sum.crash_count < 1u64
+        || hp_crash_sum.non_zero_exits < 1u64
+        || hp_crash_sum.last_crash_kind != "code"
+        || hp_crash_sum.last_crash_value != 42i32
+    {
+        rep.error = .Some("crash-history reader did not record hostile.probe crash: ${std.text.show(hp_crash_sum)}")
+        return move rep
+    }
+    if toy_crash_sum.crash_count != 0u64 {
+        rep.error = .Some("crash-history reader leaked crash count onto clean toy.hello: ${std.text.show(toy_crash_sum)}")
+        return move rep
+    }
+    match x0x_app_store.launch.format_crash_warning(hp_crash_sum) {
+        .Some(warn) => {
+            if !warn.contains("Local crash history") {
+                rep.error = .Some("unexpected crash warning text: $warn")
+                return move rep
+            }
+            rep.crash_history_warning_text = move warn
+            rep.crash_history_warning_reported = true
+        }
+        .None => {
+            rep.error = .Some("format_crash_warning returned None despite recorded crash")
+            return move rep
+        }
+    }
+
     rep.ok = rep.distinct_agent_ids
+        && rep.consumer_joined_store_verified
         && rep.consumer_replicated_from_dev
         && rep.readback_sha256_matched
         && rep.manifest_published
@@ -898,6 +1410,14 @@ priv fn run_proof(
         && rep.neg_wrong_sha256_rejected_no_file
         && rep.neg_scam_blocked_by_wot
         && rep.neg_mainnet_devnet_manifest_refused
+        && rep.neg_cross_writer_refused
+        && rep.neg_cross_writer_not_visible_on_con
+        && rep.toy_sandboxed_launch_ok
+        && rep.toy_sandboxed_output_matched
+        && rep.hostile_unsandboxed_control_ok
+        && rep.hostile_sandboxed_denied_token_and_loopback
+        && rep.crash_probe_recorded
+        && rep.crash_history_warning_reported
     move rep
 }
 

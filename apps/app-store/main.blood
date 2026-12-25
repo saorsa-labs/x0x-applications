@@ -16,7 +16,11 @@ pub enum Reading {
     Ant(x0x_base.ant.AntStatus)
     Catalog(x0x_app_store.live.LiveCatalogResult)
     Action(x0x_app_store.actions.ActionStatus)
-    Launch { gen: u64, state: x0x_app_store.view.LaunchUiState }
+    Launch {
+        gen: u64
+        state: x0x_app_store.view.LaunchUiState
+        records: Option<Vec<x0x_app_store.launch.LaunchRecord>>
+    }
     X0xBoot { gen: u64, state: x0x_app_store.startup.X0xBootstrapState }
     AntBoot { gen: u64, state: x0x_app_store.startup.AntBootstrapState }
     Recovery(x0x_app_store.startup.StartupRecoveryOutcome)
@@ -44,6 +48,7 @@ priv fn now_unix_secs() -> u64 needs { std.sys.Clock } {
 priv struct SharedEndpointState {
     endpoint: Option<x0x_base.daemon.Endpoint> = .None
     generation: u64 = 0
+    blocked_topics: Vec<str> = []
 }
 
 priv fn update_shared_endpoint(
@@ -57,6 +62,36 @@ priv fn update_shared_endpoint(
         if had_ep != was_some {
             st.generation += 1
         }
+    })
+}
+
+priv fn mark_topic_blocked(
+    shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
+    topic: str,
+) {
+    if topic.is_empty() { return }
+    shared_ep.with_mutex({ mut st =>
+        let found = false
+        for t in st.blocked_topics.clone() {
+            if t == topic { found = true; break }
+        }
+        if !found {
+            st.blocked_topics.push(topic.clone())
+        }
+    })
+}
+
+priv fn unblock_topic_and_refresh(
+    shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
+    topic: str,
+) {
+    shared_ep.with_mutex({ mut st =>
+        let kept: Vec<str> = []
+        for t in st.blocked_topics.clone() {
+            if t != topic { kept.push(t.clone()) }
+        }
+        st.blocked_topics = move kept
+        st.generation += 1
     })
 }
 
@@ -120,12 +155,12 @@ priv fn catalog_watch(
     let have_scanned = false
 
     loop {
-        let (ep_opt, gen) = shared_ep.with_mutex({ mut st =>
+        let (ep_opt, gen, blocked) = shared_ep.with_mutex({ mut st =>
             let cloned: Option<x0x_base.daemon.Endpoint> = match st.endpoint {
                 .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
                 .None => Option.None
             }
-            (move cloned, st.generation)
+            (move cloned, st.generation, st.blocked_topics.clone())
         })
 
         match ep_opt {
@@ -141,7 +176,7 @@ priv fn catalog_watch(
                         transient_error: true
                     }
                 } else {
-                    x0x_app_store.live.load_live_catalog_cached(ep, now_unix_secs(), host_target, mut cache)
+                    x0x_app_store.live.load_live_catalog_cached(ep, now_unix_secs(), host_target, mut cache, blocked)
                 }
                 let ok = live.trust_complete && !live.transient_error
                 let _ = feed.try_send(Reading.Catalog(move live))
@@ -217,6 +252,29 @@ priv fn action_worker(
                             x0x_app_store.actions.execute_publish_listing_poc(ep_opt, topic, manifest, user_confirmed)
                         }
                     }
+                    .JoinStore { topic, user_confirmed } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.Blocked("Join store is disabled in passive mode.")
+                        } else {
+                            let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+                                match st.endpoint {
+                                    .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                                    .None => Option.None
+                                }
+                            })
+                            let join_res = x0x_app_store.actions.execute_join_store(ep_opt, topic.clone(), user_confirmed)
+                            match join_res.clone() {
+                                .StoreJoined { topic: joined_topic, .. } => {
+                                    unblock_topic_and_refresh(shared_ep, joined_topic)
+                                }
+                                .Failed(_) => {
+                                    mark_topic_blocked(shared_ep, topic.trim())
+                                }
+                                _ => {}
+                            }
+                            move join_res
+                        }
+                    }
                     other => x0x_app_store.actions.run_action(other, data_dir, ant_fallback, env_vars.clone(), os, arch)
                 }
                 if !send_guaranteed(feed, Reading.Action(move res)) { break }
@@ -254,7 +312,7 @@ priv fn launch_worker(
                         output: ""
                         aborted: true
                     }
-                    if !send_guaranteed(feed, Reading.Launch { gen: req.gen, state: move passive_ui }) { break }
+                    if !send_guaranteed(feed, Reading.Launch { gen: req.gen, state: move passive_ui, records: .None }) { break }
                     continue
                 }
                 if load_gen(launch_gen) != req.gen {
@@ -264,7 +322,7 @@ priv fn launch_worker(
                         output: ""
                         aborted: true
                     }
-                    if !send_guaranteed(feed, Reading.Launch { gen: req.gen, state: move cancelled_ui }) { break }
+                    if !send_guaranteed(feed, Reading.Launch { gen: req.gen, state: move cancelled_ui, records: .None }) { break }
                     continue
                 }
                 let next_ui: x0x_app_store.view.LaunchUiState = match try x0x_app_store.launch.execute_sandboxed_launch(
@@ -288,20 +346,22 @@ priv fn launch_worker(
                         aborted: res.aborted
                     }
                     .Err(err) => {
-                        let reason = match err {
-                            .GateBlocked(msg) => msg
-                            .SandboxUnavailable(.MissingPrimitive { instructions, .. }) => instructions
-                            .SandboxUnavailable(.ProbeFailed { reason, instructions, .. }) => "$reason — $instructions"
-                            .SandboxUnavailable(.UnsupportedPlatform(msg)) => msg
-                            other => "Sandboxed launch refused: ${std.text.show(other)}"
+                        let (reason, instructions) = match err {
+                            .GateBlocked(msg) => (msg, "")
+                            .SandboxUnavailable(.MissingPrimitive { instructions, .. }) => ("Sandbox primitive missing.", instructions)
+                            .SandboxUnavailable(.ProbeFailed { reason, instructions, .. }) => (reason, instructions)
+                            .SandboxUnavailable(.UnsupportedPlatform(msg)) => (msg, "")
+                            other => ("Sandboxed launch refused: ${std.text.show(other)}", "")
                         }
                         x0x_app_store.view.LaunchUiState.Failed {
                             app_id: app_id.clone()
                             reason: move reason
+                            instructions: move instructions
                         }
                     }
                 }
-                if !send_guaranteed(feed, Reading.Launch { gen: req.gen, state: move next_ui }) { break }
+                let updated_records = x0x_app_store.launch.read_launch_records(data_dir)
+                if !send_guaranteed(feed, Reading.Launch { gen: req.gen, state: move next_ui, records: .Some(move updated_records) }) { break }
             }
             .Err(_) => {
                 let stop = try { std.tasks.sleep(std.time.millis(50))?; false } catch { std.tasks.Cancelled {} => true }
@@ -580,10 +640,16 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                     ant_gen,
                 )
             }
+            let initial_launch_records = if opts.mode == .Normal {
+                x0x_app_store.launch.read_launch_records(opts.dir)
+            } else {
+                []
+            }
             let r = ui.app.Runner.open<ui.app.Main, x0x_app_store.view.Msg>()
             defer r.close()
             let s = x0x_app_store.view.State {
                 data_dir: opts.dir.clone()
+                launch_records: move initial_launch_records
                 recovery: initial_recovery.clone()
                 startup: x0x_app_store.startup.StartupTracker {
                     mode: opts.mode
@@ -628,7 +694,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                     }
                                     .Catalog(cat) => x0x_app_store.view.apply_catalog_update(mut s, cat)
                                     .Action(act) => { s.action_status = move act }
-                                    .Launch { gen, state } => {
+                                    .Launch { gen, state, records } => {
+                                        if records is .Some(recs) {
+                                            s.launch_records = move recs
+                                        }
                                         x0x_app_store.view.apply_launch_reading(mut s, gen, move state)
                                     }
                                     .X0xBoot { gen, state } => {
@@ -787,6 +856,20 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                     }
                                 } else {
                                     s.action_status = .Blocked("Preview the manifest before confirming publish.")
+                                }
+                            }
+                        }
+                        .ConfirmJoinStore => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                if s.join_store.pending_confirm_topic is .Some(topic) {
+                                    if action_tx.try_send(.JoinStore { topic: topic.clone(), user_confirmed: true }).is_ok() {
+                                        s.action_status = .Working("Joining self_keyed store ${x0x_base.text.clean(topic, 48)} & verifying via GET /stores...")
+                                        x0x_app_store.view.clear_join_store_confirm(mut s.join_store)
+                                    } else {
+                                        s.action_status = .Failed("Action queue busy; please retry.")
+                                    }
+                                } else {
+                                    s.action_status = .Blocked("Validate and review the store topic before confirming join.")
                                 }
                             }
                         }
