@@ -152,8 +152,8 @@ Frozen at its 11 fields: `app_id`, `dev_agent_id`, `version`, `seq`, `target`, `
 ```
 
 - `media` is a subset of `["camera", "microphone"]` and defaults to `[]`.
-- Unknown fields, unknown `format_version`, and unknown enum values fail closed.
-- `manual` requires empty `declared_endpoints`. `external` requires at least one.
+- `wasm-app.json` is capped at 16,384 bytes (enforced before parsing); unknown fields, duplicate keys, unknown `format_version`, and unknown enum values fail closed.
+- `none`, `manual`, and `x0x` require empty `declared_endpoints` (a manual-signalling app that uses public STUN/TURN must declare `external` so the Third-Party Servers badge and WebRTC warning apply). `external` requires at least one.
 - `declared_endpoints` accepts only `https`/`wss` for network endpoints and `stun`/`turn` for disclosure. Loopback, private, and link-local literal hosts are rejected. This is hygiene, not the boundary: a public hostname can still resolve to a loopback address. The real boundary is that the helper holds no `x0xd` token and `x0xd` checks `Origin`/`Host`.
 - `connectivity: "x0x"` parses but refuses to launch in v1.1, because the signalling bridge is v2.
 - No `hosting` field and no `window` field. The bundle never picks the host, and the window title comes from the manifest, so a bundle cannot spoof it.
