@@ -964,6 +964,157 @@ pub fn extract_archive_bytes(
     }
 }
 
+priv fn split_first_component(path: str) -> (str, str) {
+    let end = path.len()
+    if end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    for i in 0..end {
+        if path.byte(i) == '/' {
+            let head_v: view str = path[0..i]
+            let tail_v: view str = path[(i + 1)..path.len()]
+            return ("$head_v", "$tail_v")
+        }
+    }
+    let only_v: view str = path[0..end]
+    ("$only_v", "")
+}
+
+/// Validates that `entries` has a single top-level directory component wrapping all child
+/// entries (no bare top-level files, no multiple top-level folders, and at least one child
+/// entry inside that folder), returning the top-level directory name.
+pub fn find_single_root_dir(entries: Vec<ArchiveEntry>) -> str fails { ArchiveError } {
+    if entries.is_empty() {
+        fail ArchiveError.MalformedArchive
+    }
+    let root = ""
+    let root_ci = ""
+    let child_count: u64 = 0
+    for e in entries {
+        let (head, tail) = split_first_component(e.path)
+        if head.is_empty() {
+            fail ArchiveError.MalformedArchive
+        }
+        if tail.is_empty() {
+            // Top-level entry without children must be a directory, never a bare file.
+            if e.kind != .Directory {
+                fail ArchiveError.MalformedArchive
+            }
+        } else {
+            child_count += 1
+        }
+        let head_ci = canonical_collision_key(head.clone())
+        if root.is_empty() {
+            root = move head
+            root_ci = move head_ci
+        } else if head != root || head_ci != root_ci {
+            fail ArchiveError.MalformedArchive
+        }
+    }
+    if root.is_empty() || child_count == 0 {
+        fail ArchiveError.MalformedArchive
+    }
+    move root
+}
+
+/// Pure-Blood two-pass extractor that unwraps a release archive's single top-level folder
+/// directly into `dest_dir` (e.g. `App Store.app/Contents/...` -> `<dest_dir>/Contents/...`
+/// or `app-store-0.1.0-linux-x86_64/app-store` -> `<dest_dir>/app-store`).
+/// Fails closed if the archive has 0 entries, bare top-level files, multiple top-level roots,
+/// PAX/GNU-long headers, symlinks, unsafe modes, collisions, or size-cap violations.
+pub fn extract_archive_unwrap_root_bytes(
+    format: ArchiveFormat,
+    archive_bytes: [u8],
+    dest_dir: str,
+    limits: ArchiveLimits = DEFAULT_LIMITS,
+) -> (str, Vec<ArchiveEntry>) needs { std.sys.Fs } fails { ArchiveError } {
+    if dest_dir.trim().is_empty() {
+        fail ArchiveError.EmptyPath
+    }
+    match format {
+        .TarGz => {
+            let (raw, spans) = parse_tar_gz(archive_bytes, limits)?
+            let raw_entries: Vec<ArchiveEntry> = []
+            for sp in spans.clone() { raw_entries.push(sp.entry.clone()) }
+            let root = find_single_root_dir(raw_entries)?
+            let unwrapped_entries: Vec<ArchiveEntry> = []
+            let unwrapped_spans: Vec<(str, TarSpan)> = []
+            for sp in spans {
+                let (_, rel) = split_first_component(sp.entry.path)
+                if rel.is_empty() { continue }
+                let ue = ArchiveEntry {
+                    path: rel.clone()
+                    kind: sp.entry.kind
+                    mode: sp.entry.mode
+                    size: sp.entry.size
+                }
+                unwrapped_entries.push(move ue)
+                unwrapped_spans.push((move rel, sp.clone()))
+            }
+            let _ = validate_archive_with_limits(unwrapped_entries.clone(), limits)?
+            let tar_bytes = raw.view_of()
+            ensure_dest_root(dest_dir)?
+            for pair in unwrapped_spans {
+                let (rel, sp) = pair
+                match sp.entry.kind {
+                    .Directory => {
+                        ensure_parent_dirs_nofollow(dest_dir, rel, true)?
+                    }
+                    .RegularFile => {
+                        ensure_parent_dirs_nofollow(dest_dir, rel, false)?
+                        let full = std.path.join(dest_dir, rel)
+                        let slice: [u8] = tar_bytes[sp.data_offset..(sp.data_offset + sp.data_len)]
+                        write_file_exclusive(full, slice, safe_file_mode(sp.entry.mode))?
+                    }
+                    _ => fail ArchiveError.SpecialEntryKind
+                }
+            }
+            (move root, move unwrapped_entries)
+        }
+        .Zip => {
+            let records = parse_zip_records(archive_bytes, limits)?
+            let raw_entries: Vec<ArchiveEntry> = []
+            for rec in records.clone() { raw_entries.push(rec.entry.clone()) }
+            let root = find_single_root_dir(raw_entries)?
+            let unwrapped_entries: Vec<ArchiveEntry> = []
+            let unwrapped_recs: Vec<(str, ZipRecord)> = []
+            for rec in records {
+                let (_, rel) = split_first_component(rec.entry.path)
+                if rel.is_empty() { continue }
+                let ue = ArchiveEntry {
+                    path: rel.clone()
+                    kind: rec.entry.kind
+                    mode: rec.entry.mode
+                    size: rec.entry.size
+                }
+                unwrapped_entries.push(move ue)
+                unwrapped_recs.push((move rel, rec.clone()))
+            }
+            let _ = validate_archive_with_limits(unwrapped_entries.clone(), limits)?
+            ensure_dest_root(dest_dir)?
+            let total: u64 = 0
+            for pair in unwrapped_recs {
+                let (rel, rec) = pair
+                match rec.entry.kind {
+                    .Directory => {
+                        ensure_parent_dirs_nofollow(dest_dir, rel, true)?
+                    }
+                    .RegularFile => {
+                        let rem = limits.max_total_bytes - total
+                        let plain = inflate_zip_record(archive_bytes, rec.clone(), limits.max_entry_bytes, rem)?
+                        total += plain.len()
+                        ensure_parent_dirs_nofollow(dest_dir, rel, false)?
+                        let full = std.path.join(dest_dir, rel)
+                        write_file_exclusive(full, plain.view_of(), safe_file_mode(rec.entry.mode))?
+                    }
+                    _ => fail ArchiveError.SpecialEntryKind
+                }
+            }
+            (move root, move unwrapped_entries)
+        }
+    }
+}
+
 // ============================================================================
 // Pure-Blood USTAR `.tar.gz` and `.zip` builders (for offline fixture tests)
 // ============================================================================
