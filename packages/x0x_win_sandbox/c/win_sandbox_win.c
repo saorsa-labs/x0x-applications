@@ -16,15 +16,20 @@
  *     * Install dir tree: Current user Full, SYSTEM Full, exact package SID RX ONLY.
  *     * Private data dir tree: Current user Full, SYSTEM Full, exact package SID
  *       RWX + DELETE + FILE_DELETE_CHILD, explicitly NO WRITE_DAC / WRITE_OWNER.
- * - Refuses symlinks, junctions, mount points, and any reparse point on every managed
+ * - Refuses symlinks, junctions, mount points, hard links (`nNumberOfLinks > 1` on
+ *   regular files in managed install/data trees), and any reparse point on every managed
  *   component; checks `GetFinalPathNameByHandleW` stays under managed root; refuses
  *   UNC/device paths, forward slashes, ADS (`:`), trailing dots/spaces, reserved DOS
  *   names, and MAX_PATH overflows.
+ * - Pre-creates `<data>\home\AppData\Local\Packages\<profile>\AC\Temp` inside the private
+ *   data dir (reparse-checked and protected-DACL'd, when within MAX_PATH) because Windows
+ *   rewrites AppContainer/LPAC `LOCALAPPDATA` to `...\AC` and `TEMP`/`TMP` to `...\AC\Temp`.
  * - `CreateProcessW` with `EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED |
  *   CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW`, `bInheritHandles = TRUE` with
  *   `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` containing ONLY the 3 stdio handles (`NUL` stdin,
- *   anonymous stdout/stderr pipes), explicit sorted allowlist Unicode env block, and
- *   absolute `lpApplicationName`.
+ *   anonymous stdout/stderr pipes; created non-inheritable and marked inheritable only
+ *   across the locked `CreateProcessW` call), explicit sorted allowlist Unicode env block,
+ *   and absolute `lpApplicationName`.
  * - Before `ResumeThread`: verifies suspended child token (`TokenIsAppContainer != 0`,
  *   exact `TokenAppContainerSid`, `TokenCapabilities.GroupCount == 0`), assigns to
  *   Job Object (`KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED_EXCEPTION | ACTIVE_PROCESS=1 |
@@ -160,6 +165,7 @@ typedef struct X0xWinSlot {
 } X0xWinSlot;
 
 static SRWLOCK    g_table_lock = SRWLOCK_INIT;
+static SRWLOCK    g_spawn_inherit_lock = SRWLOCK_INIT;
 static X0xWinSlot g_slots[X0X_MAX_HANDLES];
 static LONG       g_probe_seq = 0;
 
@@ -250,6 +256,22 @@ static void write_diag_winerr(
     char buf[256];
     snprintf(buf, sizeof(buf), "%s (winerr=%lu)", prefix, (unsigned long)err);
     write_diag_str(buf, diag_ptr, diag_len, written_ptr, written_len);
+}
+
+static void write_diag_rc_or_winerr(
+    const char *prefix,
+    int32_t rc,
+    DWORD err,
+    uint8_t *diag_ptr, size_t diag_len,
+    uint64_t *written_ptr, size_t written_len)
+{
+    if (err != ERROR_SUCCESS) {
+        write_diag_winerr(prefix, err, diag_ptr, diag_len, written_ptr, written_len);
+    } else {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "%s (rc=%d)", prefix, (int)rc);
+        write_diag_str(buf, diag_ptr, diag_len, written_ptr, written_len);
+    }
 }
 
 static void write_diag_hr(
@@ -679,6 +701,7 @@ static int32_t open_verified_handle_w(
     const WCHAR *path,
     DWORD desired_access,
     bool expect_dir,
+    bool refuse_hardlinks,
     const WCHAR *required_root_final, /* NULL to skip containment check */
     HANDLE *out_handle,
     WCHAR *out_final,
@@ -725,6 +748,10 @@ static int32_t open_verified_handle_w(
         CloseHandle(h);
         return X0X_WIN_ERR_UNSAFE_PATH;
     }
+    if (!expect_dir && refuse_hardlinks && bhfi.nNumberOfLinks > 1u) {
+        CloseHandle(h);
+        return X0X_WIN_ERR_HARDLINK;
+    }
     WCHAR final_buf[X0X_MAX_PATH_CHARS + 2u];
     if (!get_final_dos_path_w(h, final_buf, sizeof(final_buf) / sizeof(final_buf[0]))) {
         DWORD e = GetLastError();
@@ -767,7 +794,7 @@ static int32_t ensure_dir_no_reparse_w(
         }
     }
     HANDLE h = INVALID_HANDLE_VALUE;
-    rc = open_verified_handle_w(path, 0u, true, required_root_final, &h, out_final, out_final_cap, NULL);
+    rc = open_verified_handle_w(path, 0u, true, false, required_root_final, &h, out_final, out_final_cap, NULL);
     if (h != INVALID_HANDLE_VALUE) {
         CloseHandle(h);
     }
@@ -892,7 +919,7 @@ static int32_t validate_tree_no_reparse_w(
 
     HANDLE hDir = INVALID_HANDLE_VALUE;
     int32_t rc = open_verified_handle_w(
-        dir_path, 0u, true, root_final, &hDir, NULL, 0u, out_winerr);
+        dir_path, 0u, true, false, root_final, &hDir, NULL, 0u, out_winerr);
     if (rc != 0) {
         return rc;
     }
@@ -943,7 +970,7 @@ static int32_t validate_tree_no_reparse_w(
             (*node_count)++;
             HANDLE hFile = INVALID_HANDLE_VALUE;
             result = open_verified_handle_w(
-                child, 0u, false, root_final, &hFile, NULL, 0u, out_winerr);
+                child, 0u, false, true, root_final, &hFile, NULL, 0u, out_winerr);
             if (result != 0) {
                 break;
             }
@@ -982,7 +1009,7 @@ static int32_t apply_tree_dacl_w(
 
     HANDLE hDir = INVALID_HANDLE_VALUE;
     int32_t rc = open_verified_handle_w(
-        dir_path, READ_CONTROL | WRITE_DAC, true, root_final, &hDir, NULL, 0u, out_winerr);
+        dir_path, READ_CONTROL | WRITE_DAC, true, false, root_final, &hDir, NULL, 0u, out_winerr);
     if (rc != 0) {
         return rc;
     }
@@ -1041,7 +1068,7 @@ static int32_t apply_tree_dacl_w(
             (*node_count)++;
             HANDLE hFile = INVALID_HANDLE_VALUE;
             result = open_verified_handle_w(
-                child, READ_CONTROL | WRITE_DAC, false, root_final, &hFile, NULL, 0u, out_winerr);
+                child, READ_CONTROL | WRITE_DAC, false, true, root_final, &hFile, NULL, 0u, out_winerr);
             if (result != 0) {
                 break;
             }
@@ -1182,7 +1209,11 @@ static bool env_append(WCHAR *buf, size_t cap, size_t *pos, const WCHAR *key, co
 }
 
 /* Builds sorted case-insensitive Unicode environment block (double-NUL terminated)
- * with strictly allowlisted entries and zero inherited host secrets. */
+ * with strictly allowlisted entries and zero inherited host secrets.
+ * Note: Windows automatically rewrites LOCALAPPDATA to
+ * `<data>\home\AppData\Local\Packages\<profile>\AC` and TEMP/TMP to `...\AC\Temp`
+ * inside AppContainer/LPAC child processes; `spawn_internal_w` pre-creates `...\AC\Temp`
+ * inside the private data directory when within MAX_PATH. */
 static WCHAR *build_unicode_env_block(
     const WCHAR *sys_root,
     const WCHAR *home_dir,
@@ -1689,7 +1720,7 @@ static int32_t spawn_internal_w(
             return rc;
         }
         HANDLE hApp = INVALID_HANDLE_VALUE;
-        rc = open_verified_handle_w(app_dir_w, 0u, true, NULL, &hApp, app_final, sizeof(app_final) / sizeof(app_final[0]), NULL);
+        rc = open_verified_handle_w(app_dir_w, 0u, true, false, NULL, &hApp, app_final, sizeof(app_final) / sizeof(app_final[0]), NULL);
         if (hApp != INVALID_HANDLE_VALUE) {
             CloseHandle(hApp);
         }
@@ -1711,17 +1742,23 @@ static int32_t spawn_internal_w(
             return rc;
         }
         HANDLE hExe = INVALID_HANDLE_VALUE;
-        rc = open_verified_handle_w(exe_abs_w, 0u, false, app_final, &hExe, exe_final, sizeof(exe_final) / sizeof(exe_final[0]), NULL);
+        rc = open_verified_handle_w(exe_abs_w, 0u, false, true, app_final, &hExe, exe_final, sizeof(exe_final) / sizeof(exe_final[0]), NULL);
         if (hExe != INVALID_HANDLE_VALUE) {
             CloseHandle(hExe);
         }
         if (rc != 0) {
-            write_diag_str("executable escaped app_dir or is not a regular file",
-                           diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            if (rc == X0X_WIN_ERR_HARDLINK) {
+                write_diag_str("executable is a hard link (nNumberOfLinks > 1); refusing launch",
+                               diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            } else {
+                write_diag_str("executable escaped app_dir or is not a regular file",
+                               diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            }
             return rc;
         }
     } else {
-        /* Internal canary path (stock System32 binary): verify regular file without modifying System32 ACLs. */
+        /* Internal canary path (stock System32 binary): verify regular file without modifying System32 ACLs.
+         * System32 binaries are commonly hard-linked to WinSxS, so refuse_hardlinks is false here only. */
         int32_t rc = check_components_no_reparse_w(exe_abs_w, true);
         if (rc != 0) {
             write_diag_str("canary binary failed reparse-point check",
@@ -1729,7 +1766,7 @@ static int32_t spawn_internal_w(
             return rc;
         }
         HANDLE hExe = INVALID_HANDLE_VALUE;
-        rc = open_verified_handle_w(exe_abs_w, 0u, false, NULL, &hExe, exe_final, sizeof(exe_final) / sizeof(exe_final[0]), NULL);
+        rc = open_verified_handle_w(exe_abs_w, 0u, false, false, NULL, &hExe, exe_final, sizeof(exe_final) / sizeof(exe_final[0]), NULL);
         if (hExe != INVALID_HANDLE_VALUE) {
             CloseHandle(hExe);
         }
@@ -1846,6 +1883,38 @@ static int32_t spawn_internal_w(
         goto cleanup;
     }
 
+    /* Pre-create <data>\home\AppData\Local\Packages\<profile>\AC\Temp inside the private data dir
+     * (reparse-checked against data_final, when within MAX_PATH) because Windows rewrites
+     * AppContainer/LPAC LOCALAPPDATA to ...\AC and TEMP/TMP to ...\AC\Temp. Created BEFORE
+     * tree validation and DACL setup so it is reparse-checked and receives the protected DACL. */
+    {
+        WCHAR ac_pkgs[X0X_MAX_PATH_CHARS + 2u];
+        WCHAR ac_prof[X0X_MAX_PATH_CHARS + 2u];
+        WCHAR ac_dir[X0X_MAX_PATH_CHARS + 2u];
+        WCHAR ac_temp[X0X_MAX_PATH_CHARS + 2u];
+        if (join_win_paths_w(local_appdata_final, L"Packages", ac_pkgs, sizeof(ac_pkgs) / sizeof(ac_pkgs[0])) &&
+            join_win_paths_w(ac_pkgs, profile_w, ac_prof, sizeof(ac_prof) / sizeof(ac_prof[0])) &&
+            join_win_paths_w(ac_prof, L"AC", ac_dir, sizeof(ac_dir) / sizeof(ac_dir[0])) &&
+            join_win_paths_w(ac_dir, L"Temp", ac_temp, sizeof(ac_temp) / sizeof(ac_temp[0]))) {
+            int32_t ac_rc = ensure_dir_no_reparse_w(ac_pkgs, data_final, NULL, 0u);
+            if (ac_rc == 0) {
+                ac_rc = ensure_dir_no_reparse_w(ac_prof, data_final, NULL, 0u);
+            }
+            if (ac_rc == 0) {
+                ac_rc = ensure_dir_no_reparse_w(ac_dir, data_final, NULL, 0u);
+            }
+            if (ac_rc == 0) {
+                ac_rc = ensure_dir_no_reparse_w(ac_temp, data_final, NULL, 0u);
+            }
+            if (ac_rc != 0) {
+                write_diag_str("AppContainer AC\\Temp subdir failed creation or reparse-point check",
+                               diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+                ret = ac_rc;
+                goto cleanup;
+            }
+        }
+    }
+
     /* Read-only tree validation pass BEFORE modifying ANY DACL on disk */
     {
         uint32_t data_check_nodes = 0u;
@@ -1855,12 +1924,15 @@ static int32_t spawn_internal_w(
             if (ret == X0X_WIN_ERR_REPARSE_POINT) {
                 write_diag_str("reparse point detected inside data_dir before ACL setup",
                                diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            } else if (ret == X0X_WIN_ERR_HARDLINK) {
+                write_diag_str("hard link detected inside data_dir before ACL setup (nNumberOfLinks > 1)",
+                               diag_ptr, diag_len, diag_written_ptr, diag_written_len);
             } else if (ret == X0X_WIN_ERR_UNSAFE_PATH) {
                 write_diag_str("data_dir tree exceeded depth/node or MAX_PATH limits",
                                diag_ptr, diag_len, diag_written_ptr, diag_written_len);
             } else {
-                write_diag_winerr("data_dir tree pre-validation failed", check_err,
-                                  diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+                write_diag_rc_or_winerr("data_dir tree pre-validation failed", ret, check_err,
+                                        diag_ptr, diag_len, diag_written_ptr, diag_written_len);
             }
             goto cleanup;
         }
@@ -1872,12 +1944,15 @@ static int32_t spawn_internal_w(
                 if (ret == X0X_WIN_ERR_REPARSE_POINT) {
                     write_diag_str("reparse point detected inside app_dir before ACL setup",
                                    diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+                } else if (ret == X0X_WIN_ERR_HARDLINK) {
+                    write_diag_str("hard link detected inside app_dir before ACL setup (nNumberOfLinks > 1)",
+                                   diag_ptr, diag_len, diag_written_ptr, diag_written_len);
                 } else if (ret == X0X_WIN_ERR_UNSAFE_PATH) {
                     write_diag_str("app_dir tree exceeded depth/node or MAX_PATH limits",
                                    diag_ptr, diag_len, diag_written_ptr, diag_written_len);
                 } else {
-                    write_diag_winerr("app_dir tree pre-validation failed", check_err,
-                                      diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+                    write_diag_rc_or_winerr("app_dir tree pre-validation failed", ret, check_err,
+                                            diag_ptr, diag_len, diag_written_ptr, diag_written_len);
                 }
                 goto cleanup;
             }
@@ -1895,12 +1970,15 @@ static int32_t spawn_internal_w(
             if (ret == X0X_WIN_ERR_REPARSE_POINT) {
                 write_diag_str("reparse point detected inside data_dir during ACL setup",
                                diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            } else if (ret == X0X_WIN_ERR_HARDLINK) {
+                write_diag_str("hard link detected inside data_dir during ACL setup (nNumberOfLinks > 1)",
+                               diag_ptr, diag_len, diag_written_ptr, diag_written_len);
             } else if (ret == X0X_WIN_ERR_UNSAFE_PATH) {
                 write_diag_str("data_dir tree exceeded depth/node or MAX_PATH limits during ACL setup",
                                diag_ptr, diag_len, diag_written_ptr, diag_written_len);
             } else {
-                write_diag_winerr("SetSecurityInfo on data_dir failed", acl_err,
-                                  diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+                write_diag_rc_or_winerr("SetSecurityInfo on data_dir failed", ret, acl_err,
+                                        diag_ptr, diag_len, diag_written_ptr, diag_written_len);
             }
             goto cleanup;
         }
@@ -1914,12 +1992,15 @@ static int32_t spawn_internal_w(
                 if (ret == X0X_WIN_ERR_REPARSE_POINT) {
                     write_diag_str("reparse point detected inside app_dir during ACL setup",
                                    diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+                } else if (ret == X0X_WIN_ERR_HARDLINK) {
+                    write_diag_str("hard link detected inside app_dir during ACL setup (nNumberOfLinks > 1)",
+                                   diag_ptr, diag_len, diag_written_ptr, diag_written_len);
                 } else if (ret == X0X_WIN_ERR_UNSAFE_PATH) {
                     write_diag_str("app_dir tree exceeded depth/node or MAX_PATH limits during ACL setup",
                                    diag_ptr, diag_len, diag_written_ptr, diag_written_len);
                 } else {
-                    write_diag_winerr("SetSecurityInfo on app_dir failed", acl_err,
-                                      diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+                    write_diag_rc_or_winerr("SetSecurityInfo on app_dir failed", ret, acl_err,
+                                            diag_ptr, diag_len, diag_written_ptr, diag_written_len);
                 }
                 goto cleanup;
             }
@@ -1933,12 +2014,14 @@ static int32_t spawn_internal_w(
         goto cleanup;
     }
 
-    /* Create exactly the 3 stdio handles for PROC_THREAD_ATTRIBUTE_HANDLE_LIST */
+    /* Create the 3 stdio handles NON-INHERITABLE first so concurrent spawns in the host
+     * process cannot inherit them during env/cmdline/attribute setup; inheritability is
+     * enabled strictly around the locked CreateProcessW call below and immediately closed. */
     {
         SECURITY_ATTRIBUTES sa;
         memset(&sa, 0, sizeof(sa));
         sa.nLength = sizeof(sa);
-        sa.bInheritHandle = TRUE;
+        sa.bInheritHandle = FALSE;
 
         hStdin = CreateFileW(
             L"\\\\.\\NUL",
@@ -1954,15 +2037,13 @@ static int32_t spawn_internal_w(
             ret = X0X_WIN_ERR_IO;
             goto cleanup;
         }
-        if (!CreatePipe(&hStdoutRead, &hStdoutWrite, &sa, 0u) ||
-            !SetHandleInformation(hStdoutRead, HANDLE_FLAG_INHERIT, 0u)) {
+        if (!CreatePipe(&hStdoutRead, &hStdoutWrite, &sa, 0u)) {
             write_diag_winerr("failed to create stdout pipe", GetLastError(),
                               diag_ptr, diag_len, diag_written_ptr, diag_written_len);
             ret = X0X_WIN_ERR_IO;
             goto cleanup;
         }
-        if (!CreatePipe(&hStderrRead, &hStderrWrite, &sa, 0u) ||
-            !SetHandleInformation(hStderrRead, HANDLE_FLAG_INHERIT, 0u)) {
+        if (!CreatePipe(&hStderrRead, &hStderrWrite, &sa, 0u)) {
             write_diag_winerr("failed to create stderr pipe", GetLastError(),
                               diag_ptr, diag_len, diag_written_ptr, diag_written_len);
             ret = X0X_WIN_ERR_IO;
@@ -2030,14 +2111,6 @@ static int32_t spawn_internal_w(
             ret = X0X_WIN_ERR_SPAWN_FAILED;
             goto cleanup;
         }
-        if (!UpdateProcThreadAttribute(
-                attr_list, 0u, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                inherit_handles, sizeof(inherit_handles), NULL, NULL)) {
-            write_diag_winerr("UpdateProcThreadAttribute(HANDLE_LIST) failed", GetLastError(),
-                              diag_ptr, diag_len, diag_written_ptr, diag_written_len);
-            ret = X0X_WIN_ERR_SPAWN_FAILED;
-            goto cleanup;
-        }
         if (mode == X0X_WIN_MODE_LPAC) {
             if (!UpdateProcThreadAttribute(
                     attr_list, 0u, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
@@ -2058,6 +2131,37 @@ static int32_t spawn_internal_w(
         si.StartupInfo.hStdError = hStderrWrite;
         si.lpAttributeList = attr_list;
 
+        /* Narrow locked inheritability window strictly around HANDLE_LIST + CreateProcessW */
+        AcquireSRWLockExclusive(&g_spawn_inherit_lock);
+        bool inh_ok =
+            SetHandleInformation(hStdin, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) &&
+            SetHandleInformation(hStdoutWrite, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) &&
+            SetHandleInformation(hStderrWrite, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        if (!inh_ok) {
+            DWORD inh_err = GetLastError();
+            SetHandleInformation(hStdin, HANDLE_FLAG_INHERIT, 0u);
+            SetHandleInformation(hStdoutWrite, HANDLE_FLAG_INHERIT, 0u);
+            SetHandleInformation(hStderrWrite, HANDLE_FLAG_INHERIT, 0u);
+            ReleaseSRWLockExclusive(&g_spawn_inherit_lock);
+            write_diag_winerr("SetHandleInformation(HANDLE_FLAG_INHERIT) failed", inh_err,
+                              diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            ret = X0X_WIN_ERR_IO;
+            goto cleanup;
+        }
+        if (!UpdateProcThreadAttribute(
+                attr_list, 0u, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                inherit_handles, sizeof(inherit_handles), NULL, NULL)) {
+            DWORD attr_err = GetLastError();
+            SetHandleInformation(hStdin, HANDLE_FLAG_INHERIT, 0u);
+            SetHandleInformation(hStdoutWrite, HANDLE_FLAG_INHERIT, 0u);
+            SetHandleInformation(hStderrWrite, HANDLE_FLAG_INHERIT, 0u);
+            ReleaseSRWLockExclusive(&g_spawn_inherit_lock);
+            write_diag_winerr("UpdateProcThreadAttribute(HANDLE_LIST) failed", attr_err,
+                              diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            ret = X0X_WIN_ERR_SPAWN_FAILED;
+            goto cleanup;
+        }
+
         BOOL created = CreateProcessW(
             exe_final,
             cmdline_mut,
@@ -2071,10 +2175,11 @@ static int32_t spawn_internal_w(
             &pi);
         DWORD create_err = created ? 0u : GetLastError();
 
-        /* Close child ends immediately in parent regardless of CreateProcessW outcome */
+        /* Close child ends immediately in parent BEFORE releasing g_spawn_inherit_lock */
         CloseHandle(hStdin);       hStdin = INVALID_HANDLE_VALUE;
         CloseHandle(hStdoutWrite); hStdoutWrite = INVALID_HANDLE_VALUE;
         CloseHandle(hStderrWrite); hStderrWrite = INVALID_HANDLE_VALUE;
+        ReleaseSRWLockExclusive(&g_spawn_inherit_lock);
 
         if (!created) {
             write_diag_winerr("CreateProcessW(AppContainer) failed", create_err,
@@ -2696,7 +2801,7 @@ int32_t x0x_win_sandbox_probe(
         HANDLE hOut = INVALID_HANDLE_VALUE;
         DWORD derr = ERROR_SUCCESS;
         int32_t hrc = open_verified_handle_w(
-            outside_file, READ_CONTROL | WRITE_DAC, false, probe_root_final, &hOut, NULL, 0u, &derr);
+            outside_file, READ_CONTROL | WRITE_DAC, false, true, probe_root_final, &hOut, NULL, 0u, &derr);
         if (hrc == 0 && hOut != INVALID_HANDLE_VALUE) {
             derr = apply_protected_dacl_handle(hOut, user_sid, (PSID)sys_buf, NULL, 0u, false);
             CloseHandle(hOut);
@@ -2707,7 +2812,7 @@ int32_t x0x_win_sandbox_probe(
         DWORD derr_dir = ERROR_SUCCESS;
         if (hrc == 0 && derr == ERROR_SUCCESS) {
             hrc_dir = open_verified_handle_w(
-                all_app_pkg_dir, READ_CONTROL | WRITE_DAC, true, probe_root_final, &hAllPkgDir, NULL, 0u, &derr_dir);
+                all_app_pkg_dir, READ_CONTROL | WRITE_DAC, true, false, probe_root_final, &hAllPkgDir, NULL, 0u, &derr_dir);
             if (hrc_dir == 0 && hAllPkgDir != INVALID_HANDLE_VALUE) {
                 derr_dir = apply_protected_dacl_handle(
                     hAllPkgDir, user_sid, (PSID)sys_buf, any_pkg_sid, X0X_INSTALL_PKG_ACCESS, true);
@@ -2720,7 +2825,7 @@ int32_t x0x_win_sandbox_probe(
         DWORD derr2 = ERROR_SUCCESS;
         if (hrc == 0 && derr == ERROR_SUCCESS && hrc_dir == 0 && derr_dir == ERROR_SUCCESS) {
             hrc2 = open_verified_handle_w(
-                all_app_pkg_file, READ_CONTROL | WRITE_DAC, false, probe_root_final, &hAllPkg, NULL, 0u, &derr2);
+                all_app_pkg_file, READ_CONTROL | WRITE_DAC, false, true, probe_root_final, &hAllPkg, NULL, 0u, &derr2);
             if (hrc2 == 0 && hAllPkg != INVALID_HANDLE_VALUE) {
                 derr2 = apply_protected_dacl_handle(
                     hAllPkg, user_sid, (PSID)sys_buf, any_pkg_sid, FILE_GENERIC_READ, false);
@@ -2730,20 +2835,20 @@ int32_t x0x_win_sandbox_probe(
         LocalFree(any_pkg_sid);
         free(user_buf);
         if (hrc != 0 || derr != ERROR_SUCCESS) {
-            write_diag_winerr("failed to protect outside canary file DACL", derr,
-                              diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            write_diag_rc_or_winerr("failed to protect outside canary file DACL", hrc, derr,
+                                    diag_ptr, diag_len, diag_written_ptr, diag_written_len);
             out_mode = X0X_WIN_ERR_ACL_FAILED;
             goto cleanup_probe;
         }
         if (hrc_dir != 0 || derr_dir != ERROR_SUCCESS) {
-            write_diag_winerr("failed to protect allapppkg canary dir DACL", derr_dir,
-                              diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            write_diag_rc_or_winerr("failed to protect allapppkg canary dir DACL", hrc_dir, derr_dir,
+                                    diag_ptr, diag_len, diag_written_ptr, diag_written_len);
             out_mode = X0X_WIN_ERR_ACL_FAILED;
             goto cleanup_probe;
         }
         if (hrc2 != 0 || derr2 != ERROR_SUCCESS) {
-            write_diag_winerr("failed to protect allapppkg canary file DACL", derr2,
-                              diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            write_diag_rc_or_winerr("failed to protect allapppkg canary file DACL", hrc2, derr2,
+                                    diag_ptr, diag_len, diag_written_ptr, diag_written_len);
             out_mode = X0X_WIN_ERR_ACL_FAILED;
             goto cleanup_probe;
         }

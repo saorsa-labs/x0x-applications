@@ -58,7 +58,9 @@
       and is then rolled back cleanly by startup recovery.
     - The **App Store Self-Upgrade** panel shows honest state-driven status text for unpinned/pre-alpha,
       checking, up to date, staged, soaking, Scam-blocked, trust incomplete, expired, bad seq,
-      revoked release key, rolled back, not writable, and unsupported host (Linux arm64 fails closed).
+      revoked release key, rolled back, not writable, and unsupported host (supported v1 targets:
+      `macos-aarch64`, `linux-x86_64`, `linux-aarch64`, `windows-x86_64`; unsupported host targets
+      such as `macos-x86_64` / `windows-aarch64` fail closed).
       When a release key is pinned (reachable only via test policy in tests / non-shipping
       `devnet_runner`), a background worker automatically checks, downloads, verifies, and stages
       off the UI thread (reusing an already-staged release with a candidate-derived nonce across
@@ -76,9 +78,9 @@
       (`"App Store self-upgrade is inactive until the release key is pinned"` — zero env/CLI/file
       override; zero join, download, stage, or disk write while unset). Mandatory auto-upgrade is
       **wired end-to-end** (automatic check/download/verify/stage, confirmed Apply & Restart) and
-      only waits on the real launch release-key pin for unattended apply. Linux and Windows have
-      real-process CI swap/detach/rollback tests but no live-network proof; Linux arm64 fails closed
-      (`manifest.host_target_for` returns `""`); the live `studio1` devnet proof is macOS arm64 only.
+      only waits on the real launch release-key pin for unattended apply. Linux (`linux-x86_64` and
+      `linux-aarch64`) and Windows (`windows-x86_64`) have real-process CI swap/detach/rollback
+      tests across all 4 legs, while the live `studio1` devnet proof is macOS arm64 only.
   - `--help` / `-h` prints usage and exits with zero filesystem, network, journal, window, or
     daemon work. `--picture <png>` (CI smoke) is strictly passive and offline (no journal writes
     or recovery, no auto-install, no daemon start, no `ant` bootstrap, no self-upgrade worker or
@@ -159,16 +161,21 @@
     runs read-only `ant file cost` quotes.
   - The GUI **Publish (PRE-ALPHA POC)** panel lets a developer optionally specify a validated
     public `payout_addr` (`0x` + 40 hex; zero-echo refusal for zero address, private keys, WIF,
-    and mnemonics) and cleaned/bounded `recovery_key`, run an off-UI-thread **Inspect Archive**
+    and mnemonics, immediately clearing refused private-key/mnemonic input from the field) and a
+    `recovery_key` (<= 128 Unicode scalars; values `> 128` chars or changed by cleaning, including
+    surrounding whitespace, control, or bidi chars, are **refused** at publish — display cleaning
+    via `clean_recovery_key` is for display only), run an off-UI-thread **Inspect Archive**
     action to fill `sha256` and `byte_size` (leaving `ant_id` manual), request a read-only
     `ant file cost` quote formatted with exact integer ANT/ETH (`payments.format_atto_ant` /
     `format_wei_eth`, 0 ANT listing fee, 0% store cut, `"Estimate only"`, bound to
     `(path, sha256, byte_size)` with a 5-minute expiry), read a display-only external upload
-    notice (`"upload with your own wallet outside the App Store"` — never executed), and after
-    explicit preview + confirmation off the UI thread sign and publish a listing to a joined store
-    on local `x0xd` for an archive **already** on Autonomi. It has **zero Autonomi upload
-    capability**, holds no wallet keys, spends nothing, and is completely disabled in `--picture`
-    and `--help` passive modes.
+    notice (`"upload with your own wallet outside the App Store"` — never executed; note that the
+    POSIX-quoted display-only CLI command example is intentionally omitted for Windows paths
+    containing backslashes while the notice text still renders), and after explicit preview +
+    confirmation off the UI thread sign and publish a listing to a joined store on local `x0xd`
+    for an archive **already** on Autonomi. It has **zero Autonomi upload capability**, holds no
+    wallet keys, spends nothing, and is completely disabled in `--picture` and `--help` passive
+    modes.
 - **Tip Developer POC (`apps/app-store/payments.blood`, `view.blood`, `actions.blood`, `main.blood`):**
   - Replaces the old Donations stub with a strictly simulated-only **Tip Developer (PRE-ALPHA
     POC)** panel bound to the selected live listing's validated `payout_addr` (never rendering the
@@ -268,7 +275,7 @@
     `\Users\name\x` are not refused by the note path detector).
   - Hidden, ignored, and worker-refused in `--picture` and `--help` passive modes (zero
     `/direct/*` or `/history` calls in `--picture`).
-- **Fail-closed OS-sandboxed CLI launcher (`packages/x0x_base/sandbox.blood`, `apps/app-store/launch.blood`, `view.blood`, `main.blood`):**
+- **Fail-closed OS-sandboxed CLI launcher (`packages/x0x_base/sandbox.blood`, `packages/x0x_win_sandbox/`, `apps/app-store/launch.blood`, `view.blood`, `main.blood`):**
   - Cross-OS `SandboxBackend` abstraction:
     - **macOS:** `/usr/bin/sandbox-exec` by absolute path with a static compiled-in `(deny default)`
       Seatbelt profile passed via `-p` (zero network including loopback, zero Mach services, zero
@@ -282,8 +289,30 @@
       `0700` per-app data dir read-write at `/data`, `--chdir /data`, and a live canary isolation
       probe (failing closed on missing `bwrap` or Ubuntu 24.04+ AppArmor userns restrictions, with
       targeted `/usr/bin/bwrap` AppArmor profile guidance rather than disabling system restrictions).
-    - **Windows:** honest fail-closed refusal (`UnsupportedPlatform`, spawns nothing) until
-      AppContainer/LPAC lands in a separate FFI package; `x0x_base` stays FFI-free.
+    - **Windows:** statically linked C11 Win32 AppContainer/LPAC shim in `packages/x0x_win_sandbox/`
+      (`packages/x0x_base` stays 100% FFI-free; zero sidecar `.exe`). Runs a live canary self-test
+      (`x0x_win_sandbox.probe`, ephemeral `x0x.probe.*` profile + stock `System32\findstr.exe`)
+      before every launch: tries **LPAC** (`windows-lpac`) first, falls back ONLY to verified
+      zero-capability plain **AppContainer** (`windows-appcontainer`) if LPAC fails its canary AND
+      plain AppContainer passes positive, outside-negative, and `S-1-15-2-1` canaries, and fails
+      closed if neither passes (NEVER unsandboxed). `spawn` requires a verified `ProbeOutcome`,
+      uses deterministic per-app profiles (`x0x.app.<32-hex>`), applies handle-based protected
+      DACLs (`SetSecurityInfo`, RX on install dir, RWX+DELETE with zero `WRITE_DAC`/`WRITE_OWNER`
+      on private data dir), pre-creates `<data>\home\AppData\Local\Packages\<profile>\AC\Temp`
+      inside the private data dir (when within `MAX_PATH`) for Windows' rewritten AppContainer
+      `LOCALAPPDATA`/`TEMP`/`TMP`, refuses reparse points/junctions and hard links
+      (`nNumberOfLinks > 1`) in managed trees, fails closed on loopback exemptions, verifies the
+      suspended child token (AppContainer, exact SID, zero capabilities, `S-1-15-2-1` policy),
+      confines the child in a `KILL_ON_JOB_CLOSE` Job Object (`ACTIVE_PROCESS=1`, 1 GiB, full CLI
+      UI limits, no breakaway), and records full 32-bit Windows `DWORD` exit codes (two's-complement
+      `i32` in `LaunchRecord.exit_value` so a failure with zero low byte never records as clean `0`).
+      In shipped pre-alpha builds, Windows launches run through the same empty compiled-in
+      first-party allowlist (`FIRST_PARTY_DEV_AGENTS_COUNT = 0`) and remain held by policy.
+      *LPAC network evidence note:* under LPAC, Blood 0.0.22's `wsa_ensure()` fails (`errno=5`)
+      because LPAC denies Winsock2 catalog access; LPAC network denial (loopback and outbound) is
+      therefore inferred from the plain AppContainer kernel WFP denial (`WSAEACCES`) plus the
+      verified zero-capability token check (and backed independently by the live zero-accept
+      loopback listener check), rather than observed directly at `connect()`.
   - Exact 6-variable child environment allowlist (`HOME`, `TMPDIR` inside per-app private data dir,
     `PATH=/usr/bin:/bin`, `LANG=C.UTF-8`, `TERM=dumb`, `NO_COLOR=1`); never inherits host env.
   - Fixed CLI entrypoint `bin/<app_id>` (`bin/<app_id>.exe` on Windows) with per-component `lstat`,
@@ -362,16 +391,18 @@
 - **Production launch release-key pin & unattended App Store auto-apply:** App Store self-upgrade
   is wired end-to-end (background check/download/verify/stage, explicit two-step preview +
   "Apply & Restart" confirm, pre-apply trust re-verification, post-close swap + 60 s v1 watchdog,
-  rollback surfacing, 4-leg CI swap tests, and `studio1` macOS arm64 live devnet proof), while
-  shipped builds remain inactive (`ReleaseKeyPin.UnsetPreAlpha`, zero runtime override) until the
-  real launch release-key pin is set for unattended auto-apply. Linux and Windows have CI swap
-  tests but no live-network proof; Linux arm64 fails closed cleanly (`host_target_for` returns
-  `""`). Recovery-key rotation and Tier-1 equivocation notices come later.
+  rollback surfacing, 4-leg CI swap tests across `macos-aarch64`, `linux-x86_64`, `linux-aarch64`,
+  and `windows-x86_64`, and `studio1` macOS arm64 live devnet proof), while shipped builds remain
+  inactive (`ReleaseKeyPin.UnsetPreAlpha`, zero runtime override) until the real launch
+  release-key pin is set for unattended auto-apply. Linux and Windows have CI swap tests but no
+  live-network proof; unsupported host targets (e.g. `macos-x86_64`, `windows-aarch64`) fail
+  closed cleanly (`host_target_for` returns `""`). Recovery-key rotation and Tier-1 equivocation
+  notices come later.
 - **Cross-OS sandboxing & app launching (remaining before public/third-party gate):** fail-closed
-  macOS Seatbelt and Linux `bwrap` CLI sandboxing, `join_store` UI, local crash-history warnings,
-  and the `studio1` sandboxed devnet E2E harness are wired, gated behind an empty compiled-in
-  first-party allowlist (`FIRST_PARTY_DEV_AGENTS_COUNT = 0` / `default_launch_policy()`).
-  Lifting the first-party-only gate still requires Windows AppContainer/LPAC, Linux Landlock +
+  macOS Seatbelt, Linux `bwrap`, and Windows AppContainer/LPAC CLI sandboxing, `join_store` UI,
+  local crash-history warnings, and the `studio1` sandboxed devnet E2E harness are wired, gated
+  behind an empty compiled-in first-party allowlist (`FIRST_PARTY_DEV_AGENTS_COUNT = 0` /
+  `default_launch_policy()`). Lifting the first-party-only gate still requires Linux Landlock +
   seccomp, GUI display containment, a durable-token broker, a typed capability proxy, and a
   hostile-app suite across all three OSes including GUI.
 - **Pinned production checksums, official store topics, signed attestations, mainnet uploads & donations/tips:**
@@ -450,19 +481,21 @@ Options: `app-store [data-dir] [--picture file.png]` (or `app-store --help` / `-
 | `catalog_tests.blood` | unit tests for seeded fixtures and canonical `ant_id` helpers |
 | `live.blood` | live `x0xd` store discovery, pre-GET trust filtering across all key rows, Tier-1 budget + negative cache + non-UTF-8 fail-closed, verification cache, writer + ML-DSA-65 verification, and subjective WoT evaluation |
 | `live_tests.blood` | offline and loopback e2e tests for live store loading, junk-key flood resistance, Tier-1 budget/negative cache/non-UTF-8, caching, and WoT evaluation |
-| `actions.blood` | off-UI-thread manual Download & Verify (`ant` read-only, pre-read `lstat` guard), explicit single-read Install Verified (namespaced paths, unique staging nonce, no clobber, never auto-launched), confirmed `self_keyed` `join_store` + post-join `GET /stores` verification, read-only Publish POC cost quote & confirmed store publish, Scam/seeded/incomplete-trust/target gates, and pre-alpha pin check |
+| `actions.blood` | off-UI-thread manual Download & Verify (`ant` read-only, pre-read `lstat` guard), explicit single-read Install Verified (namespaced paths, unique staging nonce, no clobber, never auto-launched), confirmed `self_keyed` `join_store` + post-join `GET /stores` verification, Publish POC local archive inspect, 5-minute bound read-only cost quote, confirmed store publish, `payout-pins.json` recording on confirmed simulated tip, confirmed reviewer attestation/heartbeat & DM actions, Scam/seeded/incomplete-trust/target gates, and pre-alpha pin check |
 | `actions_tests.blood` | unit tests for Scam/seeded/incomplete-trust/target blocking, two-developer path isolation, staging nonce isolation, existing-install preservation, verified download/install flows, and confirmed `join_store` + `GET /stores` policy verification |
-| `launch.blood` | fail-closed CLI app launcher: fixed `bin/<app_id>` entrypoint validation, pre-launch archive + installed-tree tamper check, strict launch gate + empty compiled-in first-party allowlist, direct `spawn_io` execution with Stop abort, bounded cleaned output, local bounded JSONL launch records, and fail-quiet local crash-history warnings |
-| `launch_tests.blood` | unit and real OS sandboxed-launch tests covering empty allowlist, entrypoint checks, tamper verification, every gate row, bounded records, local crash-history reader/warnings, and real sandboxed `bin/toy.hello` execution |
-| `publish.blood` | canonical 11-field `AppManifest` v1 builder (with strict optional `payout_addr` validation), `POST /agent/sign` + self-verify `SignedManifestEnvelope` publishing (`put_signed_envelope`), attestation/heartbeat publishing (`put_value`, requiring `Published`), 5-minute preview freshness check, and read-only `ant file cost` quotes (zero upload) |
+| `launch.blood` | fail-closed CLI app launcher across macOS Seatbelt, Linux `bwrap`, and Windows AppContainer/LPAC (`packages/x0x_win_sandbox`, probing LPAC first with verified plain-AppContainer fallback only): fixed `bin/<app_id>` (`bin/<app_id>.exe` on Windows) entrypoint validation, pre-launch archive + installed-tree tamper check, strict launch gate + empty compiled-in first-party allowlist (`FIRST_PARTY_DEV_AGENTS_COUNT = 0`), direct `spawn_io` / `x0x_win_sandbox.spawn` execution with Stop abort, full 32-bit Windows exit-code encoding, bounded cleaned output, local bounded JSONL launch records, and fail-quiet local crash-history warnings |
+| `launch_tests.blood` | unit and real OS sandboxed-launch tests across macOS, Linux (`x86_64` & `aarch64`), and Windows (`windows-x64`) covering empty allowlist, entrypoint checks, tamper verification, every gate row, full 32-bit Windows exit-code/crash mapping, bounded records, local crash-history reader/warnings, Stop abort, and real sandboxed `toy.hello`, `toy.calc`, `toy.notes`, and `hostile.probe` execution |
+| `publish.blood` | canonical 11-field `AppManifest` v1 builder (with strict optional `payout_addr` and `recovery_key` validation refusing >128 chars or chars changed by cleaning), `POST /agent/sign` + self-verify `SignedManifestEnvelope` publishing (`put_signed_envelope`), attestation/heartbeat publishing (`put_value`, requiring `Published`), 5-minute preview freshness check, and read-only `ant file cost` quotes (zero upload) |
 | `publish_tests.blood` | offline unit tests for canonical manifest round-trip, topic/key validation, confirmation gate, `SavedNotPublished` failure handling, 300-char note cap, empty policy check, preview expiry, and read-only cost quotes |
-| `payments.blood` | strict zero-echo EVM `payout_addr` validation (accepts any-case `0x` + 40 hex; refuses zero address, 64-hex keys, WIF, mnemonics, malformed), cleaned/bounded `recovery_key` helpers, fail-closed bounded atomic `payout-pins.json` change detection, pair-bound `PayoutChangeAck`, pure-integer ANT/ETH formatting and tip amount parsing (no floats), 5-minute `BoundCostQuote`, local archive inspection, display-only external upload notice, and simulation-only Tip Developer POC types (`rebuild_and_confirm_simulated_tip`) |
+| `payments.blood` | strict zero-echo EVM `payout_addr` validation (accepts any-case `0x` + 40 hex; refuses zero address, 64-hex keys, WIF, mnemonics, malformed), strict publish `recovery_key` validation + display-only `clean_recovery_key`, fail-closed bounded atomic `payout-pins.json` change detection, pair-bound `PayoutChangeAck`, pure-integer ANT/ETH formatting and tip amount parsing (no floats), 5-minute `BoundCostQuote`, local archive inspection, display-only external upload notice (omitting POSIX command example on Windows backslash paths), and simulation-only Tip Developer POC types (`rebuild_and_confirm_simulated_tip`) |
 | `payments_tests.blood` | offline and temp-FS unit tests for payout validation (zero echo), payout-pin persistence & corrupt-file non-overwrite, pair-bound change ack, rebuild-before-confirm Scam/revocation/rotation checks, exact integer ANT/ETH formatting & tip parsing, archive inspect, bound quote expiry/mutation, and display-command metacharacter filtering |
 | `incident.blood` | opt-in incident report (`x0x-app-store.incident.v1`) builder from explicit fields, strict `deny_unknown_fields` parser (<= 2048 B, note <= 256 chars), explicit local crash prefill extractor, and fail-closed host-path/secret detector |
 | `incident_tests.blood` | offline unit tests for incident report round-trip, unknown-field denial, 300-char note cap, fail-closed secret/path rejection, and crash prefill extraction |
-| `devnet_runner.blood` | non-shipping `x0x_app_store.devnet_runner.main` CLI called by `scripts/devnet-proof.sh` on `studio1` (opt-in gated, `--evm-network local` + `--devnet-manifest` only, proving 4b/5b/6a/6b plus Slice 7b macOS `.app` self-upgrade positive, crash/hang rollback, and all 10 negative controls; never packaged) |
-| `view.blood` | pure Blood UI layout, pre-alpha banner, startup recovery banners, `x0xd` + `ant` status bar with Cancel/Retry/Start controls, incomplete-trust warning, sanitized catalog cards + local crash badges, on-demand `ant` confirm box, Join Store (`self_keyed`) panel, pre-alpha POC Publish panel, Sandbox Launch Summary Card (with crash history and multiline AppArmor instructions), and action controls |
-| `view_tests.blood` | unit tests for status formatting, selection preservation & transient `/stores` preservation, recovery/bootstrap rendering, seeded/incomplete-trust button hiding, Join Store UI, crash-history warnings, and ConfirmCard invalidation/preservation |
-| `main.blood` | CLI options (`--help`/`-h`, `--picture`), pre-window recovery, fast `x0xd`/`ant` probe worker, `/health`-re-verified cached live-store worker, guaranteed-delivery action worker (including confirmed reviewer attestation/heartbeat and session-only blocked-topic join_store), off-UI bootstrap worker, and window runner |
+| `devnet_runner.blood` | non-shipping `x0x_app_store.devnet_runner.main` CLI called by `scripts/devnet-proof.sh` on `studio1` (opt-in gated, `--evm-network local` + `--devnet-manifest` only, proving 4b/5b/6a/6b, Slice 7b macOS `.app` self-upgrade positive/rollback/negative controls, and Slice 8b payments/quote/tip/toy.calc/toy.notes proofs; never packaged) |
+| `view.blood` | pure Blood UI layout, pre-alpha banner, startup recovery banners, `x0xd` + `ant` status bar with Cancel/Retry/Start controls, incomplete-trust warning, sanitized catalog cards + local crash badges, on-demand `ant` confirm box, Join Store (`self_keyed`) panel, pre-alpha POC Publish panel (payout/recovery validation, archive inspect, bound cost quote, display-only upload notice), Tip Developer (PRE-ALPHA POC simulation) panel with pair-bound changed-payout ack and pin-save warnings, App Store Self-Upgrade panel, Developer DM & Incident Report panel, Sandbox Launch Summary Card (macOS Seatbelt / Linux `bwrap` / Windows LPAC/AppContainer, crash history, multiline AppArmor instructions), and action controls |
+| `view_tests.blood` | unit tests for status formatting, selection preservation & transient `/stores` preservation, recovery/bootstrap rendering, seeded/incomplete-trust button hiding, Join Store UI, Publish POC & Tip Developer POC UI (including catalog-update tip/target invalidation, selection reset, pin-save warning surfacing, and stale self-upgrade probe matching), crash-history warnings, and ConfirmCard invalidation/preservation |
+| `main.blood` | CLI options (`--help`/`-h`, `--picture`), pre-window recovery, fast `x0xd`/`ant` probe worker, `/health`-re-verified cached live-store worker, guaranteed-delivery action worker (downloads/installs, local archive inspect, bound cost quotes, `payout-pins.json` load/record, confirmed publish/attestation/heartbeat/DM, session-only blocked-topic `join_store`), dedicated cross-OS `launch_worker` (providing `x0x_win_sandbox.WinSandboxFfi`), off-UI bootstrap & self-upgrade workers, and window runner |
 | `main_tests.blood` | wiring tests for session-only `blocked_topics`, generation refresh, pre-POST `/health` vs post-POST `InvalidJoinPolicy` handling, and catalog scan skipping |
 | `smoke.py` | runs the packaged app against a fake loopback `x0xd`, verifies bare `/health`, auth on other GET routes, GET-only browse, zero passive state writes, and non-blank PNG output |
+| `../../packages/x0x_base/` | shared 100% FFI-free Blood library (`daemon`, `stores`, `wot`, `identity`, `ant`, `archive`, `sandbox`, `dm`, `bootstrap`, `ant_bootstrap`, `upgrade`, `text`, `places`) |
+| `../../packages/x0x_win_sandbox/` | statically linked C11 Win32 AppContainer/LPAC sandbox shim (`c/win_sandbox_win.c`, `c/win_sandbox_stub.c`, `c/win_sandbox_abi.h`) + Blood supervision wrapper & `windows-x64` containment tests |

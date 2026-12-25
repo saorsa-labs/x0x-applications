@@ -44,6 +44,7 @@ extern "C" {
 #define X0X_WIN_ERR_HANDLE_INVALID  (-12)
 #define X0X_WIN_ERR_TABLE_FULL      (-13)
 #define X0X_WIN_ERR_IO              (-14)
+#define X0X_WIN_ERR_HARDLINK        (-15)
 
 uint32_t x0x_win_sandbox_is_supported(void);
 

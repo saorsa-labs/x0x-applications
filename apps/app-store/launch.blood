@@ -16,12 +16,16 @@
 ///   developer not revoked + `WoT != Flagged` + installed seq present in current clean scan.
 ///   Seeded fixtures are NEVER launchable. `Caution`/`Unranked` require a visible warning and
 ///   explicit confirmation. Re-checked inside the launch worker at confirm time.
-/// - Direct `std.sys.spawn_io` of the OS sandbox wrapper (`x0x_base.sandbox`) with `own_group`,
-///   explicit allowlisted env, cwd = private per-app data dir, bounded cleaned output (never
-///   persisted), and Stop abort. NEVER uses a shell or `win_shell`.
+/// - Direct `std.sys.spawn_io` of the OS sandbox wrapper (`x0x_base.sandbox`) with `own_group`
+///   on macOS/Linux, and direct `x0x_win_sandbox` AppContainer/LPAC supervision on Windows
+///   (probing LPAC first and falling back ONLY to verified zero-capability plain AppContainer,
+///   never unsandboxed). Explicit allowlisted env, cwd = private per-app data dir, bounded
+///   cleaned output (never persisted), and Stop abort. NEVER uses a shell or `win_shell`.
 /// - Local bounded JSONL launch records (`launch-records.jsonl`, last 50): ids, seq, target,
-///   ant_id, sha256, backend, timestamps, duration, exit kind/value. NEVER stores output,
-///   env, host paths, or tokens; NEVER transmitted.
+///   ant_id, sha256, backend, timestamps, duration, exit kind/value (carrying full 32-bit
+///   Windows `DWORD` exit codes via exact two's-complement `i32` reinterpretation so a failure
+///   with zero low byte never records as `0`). NEVER stores output, env, host paths, or tokens;
+///   NEVER transmitted.
 namespace x0x_app_store.launch
 
 pub const MAX_LAUNCH_RECORDS: u64 = 50
@@ -163,14 +167,86 @@ pub fn entrypoint_rel_for_os(app_id: str, os: std.os.Os) -> str fails { Entrypoi
     }
 }
 
+/// Returns the planned sandbox backend for `os` before the live canary probe runs.
+/// On Windows, the launcher probes LPAC first and falls back ONLY to verified zero-capability
+/// plain AppContainer; the actual verified mode is recorded in `LaunchRecord.backend` and
+/// `LaunchExecutionResult.summary`.
+pub fn planned_backend_for_os(os: std.os.Os) -> x0x_base.sandbox.SandboxBackend {
+    match os {
+        .MacOs => .MacOsSeatbelt
+        .Linux => .LinuxBwrap
+        .Windows => .WindowsLpac
+        _ => .LinuxBwrap
+    }
+}
+
+/// Human-readable backend label shown on the pre-launch confirmation card for `os`.
+pub fn planned_backend_label_for_os(os: std.os.Os) -> str {
+    match os {
+        .Windows => "Windows LPAC (zero capabilities; falls back only to zero-capability AppContainer if LPAC canary fails)"
+        other => x0x_base.sandbox.backend_label(planned_backend_for_os(other))
+    }
+}
+
+/// Encodes a full 32-bit Windows `DWORD` exit status (`WinExitCode`) into `LaunchRecord.exit_value` (`i32`)
+/// using exact two's-complement bit reinterpretation:
+/// - `0x0000_0000` -> `0` (clean exit; NOT a crash)
+/// - `0x0000_0001..=0x7FFF_FFFF` -> positive `i32` (zero-low-byte failures such as `0x0000_0100` -> `256`)
+/// - `0x8000_0000..=0xFFFF_FFFF` -> negative `i32` (NTSTATUS crashes such as `0xC000_0100` -> `-1073741568`,
+///   `0xC000_0005` -> `-1073741819`).
+/// Preserves all 32 bits so a crash/NTSTATUS code whose low byte is zero NEVER records as clean exit `0`.
+pub fn win_exit_code_to_i32(code: x0x_win_sandbox.WinExitCode) -> i32 {
+    if code.raw <= 0x7FFF_FFFFu32 {
+        code.raw.to_i32()
+    } else {
+        (code.raw.to_i64() - 0x1_0000_0000i64).to_i32()
+    }
+}
+
+/// Exact inverse of `win_exit_code_to_i32`, recovering the full 32-bit Windows `DWORD` exit status.
+pub fn win_exit_code_from_i32(val: i32) -> x0x_win_sandbox.WinExitCode {
+    let raw = if val >= 0i32 {
+        val.to_u32()
+    } else {
+        (val.to_i64() + 0x1_0000_0000i64).to_u32()
+    }
+    x0x_win_sandbox.WinExitCode { raw }
+}
+
+/// Formats an `exit_value` for UI display: decimal for standard `0..=255` exit codes,
+/// and 8-digit hex (`0xXXXXXXXX`) for NTSTATUS / high 32-bit Windows codes.
+pub fn format_exit_value_display(val: i32) -> str {
+    if val < 0i32 || val > 255i32 {
+        win_exit_code_from_i32(val).hex()
+    } else {
+        "$val"
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
 priv fn path_is_strictly_inside(child: str, root: str, os: std.os.Os) -> bool {
-    if child.len() <= root.len() || !child.starts_with(root) {
+    if child.len() <= root.len() {
         return false
     }
-    let sep = child.byte(root.len())
     match os {
-        .Windows => sep == '\\' || sep == '/'
-        _ => sep == '/'
+        .Windows => {
+            for i in 0..root.len() {
+                if ascii_lower_byte(child.byte(i)) != ascii_lower_byte(root.byte(i)) {
+                    return false
+                }
+            }
+            let sep = child.byte(root.len())
+            sep == '\\' || sep == '/'
+        }
+        _ => {
+            if !child.starts_with(root) {
+                return false
+            }
+            child.byte(root.len()) == '/'
+        }
     }
 }
 
@@ -258,6 +334,8 @@ pub fn validate_entrypoint(
         } else if entry_st.nlink > 1u64 {
             fail EntrypointError.HardLinkNotAllowed(rel)
         }
+    } else if entry_st.nlink > 1u64 {
+        fail EntrypointError.HardLinkNotAllowed(rel)
     }
 
     let resolved_root = try { std.sys.Fs.resolve(install_dir)? } catch {
@@ -356,12 +434,14 @@ pub fn verify_pre_launch_integrity(
 
 /// Strict fail-closed launch gate evaluated before showing Confirm Launch AND re-evaluated
 /// inside the launch worker immediately before spawning:
-/// - Refuses Windows (AppContainer/LPAC pending).
+/// - Dispatches macOS to Seatbelt, Linux to `bwrap`, and Windows to `x0x_win_sandbox`
+///   AppContainer/LPAC (actual Windows mode verified by live canary before spawn).
 /// - Refuses seeded fallback fixtures (`source != .LiveStore`).
 /// - Requires active live catalog + `trust_complete == true`.
 /// - Refuses `Flagged` (Scam) listings and revoked developers.
 /// - Reuses `actions.check_listing_installable_for_host`.
-/// - Requires developer `dev_agent_id` in `policy.first_party_dev_agents` (ships empty).
+/// - Requires developer `dev_agent_id` in `policy.first_party_dev_agents` (ships empty,
+///   so shipped launches on all OSes including Windows remain held in pre-alpha).
 /// - Requires the exact installed `(id, dev_agent_id, target, seq, ant_id, sha256, byte_size)`
 ///   to be present in the current clean live scan (blocks withdrawn or mismatched seq).
 /// - Requires verified install directory, kept archive, and valid fixed entrypoint `bin/<app_id>`.
@@ -377,10 +457,7 @@ pub fn check_launch_gate(
     os: std.os.Os,
     policy: LaunchPolicy,
 ) -> LaunchGateOutcome needs { std.sys.Fs } {
-    let backend = x0x_base.sandbox.backend_for_os(os)
-    if backend == .WindowsUnsupported {
-        return .Blocked(x0x_base.sandbox.missing_primitive_instructions(.WindowsUnsupported))
-    }
+    let backend = planned_backend_for_os(os)
     if app.source != .LiveStore {
         return .Blocked("Launch refused: seeded pre-alpha toy fixtures are never launchable.")
     }
@@ -579,13 +656,14 @@ pub struct CrashHistorySummary {
     pub last_crash_value: i32 = 0
 }
 
-/// Returns true iff `rec` represents a non-zero exit code or signal termination.
-/// Clean exits (`code == 0`) and explicit Stop aborts (`aborted`) are not counted as crashes.
+/// Returns true iff `rec` represents a non-zero exit code (including full 32-bit Windows
+/// NTSTATUS/abort codes encoded via `win_exit_code_to_i32`) or signal termination.
+/// Clean exits (`code == 0`) and explicit user Stop aborts (`aborted`) are not counted as crashes.
 pub fn is_crash_record(rec: LaunchRecord) -> bool {
     if rec.exit_kind == "code" {
         return rec.exit_value != 0i32
     }
-    if rec.exit_kind == "signal" {
+    if rec.exit_kind == "signal" || rec.exit_kind == "ntstatus" {
         return true
     }
     false
@@ -657,7 +735,7 @@ pub fn format_crash_warning(summary: CrashHistorySummary) -> Option<str> {
     } else if summary.signal_exits > 0 {
         "${summary.signal_exits} signal exit(s), last signal ${summary.last_crash_value}"
     } else {
-        "${summary.non_zero_exits} non-zero exit(s), last code ${summary.last_crash_value}"
+        "${summary.non_zero_exits} non-zero exit(s), last code ${format_exit_value_display(summary.last_crash_value)}"
     }
     .Some("Local crash history: ${summary.crash_count} crash(es) recorded for this build ($detail; warning only, local-only).")
 }
@@ -746,18 +824,175 @@ priv fn cancelled_before_start_result(
     }
 }
 
+priv fn normalize_windows_host_path(path: str) -> str {
+    let stripped = if path.starts_with("\\\\?\\")
+        && !path.starts_with("\\\\?\\UNC\\")
+        && !path.starts_with("\\\\?\\unc\\")
+        && path.len() > 4u64
+    {
+        let rest: view str = path[4..path.len()]
+        "$rest"
+    } else {
+        path.clone()
+    }
+    let out = ""
+    for i in 0..stripped.len() {
+        let b = stripped.byte(i)
+        if b == '/' {
+            out.push("\\")
+        } else {
+            std.text.push_scalar(mut out, b.to_u32())
+        }
+    }
+    while out.len() > 3u64 && out.byte(out.len() - 1u64) == '\\' {
+        let head: view str = out[0..(out.len() - 1u64)]
+        out = "$head"
+    }
+    move out
+}
+
+/// Maps a `WinSandboxError` from `x0x_win_sandbox` into a fail-closed `LaunchError` with
+/// clear user-facing diagnostics (including explicit messages for data-tree depth/node caps,
+/// reparse points, and hard links).
+pub fn map_win_sandbox_error(
+    err: x0x_win_sandbox.WinSandboxError,
+    backend: x0x_base.sandbox.SandboxBackend,
+) -> LaunchError {
+    match err {
+        .UnsupportedPlatform(msg) => .SandboxUnavailable(.UnsupportedPlatform(msg.clone()))
+        .ProbeFailed(msg) => .SandboxUnavailable(.ProbeFailed {
+            backend
+            reason: "Windows AppContainer/LPAC canary self-test failed: $msg"
+            instructions: x0x_base.sandbox.missing_primitive_instructions(backend)
+        })
+        .ReparsePointRefused(msg) => .SandboxUnavailable(.UnsafePath(
+            "Windows sandbox refused launch: a symlink, junction, or reparse point was detected in the app install or private data directory ($msg). Remove the link and retry."
+        ))
+        .HardLinkRefused(msg) => .SandboxUnavailable(.UnsafePath(
+            "Windows sandbox refused launch: a hard-linked file (multiple directory links) was detected in the app install or private data directory ($msg). Remove the hard link and retry."
+        ))
+        .UnsafePath(msg) => {
+            if msg.contains("depth/node") || msg.contains("limits") || msg.contains("MAX_PATH") {
+                .SandboxUnavailable(.UnsafePath(
+                    "Windows sandbox refused launch: the app install or private data directory exceeded sandbox safety limits (max 4096 files/directories, max depth 16, or 259-char MAX_PATH; $msg). Clean up old files in the private data directory and retry."
+                ))
+            } else {
+                .SandboxUnavailable(.UnsafePath("Windows sandbox refused launch due to unsafe path or safety limit ($msg)."))
+            }
+        }
+        .LoopbackExemptRefused(msg) => .SandboxUnavailable(.ProbeFailed {
+            backend
+            reason: "Windows sandbox refused launch: AppContainer loopback exemption check failed or SID is exempt ($msg)."
+            instructions: x0x_base.sandbox.missing_primitive_instructions(backend)
+        })
+        .AclFailed(msg) => .SandboxUnavailable(.IoError("Windows sandbox ACL setup failed: $msg"))
+        .ProfileFailed(msg) => .SandboxUnavailable(.IoError("Windows AppContainer profile setup failed: $msg"))
+        .InvalidArg(msg) => .SandboxUnavailable(.UnsafePath("Windows sandbox invalid launch argument ($msg)."))
+        .IoError(msg) => .SandboxUnavailable(.IoError("Windows sandbox I/O error: $msg"))
+        .TokenVerifyFailed(msg) => .SpawnFailed("Windows sandbox refused launch: suspended child token verification failed ($msg)")
+        .JobFailed(msg) => .SpawnFailed("Windows sandbox refused launch: Job Object containment failed ($msg)")
+        .SpawnFailed(msg) => .SpawnFailed("Windows sandbox spawn failed ($msg)")
+        .TableFull => .SpawnFailed("Windows sandbox child handle table is full; stop another running app and retry")
+        .InvalidHandle => .SpawnFailed("Windows sandbox child handle invalid")
+    }
+}
+
+priv fn record_spawn_error(
+    data_dir: str,
+    app: x0x_app_store.catalog.AppListing,
+    verified_backend: x0x_base.sandbox.SandboxBackend,
+    started_ms: u64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let fin_ms = now_unix_ms()
+    let dur = if fin_ms >= started_ms { fin_ms - started_ms } else { 0u64 }
+    let rec = LaunchRecord {
+        app_id: app.id.clone()
+        dev_agent_id: app.dev_agent_id.clone()
+        seq: app.seq
+        target: app.target.clone()
+        ant_id: app.ant_id.clone()
+        sha256: app.sha256.clone()
+        backend: x0x_base.sandbox.backend_id(verified_backend)
+        started_at_ms: started_ms
+        finished_at_ms: fin_ms
+        duration_ms: dur
+        exit_kind: "spawn_error"
+        exit_value: -1i32
+    }
+    let _ = try append_launch_record(data_dir, rec)
+}
+
+priv fn finalize_launch_execution(
+    data_dir: str,
+    app: x0x_app_store.catalog.AppListing,
+    verified_backend: x0x_base.sandbox.SandboxBackend,
+    started_ms: u64,
+    exit_kind: str,
+    exit_value: i32,
+    aborted: bool,
+    move captured: std.bytes.Bytes,
+    truncated: bool,
+) -> LaunchExecutionResult needs { std.sys.Fs, std.sys.Clock } {
+    let finished_ms = now_unix_ms()
+    let duration_ms = if finished_ms >= started_ms { finished_ms - started_ms } else { 0u64 }
+    let rec = LaunchRecord {
+        app_id: app.id.clone()
+        dev_agent_id: app.dev_agent_id.clone()
+        seq: app.seq
+        target: app.target.clone()
+        ant_id: app.ant_id.clone()
+        sha256: app.sha256.clone()
+        backend: x0x_base.sandbox.backend_id(verified_backend)
+        started_at_ms: started_ms
+        finished_at_ms: finished_ms
+        duration_ms
+        exit_kind: exit_kind.clone()
+        exit_value
+    }
+    let _ = try append_launch_record(data_dir, rec.clone())
+
+    let raw_out = std.sys.decode_utf8_lossy(captured.into_vec())
+    let cleaned = clean_output_text(raw_out, MAX_DISPLAY_OUTPUT_CHARS)
+    let out_final = if truncated && !cleaned.ends_with("[output truncated]") {
+        "$cleaned\n... [output truncated]"
+    } else {
+        move cleaned
+    }
+    let summary = if aborted {
+        "Stopped ${x0x_base.text.clean(app.id, 48)} (${rec.backend}, ${duration_ms} ms)."
+    } else if exit_kind == "code" {
+        "Exited ${x0x_base.text.clean(app.id, 48)} with code ${format_exit_value_display(exit_value)} (${rec.backend}, ${duration_ms} ms)."
+    } else if exit_kind == "signal" {
+        "Terminated ${x0x_base.text.clean(app.id, 48)} by signal $exit_value (${rec.backend}, ${duration_ms} ms)."
+    } else {
+        "Finished ${x0x_base.text.clean(app.id, 48)} (${rec.backend}, ${duration_ms} ms)."
+    }
+
+    LaunchExecutionResult {
+        record: move rec
+        output: move out_final
+        output_truncated: truncated
+        aborted
+        summary: move summary
+    }
+}
+
 /// Executes a sandboxed CLI app launch end-to-end on the launch worker:
 /// 1. Re-checks the full launch gate and card acknowledgement at confirm time.
-/// 2. Runs the live OS sandbox self-test probe first (narrows the check-to-exec window).
-/// 3. Runs pre-launch archive + installed-tree tamper verification in place and re-validates
-///    the fixed entrypoint right before building the invocation.
-/// 4. Honors `should_stop()` before the probe, before integrity verification, and immediately
-///    before `spawn_io` so Stop cancels without spawning.
-/// 5. Spawns directly via `std.sys.spawn_io` with `own_group: true` (never a shell).
-/// 6. Streams stdout/stderr into a bounded in-memory buffer without busy-spinning if the
-///    child closes stdout/stderr while still running, supporting Stop abort via `IoChild.abort()`.
-/// 7. Writes a local-only bounded JSONL `LaunchRecord` (never containing output, env, host
-///    paths, or tokens).
+/// 2. Honors `should_stop()` before probe, before integrity check, and before spawn.
+/// 3. Runs the live OS sandbox self-test probe first (narrows the check-to-exec window):
+///    - macOS/Linux: `x0x_base.sandbox.probe_backend` (Seatbelt / `bwrap`).
+///    - Windows: `x0x_win_sandbox.probe` (LPAC first; falls back ONLY to verified
+///      zero-capability plain AppContainer; fails closed otherwise, NEVER unsandboxed).
+/// 4. Runs pre-launch archive + installed-tree tamper verification in place and re-validates
+///    the fixed entrypoint right before spawn.
+/// 5. Spawns directly via `std.sys.spawn_io` (macOS/Linux) or `x0x_win_sandbox.spawn`
+///    (Windows, strictly binding to the `ProbeOutcome` returned by step 3). NEVER uses a shell.
+/// 6. Streams stdout/stderr into a bounded in-memory buffer without busy-spinning, supporting
+///    Stop abort (process-group abort on POSIX; Job Object abort on Windows) and clean close
+///    on every path.
+/// 7. Writes a local-only bounded JSONL `LaunchRecord` recording the actual verified backend
+///    and full 32-bit Windows exit codes (never containing output, env, host paths, or tokens).
 pub fn execute_sandboxed_launch(
     app: x0x_app_store.catalog.AppListing,
     live_mode: bool,
@@ -771,7 +1006,7 @@ pub fn execute_sandboxed_launch(
     ack: LaunchAcknowledgement,
     app_args: Vec<str>,
     should_stop: () -> bool,
-) -> LaunchExecutionResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { LaunchError } {
+) -> LaunchExecutionResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, x0x_win_sandbox.WinSandboxFfi } fails { LaunchError } {
     // 1. Re-check strict launch gate + user card acknowledgement at confirm time inside the worker.
     let plan = match check_launch_gate(
         app,
@@ -794,9 +1029,22 @@ pub fn execute_sandboxed_launch(
     }
 
     // 2. Live OS sandbox self-test probe BEFORE tamper verification to narrow the check-to-exec window.
-    let probe_parent = std.path.join(std.path.join(data_dir, "app-store"), "sandbox-probe")
-    let verified_backend = try { x0x_base.sandbox.probe_backend(os, probe_parent)? } catch {
-        err => fail LaunchError.SandboxUnavailable(err)
+    let app_store_dir = std.path.join(data_dir, "app-store")
+    let probe_parent = std.path.join(app_store_dir, "sandbox-probe")
+    let win_probe_opt: Option<x0x_win_sandbox.ProbeOutcome> = .None
+    let verified_backend = if os is .Windows {
+        let _ = try std.sys.Fs.make_dir_all(app_store_dir)
+        let probe_parent_win = normalize_windows_host_path(probe_parent)
+        let outcome = try { x0x_win_sandbox.probe(probe_parent_win)? } catch {
+            err => fail map_win_sandbox_error(err, .WindowsLpac)
+        }
+        let b = outcome.backend
+        win_probe_opt = .Some(move outcome)
+        b
+    } else {
+        try { x0x_base.sandbox.probe_backend(os, probe_parent)? } catch {
+            err => fail LaunchError.SandboxUnavailable(err)
+        }
     }
 
     if should_stop() {
@@ -811,7 +1059,168 @@ pub fn execute_sandboxed_launch(
         err => fail LaunchError.EntrypointInvalid(err)
     }
 
-    // 5. Build sandbox wrapper argv + exact env allowlist.
+    if os is .Windows {
+        let probe_outcome = match move win_probe_opt {
+            .Some(o) => move o
+            .None => fail LaunchError.SandboxUnavailable(.ProbeFailed {
+                backend: .WindowsLpac
+                reason: "Windows sandbox probe outcome missing"
+                instructions: x0x_base.sandbox.missing_primitive_instructions(.WindowsLpac)
+            })
+        }
+        let profile = try {
+            x0x_base.sandbox.windows_appcontainer_profile_name(
+                plan.app.dev_agent_id.clone(),
+                plan.app.target.clone(),
+                plan.app.id.clone(),
+            )?
+        } catch {
+            err => fail LaunchError.SandboxUnavailable(err)
+        }
+        let data_parent = std.path.parent(plan.app_data_dir) ?? ""
+        if !data_parent.is_empty() {
+            try { std.sys.Fs.make_dir_all(data_parent)? } catch {
+                _ => fail LaunchError.SandboxUnavailable(.IoError("failed to create parent directory for per-app private data"))
+            }
+        }
+        let resolved_install = std.sys.Fs.resolve(plan.install_dir) ?? plan.install_dir.clone()
+        let norm_install_dir = normalize_windows_host_path(resolved_install)
+        let norm_app_data_dir = normalize_windows_host_path(plan.app_data_dir)
+
+        if should_stop() {
+            return cancelled_before_start_result(plan.app, verified_backend, now_unix_ms())
+        }
+
+        let started_ms = now_unix_ms()
+        let child = try {
+            x0x_win_sandbox.spawn(
+                probe_outcome,
+                profile,
+                norm_install_dir,
+                norm_app_data_dir,
+                entry_rel,
+                app_args,
+            )?
+        } catch {
+            err => {
+                let is_spawn_stage = match err {
+                    .SpawnFailed(_) | .TokenVerifyFailed(_) | .JobFailed(_) | .TableFull => true
+                    _ => false
+                }
+                if is_spawn_stage {
+                    record_spawn_error(data_dir, plan.app.clone(), verified_backend, started_ms)
+                }
+                fail map_win_sandbox_error(err, verified_backend)
+            }
+        }
+        defer x0x_win_sandbox.close(mut child)
+
+        let captured = std.bytes.Bytes.new()
+        let truncated = false
+        let aborted = false
+        let eof_out = false
+        let eof_err = false
+        let exit_opt: Option<x0x_win_sandbox.WinExitCode> = .None
+
+        loop {
+            if should_stop() {
+                aborted = true
+                let _ = try x0x_win_sandbox.abort(child.clone(), x0x_win_sandbox.DEFAULT_ABORT_EXIT_CODE)
+                let _ = try x0x_win_sandbox.wait(child.clone(), 5000u32)
+                break
+            }
+            let progressed = false
+            if !eof_out {
+                match try x0x_win_sandbox.read(child.clone(), .Stdout, 4096u64) {
+                    .Ok(.Data(chunk)) => {
+                        progressed = true
+                        append_bounded_bytes(mut captured, chunk.view_of(), MAX_CAPTURED_OUTPUT_BYTES, mut truncated)
+                    }
+                    .Ok(.WouldBlock) => {}
+                    .Ok(.Eof) | .Err(_) => { eof_out = true }
+                }
+            }
+            if !eof_err {
+                match try x0x_win_sandbox.read(child.clone(), .Stderr, 4096u64) {
+                    .Ok(.Data(chunk)) => {
+                        progressed = true
+                        append_bounded_bytes(mut captured, chunk.view_of(), MAX_CAPTURED_OUTPUT_BYTES, mut truncated)
+                    }
+                    .Ok(.WouldBlock) => {}
+                    .Ok(.Eof) | .Err(_) => { eof_err = true }
+                }
+            }
+            if should_stop() {
+                aborted = true
+                let _ = try x0x_win_sandbox.abort(child.clone(), x0x_win_sandbox.DEFAULT_ABORT_EXIT_CODE)
+                let _ = try x0x_win_sandbox.wait(child.clone(), 5000u32)
+                break
+            }
+            let wait_res = if !progressed {
+                try x0x_win_sandbox.wait(child.clone(), 40u32)
+            } else {
+                try x0x_win_sandbox.try_wait(child.clone())
+            }
+            match wait_res {
+                .Ok(.Exited(ec)) => {
+                    exit_opt = .Some(ec)
+                    // Drain remaining buffered stdout/stderr briefly before closing.
+                    let drain_steps: u64 = 0
+                    while drain_steps < 16u64 && (!eof_out || !eof_err) {
+                        let drained_any = false
+                        if !eof_out {
+                            match try x0x_win_sandbox.read(child.clone(), .Stdout, 4096u64) {
+                                .Ok(.Data(chunk)) => {
+                                    drained_any = true
+                                    append_bounded_bytes(mut captured, chunk.view_of(), MAX_CAPTURED_OUTPUT_BYTES, mut truncated)
+                                }
+                                .Ok(.WouldBlock) => {}
+                                .Ok(.Eof) | .Err(_) => { eof_out = true }
+                            }
+                        }
+                        if !eof_err {
+                            match try x0x_win_sandbox.read(child.clone(), .Stderr, 4096u64) {
+                                .Ok(.Data(chunk)) => {
+                                    drained_any = true
+                                    append_bounded_bytes(mut captured, chunk.view_of(), MAX_CAPTURED_OUTPUT_BYTES, mut truncated)
+                                }
+                                .Ok(.WouldBlock) => {}
+                                .Ok(.Eof) | .Err(_) => { eof_err = true }
+                            }
+                        }
+                        if !drained_any { break }
+                        drain_steps += 1
+                    }
+                    break
+                }
+                .Ok(.Running) => {}
+                .Err(_) => { break }
+            }
+        }
+        x0x_win_sandbox.close(mut child)
+
+        let (exit_kind, exit_value) = if aborted {
+            ("aborted", -1i32)
+        } else {
+            match exit_opt {
+                .Some(ec) => ("code", win_exit_code_to_i32(ec))
+                .None => ("unknown", -1i32)
+            }
+        }
+        return finalize_launch_execution(
+            data_dir,
+            plan.app,
+            verified_backend,
+            started_ms,
+            exit_kind,
+            exit_value,
+            aborted,
+            move captured,
+            truncated,
+        )
+    }
+
+    // 5. POSIX (macOS/Linux): build sandbox wrapper argv + exact env allowlist.
     let inv = try {
         x0x_base.sandbox.build_invocation_for_os(
             os,
@@ -834,23 +1243,7 @@ pub fn execute_sandboxed_launch(
 
     let child = try { std.sys.spawn_io(cmd, opts)? } catch {
         _ => {
-            let fin_ms = now_unix_ms()
-            let dur = if fin_ms >= started_ms { fin_ms - started_ms } else { 0u64 }
-            let rec = LaunchRecord {
-                app_id: plan.app.id.clone()
-                dev_agent_id: plan.app.dev_agent_id.clone()
-                seq: plan.app.seq
-                target: plan.app.target.clone()
-                ant_id: plan.app.ant_id.clone()
-                sha256: plan.app.sha256.clone()
-                backend: x0x_base.sandbox.backend_id(verified_backend)
-                started_at_ms: started_ms
-                finished_at_ms: fin_ms
-                duration_ms: dur
-                exit_kind: "spawn_error"
-                exit_value: -1i32
-            }
-            let _ = try append_launch_record(data_dir, rec)
+            record_spawn_error(data_dir, plan.app.clone(), verified_backend, started_ms)
             fail LaunchError.SpawnFailed("failed to spawn sandbox wrapper")
         }
     }
@@ -933,8 +1326,6 @@ pub fn execute_sandboxed_launch(
         }
     }
 
-    let finished_ms = now_unix_ms()
-    let duration_ms = if finished_ms >= started_ms { finished_ms - started_ms } else { 0u64 }
     let (exit_kind, exit_value) = if aborted {
         ("aborted", -1i32)
     } else {
@@ -944,44 +1335,15 @@ pub fn execute_sandboxed_launch(
         }
     }
 
-    let rec = LaunchRecord {
-        app_id: plan.app.id.clone()
-        dev_agent_id: plan.app.dev_agent_id.clone()
-        seq: plan.app.seq
-        target: plan.app.target.clone()
-        ant_id: plan.app.ant_id.clone()
-        sha256: plan.app.sha256.clone()
-        backend: x0x_base.sandbox.backend_id(verified_backend)
-        started_at_ms: started_ms
-        finished_at_ms: finished_ms
-        duration_ms
-        exit_kind: exit_kind.clone()
-        exit_value
-    }
-    let _ = try append_launch_record(data_dir, rec.clone())
-
-    let raw_out = std.sys.decode_utf8_lossy(captured.into_vec())
-    let cleaned = clean_output_text(raw_out, MAX_DISPLAY_OUTPUT_CHARS)
-    let out_final = if truncated && !cleaned.ends_with("[output truncated]") {
-        "$cleaned\n... [output truncated]"
-    } else {
-        move cleaned
-    }
-    let summary = if aborted {
-        "Stopped ${x0x_base.text.clean(plan.app.id, 48)} (${rec.backend}, ${duration_ms} ms)."
-    } else if exit_kind == "code" {
-        "Exited ${x0x_base.text.clean(plan.app.id, 48)} with code $exit_value (${rec.backend}, ${duration_ms} ms)."
-    } else if exit_kind == "signal" {
-        "Terminated ${x0x_base.text.clean(plan.app.id, 48)} by signal $exit_value (${rec.backend}, ${duration_ms} ms)."
-    } else {
-        "Finished ${x0x_base.text.clean(plan.app.id, 48)} (${rec.backend}, ${duration_ms} ms)."
-    }
-
-    LaunchExecutionResult {
-        record: move rec
-        output: move out_final
-        output_truncated: truncated
-        aborted
-        summary: move summary
-    }
+    finalize_launch_execution(
+        data_dir,
+        plan.app,
+        verified_backend,
+        started_ms,
+        exit_kind,
+        exit_value,
+        aborted,
+        move captured,
+        truncated,
+    )
 }
