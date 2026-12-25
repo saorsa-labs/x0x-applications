@@ -1,0 +1,428 @@
+#!/usr/bin/env bash
+# Reproducible local devnet E2E proof harness for x0x App Store on studio1 (macOS arm64).
+#
+# Safety invariants:
+# - Refuses to run unless X0X_DEVNET_PROOF_OPT_IN=1 is explicitly set.
+# - Strictly local devnet (--evm-network local with --devnet-manifest + --allow-loopback).
+#   Zero mainnet (arbitrum-one) calls and zero real spend.
+# - Completely isolated from any pre-existing x0xd on studio1: uses temporary data dirs,
+#   a unique top-level network_id, mdns_enabled=false, port_mapping_enabled=false,
+#   --no-hard-coded-bootstrap, ephemeral loopback ports, and kills ONLY PIDs/PGIDs it recorded.
+# - NEVER uses pkill/killall by name.
+# - NEVER prints, logs, or copies devnet-manifest.json, wallet keys, or api-token values into
+#   evidence; all copied logs are scrubbed.
+# - Trap-based teardown on EXIT/INT/TERM kills recorded process groups, checks all allocated
+#   ports are closed, removes temporary dirs, and fails the run if any leftover remains.
+#
+# Required opt-in:
+#   X0X_DEVNET_PROOF_OPT_IN=1
+#
+# Optional environment overrides (defaults tuned for studio1):
+#   ANT_BIN            Path to ant CLI (default: ~/x0x-review/app-store-gates/bin/ant)
+#   DEVNET_START_BIN   Path to start-local-devnet (default: ~/x0x-review/app-store-gates/ant-target/release/examples/start-local-devnet)
+#   X0XD_BIN           Path to x0xd daemon (default: ~/.local/bin/x0xd)
+#   ANVIL_BIN          Path to anvil (default: /opt/homebrew/bin/anvil)
+#   BLOOD              Path to blood compiler (optional if DEVNET_RUNNER and TOY_BIN are prebuilt)
+#   DEVNET_RUNNER      Path to prebuilt app-store-devnet-runner binary (from Mac or built via BLOOD)
+#   TOY_BIN            Path to prebuilt toy-hello binary (from Mac or built via BLOOD)
+#   APP_STORE_BIN      Optional packaged App Store binary to run in --picture mode against consumer
+#   EVIDENCE_DIR       Output directory outside git (default: ~/x0x-review/app-store-gates/slice4b/devnet-evidence/<run-id>)
+#   SYNC_TIMEOUT_SECS  Catalog sync timeout in seconds (default: 90)
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+HELPERS="$ROOT/scripts/devnet/helpers.py"
+
+if [[ "${X0X_DEVNET_PROOF_OPT_IN:-0}" != "1" ]]; then
+  echo "ERROR: refusing to run devnet-proof.sh without explicit opt-in: set X0X_DEVNET_PROOF_OPT_IN=1" >&2
+  echo "Run ONLY on an isolated local devnet host (e.g. studio1), never on mainnet." >&2
+  exit 2
+fi
+
+# Refuse if caller explicitly asks for mainnet or supplies non-local EVM overrides.
+if [[ "${EVM_NETWORK:-local}" != "local" ]]; then
+  echo "ERROR: devnet-proof.sh refuses non-local EVM_NETWORK='${EVM_NETWORK}'" >&2
+  exit 2
+fi
+
+ANT_BIN="${ANT_BIN:-$HOME/x0x-review/app-store-gates/bin/ant}"
+DEVNET_START_BIN="${DEVNET_START_BIN:-$HOME/x0x-review/app-store-gates/ant-target/release/examples/start-local-devnet}"
+X0XD_BIN="${X0XD_BIN:-$HOME/.local/bin/x0xd}"
+ANVIL_BIN="${ANVIL_BIN:-/opt/homebrew/bin/anvil}"
+BLOOD="${BLOOD:-}"
+DEVNET_RUNNER="${DEVNET_RUNNER:-}"
+TOY_BIN="${TOY_BIN:-}"
+APP_STORE_BIN="${APP_STORE_BIN:-}"
+SYNC_TIMEOUT_SECS="${SYNC_TIMEOUT_SECS:-90}"
+
+RUN_ID="$(date -u +%Y%m%dt%H%M%Sz)-$$"
+EVIDENCE_BASE="${EVIDENCE_DIR:-$HOME/x0x-review/app-store-gates/slice4b/devnet-evidence/$RUN_ID}"
+
+# Ensure evidence directory is outside this git checkout.
+case "$EVIDENCE_BASE" in
+  "$ROOT"|"$ROOT"/*)
+    echo "ERROR: EVIDENCE_DIR must be outside the git repository ($ROOT)" >&2
+    exit 2
+    ;;
+esac
+
+for bin in "$ANT_BIN" "$DEVNET_START_BIN" "$X0XD_BIN" "$ANVIL_BIN"; do
+  if [[ ! -x "$bin" ]]; then
+    echo "ERROR: required executable missing or not executable: $bin" >&2
+    exit 1
+  fi
+done
+command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 required" >&2; exit 1; }
+
+# Ensure anvil's directory is on PATH for start-local-devnet without altering user environment.
+ANVIL_DIR="$(dirname "$ANVIL_BIN")"
+export PATH="$ANVIL_DIR:$PATH"
+
+# Unset any inherited EVM_*, wallet keys, or X0X_HOME so nothing can touch mainnet or host ~/.x0x.
+while IFS='=' read -r k _; do
+  case "$k" in
+    EVM_*|evm_*|AUTONOMI_EVM_*|SECRET_KEY|AUTONOMI_WALLET_KEY|X0X_API_TOKEN|X0X_HOME)
+      unset "$k" || true
+      ;;
+  esac
+done < <(env)
+
+mkdir -p "$EVIDENCE_BASE"
+RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/x0x-devnet-proof.XXXXXX")"
+
+DEVNET_PID=""
+X0XD_DEV_PID=""
+X0XD_REV_PID=""
+X0XD_CON_PID=""
+ALLOCATED_PORTS=()
+DEVNET_MANIFEST=""
+PROOF_EXIT=0
+CLEANUP_RAN=0
+
+stop_pgrp() {
+  local pid="$1"
+  local first_sig="$2"
+  local wait_secs="$3"
+  if [[ -z "$pid" ]]; then
+    return 0
+  fi
+  # Send first signal to the process (or its group for non-SIGINT) so graceful handlers run.
+  if [[ "$first_sig" == "INT" ]]; then
+    kill -INT "$pid" 2>/dev/null || true
+  else
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  fi
+  local waited=0
+  while (( waited < wait_secs * 4 )); do
+    if ! kill -0 "$pid" 2>/dev/null && ! kill -0 -- "-$pid" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.25
+    waited=$((waited + 1))
+  done
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  sleep 1
+  kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+  sleep 0.5
+}
+
+cleanup() {
+  local orig_exit=$?
+  if (( CLEANUP_RAN == 1 )); then
+    return
+  fi
+  CLEANUP_RAN=1
+  trap - EXIT INT TERM
+
+  set +e
+  # 1. Stop recorded x0xd processes cleanly first, then start-local-devnet (SIGINT removes manifest + stops anvil).
+  stop_pgrp "$X0XD_CON_PID" TERM 5
+  stop_pgrp "$X0XD_REV_PID" TERM 5
+  stop_pgrp "$X0XD_DEV_PID" TERM 5
+  stop_pgrp "$DEVNET_PID" INT 15
+
+  # 2. Copy and redact logs into evidence BEFORE removing temp dirs.
+  local secret_files=()
+  [[ -n "$DEVNET_MANIFEST" && -f "$DEVNET_MANIFEST" ]] && secret_files+=("$DEVNET_MANIFEST")
+  [[ -f "$RUN_DIR/x0x-dev/api-token" ]] && secret_files+=("$RUN_DIR/x0x-dev/api-token")
+  [[ -f "$RUN_DIR/x0x-rev/api-token" ]] && secret_files+=("$RUN_DIR/x0x-rev/api-token")
+  [[ -f "$RUN_DIR/x0x-con/api-token" ]] && secret_files+=("$RUN_DIR/x0x-con/api-token")
+
+  for name in devnet x0xd-dev x0xd-rev x0xd-con; do
+    if [[ -f "$RUN_DIR/logs/$name.log" ]]; then
+      python3 "$HELPERS" redact-file "$RUN_DIR/logs/$name.log" "$EVIDENCE_BASE/$name.log" "${secret_files[@]}" || true
+    fi
+  done
+
+  # 3. Verify zero surviving recorded PIDs/PGIDs.
+  local surviving=()
+  for pid in "$DEVNET_PID" "$X0XD_DEV_PID" "$X0XD_REV_PID" "$X0XD_CON_PID"; do
+    if [[ -n "$pid" ]]; then
+      if kill -0 "$pid" 2>/dev/null || kill -0 -- "-$pid" 2>/dev/null; then
+        surviving+=("$pid")
+      fi
+    fi
+  done
+
+  # 4. Verify all allocated loopback ports are closed.
+  local ports_ok=0
+  local ports_json='{"open_ports":[]}'
+  if (( ${#ALLOCATED_PORTS[@]} > 0 )); then
+    ports_json="$(python3 "$HELPERS" check-ports-closed "${ALLOCATED_PORTS[@]}")" || ports_ok=1
+  fi
+
+  # 5. Remove temporary run directory (removes keys, tokens, devnet-manifest.json).
+  local temp_removed=true
+  if [[ -n "$RUN_DIR" && -d "$RUN_DIR" ]]; then
+    rm -rf "$RUN_DIR" || temp_removed=false
+    [[ -d "$RUN_DIR" ]] && temp_removed=false
+  fi
+
+  local teardown_ok=true
+  if (( ${#surviving[@]} > 0 || ports_ok != 0 )) || [[ "$temp_removed" != "true" ]]; then
+    teardown_ok=false
+  fi
+
+  local surv_csv=""
+  if (( ${#surviving[@]} > 0 )); then
+    surv_csv="$(IFS=,; echo "${surviving[*]}")"
+  fi
+
+  cat > "$EVIDENCE_BASE/teardown.json" <<JSON
+{
+  "ok": $teardown_ok,
+  "surviving_pids": "$surv_csv",
+  "ports_check": $ports_json,
+  "temp_dir_removed": $temp_removed
+}
+JSON
+
+  if [[ "$teardown_ok" != "true" ]]; then
+    echo "ERROR: teardown check failed (see $EVIDENCE_BASE/teardown.json)" >&2
+    exit 1
+  fi
+  if (( PROOF_EXIT != 0 )); then
+    exit "$PROOF_EXIT"
+  fi
+  exit "$orig_exit"
+}
+trap cleanup EXIT INT TERM
+
+mkdir -p \
+  "$RUN_DIR/logs" \
+  "$RUN_DIR/work" \
+  "$RUN_DIR/devnet-home" \
+  "$RUN_DIR/x0x-dev/identity" "$RUN_DIR/x0x-dev/x0x-home" "$RUN_DIR/x0x-dev/home" "$RUN_DIR/x0x-dev/xdg-config" "$RUN_DIR/x0x-dev/xdg-data" \
+  "$RUN_DIR/x0x-rev/identity" "$RUN_DIR/x0x-rev/x0x-home" "$RUN_DIR/x0x-rev/home" "$RUN_DIR/x0x-rev/xdg-config" "$RUN_DIR/x0x-rev/xdg-data" \
+  "$RUN_DIR/x0x-con/identity" "$RUN_DIR/x0x-con/x0x-home" "$RUN_DIR/x0x-con/home" "$RUN_DIR/x0x-con/xdg-config" "$RUN_DIR/x0x-con/xdg-data"
+
+# Determine host target string.
+TARGET=""
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64|Darwin-aarch64) TARGET="macos-aarch64" ;;
+  Linux-x86_64) TARGET="linux-x86_64" ;;
+  *) echo "ERROR: unsupported devnet proof host $(uname -s)-$(uname -m)" >&2; exit 1 ;;
+esac
+
+# Step 1: Build or validate prebuilt toy-hello and app-store-devnet-runner binaries.
+if [[ -z "$TOY_BIN" ]]; then
+  if [[ -z "$BLOOD" ]]; then
+    if command -v blood >/dev/null 2>&1; then
+      BLOOD="$(command -v blood)"
+    else
+      echo "ERROR: neither TOY_BIN nor BLOOD is set; pass prebuilt TOY_BIN and DEVNET_RUNNER or set BLOOD=/path/to/blood" >&2
+      exit 1
+    fi
+  fi
+  TOY_BIN="$RUN_DIR/work/toy-hello"
+  (cd "$ROOT/fixtures/toy-hello" && "$BLOOD" build toy_hello.main -o "$TOY_BIN")
+fi
+if [[ -z "$DEVNET_RUNNER" ]]; then
+  if [[ -z "$BLOOD" ]]; then
+    if command -v blood >/dev/null 2>&1; then
+      BLOOD="$(command -v blood)"
+    else
+      echo "ERROR: neither DEVNET_RUNNER nor BLOOD is set; pass prebuilt DEVNET_RUNNER or set BLOOD=/path/to/blood" >&2
+      exit 1
+    fi
+  fi
+  DEVNET_RUNNER="$RUN_DIR/work/app-store-devnet-runner"
+  (cd "$ROOT" && "$BLOOD" build x0x_app_store.devnet_runner.main -o "$DEVNET_RUNNER")
+fi
+[[ -x "$TOY_BIN" ]] || { echo "ERROR: TOY_BIN not executable: $TOY_BIN" >&2; exit 1; }
+[[ -x "$DEVNET_RUNNER" ]] || { echo "ERROR: DEVNET_RUNNER not executable: $DEVNET_RUNNER" >&2; exit 1; }
+
+TOY_BIN_SHA="$(shasum -a 256 "$TOY_BIN" | awk '{print $1}')"
+TOY_OUT="$("$TOY_BIN")"
+echo "toy-hello output: $TOY_OUT"
+
+# Step 2: Deterministically package toy-hello + scam negative-control archive as USTAR .tar.gz.
+TOY_ARCHIVE="$RUN_DIR/work/toy-hello-0.1.0-$TARGET.tar.gz"
+python3 "$HELPERS" pack-ustar "$TOY_BIN" "toy-hello" "$TOY_ARCHIVE" "0755" > "$EVIDENCE_BASE/toy-archive.json"
+
+SCAM_PAYLOAD="$RUN_DIR/work/scam-fixture.txt"
+printf 'scam negative control fixture %s\n' "$RUN_ID" > "$SCAM_PAYLOAD"
+SCAM_ARCHIVE="$RUN_DIR/work/toy-scam-0.1.0-$TARGET.tar.gz"
+python3 "$HELPERS" pack-ustar "$SCAM_PAYLOAD" "README.txt" "$SCAM_ARCHIVE" "0644" > "$EVIDENCE_BASE/scam-archive.json"
+
+# Step 3: Start local Autonomi devnet with isolated HOME (never touches user ant data dir).
+echo "Starting isolated local Autonomi devnet..."
+DEVNET_PID="$(HOME="$RUN_DIR/devnet-home" XDG_DATA_HOME="$RUN_DIR/devnet-home/data" \
+  python3 "$HELPERS" spawn-pgrp "$RUN_DIR/logs/devnet.log" "$DEVNET_START_BIN")"
+
+DEVNET_MANIFEST_CAND_MAC="$RUN_DIR/devnet-home/Library/Application Support/ant/devnet-manifest.json"
+DEVNET_MANIFEST_CAND_LINUX="$RUN_DIR/devnet-home/data/ant/devnet-manifest.json"
+waited=0
+while (( waited < 120 )); do
+  if ! kill -0 "$DEVNET_PID" 2>/dev/null; then
+    echo "ERROR: start-local-devnet exited early (see $EVIDENCE_BASE/devnet.log)" >&2
+    exit 1
+  fi
+  if [[ -f "$DEVNET_MANIFEST_CAND_MAC" ]]; then
+    DEVNET_MANIFEST="$DEVNET_MANIFEST_CAND_MAC"
+    break
+  fi
+  if [[ -f "$DEVNET_MANIFEST_CAND_LINUX" ]]; then
+    DEVNET_MANIFEST="$DEVNET_MANIFEST_CAND_LINUX"
+    break
+  fi
+  sleep 1
+  waited=$((waited + 1))
+done
+if [[ -z "$DEVNET_MANIFEST" ]]; then
+  echo "ERROR: timed out waiting for devnet-manifest.json" >&2
+  exit 1
+fi
+echo "Local Autonomi devnet ready (manifest present; redacted from logs)."
+
+# Step 4: Allocate 6 ephemeral loopback ports and start 3 isolated x0xd nodes.
+read -r DEV_API DEV_P2P REV_API REV_P2P CON_API CON_P2P < <(python3 "$HELPERS" pick-ports 6)
+ALLOCATED_PORTS=("$DEV_API" "$DEV_P2P" "$REV_API" "$REV_P2P" "$CON_API" "$CON_P2P")
+NET_ID="app-store-devnet-$RUN_ID"
+
+cat > "$RUN_DIR/x0x-dev.toml" <<TOML
+network_id = "$NET_ID"
+instance_name = "devnet-dev"
+mdns_enabled = false
+port_mapping_enabled = false
+bind_address = "127.0.0.1:$DEV_P2P"
+api_address = "127.0.0.1:$DEV_API"
+data_dir = "$RUN_DIR/x0x-dev"
+identity_dir = "$RUN_DIR/x0x-dev/identity"
+log_level = "info"
+bootstrap_peers = []
+TOML
+
+cat > "$RUN_DIR/x0x-rev.toml" <<TOML
+network_id = "$NET_ID"
+instance_name = "devnet-rev"
+mdns_enabled = false
+port_mapping_enabled = false
+bind_address = "127.0.0.1:$REV_P2P"
+api_address = "127.0.0.1:$REV_API"
+data_dir = "$RUN_DIR/x0x-rev"
+identity_dir = "$RUN_DIR/x0x-rev/identity"
+log_level = "info"
+bootstrap_peers = ["127.0.0.1:$DEV_P2P"]
+TOML
+
+cat > "$RUN_DIR/x0x-con.toml" <<TOML
+network_id = "$NET_ID"
+instance_name = "devnet-con"
+mdns_enabled = false
+port_mapping_enabled = false
+bind_address = "127.0.0.1:$CON_P2P"
+api_address = "127.0.0.1:$CON_API"
+data_dir = "$RUN_DIR/x0x-con"
+identity_dir = "$RUN_DIR/x0x-con/identity"
+log_level = "info"
+bootstrap_peers = ["127.0.0.1:$DEV_P2P", "127.0.0.1:$REV_P2P"]
+TOML
+
+echo "Starting 3 isolated x0xd nodes (network_id=$NET_ID)..."
+X0XD_DEV_PID="$(X0X_HOME="$RUN_DIR/x0x-dev/x0x-home" HOME="$RUN_DIR/x0x-dev/home" \
+  XDG_CONFIG_HOME="$RUN_DIR/x0x-dev/xdg-config" XDG_DATA_HOME="$RUN_DIR/x0x-dev/xdg-data" \
+  python3 "$HELPERS" spawn-pgrp "$RUN_DIR/logs/x0xd-dev.log" \
+  "$X0XD_BIN" --config "$RUN_DIR/x0x-dev.toml" --no-hard-coded-bootstrap --disable-peer-cache --skip-update-check)"
+python3 "$HELPERS" wait-x0xd "$RUN_DIR/x0x-dev" 30 >/dev/null
+
+X0XD_REV_PID="$(X0X_HOME="$RUN_DIR/x0x-rev/x0x-home" HOME="$RUN_DIR/x0x-rev/home" \
+  XDG_CONFIG_HOME="$RUN_DIR/x0x-rev/xdg-config" XDG_DATA_HOME="$RUN_DIR/x0x-rev/xdg-data" \
+  python3 "$HELPERS" spawn-pgrp "$RUN_DIR/logs/x0xd-rev.log" \
+  "$X0XD_BIN" --config "$RUN_DIR/x0x-rev.toml" --no-hard-coded-bootstrap --disable-peer-cache --skip-update-check)"
+python3 "$HELPERS" wait-x0xd "$RUN_DIR/x0x-rev" 30 >/dev/null
+
+X0XD_CON_PID="$(X0X_HOME="$RUN_DIR/x0x-con/x0x-home" HOME="$RUN_DIR/x0x-con/home" \
+  XDG_CONFIG_HOME="$RUN_DIR/x0x-con/xdg-config" XDG_DATA_HOME="$RUN_DIR/x0x-con/xdg-data" \
+  python3 "$HELPERS" spawn-pgrp "$RUN_DIR/logs/x0xd-con.log" \
+  "$X0XD_BIN" --config "$RUN_DIR/x0x-con.toml" --no-hard-coded-bootstrap --disable-peer-cache --skip-update-check)"
+python3 "$HELPERS" wait-x0xd "$RUN_DIR/x0x-con" 30 >/dev/null
+
+STORE_TOPIC="x0x/app-store/devnet-$RUN_ID"
+python3 "$HELPERS" setup-cluster "$RUN_DIR/x0x-dev" "$RUN_DIR/x0x-rev" "$RUN_DIR/x0x-con" "$STORE_TOPIC" \
+  > "$EVIDENCE_BASE/cluster.json"
+
+# Step 5: Write RunnerSpec JSON (contains paths only — zero tokens or wallet keys) and run the real Blood runner.
+SPEC_FILE="$RUN_DIR/work/spec.json"
+REPORT_FILE="$EVIDENCE_BASE/runner-report.json"
+cat > "$SPEC_FILE" <<JSON
+{
+  "ant_bin": "$ANT_BIN",
+  "devnet_manifest": "$DEVNET_MANIFEST",
+  "topic": "$STORE_TOPIC",
+  "target": "$TARGET",
+  "dev_data_dir": "$RUN_DIR/x0x-dev",
+  "rev_data_dir": "$RUN_DIR/x0x-rev",
+  "con_data_dir": "$RUN_DIR/x0x-con",
+  "toy_archive_path": "$TOY_ARCHIVE",
+  "scam_archive_path": "$SCAM_ARCHIVE",
+  "expected_binary_sha256": "$TOY_BIN_SHA",
+  "work_dir": "$RUN_DIR/work",
+  "sync_timeout_secs": $SYNC_TIMEOUT_SECS
+}
+JSON
+
+echo "Running x0x_app_store.devnet_runner..."
+if ! python3 "$HELPERS" run-runner "$DEVNET_RUNNER" "$SPEC_FILE" "$REPORT_FILE" "$DEVNET_MANIFEST"; then
+  PROOF_EXIT=1
+  echo "ERROR: devnet_runner failed (see $REPORT_FILE)" >&2
+  exit 1
+fi
+
+# Step 6: Execute the installed toy-hello binary from the consumer's namespaced install dir to prove installed bytes run.
+INSTALLED_DIR="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["install_dir"])' "$REPORT_FILE")"
+INSTALLED_OUT="$("$INSTALLED_DIR/toy-hello")"
+if [[ "$INSTALLED_OUT" != "$TOY_OUT" ]]; then
+  PROOF_EXIT=1
+  echo "ERROR: installed toy-hello output mismatch: got '$INSTALLED_OUT', expected '$TOY_OUT'" >&2
+  exit 1
+fi
+
+# Step 7 (optional): Run packaged App Store binary in passive --picture mode against consumer node.
+UI_PICTURE_CAPTURED=false
+if [[ -n "$APP_STORE_BIN" && -x "$APP_STORE_BIN" ]]; then
+  if "$APP_STORE_BIN" "$RUN_DIR/x0x-con" --picture "$EVIDENCE_BASE/consumer-app-store.png"; then
+    [[ -f "$EVIDENCE_BASE/consumer-app-store.png" ]] && UI_PICTURE_CAPTURED=true
+  fi
+fi
+
+# Step 8: Write redacted summary metadata.
+GIT_SHA="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+cat > "$EVIDENCE_BASE/summary.json" <<JSON
+{
+  "run_id": "$RUN_ID",
+  "git_sha": "$GIT_SHA",
+  "host": "$(hostname)",
+  "target": "$TARGET",
+  "network": "local",
+  "zero_real_spend": true,
+  "store_topic": "$STORE_TOPIC",
+  "toy_binary_sha256": "$TOY_BIN_SHA",
+  "installed_binary_output_matched": true,
+  "ui_picture_captured": $UI_PICTURE_CAPTURED,
+  "runner_report": "runner-report.json",
+  "teardown_report": "teardown.json"
+}
+JSON
+
+echo "PASS: local devnet E2E proof succeeded. Evidence at: $EVIDENCE_BASE"

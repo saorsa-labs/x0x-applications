@@ -25,21 +25,25 @@
     display a warning banner while still opening the window; rollbacks display a restart-required
     banner.
   - After the first rendered frame (independent of `x0xd` availability), `upgrade.confirm_startup_health`
-    validates paths/seq/deadline and atomically transitions a matching `pending_health` journal for
-    the running build sequence to `applied` while preserving `bad_seq` history.
+    validates paths/seq/deadline/`sha256_hex` (refusing `bad_seq == seq` even if the wall clock
+    steps backwards) and atomically transitions a matching `pending_health` journal for the
+    running build sequence to `applied` while preserving `bad_seq` history.
   - `--help` / `-h` prints usage and exits with zero filesystem, network, journal, window, or
     daemon work. `--picture <png>` (CI smoke) is strictly passive and offline (no journal writes
     or recovery, no auto-install, no daemon start, no `ant` bootstrap; loopback GET-only probes).
 - **Hardened local `x0xd` probe, auto-install, and stopped-daemon startup (`packages/x0x_base/daemon.blood`, `packages/x0x_base/bootstrap.blood`, `apps/app-store/main.blood`):**
-  - Classifies installation strictly by binary presence (user bin dir first, then `PATH`) so an
-    existing data directory without `x0x` reports `NotInstalled` rather than `NotRunning`.
+  - Classifies installation strictly by `x0x` CLI binary presence (user bin dir first, then
+    `PATH`, matching `locate_x0x_binary`) so an existing data directory (or `x0xd` alone without
+    the `x0x` CLI) reports `NotInstalled` rather than `NotRunning`.
   - Discovers `api.port` and `api-token` in `x0xd`'s data directory, enforces loopback `127.0.0.1`
     only, sends bare unauthenticated `GET /health` first (and re-verifies bare `/health` before
     each catalog scan) before sending `Authorization: Bearer` to `GET /agent` or store routes.
   - On normal launches, when `x0x` is missing, automatically triggers `bootstrap.auto_install_cancellable`
-    once per launch off the UI thread (with Cancel/Retry controls and per-run random staging nonce).
-    While release checksums remain `ChecksumPin.UnsetPreAlpha`, it fails closed **before any network
-    request** and surfaces the honest pre-alpha notice with no override anywhere.
+    once per launch off the UI thread (with monotonic-generation Cancel/Retry controls so a new
+    Retry never un-cancels an in-flight run or lets stale results overwrite UI state, plus a
+    per-run random staging nonce). While release checksums remain `ChecksumPin.UnsetPreAlpha`, it
+    fails closed **before any network request** and surfaces the honest pre-alpha notice with no
+    override anywhere.
   - When `x0x` is installed but `x0xd` is stopped (default data dir), attempts `x0x start` once per
     launch off the UI thread with a 20 s start timeout and bounded `/health` + `/agent` poll
     (never leaking or logging the bearer token). If `x0xd` is in a `Trouble` state, it never
@@ -55,10 +59,12 @@
   - When local `x0xd` is running and has `x0x/app-store/*` stores, reads `GET /stores`,
     `GET /stores/:topic/keys`, `GET /stores/:topic/:key`, `GET /contacts`, and
     `GET /identity/revocations` (strict percent-encoding, canonical `<agent64>/...` key grammar,
-    pre-GET trust filtering across all key rows, Tier-1 GET budget capped at 512 with
-    `trust_complete = false` on overflow or non-UTF-8 Tier-1 replies, negative-caching of rejected
-    `(topic, key, content_hash)` entries, `(topic, key, content_hash)` verification caching,
-    `writer.verified` checks, and ML-DSA-65 + `agent_id` verification via `POST /agent/verify`).
+    pre-GET trust filtering across all key rows, Tier-1 network-GET budget capped at 512 without
+    counting cache hits so larger trusted sets converge cleanly while marking `trust_complete = false`
+    on overflow or non-UTF-8 Tier-1 replies, content-only negative caching so writer-state
+    rejections never hide a later valid Scam/Caution vote under the same `content_hash`,
+    `(topic, key, content_hash)` verification caching, `writer.verified` checks, and ML-DSA-65 +
+    `agent_id` verification via `POST /agent/verify`).
   - Transient `/stores` or `/health` scan errors keep the last live catalog and selection visible
     while marking `trust_complete = false` (blocking downloads/installs until the next clean scan).
 - **Subjective Web-of-Trust evaluator (`packages/x0x_base/wot.blood`):** no global scores. Counts
@@ -76,12 +82,33 @@
     guard, constant-time SHA-256 check, and pure-Blood archive inspection (`inspect_archive_bytes`).
   - **Install Verified (PRE-ALPHA):** requires a second explicit click after verification, reads
     the verified archive once into memory, re-verifies byte size and SHA-256, extracts into a
-    unique-nonce sibling staging dir (`.stage-seq-<seq>-<nonce>`), refuses to clobber an existing
-    install, and atomically moves into `<x0x-data-dir>/app-store/installed/<dev_agent_id>/<target>/<app_id>/seq-<seq>`.
+    unique-nonce sibling staging dir (`.stage-seq-<seq>-<pid>-<seed>-<attempt>`), refuses to
+    clobber an existing install, and atomically moves into `<x0x-data-dir>/app-store/installed/<dev_agent_id>/<target>/<app_id>/seq-<seq>`.
     Installed apps are **never auto-launched**.
   - **Fail-closed blocking:** `Scam` listings, incomplete trust data, unsupported hosts, host
     target mismatches (with distinct messages for unsupported host vs target mismatch), and seeded
     pre-alpha toy fixtures are all blocked before spawning `ant`.
+- **Signed publishing library & pre-alpha POC Publish panel (`packages/x0x_base/identity.blood`, `apps/app-store/publish.blood`, `view.blood`, `actions.blood`, `main.blood`):**
+  - `x0x_base.identity.sign_payload` calls loopback `POST /agent/sign` with the durable bearer
+    token and context `"x0x-app-store.manifest.v1"`, enforces bounded response size, validates
+    `ok: true`, `algorithm == x0x.agent-sign.v2.ml-dsa-65`, echoed `context`, 1952-byte pubkey,
+    3309-byte signature, and constant-time `agent_id` derivation, and self-verifies via
+    `POST /agent/verify` before returning.
+  - `apps/app-store/publish.blood` builds canonical 11-field `AppManifest` v1 JSON, signs and
+    publishes `SignedManifestEnvelope` at `<agent64>/manifest/<app_id>/<target>` via
+    `stores.put_signed_envelope`, publishes attestations (`<agent64>/attestation/<ant_id>/<sha256>`)
+    and heartbeats (`<agent64>/heartbeat`) via `stores.put_value`, requires `PutOutcome.Published`
+    (reporting `SavedNotPublished` honestly as a failure), and runs read-only `ant file cost` quotes.
+  - The GUI **Publish (PRE-ALPHA POC)** panel lets a developer preview a canonical manifest,
+    request a read-only `ant file cost` quote, and (after explicit preview + confirmation off the
+    UI thread) sign and publish a listing for an archive **already** on Autonomi. It has **zero
+    Autonomi upload capability**, holds no wallet keys, spends nothing, and is completely disabled
+    in `--picture` and `--help` passive modes.
+- **Reproducible local devnet E2E harness (`fixtures/toy-hello/`, `apps/app-store/devnet_runner.blood`, `scripts/devnet-proof.sh`):**
+  - Non-shipping devnet runner (`x0x_app_store.devnet_runner.main`, unreachable from the shipped
+    `x0x_app_store.main` binary, which remains strictly `--evm-network arbitrum-one` only) plus
+    top-level `fixtures/toy-hello/` toy app and `scripts/devnet-proof.sh` for isolated 3-node
+    `x0xd` + local Autonomi devnet verification on `studio1`.
 - **Untrusted text sanitization (`view.blood`):** every rendered app and status field is passed
   through `x0x_base.text.clean` before drawing.
 
@@ -91,14 +118,38 @@
   macOS `.dmg`/bundle handling, Windows running-exe swap, and signed self-upgrade release manifest)
   is deferred to a next slice. Today, startup journal recovery and post-render health confirmation
   are wired, and `packages/x0x_base/upgrade.blood` provides the paced staging/swap library.
-- **Signed publishing & devnet E2E proof:** `POST /agent/sign` client, developer publish workflow,
-  toy fixture, and local `studio1` 3-node + Autonomi devnet E2E harness are next (Slice 4b). The
-  `ant` upload command builder remains uninvoked in the UI.
 - **Cross-OS sandboxing & app launching:** launching installed apps remains disabled until Slice 5
   ships OS-native sandboxing (`sandbox-exec`, `bwrap`+AppArmor+seccomp, AppContainer/LPAC), a
   durable-token broker, and a typed capability proxy. Public submissions remain held until then.
-- **Pinned production checksums & donations/tips:** release SHA-256 pins for `x0x` and `ant`
-  remain `ChecksumPin.UnsetPreAlpha` until launch; optional Arbitrum One tips come later.
+- **Pinned production checksums, mainnet uploads & donations/tips:** release SHA-256 pins for
+  `x0x` and `ant` remain `ChecksumPin.UnsetPreAlpha` until launch; the shipped App Store binary
+  never invokes `ant file upload` and holds no wallet keys. Optional Arbitrum One tips come later.
+
+## Local devnet E2E proof (`studio1` only)
+
+Never run this on mainnet or a developer's primary workstation. On an isolated macOS arm64 host
+with local Autonomi devnet binaries (`studio1`):
+
+1. Build the non-shipping toy fixture and devnet runner on a machine with Blood 0.0.22 (or pass
+   `BLOOD=/path/to/blood` on `studio1`):
+
+```bash
+(cd fixtures/toy-hello && blood build toy_hello.main -o ../../dist/toy-hello)
+blood build x0x_app_store.devnet_runner.main -o dist/app-store-devnet-runner
+```
+
+2. Run the isolated proof harness on `studio1` (zero real spend, isolated temp dirs, strict
+   `trap` teardown of recorded PIDs only):
+
+```bash
+X0X_DEVNET_PROOF_OPT_IN=1 \
+TOY_BIN=/path/to/toy-hello \
+DEVNET_RUNNER=/path/to/app-store-devnet-runner \
+scripts/devnet-proof.sh
+```
+
+Evidence (redacted logs, `runner-report.json`, `summary.json`, `teardown.json`) is written outside
+git to `EVIDENCE_DIR` (default `~/x0x-review/app-store-gates/slice4b/devnet-evidence/<run-id>`).
 
 ## Run
 
@@ -129,9 +180,12 @@ Options: `app-store [data-dir] [--picture file.png]` (or `app-store --help` / `-
 | `catalog_tests.blood` | unit tests for seeded fixtures and canonical `ant_id` helpers |
 | `live.blood` | live `x0xd` store discovery, pre-GET trust filtering across all key rows, Tier-1 budget + negative cache + non-UTF-8 fail-closed, verification cache, writer + ML-DSA-65 verification, and subjective WoT evaluation |
 | `live_tests.blood` | offline and loopback e2e tests for live store loading, junk-key flood resistance, Tier-1 budget/negative cache/non-UTF-8, caching, and WoT evaluation |
-| `actions.blood` | off-UI-thread manual Download & Verify (`ant` read-only, pre-read `lstat` guard), explicit single-read Install Verified (namespaced paths, unique staging nonce, no clobber, never auto-launched), Scam/seeded/incomplete-trust/target gates, and pre-alpha pin check |
+| `actions.blood` | off-UI-thread manual Download & Verify (`ant` read-only, pre-read `lstat` guard), explicit single-read Install Verified (namespaced paths, unique staging nonce, no clobber, never auto-launched), read-only Publish POC cost quote & confirmed store publish, Scam/seeded/incomplete-trust/target gates, and pre-alpha pin check |
 | `actions_tests.blood` | unit tests for Scam/seeded/incomplete-trust/target blocking, two-developer path isolation, staging nonce isolation, existing-install preservation, and verified download/install flows |
-| `view.blood` | pure Blood UI layout, pre-alpha banner, startup recovery banners, `x0xd` + `ant` status bar with Cancel/Retry/Start controls, incomplete-trust warning, sanitized catalog cards, on-demand `ant` confirm box, and action controls |
+| `publish.blood` | canonical 11-field `AppManifest` v1 builder, `POST /agent/sign` + self-verify `SignedManifestEnvelope` publishing (`put_signed_envelope`), attestation/heartbeat publishing (`put_value`, requiring `Published`), and read-only `ant file cost` quotes (zero upload) |
+| `publish_tests.blood` | offline unit tests for canonical manifest round-trip, topic/key validation, confirmation gate, `SavedNotPublished` failure handling, and read-only cost quotes |
+| `devnet_runner.blood` | non-shipping `x0x_app_store.devnet_runner.main` CLI called by `scripts/devnet-proof.sh` on `studio1` (opt-in gated, `--evm-network local` + `--devnet-manifest` only, never packaged) |
+| `view.blood` | pure Blood UI layout, pre-alpha banner, startup recovery banners, `x0xd` + `ant` status bar with Cancel/Retry/Start controls, incomplete-trust warning, sanitized catalog cards, on-demand `ant` confirm box, pre-alpha POC Publish panel, and action controls |
 | `view_tests.blood` | unit tests for status formatting, selection preservation & transient `/stores` preservation, recovery/bootstrap rendering, and seeded/incomplete-trust button hiding |
 | `main.blood` | CLI options (`--help`/`-h`, `--picture`), pre-window recovery, fast `x0xd`/`ant` probe worker, `/health`-re-verified cached live-store worker, guaranteed-delivery action worker, off-UI bootstrap worker, and window runner |
 | `smoke.py` | runs the packaged app against a fake loopback `x0xd`, verifies bare `/health`, auth on other GET routes, GET-only browse, zero passive state writes, and non-blank PNG output |

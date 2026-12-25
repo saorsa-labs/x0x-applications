@@ -161,3 +161,196 @@ test "verify_signed_record rejects bad base64, wrong key length, non-loopback, v
         assert (try verify_signed_record(ep, GATE3_AGENT_ID, pk_b64, GATE3_PAYLOAD_B64, sig_b64, GATE3_CONTEXT)) is .Err(VerifyError.InvalidSignature)
     }
 }
+
+priv fn valid_mldsa65_sig_b64() -> str {
+    let sig = std.bytes.Bytes.zeroed(ML_DSA_65_SIG_LEN)
+    sig.set(0, 0x9Eu8)
+    sig.set(ML_DSA_65_SIG_LEN - 1, 0x22u8)
+    std.enc.base64_str(sig.view_of(), .Standard)
+}
+
+priv struct FakeSignServerState {
+    sign_calls: u64 = 0
+    verify_calls: u64 = 0
+    saw_auth: bool = false
+    last_sign_ctx: str = ""
+    last_sign_payload_b64: str = ""
+}
+
+priv layer FakeSignLoopbackEx(
+    move st: std.sync.Shared<std.sync.Mutex<FakeSignServerState>>,
+    expected_token: str,
+    pk_b64: str,
+    sig_b64: str,
+    agent_id: str,
+    verify_valid: bool,
+): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/agent/sign", 1u32)?
+        b.add(http.Method.Post, "/agent/verify", 2u32)?
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.header("Authorization") != .Some("Bearer $expected_token") {
+            return http.Outcome.Reply(http.Response.text(401u16, r#"{"ok":false,"error":"unauthorized"}"#))
+        }
+        let id = req.route_id()
+        if id == 1u32 {
+            let body_txt = std.bytes.to_str(req.body_bytes()) ?? ""
+            match try std.json.decode<AgentSignRequest>(body_txt) {
+                .Ok(r) => {
+                    st.with_mutex({ mut s =>
+                        s.sign_calls += 1
+                        s.saw_auth = true
+                        s.last_sign_ctx = r.context.clone()
+                        s.last_sign_payload_b64 = r.payload_b64.clone()
+                    })
+                    return http.Outcome.Reply(http.Response.text(
+                        200u16,
+                        "{\"ok\":true,\"agent_id\":\"$agent_id\",\"public_key_b64\":\"$pk_b64\",\"signature_b64\":\"$sig_b64\",\"algorithm\":\"x0x.agent-sign.v2.ml-dsa-65\",\"context\":\"${r.context}\"}",
+                    ))
+                }
+                .Err(_) => return http.Outcome.Reply(http.Response.text(400u16, r#"{"ok":false}"#))
+            }
+        }
+        if id == 2u32 {
+            st.with_mutex({ mut s => s.verify_calls += 1 })
+            let vstr = if verify_valid { "true" } else { "false" }
+            return http.Outcome.Reply(http.Response.text(200u16, "{\"ok\":true,\"valid\":$vstr,\"algorithm\":\"x0x.agent-sign.v2.ml-dsa-65\"}"))
+        }
+        http.Outcome.Reply(http.Response.text(404u16, r#"{"ok":false}"#))
+    }
+}
+
+test "sign_payload round-trips against a live fake loopback HTTP server with self-verification" {
+    let pk_b64 = gate3_pubkey_b64()
+    let sig_b64 = valid_mldsa65_sig_b64()
+    let payload = std.bytes.Bytes.with_capacity(GATE3_PAYLOAD.len())
+    payload.push_str(GATE3_PAYLOAD)
+    let payload_vec = payload.into_vec()
+    let secret = "SIGN-LOOPBACK-SECRET-TOK"
+
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, http.WorkerLane.None, http.PipeLane.None, std.tasks.PoolTasks } {
+        let state = std.sync.Shared.new_mutex<FakeSignServerState>(FakeSignServerState {})
+        defer std.sync.Shared.release_mutex(move state)
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 0u16, drain_ms: 100u64 })?
+        defer handle.release()
+        let port = srv.port()
+        let h_cli = handle.share()
+        defer h_cli.release()
+
+        let ok = scope {
+            let cli = fork {
+                while !h_cli.is_ready() && !h_cli.is_done() {
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                }
+                let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: secret.clone() }
+                let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+                let res = provide { http.ClientFetch(cfg) } {
+                    match try sign_payload(ep, MANIFEST_SIGN_CONTEXT, payload_vec.view_of(), .Some(GATE3_AGENT_ID)) {
+                        .Ok(signed) => signed.agent_id == GATE3_AGENT_ID
+                            && signed.public_key_b64 == pk_b64
+                            && signed.signature_b64 == sig_b64
+                            && signed.payload_b64 == GATE3_PAYLOAD_B64
+                            && signed.context == MANIFEST_SIGN_CONTEXT
+                            && signed.algorithm == SIGN_ALGORITHM
+                        .Err(_) => false
+                    }
+                }
+                h_cli.shutdown()
+                res
+            }
+
+            let ex_state = state.share()
+            provide { FakeSignLoopbackEx(move ex_state, secret.clone(), pk_b64.clone(), sig_b64.clone(), GATE3_AGENT_ID, true), http.Ticker.None, http.SseHub.None } {
+                let _: Option<()> = try srv.run()
+            }
+            std.tasks.Task.join_ok(move cli)
+        }
+        assert ok
+        let (sc, vc, auth, ctx, pb64) = state.with_mutex({ mut s => (s.sign_calls, s.verify_calls, s.saw_auth, s.last_sign_ctx.clone(), s.last_sign_payload_b64.clone()) })
+        assert sc == 1u64
+        assert vc == 1u64
+        assert auth
+        assert ctx == MANIFEST_SIGN_CONTEXT
+        assert pb64 == GATE3_PAYLOAD_B64
+    }
+}
+
+test "sign_payload rejects invalid inputs, non-loopback, wrong algorithm/context/lengths, agent_id mismatch, oversized reply, and self-verify failure without leaking token" {
+    let secret = "SIGN-NEVER-LEAK-TOKEN-7788"
+    let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: secret.clone() }
+    let pk_b64 = gate3_pubkey_b64()
+    let sig_b64 = valid_mldsa65_sig_b64()
+    let payload: Vec<u8> = [0x7Bu8, 0x7Du8]
+
+    // 1. Pre-network validation failures make ZERO requests.
+    provide { http.Client.Stub(.empty()) } {
+        assert (try sign_payload(ep.clone(), "", payload.view_of())) is .Err(SignError.InvalidContext)
+        assert (try sign_payload(ep.clone(), "BAD UPPER", payload.view_of())) is .Err(SignError.InvalidContext)
+        let empty: Vec<u8> = []
+        assert (try sign_payload(ep.clone(), MANIFEST_SIGN_CONTEXT, empty.view_of())) is .Err(SignError.InvalidPayload)
+        let big = std.bytes.Bytes.zeroed(AGENT_SIGN_MAX_PAYLOAD_BYTES + 1)
+        assert (try sign_payload(ep.clone(), MANIFEST_SIGN_CONTEXT, big.view_of())) is .Err(SignError.InvalidPayload)
+        assert (try sign_payload(ep.clone(), MANIFEST_SIGN_CONTEXT, payload.view_of(), .Some("not-hex"))) is .Err(SignError.BadExpectedAgentId)
+        let remote = x0x_base.daemon.Endpoint { base: "http://192.168.1.9:12700", token: secret.clone() }
+        let r_rem = try sign_payload(remote, MANIFEST_SIGN_CONTEXT, payload.view_of())
+        assert r_rem is .Err(SignError.NonLoopbackEndpoint)
+        assert !std.text.show(r_rem).contains(secret)
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+
+    // 2. Wrong algorithm rejected before /agent/verify.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/agent/sign", 200, "{\"ok\":true,\"agent_id\":\"$GATE3_AGENT_ID\",\"public_key_b64\":\"$pk_b64\",\"signature_b64\":\"$sig_b64\",\"algorithm\":\"ed25519\",\"context\":\"$MANIFEST_SIGN_CONTEXT\"}")
+        let r = try sign_payload(ep.clone(), MANIFEST_SIGN_CONTEXT, payload.view_of())
+        assert r is .Err(SignError.WrongAlgorithm)
+        assert http.ClientStubCtrl.requests().len() == 1
+    }
+
+    // 3. Echoed context mismatch rejected.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/agent/sign", 200, "{\"ok\":true,\"agent_id\":\"$GATE3_AGENT_ID\",\"public_key_b64\":\"$pk_b64\",\"signature_b64\":\"$sig_b64\",\"algorithm\":\"x0x.agent-sign.v2.ml-dsa-65\",\"context\":\"other.context\"}")
+        assert (try sign_payload(ep.clone(), MANIFEST_SIGN_CONTEXT, payload.view_of())) is .Err(SignError.ContextMismatch)
+    }
+
+    // 4. Wrong pubkey length and wrong signature length rejected.
+    provide { http.Client.Stub(.empty()) } {
+        let short_pk = std.enc.base64_str([1u8, 2u8, 3u8], .Standard)
+        http.ClientStubCtrl.on_post("/agent/sign", 200, "{\"ok\":true,\"agent_id\":\"$GATE3_AGENT_ID\",\"public_key_b64\":\"$short_pk\",\"signature_b64\":\"$sig_b64\",\"algorithm\":\"x0x.agent-sign.v2.ml-dsa-65\",\"context\":\"$MANIFEST_SIGN_CONTEXT\"}")
+        assert (try sign_payload(ep.clone(), MANIFEST_SIGN_CONTEXT, payload.view_of())) is .Err(SignError.WrongKeyLength)
+    }
+    provide { http.Client.Stub(.empty()) } {
+        let short_sig = dummy_sig_b64()
+        http.ClientStubCtrl.on_post("/agent/sign", 200, "{\"ok\":true,\"agent_id\":\"$GATE3_AGENT_ID\",\"public_key_b64\":\"$pk_b64\",\"signature_b64\":\"$short_sig\",\"algorithm\":\"x0x.agent-sign.v2.ml-dsa-65\",\"context\":\"$MANIFEST_SIGN_CONTEXT\"}")
+        assert (try sign_payload(ep.clone(), MANIFEST_SIGN_CONTEXT, payload.view_of())) is .Err(SignError.WrongSignatureLength)
+    }
+
+    // 5. Returned agent_id != derived agent_id, or != expected_agent_id.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/agent/sign", 200, "{\"ok\":true,\"agent_id\":\"$GATE3_FORGED_ID\",\"public_key_b64\":\"$pk_b64\",\"signature_b64\":\"$sig_b64\",\"algorithm\":\"x0x.agent-sign.v2.ml-dsa-65\",\"context\":\"$MANIFEST_SIGN_CONTEXT\"}")
+        assert (try sign_payload(ep.clone(), MANIFEST_SIGN_CONTEXT, payload.view_of())) is .Err(SignError.AgentIdMismatch)
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/agent/sign", 200, "{\"ok\":true,\"agent_id\":\"$GATE3_AGENT_ID\",\"public_key_b64\":\"$pk_b64\",\"signature_b64\":\"$sig_b64\",\"algorithm\":\"x0x.agent-sign.v2.ml-dsa-65\",\"context\":\"$MANIFEST_SIGN_CONTEXT\"}")
+        assert (try sign_payload(ep.clone(), MANIFEST_SIGN_CONTEXT, payload.view_of(), .Some(GATE3_FORGED_ID))) is .Err(SignError.AgentIdMismatch)
+    }
+
+    // 6. Oversized response body (> MAX_SIGN_RESPONSE_BYTES) rejected fail-closed.
+    provide { http.Client.Stub(.empty()) } {
+        let pad = std.bytes.Bytes.with_capacity(MAX_SIGN_RESPONSE_BYTES + 128)
+        pad.push_str("{\"ok\":true,\"pad\":\"")
+        for _ in 0..(MAX_SIGN_RESPONSE_BYTES + 64) { pad.push_byte('a') }
+        pad.push_str("\"}")
+        http.ClientStubCtrl.on_post("/agent/sign", 200, pad.to_str()?)
+        assert (try sign_payload(ep.clone(), MANIFEST_SIGN_CONTEXT, payload.view_of())) is .Err(SignError.ResponseTooLarge)
+    }
+
+    // 7. Self-verify returning valid:false fails closed with SelfVerifyFailed and never leaks token.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/agent/sign", 200, "{\"ok\":true,\"agent_id\":\"$GATE3_AGENT_ID\",\"public_key_b64\":\"$pk_b64\",\"signature_b64\":\"$sig_b64\",\"algorithm\":\"x0x.agent-sign.v2.ml-dsa-65\",\"context\":\"$MANIFEST_SIGN_CONTEXT\"}")
+        http.ClientStubCtrl.on_post("/agent/verify", 200, r#"{"ok":true,"valid":false,"algorithm":"x0x.agent-sign.v2.ml-dsa-65"}"#)
+        let r = try sign_payload(ep, MANIFEST_SIGN_CONTEXT, payload.view_of(), .Some(GATE3_AGENT_ID))
+        assert r is .Err(SignError.SelfVerifyFailed)
+        assert !std.text.show(r).contains(secret)
+    }
+}

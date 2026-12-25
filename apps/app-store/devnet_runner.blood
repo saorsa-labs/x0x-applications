@@ -1,0 +1,947 @@
+/// Non-shipping local-devnet E2E proof runner for `studio1`.
+///
+/// Build explicitly on macOS arm64:
+///   blood build x0x_app_store.devnet_runner -o dist/app-store-devnet-runner
+///
+/// Safety invariants:
+/// - Unreachable from `x0x_app_store.main`; NEVER packaged into `App Store.app` or release archives.
+/// - Refuses to run unless `X0X_DEVNET_PROOF_OPT_IN=1` is set in the environment.
+/// - Strictly `--evm-network local` with an explicit validated `--devnet-manifest` path;
+///   NEVER touches mainnet (`arbitrum-one`) and NEVER spends real funds.
+/// - NEVER prints or writes `api-token`, bearer headers, `SECRET_KEY`, or `devnet-manifest.json`
+///   contents to stdout, stderr, or the JSON evidence report.
+namespace x0x_app_store.devnet_runner
+
+@derive(std.Json, Eq, Show)
+pub struct RunnerSpec {
+    pub ant_bin: str
+    pub devnet_manifest: str
+    pub topic: str
+    pub target: str
+    pub dev_data_dir: str
+    pub rev_data_dir: str
+    pub con_data_dir: str
+    pub toy_archive_path: str
+    pub scam_archive_path: str
+    pub expected_binary_sha256: str
+    pub work_dir: str
+    pub sync_timeout_secs: u64 = 90
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PublishDiag {
+    pub toy_hello: str = ""
+    pub toy_tampered: str = ""
+    pub toy_scam: str = ""
+    pub rev_heartbeat: str = ""
+    pub rev_good_att: str = ""
+    pub rev_scam_att: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CatalogListingDiag {
+    pub id: str
+    pub dev_agent_id: str
+    pub target: str
+    pub wot_tone: str
+    pub wot_badge: str
+    pub auto_apply_eligible: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CatalogDiag {
+    pub live_mode: bool = false
+    pub trust_complete: bool = false
+    pub transient_error: bool = false
+    pub catalog_truncated: bool = false
+    pub stores_scanned: u64 = 0
+    pub listings: Vec<CatalogListingDiag> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RunnerReport {
+    pub ok: bool
+    pub network: str
+    pub topic: str
+    pub target: str
+    pub dev_agent_id: str
+    pub rev_agent_id: str
+    pub con_agent_id: str
+    pub distinct_agent_ids: bool
+    pub consumer_replicated_from_dev: bool
+    pub toy_ant_id: str
+    pub toy_archive_sha256: str
+    pub toy_archive_byte_size: u64
+    pub cost_file_size: u64
+    pub cost_chunk_count: u64
+    pub cost_storage_atto: str
+    pub cost_gas_wei: str
+    pub readback_sha256_matched: bool
+    pub manifest_published: bool
+    pub manifest_key: str
+    pub manifest_envelope_bytes: u64
+    pub reviewer_heartbeat_published: bool
+    pub reviewer_good_attestation_published: bool
+    pub consumer_discovered_trusted: bool
+    pub consumer_badge: str
+    pub consumer_auto_apply_eligible: bool
+    pub install_dir: str
+    pub installed_binary_sha256_matched: bool
+    pub duplicate_install_refused: bool
+    pub neg_tampered_sig_rejected: bool
+    pub neg_wrong_sha256_rejected_no_file: bool
+    pub neg_scam_blocked_by_wot: bool
+    pub neg_mainnet_devnet_manifest_refused: bool
+    pub saw_tampered_key_on_con: bool = false
+    pub publish_outcomes: PublishDiag = PublishDiag {}
+    pub dev_store_keys: Vec<str> = []
+    pub rev_store_keys: Vec<str> = []
+    pub last_con_store_keys: Vec<str> = []
+    pub last_con_catalog: CatalogDiag = CatalogDiag {}
+    pub error: Option<str> = .None
+}
+
+priv fn tone_label(t: x0x_app_store.catalog.WotTone) -> str {
+    match t {
+        .Good => "Good"
+        .Caution => "Caution"
+        .Flagged => "Flagged"
+        .Unranked => "Unranked"
+    }
+}
+
+priv fn snapshot_catalog_diag(cat: x0x_app_store.live.LiveCatalogResult) -> CatalogDiag {
+    let items: Vec<CatalogListingDiag> = []
+    for app in cat.apps {
+        items.push(CatalogListingDiag {
+            id: app.id.clone()
+            dev_agent_id: app.dev_agent_id.clone()
+            target: app.target.clone()
+            wot_tone: tone_label(app.wot_tone)
+            wot_badge: app.wot_badge.clone()
+            auto_apply_eligible: app.auto_apply_eligible
+        })
+    }
+    CatalogDiag {
+        live_mode: cat.live_mode
+        trust_complete: cat.trust_complete
+        transient_error: cat.transient_error
+        catalog_truncated: cat.catalog_truncated
+        stores_scanned: cat.stores_scanned
+        listings: move items
+    }
+}
+
+priv fn list_key_names(ep: x0x_base.daemon.Endpoint, topic: str) -> Vec<str> needs { http.Client } {
+    let out: Vec<str> = []
+    if (try x0x_base.stores.list_keys(ep, topic)) is .Ok(ks) {
+        for km in ks {
+            out.push(km.key.clone())
+        }
+    }
+    out.sort_by({ a, b => std.num.by_key(a, b, { s => s.clone() }) })
+    move out
+}
+
+priv fn join_reasons(reasons: Vec<str>) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..reasons.len() {
+        if i > 0 { buf.push_str("; ") }
+        buf.push_str(reasons[i])
+    }
+    std.bytes.to_str(buf.view_of()) ?? "unknown convergence failure"
+}
+
+priv fn now_unix_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
+}
+
+/// Flips the last hex nibble of a 64-lowercase-hex string (for negative SHA-256 tests).
+pub fn flip_last_hex(hex: str) -> str {
+    if hex.is_empty() { return "0" }
+    let head: view str = hex[0..(hex.len() - 1)]
+    let last = hex.byte(hex.len() - 1)
+    let flipped = if last == '0' { "1" } else { "0" }
+    "$head$flipped"
+}
+
+/// Mutates one base64 character in a signature while keeping valid base64 length & alphabet.
+pub fn tamper_base64_sig(sig_b64: str) -> str {
+    if sig_b64.len() < 4 { return sig_b64.clone() }
+    let first = sig_b64.byte(0)
+    let replacement = if first == 'A' { "B" } else { "A" }
+    let tail: view str = sig_b64[1..sig_b64.len()]
+    "$replacement$tail"
+}
+
+priv struct RunnerErr {
+    msg: str
+}
+
+priv fn sha256_file(path: str) -> (u64, str) needs { std.sys.Fs } fails { RunnerErr } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        _ => fail RunnerErr { msg: "failed to read file $path" }
+    }
+    let hex = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    (bytes.len(), move hex)
+}
+
+priv fn verify_archive_file(path: str) -> u64 needs { std.sys.Fs } fails { RunnerErr } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        _ => fail RunnerErr { msg: "failed to read archive $path" }
+    }
+    let fmt = match x0x_base.archive.detect_format_bytes(bytes.view_of()) {
+        .Some(f) => f
+        .None => fail RunnerErr { msg: "archive format not recognized (.tar.gz or .zip)" }
+    }
+    let entries = try { x0x_base.archive.inspect_archive_bytes(fmt, bytes.view_of())? } catch {
+        err => fail RunnerErr { msg: "archive rejected by archive.inspect_archive_bytes: ${std.text.show(err)}" }
+    }
+    entries.len()
+}
+
+priv fn parse_cli_paths() -> Result<(str, str), str> needs { std.sys.Env } {
+    let spec_path = ""
+    let out_path = ""
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) {
+        if a == "--spec" {
+            if std.sys.Env.arg(i + 1) is .Some(v) {
+                spec_path = v.clone()
+                i += 1
+            }
+        } else if a == "--out" {
+            if std.sys.Env.arg(i + 1) is .Some(v) {
+                out_path = v.clone()
+                i += 1
+            }
+        }
+        i += 1
+    }
+    if spec_path.is_empty() || out_path.is_empty() {
+        return .Err("usage: app-store-devnet-runner --spec <spec.json> --out <result.json>")
+    }
+    .Ok((move spec_path, move out_path))
+}
+
+priv fn run_proof(
+    spec: RunnerSpec,
+    env_vars: Vec<(str, str)>,
+) -> RunnerReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } {
+    let rep = RunnerReport {
+        ok: false
+        network: "local"
+        topic: spec.topic.clone()
+        target: spec.target.clone()
+        dev_agent_id: ""
+        rev_agent_id: ""
+        con_agent_id: ""
+        distinct_agent_ids: false
+        consumer_replicated_from_dev: false
+        toy_ant_id: ""
+        toy_archive_sha256: ""
+        toy_archive_byte_size: 0
+        cost_file_size: 0
+        cost_chunk_count: 0
+        cost_storage_atto: ""
+        cost_gas_wei: ""
+        readback_sha256_matched: false
+        manifest_published: false
+        manifest_key: ""
+        manifest_envelope_bytes: 0
+        reviewer_heartbeat_published: false
+        reviewer_good_attestation_published: false
+        consumer_discovered_trusted: false
+        consumer_badge: ""
+        consumer_auto_apply_eligible: false
+        install_dir: ""
+        installed_binary_sha256_matched: false
+        duplicate_install_refused: false
+        neg_tampered_sig_rejected: false
+        neg_wrong_sha256_rejected_no_file: false
+        neg_scam_blocked_by_wot: false
+        neg_mainnet_devnet_manifest_refused: false
+    }
+
+    // 0. Guardrail assertion: production ArbitrumOne refuses devnet_manifest and unconfirmed upload.
+    let arb_man_refused = (try x0x_base.ant.build_cost_args(
+        spec.toy_archive_path,
+        .ArbitrumOne,
+        false,
+        .Some(spec.devnet_manifest.clone()),
+    )).is_err()
+    let arb_up_refused = (try x0x_base.ant.build_upload_args(
+        spec.toy_archive_path,
+        .ArbitrumOne,
+        false,
+        false,
+    )).is_err()
+    if !arb_man_refused || !arb_up_refused {
+        rep.error = .Some("production mainnet guardrail assertion failed")
+        return move rep
+    }
+    rep.neg_mainnet_devnet_manifest_refused = true
+
+    // 1. Locate & verify all 3 isolated x0xd nodes (bare /health + authed /agent).
+    let dev_ep = match try x0x_base.daemon.locate(spec.dev_data_dir) {
+        .Ok(e) => e
+        .Err(t) => { rep.error = .Some("locate dev x0xd failed: ${t.why}"); return move rep }
+    }
+    let rev_ep = match try x0x_base.daemon.locate(spec.rev_data_dir) {
+        .Ok(e) => e
+        .Err(t) => { rep.error = .Some("locate rev x0xd failed: ${t.why}"); return move rep }
+    }
+    let con_ep = match try x0x_base.daemon.locate(spec.con_data_dir) {
+        .Ok(e) => e
+        .Err(t) => { rep.error = .Some("locate con x0xd failed: ${t.why}"); return move rep }
+    }
+    if (try x0x_base.daemon.health(dev_ep.clone())).is_err() { rep.error = .Some("dev x0xd /health failed"); return move rep }
+    if (try x0x_base.daemon.health(rev_ep.clone())).is_err() { rep.error = .Some("rev x0xd /health failed"); return move rep }
+    if (try x0x_base.daemon.health(con_ep.clone())).is_err() { rep.error = .Some("con x0xd /health failed"); return move rep }
+
+    let dev_agent = match try x0x_base.daemon.agent(dev_ep.clone()) {
+        .Ok(a) => a.agent_id
+        .Err(t) => { rep.error = .Some("dev /agent failed: ${t.why}"); return move rep }
+    }
+    let rev_agent = match try x0x_base.daemon.agent(rev_ep.clone()) {
+        .Ok(a) => a.agent_id
+        .Err(t) => { rep.error = .Some("rev /agent failed: ${t.why}"); return move rep }
+    }
+    let con_agent = match try x0x_base.daemon.agent(con_ep.clone()) {
+        .Ok(a) => a.agent_id
+        .Err(t) => { rep.error = .Some("con /agent failed: ${t.why}"); return move rep }
+    }
+    rep.dev_agent_id = dev_agent.clone()
+    rep.rev_agent_id = rev_agent.clone()
+    rep.con_agent_id = con_agent.clone()
+
+    // Assert all 3 isolated x0xd nodes have valid, pairwise distinct agent_ids.
+    if !x0x_app_store.manifest.is_64_lower_hex(dev_agent)
+        || !x0x_app_store.manifest.is_64_lower_hex(rev_agent)
+        || !x0x_app_store.manifest.is_64_lower_hex(con_agent)
+    {
+        rep.error = .Some("one or more x0xd nodes returned a non-canonical agent_id")
+        return move rep
+    }
+    if dev_agent == rev_agent || dev_agent == con_agent || rev_agent == con_agent {
+        rep.error = .Some("x0xd nodes do not have pairwise distinct agent_ids (identity isolation failed)")
+        return move rep
+    }
+    rep.distinct_agent_ids = true
+
+    // Verify BEFORE developer publishes anything that consumer already joined the topic store
+    // and holds zero developer/reviewer keys (proving later discovery comes from replication).
+    let pre_keys = match try x0x_base.stores.list_keys(con_ep.clone(), spec.topic.clone()) {
+        .Ok(ks) => ks
+        .Err(err) => { rep.error = .Some("consumer pre-publish list_keys failed: ${std.text.show(err)}"); return move rep }
+    }
+    for km in pre_keys {
+        if km.key.starts_with(dev_agent) || km.key.starts_with(rev_agent) {
+            rep.error = .Some("consumer already holds developer/reviewer key before publish: ${km.key}")
+            return move rep
+        }
+    }
+
+    // 2. Validate packaged USTAR .tar.gz fixture archives with pure-Blood archive.blood.
+    if (try verify_archive_file(spec.toy_archive_path)).is_err() {
+        rep.error = .Some("toy archive rejected by x0x_base.archive")
+        return move rep
+    }
+    if (try verify_archive_file(spec.scam_archive_path)).is_err() {
+        rep.error = .Some("scam negative-control archive rejected by x0x_base.archive")
+        return move rep
+    }
+    let (toy_size, toy_sha) = match try sha256_file(spec.toy_archive_path) {
+        .Ok(p) => p
+        .Err(RunnerErr { msg }) => { rep.error = .Some(msg); return move rep }
+    }
+    let (scam_size, scam_sha) = match try sha256_file(spec.scam_archive_path) {
+        .Ok(p) => p
+        .Err(RunnerErr { msg }) => { rep.error = .Some(msg); return move rep }
+    }
+    rep.toy_archive_byte_size = toy_size
+    rep.toy_archive_sha256 = toy_sha.clone()
+
+    // 3. Local devnet cost quote via ant (read-only, zero spend).
+    let quote = match try x0x_base.ant.quote_file_cost_with_env(
+        spec.ant_bin,
+        spec.toy_archive_path,
+        env_vars.clone(),
+        .LocalDevnet,
+        true,
+        .Some(spec.devnet_manifest.clone()),
+    ) {
+        .Ok(q) => q
+        .Err(err) => { rep.error = .Some("devnet ant file cost failed: ${std.text.show(err)}"); return move rep }
+    }
+    rep.cost_file_size = quote.file_size
+    rep.cost_chunk_count = quote.chunk_count
+    rep.cost_storage_atto = quote.storage_cost_atto.clone()
+    rep.cost_gas_wei = quote.estimated_gas_cost_wei.clone()
+
+    // 4. Local devnet upload (funded Anvil test wallet only; zero real spend).
+    let up_toy = match try x0x_base.ant.upload_file_devnet_with_env(
+        spec.ant_bin,
+        spec.toy_archive_path,
+        spec.devnet_manifest.clone(),
+        env_vars.clone(),
+        true,
+        true,
+    ) {
+        .Ok(u) => u
+        .Err(err) => { rep.error = .Some("devnet upload toy archive failed: ${std.text.show(err)}"); return move rep }
+    }
+    if up_toy.sha256 != toy_sha || up_toy.byte_size != toy_size {
+        rep.error = .Some("upload JSON sha256/size mismatch against local archive")
+        return move rep
+    }
+    rep.toy_ant_id = up_toy.ant_id.clone()
+
+    let up_scam = match try x0x_base.ant.upload_file_devnet_with_env(
+        spec.ant_bin,
+        spec.scam_archive_path,
+        spec.devnet_manifest.clone(),
+        env_vars.clone(),
+        true,
+        true,
+    ) {
+        .Ok(u) => u
+        .Err(err) => { rep.error = .Some("devnet upload scam control archive failed: ${std.text.show(err)}"); return move rep }
+    }
+
+    // 5. Read-back gate BEFORE signing/publishing: download from local devnet and verify SHA-256 + byte_size.
+    let readback_path = std.path.join(spec.work_dir, "readback-toy.tar.gz")
+    let rb = match try x0x_base.ant.download_verified_with_env(
+        spec.ant_bin,
+        up_toy.ant_id.clone(),
+        readback_path.clone(),
+        toy_sha.clone(),
+        toy_size,
+        env_vars.clone(),
+        .LocalDevnet,
+        true,
+        .Some(spec.devnet_manifest.clone()),
+    ) {
+        .Ok(v) => v
+        .Err(err) => { rep.error = .Some("devnet read-back verification failed: ${std.text.show(err)}"); return move rep }
+    }
+    if rb.sha256 != toy_sha || rb.byte_size != toy_size {
+        rep.error = .Some("read-back sha256/byte_size mismatch")
+        return move rep
+    }
+    rep.readback_sha256_matched = true
+
+    // 6. Developer signs & publishes canonical toy.hello AppManifest (POST /agent/sign + self-verify + Published).
+    let now = now_unix_secs()
+    let expiry = now + 86_400u64
+    let hello_manifest = match try x0x_app_store.publish.build_canonical_manifest(
+        "toy.hello",
+        dev_agent.clone(),
+        "0.1.0",
+        1,
+        spec.target.clone(),
+        up_toy.ant_id.clone(),
+        toy_sha.clone(),
+        toy_size,
+        expiry,
+    ) {
+        .Ok(m) => m
+        .Err(err) => { rep.error = .Some("build toy.hello manifest failed: ${std.text.show(err)}"); return move rep }
+    }
+    let pub_hello = match try x0x_app_store.publish.publish_manifest(
+        dev_ep.clone(),
+        spec.topic.clone(),
+        hello_manifest.clone(),
+        true,
+    ) {
+        .Ok(p) => {
+            rep.publish_outcomes.toy_hello = "published"
+            p
+        }
+        .Err(err) => {
+            let msg = "publish toy.hello manifest failed: ${std.text.show(err)}"
+            rep.publish_outcomes.toy_hello = msg.clone()
+            rep.error = .Some(move msg)
+            return move rep
+        }
+    }
+    rep.manifest_published = true
+    rep.manifest_key = pub_hello.key.clone()
+    rep.manifest_envelope_bytes = pub_hello.envelope_bytes_len
+
+    // 7. Negative control A: publish a TAMPERED signature envelope for toy.tampered.
+    let tampered_manifest = match try x0x_app_store.publish.build_canonical_manifest(
+        "toy.tampered",
+        dev_agent.clone(),
+        "0.1.0",
+        1,
+        spec.target.clone(),
+        up_toy.ant_id.clone(),
+        toy_sha.clone(),
+        toy_size,
+        expiry,
+    ) {
+        .Ok(m) => m
+        .Err(err) => { rep.error = .Some("build toy.tampered manifest failed: ${std.text.show(err)}"); return move rep }
+    }
+    let (tampered_env, _) = match try x0x_app_store.publish.build_signed_manifest_envelope(dev_ep.clone(), tampered_manifest.clone()) {
+        .Ok(p) => p
+        .Err(err) => { rep.error = .Some("sign toy.tampered failed: ${std.text.show(err)}"); return move rep }
+    }
+    let bad_env = x0x_app_store.live.SignedManifestEnvelope {
+        payload_b64: tampered_env.payload_b64
+        public_key_b64: tampered_env.public_key_b64
+        signature_b64: tamper_base64_sig(tampered_env.signature_b64)
+        context: tampered_env.context
+    }
+    let bad_json = std.json.encode<x0x_app_store.live.SignedManifestEnvelope>(bad_env)
+    let bad_buf = std.bytes.Bytes.with_capacity(bad_json.len())
+    bad_buf.push_str(bad_json)
+    let bad_key = match try x0x_app_store.publish.manifest_store_key(dev_agent.clone(), "toy.tampered", spec.target.clone()) {
+        .Ok(k) => k
+        .Err(err) => { rep.error = .Some("tampered key failed: ${std.text.show(err)}"); return move rep }
+    }
+    match try x0x_base.stores.put_signed_envelope(dev_ep.clone(), spec.topic.clone(), bad_key, bad_buf.view_of(), .Some("application/json")) {
+        .Ok(.Published) => { rep.publish_outcomes.toy_tampered = "published" }
+        other => {
+            let msg = "put tampered envelope did not publish: ${std.text.show(other)}"
+            rep.publish_outcomes.toy_tampered = msg.clone()
+            rep.error = .Some(move msg)
+            return move rep
+        }
+    }
+
+    // 8. Negative control B: publish valid signed toy.scam listing (which reviewer flags as scam).
+    let scam_manifest = match try x0x_app_store.publish.build_canonical_manifest(
+        "toy.scam",
+        dev_agent.clone(),
+        "0.1.0",
+        1,
+        spec.target.clone(),
+        up_scam.ant_id.clone(),
+        scam_sha.clone(),
+        scam_size,
+        expiry,
+    ) {
+        .Ok(m) => m
+        .Err(err) => { rep.error = .Some("build toy.scam manifest failed: ${std.text.show(err)}"); return move rep }
+    }
+    match try x0x_app_store.publish.publish_manifest(dev_ep.clone(), spec.topic.clone(), scam_manifest, true) {
+        .Ok(_) => { rep.publish_outcomes.toy_scam = "published" }
+        .Err(err) => {
+            let msg = "publish toy.scam manifest failed: ${std.text.show(err)}"
+            rep.publish_outcomes.toy_scam = msg.clone()
+            rep.error = .Some(move msg)
+            return move rep
+        }
+    }
+
+    // 9. Reviewer publishes fresh heartbeat + good attestation for toy.hello + scam attestation for toy.scam.
+    match try x0x_app_store.publish.publish_heartbeat(rev_ep.clone(), spec.topic.clone(), rev_agent.clone(), now, true) {
+        .Ok(_) => { rep.publish_outcomes.rev_heartbeat = "published" }
+        .Err(err) => {
+            let msg = "publish reviewer heartbeat failed: ${std.text.show(err)}"
+            rep.publish_outcomes.rev_heartbeat = msg.clone()
+            rep.error = .Some(move msg)
+            return move rep
+        }
+    }
+    rep.reviewer_heartbeat_published = true
+    match try x0x_app_store.publish.publish_attestation(
+        rev_ep.clone(),
+        spec.topic.clone(),
+        rev_agent.clone(),
+        up_toy.ant_id.clone(),
+        toy_sha.clone(),
+        .Good,
+        .Independent,
+        now,
+        true,
+    ) {
+        .Ok(_) => { rep.publish_outcomes.rev_good_att = "published" }
+        .Err(err) => {
+            let msg = "publish reviewer good attestation failed: ${std.text.show(err)}"
+            rep.publish_outcomes.rev_good_att = msg.clone()
+            rep.error = .Some(move msg)
+            return move rep
+        }
+    }
+    rep.reviewer_good_attestation_published = true
+    match try x0x_app_store.publish.publish_attestation(
+        rev_ep.clone(),
+        spec.topic.clone(),
+        rev_agent.clone(),
+        up_scam.ant_id.clone(),
+        scam_sha.clone(),
+        .Scam,
+        .Independent,
+        now,
+        true,
+    ) {
+        .Ok(_) => { rep.publish_outcomes.rev_scam_att = "published" }
+        .Err(err) => {
+            let msg = "publish reviewer scam attestation failed: ${std.text.show(err)}"
+            rep.publish_outcomes.rev_scam_att = msg.clone()
+            rep.error = .Some(move msg)
+            return move rep
+        }
+    }
+
+    // Record developer-side and reviewer-side store keys right after publishing.
+    rep.dev_store_keys = list_key_names(dev_ep.clone(), spec.topic.clone())
+    rep.rev_store_keys = list_key_names(rev_ep.clone(), spec.topic.clone())
+
+    // 10. Consumer discovers listings via real live.load_live_catalog until synced (up to sync_timeout_secs).
+    // Also confirm bad_key (toy.tampered) replicated to consumer's store keys and was actively rejected.
+    let deadline = now_unix_secs() + (if spec.sync_timeout_secs == 0 { 90u64 } else { spec.sync_timeout_secs })
+    let found_hello: Option<x0x_app_store.catalog.AppListing> = .None
+    let found_scam: Option<x0x_app_store.catalog.AppListing> = .None
+    let last_hello: Option<x0x_app_store.catalog.AppListing> = .None
+    let last_scam: Option<x0x_app_store.catalog.AppListing> = .None
+    let saw_tampered_listed = false
+    let saw_tampered_key_on_con = false
+    let synced = false
+
+    while now_unix_secs() <= deadline {
+        let con_key_names = list_key_names(con_ep.clone(), spec.topic.clone())
+        for k in con_key_names.clone() {
+            if k == bad_key {
+                saw_tampered_key_on_con = true
+                break
+            }
+        }
+        rep.last_con_store_keys = move con_key_names
+        rep.saw_tampered_key_on_con = saw_tampered_key_on_con
+
+        let cat = x0x_app_store.live.load_live_catalog(con_ep.clone(), now_unix_secs(), spec.target.clone())
+        rep.last_con_catalog = snapshot_catalog_diag(cat.clone())
+
+        let h_opt: Option<x0x_app_store.catalog.AppListing> = .None
+        let s_opt: Option<x0x_app_store.catalog.AppListing> = .None
+        let tamp = false
+        for app in cat.apps {
+            if app.id == "toy.hello" && app.dev_agent_id == dev_agent && app.dev_agent_id != con_agent {
+                h_opt = .Some(app.clone())
+            } else if app.id == "toy.scam" && app.dev_agent_id == dev_agent && app.dev_agent_id != con_agent {
+                s_opt = .Some(app.clone())
+            } else if app.id == "toy.tampered" {
+                tamp = true
+            }
+        }
+        last_hello = h_opt.clone()
+        last_scam = s_opt.clone()
+        if tamp {
+            saw_tampered_listed = true
+            break
+        }
+        if cat.live_mode && cat.trust_complete && saw_tampered_key_on_con {
+            if h_opt is .Some(hl) {
+                if s_opt is .Some(sl) {
+                    if hl.wot_tone == .Good && sl.wot_tone == .Flagged {
+                        found_hello = .Some(move hl)
+                        found_scam = .Some(move sl)
+                        synced = true
+                        break
+                    }
+                }
+            }
+        }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(1000))
+    }
+
+    if saw_tampered_listed {
+        rep.error = .Some("NEGATIVE CHECK FAILED: tampered signature envelope was listed by consumer")
+        return move rep
+    }
+    if !synced {
+        let reasons: Vec<str> = []
+        if rep.last_con_store_keys.is_empty() {
+            reasons.push("consumer list_keys returned 0 keys (dev has ${rep.dev_store_keys.len()}, rev has ${rep.rev_store_keys.len()})")
+        }
+        if !saw_tampered_key_on_con {
+            reasons.push("tampered key $bad_key not present in consumer list_keys (${rep.last_con_store_keys.len()} keys)")
+        }
+        if rep.last_con_catalog.stores_scanned == 0 {
+            reasons.push("consumer load_live_catalog scanned 0 stores")
+        }
+        if rep.last_con_catalog.transient_error {
+            reasons.push("consumer load_live_catalog hit transient_error")
+        }
+        if !rep.last_con_catalog.trust_complete {
+            reasons.push("consumer trust_complete=false")
+        }
+        if !rep.last_con_catalog.live_mode {
+            reasons.push("consumer live_mode=false (${rep.last_con_catalog.listings.len()} listings)")
+        }
+        match last_hello {
+            .None => reasons.push("toy.hello missing from consumer catalog")
+            .Some(hl) => {
+                if hl.wot_tone != .Good {
+                    reasons.push("toy.hello tone=${tone_label(hl.wot_tone)} badge='${hl.wot_badge}' (expected Good)")
+                }
+            }
+        }
+        match last_scam {
+            .None => reasons.push("toy.scam missing from consumer catalog")
+            .Some(sl) => {
+                if sl.wot_tone != .Flagged {
+                    reasons.push("toy.scam tone=${tone_label(sl.wot_tone)} badge='${sl.wot_badge}' (expected Flagged)")
+                }
+            }
+        }
+        rep.error = .Some("consumer sync failed: ${join_reasons(reasons)}")
+        return move rep
+    }
+    rep.neg_tampered_sig_rejected = true
+
+    // Verify directly on consumer's store that:
+    // 1. Consumer holds `spec.topic` with `policy == "self_keyed"` (daemon-enforced key-prefix sender auth),
+    // 2. Replicated `pub_hello.key` (prefixed by `dev_agent != con_agent`) decodes to the exact signed
+    //    `SignedManifestEnvelope` for `toy.hello`,
+    // 3. Its ML-DSA-65 signature and `agent_id_from_public_key == dev_agent` verify directly on `con_ep`
+    //    via `verify_signed_record` (and if `writer_verified` is present, `writer_agent == Some(dev_agent)`).
+    let con_stores = match try x0x_base.stores.list_stores(con_ep.clone()) {
+        .Ok(s) => s
+        .Err(err) => { rep.error = .Some("consumer list_stores check failed: ${std.text.show(err)}"); return move rep }
+    }
+    let con_has_self_keyed = false
+    for st in con_stores {
+        if st.topic == spec.topic && st.policy == "self_keyed" {
+            con_has_self_keyed = true
+            break
+        }
+    }
+    if !con_has_self_keyed {
+        rep.error = .Some("consumer store ${spec.topic} missing or policy != self_keyed")
+        return move rep
+    }
+    let con_entry = match try x0x_base.stores.get_value(con_ep.clone(), spec.topic.clone(), pub_hello.key.clone()) {
+        .Ok(e) => e
+        .Err(err) => { rep.error = .Some("consumer get_value for replicated toy.hello failed: ${std.text.show(err)}"); return move rep }
+    }
+    if dev_agent == con_agent || !con_entry.key.starts_with("$dev_agent/manifest/toy.hello/") {
+        rep.error = .Some("replicated toy.hello key on consumer does not bind to distinct dev_agent")
+        return move rep
+    }
+    if con_entry.writer_verified && con_entry.writer_agent != .Some(dev_agent.clone()) {
+        rep.error = .Some("replicated toy.hello entry on consumer had mismatched verified writer_agent")
+        return move rep
+    }
+    let con_env_text = match try std.bytes.to_str(con_entry.value_bytes.view_of()) {
+        .Ok(s) => s
+        .Err(_) => { rep.error = .Some("replicated toy.hello entry on consumer is not valid UTF-8"); return move rep }
+    }
+    let con_env = match try std.json.decode<x0x_app_store.live.SignedManifestEnvelope>(con_env_text) {
+        .Ok(e) => e
+        .Err(_) => { rep.error = .Some("replicated toy.hello entry on consumer is not a valid SignedManifestEnvelope"); return move rep }
+    }
+    if con_env != pub_hello.envelope {
+        rep.error = .Some("replicated toy.hello SignedManifestEnvelope on consumer does not match developer-published envelope")
+        return move rep
+    }
+    if (try x0x_base.identity.verify_signed_record(
+        con_ep.clone(),
+        dev_agent.clone(),
+        con_env.public_key_b64,
+        con_env.payload_b64,
+        con_env.signature_b64,
+        x0x_app_store.live.MANIFEST_SIGN_CONTEXT,
+    )).is_err() {
+        rep.error = .Some("replicated toy.hello SignedManifestEnvelope failed ML-DSA-65 verification on consumer")
+        return move rep
+    }
+    rep.consumer_replicated_from_dev = true
+
+    let hello_listing = match found_hello {
+        .Some(v) => v
+        .None => { rep.error = .Some("missing toy.hello listing"); return move rep }
+    }
+    let scam_listing = match found_scam {
+        .Some(v) => v
+        .None => { rep.error = .Some("missing toy.scam listing"); return move rep }
+    }
+    rep.consumer_discovered_trusted = hello_listing.wot_tone == .Good
+    rep.consumer_badge = hello_listing.wot_badge.clone()
+    rep.consumer_auto_apply_eligible = hello_listing.auto_apply_eligible
+
+    // 11. Negative check: scam-flagged listing MUST be blocked by WoT install gate.
+    match x0x_app_store.actions.check_listing_installable_for_host(scam_listing, true, spec.target.clone()) {
+        .Err(reason) => {
+            if !reason.contains("scam") {
+                rep.error = .Some("scam listing blocked with unexpected reason: $reason")
+                return move rep
+            }
+            rep.neg_scam_blocked_by_wot = true
+        }
+        .Ok(()) => {
+            rep.error = .Some("NEGATIVE CHECK FAILED: scam-flagged listing was allowed by check_listing_installable_for_host")
+            return move rep
+        }
+    }
+
+    // 12. Negative check: wrong SHA-256 download rejected and leaves ZERO files in target dir.
+    let bad_dl_dir = std.path.join(spec.work_dir, "neg-wrong-sha")
+    if (try std.sys.Fs.make_dir_all(bad_dl_dir)).is_err() {
+        rep.error = .Some("failed to create neg-wrong-sha dir")
+        return move rep
+    }
+    let bad_dl_path = std.path.join(bad_dl_dir, "bad.tar.gz")
+    let wrong_sha = flip_last_hex(toy_sha.clone())
+    match try x0x_base.ant.download_verified_with_env(
+        spec.ant_bin,
+        hello_listing.ant_id.clone(),
+        bad_dl_path.clone(),
+        wrong_sha,
+        hello_listing.byte_size,
+        env_vars.clone(),
+        .LocalDevnet,
+        true,
+        .Some(spec.devnet_manifest.clone()),
+    ) {
+        .Err(.HashMismatch { .. }) => {
+            let leftover = try { std.sys.Fs.list(bad_dl_dir)? } catch { _ => [] }
+            if !leftover.is_empty() || (std.sys.Fs.exists(bad_dl_path) ?? true) {
+                rep.error = .Some("NEGATIVE CHECK FAILED: wrong-SHA256 download left file(s) behind")
+                return move rep
+            }
+            rep.neg_wrong_sha256_rejected_no_file = true
+        }
+        other => {
+            rep.error = .Some("NEGATIVE CHECK FAILED: expected HashMismatch, got ${std.text.show(other)}")
+            return move rep
+        }
+    }
+
+    // 13. Positive consumer download -> verify -> install into namespaced directory.
+    if x0x_app_store.actions.check_listing_installable_for_host(hello_listing.clone(), true, spec.target.clone()) is .Err(reason) {
+        rep.error = .Some("toy.hello unexpectedly blocked: $reason")
+        return move rep
+    }
+    let dl_path = match x0x_app_store.actions.namespaced_download_path(spec.con_data_dir, hello_listing.clone()) {
+        .Ok(p) => p
+        .Err(reason) => { rep.error = .Some("namespaced_download_path failed: $reason"); return move rep }
+    }
+    let dl_parent = std.path.parent(dl_path) ?? ""
+    if dl_parent.is_empty() || (try std.sys.Fs.make_dir_all(dl_parent)).is_err() {
+        rep.error = .Some("failed to create consumer download dir")
+        return move rep
+    }
+    let verified_dl = match try x0x_base.ant.download_verified_with_env(
+        spec.ant_bin,
+        hello_listing.ant_id.clone(),
+        dl_path.clone(),
+        hello_listing.sha256.clone(),
+        hello_listing.byte_size,
+        env_vars.clone(),
+        .LocalDevnet,
+        true,
+        .Some(spec.devnet_manifest.clone()),
+    ) {
+        .Ok(v) => v
+        .Err(err) => { rep.error = .Some("consumer verified download failed: ${std.text.show(err)}"); return move rep }
+    }
+    if (try verify_archive_file(verified_dl.path)).is_err() {
+        rep.error = .Some("consumer downloaded archive failed archive inspection")
+        return move rep
+    }
+
+    let installed_dir = match x0x_app_store.actions.execute_install_verified_for_host(
+        hello_listing.clone(),
+        verified_dl.path.clone(),
+        spec.con_data_dir,
+        true,
+        spec.target.clone(),
+    ) {
+        .Installed { install_dir, .. } => install_dir
+        other => { rep.error = .Some("consumer install failed: ${std.text.show(other)}"); return move rep }
+    }
+    rep.install_dir = installed_dir.clone()
+
+    // Check extracted toy-hello binary SHA-256 matches original built binary.
+    let installed_bin = std.path.join(installed_dir.clone(), "toy-hello")
+    let (_, inst_sha) = match try sha256_file(installed_bin) {
+        .Ok(p) => p
+        .Err(RunnerErr { msg }) => { rep.error = .Some("cannot read installed toy-hello binary: $msg"); return move rep }
+    }
+    if inst_sha != spec.expected_binary_sha256 {
+        rep.error = .Some("installed binary SHA-256 mismatch: got $inst_sha, expected ${spec.expected_binary_sha256}")
+        return move rep
+    }
+    rep.installed_binary_sha256_matched = true
+
+    // Second install attempt MUST be refused (never clobbers existing install).
+    match x0x_app_store.actions.execute_install_verified_for_host(
+        hello_listing,
+        verified_dl.path,
+        spec.con_data_dir,
+        true,
+        spec.target,
+    ) {
+        .Failed(_) => { rep.duplicate_install_refused = true }
+        other => {
+            rep.error = .Some("expected duplicate install refusal, got ${std.text.show(other)}")
+            return move rep
+        }
+    }
+
+    rep.ok = rep.distinct_agent_ids
+        && rep.consumer_replicated_from_dev
+        && rep.readback_sha256_matched
+        && rep.manifest_published
+        && rep.reviewer_heartbeat_published
+        && rep.reviewer_good_attestation_published
+        && rep.consumer_discovered_trusted
+        && rep.installed_binary_sha256_matched
+        && rep.duplicate_install_refused
+        && rep.neg_tampered_sig_rejected
+        && rep.neg_wrong_sha256_rejected_no_file
+        && rep.neg_scam_blocked_by_wot
+        && rep.neg_mainnet_devnet_manifest_refused
+    move rep
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots } {
+    let opt_in = std.sys.Env.var("X0X_DEVNET_PROOF_OPT_IN") ?? ""
+    if opt_in != "1" {
+        std.sys.Stdio.eprintln("refusing to run devnet_runner: set X0X_DEVNET_PROOF_OPT_IN=1 on an isolated local devnet host only")
+        return 2u8
+    }
+    let (spec_path, out_path) = match parse_cli_paths() {
+        .Ok(p) => p
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2u8
+        }
+    }
+    let spec_opt: Option<str> = try std.sys.Fs.read_text(spec_path)
+    let spec_text = match spec_opt {
+        .Some(s) => s
+        .None => {
+            std.sys.Stdio.eprintln("failed to read spec JSON")
+            return 2u8
+        }
+    }
+    let spec = match try std.json.decode<RunnerSpec>(spec_text) {
+        .Ok(s) => s
+        .Err(_) => {
+            std.sys.Stdio.eprintln("invalid RunnerSpec JSON")
+            return 2u8
+        }
+    }
+    let env_vars = std.sys.Env.vars()
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let report = provide { http.DnsLookup, std.tasks.PoolTasks, http.ClientFetch(cfg) } {
+        run_proof(spec, env_vars)
+    }
+    let json_out = std.json.encode<RunnerReport>(report.clone())
+    let _ = try std.sys.write_text(out_path, "$json_out\n")
+    if report.ok {
+        let _ = try std.sys.Stdio.write_out("devnet_runner: PASS\n")
+        0u8
+    } else {
+        let err_msg = report.error ?? "unknown error"
+        std.sys.Stdio.eprintln("devnet_runner: FAIL — ${x0x_base.text.clean(err_msg, 200)}")
+        1u8
+    }
+}
