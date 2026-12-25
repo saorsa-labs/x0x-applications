@@ -13,6 +13,8 @@
 > There are **no automatic app downloads, no automatic app installs, no auto-launched apps, no
 > automatic uploads, and no active payments** in this pre-alpha build.
 
+> **v1.1 design:** the locked plan for running pinned WebAssembly (`wasm-web`) apps in a window the App Store opens itself is in [docs/WASM-IN-APP-SPEC.md](docs/WASM-IN-APP-SPEC.md). It is a specification only; `wasm-web` stays refused for install in this build.
+
 ## What is live
 
 - **Startup journal recovery, health confirmation & App Store self-upgrade (`packages/x0x_base/upgrade.blood`, `packages/x0x_base/archive.blood`, `apps/app-store/startup.blood`, `apps/app-store/self_upgrade.blood`, `view.blood`, `main.blood`):**
