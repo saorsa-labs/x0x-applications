@@ -152,13 +152,16 @@
   - Recipient is locked to the selected live listing's verified `dev_agent_id` (no free-form
     recipient; disabled for seeded fixtures, revoked developers, and self).
   - Two-step **Preview -> Confirm** off the UI thread: Preview shows verbatim message bytes
-    (<= 4096 UTF-8 bytes; rejects NUL bytes and reserved `x0xd` protocol prefixes client-side),
-    recipient `agent_id`, `logical_id` (fixed at preview, reused on retry, fresh after edit), and
-    explicitly discloses that sending reveals your `agent_id` and that the developer's `x0xd`
-    may hold or refuse stranger DMs. Pending confirmation is cleared on any edit, selection
-    change, agent change, or change to the target listing's identity/trust/digest/revocation;
-    worker re-checks confirmation, 5-minute preview freshness, bare `GET /health`, live `/agent`,
-    and live `/identity/revocations` before sending.
+    (<= 4096 UTF-8 bytes; rejects NUL bytes, reserved `x0x-*`/`X0X*` daemon protocol prefixes,
+    and control/newline/hidden Unicode direction or zero-width characters so previewed text
+    always matches the sent bytes verbatim), recipient `agent_id`, `logical_id` (fixed at
+    preview, reused on retry and unchanged re-preview after Queued/Held/504, fresh after edit,
+    recipient change, delivery, cancellation, or 409 conflict), and explicitly discloses that
+    sending reveals your `agent_id` and that the developer's `x0xd` may hold or refuse stranger
+    DMs. Pending confirmation is cleared on any edit, selection change, agent change, or change
+    to the target listing's identity/trust/digest/revocation; worker re-checks confirmation,
+    5-minute preview freshness, bare `GET /health`, live `/agent` matching the preview's
+    `sender_agent_id`, and live `/identity/revocations` before sending.
   - Honest delivery statuses: HTTP 200 delivered to recipient's `x0xd`; HTTP 202 queued locally
     (not delivered yet, cancellable); HTTP 403 `queued_pending_approval` held by stranger gate
     (do not resend); HTTP 403 `reject_unverified_sender` refused; HTTP 409 `idempotency_conflict`;
@@ -172,8 +175,9 @@
     `dev_agent_id`, `seq`, `target`, `ant_id`, `sha256`, `exit_kind`, `exit_value`, `os`,
     `os_arch`, optional `note` <= 256 chars), excludes `backend`, `duration_ms`, timestamps,
     stdout/stderr, env, host paths, tokens, and wallet keys, enforces `<= 2048` B +
-    `deny_unknown_fields`, and **fails closed** before preview if any host-path, bearer-token,
-    wallet-key, or secret pattern is detected.
+    `deny_unknown_fields`, and **fails closed** before preview if any absolute POSIX path,
+    `~`, Windows drive/UNC path, bearer token, `0x`/bare 32+-hex wallet key, or secret marker
+    is detected.
   - Hidden, ignored, and worker-refused in `--picture` and `--help` passive modes (zero
     `/direct/*` or `/history` calls in `--picture`).
 - **Fail-closed OS-sandboxed CLI launcher (`packages/x0x_base/sandbox.blood`, `apps/app-store/launch.blood`, `view.blood`, `main.blood`):**

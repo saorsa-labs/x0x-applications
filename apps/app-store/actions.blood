@@ -32,6 +32,7 @@ pub enum DmPayloadKind {
 @derive(Eq, Show)
 pub struct DmPreview {
     pub kind: DmPayloadKind
+    pub sender_agent_id: str
     pub recipient_agent_id: str
     pub recipient_label: str
     pub logical_id: str
@@ -78,6 +79,10 @@ pub enum DmActionResult {
     RequestDropped {
         request_id: str
         peer_agent_id: str
+        summary: str
+    }
+    SendFailed {
+        logical_id: str
         summary: str
     }
     Blocked(str)
@@ -189,6 +194,7 @@ pub fn dm_result_summary(res: DmActionResult) -> str {
         .QueuedCancelled { summary, .. } => x0x_base.text.clean(summary, 220)
         .RequestAcceptedOnce { summary, .. } => x0x_base.text.clean(summary, 220)
         .RequestDropped { summary, .. } => x0x_base.text.clean(summary, 220)
+        .SendFailed { summary, .. } => x0x_base.text.clean(summary, 220)
         .Blocked(msg) => x0x_base.text.clean(msg, 200)
         .Failed(msg) => x0x_base.text.clean(msg, 220)
     }
@@ -1025,6 +1031,9 @@ pub fn check_dm_recipient_allowed(
     if local_agent_id.trim().is_empty() {
         return .Err("Start local x0xd first so your sender agent ID can be verified.")
     }
+    if !x0x_base.dm.is_64_lower_hex(local_agent_id) {
+        return .Err("Local sender agent_id is invalid.")
+    }
     if recipient_agent_id == local_agent_id {
         return .Err("Direct messaging to your own agent ID is disabled.")
     }
@@ -1046,7 +1055,8 @@ pub fn check_dm_recipient_allowed(
 }
 
 /// Builds a two-step preview for a Developer DM (message <= 4096 UTF-8 B, no NUL/reserved
-/// daemon prefix) without making any network call. `logical_id` is fixed at preview time.
+/// daemon prefix, strictly verbatim so preview text equals sent bytes) without making any
+/// network call. `logical_id` is fixed at preview time.
 pub fn build_developer_dm_preview(
     app: x0x_app_store.catalog.AppListing,
     raw_message: str,
@@ -1059,14 +1069,15 @@ pub fn build_developer_dm_preview(
         app.clone(),
         .DeveloperMessage,
         app.dev_agent_id.clone(),
-        local_agent_id,
+        local_agent_id.clone(),
         [],
         revoked_ids,
     )?
     if (try x0x_base.dm.validate_logical_id(logical_id.clone())).is_err() {
         return .Err("Invalid logical_id (must be 1..=128 chars of [a-z0-9-_.:]).")
     }
-    match try x0x_base.dm.validate_dm_message(raw_message.clone()) {
+    let trimmed = raw_message.trim()
+    match try x0x_base.dm.validate_dm_message(trimmed.clone()) {
         .Ok(()) => {}
         .Err(.MessageTooLarge { len, limit }) => {
             return .Err("Message is too large ($len UTF-8 bytes; max $limit bytes).")
@@ -1078,13 +1089,17 @@ pub fn build_developer_dm_preview(
             return .Err("Invalid message: ${x0x_base.text.clean(std.text.show(err), 140)}.")
         }
     }
+    if x0x_base.text.clean(trimmed.clone(), x0x_base.dm.MAX_DM_MESSAGE_BYTES) != trimmed {
+        return .Err("Message refused: control, newline, or hidden Unicode direction/zero-width characters cannot be previewed verbatim.")
+    }
     let short_dev = x0x_base.text.short_id(app.dev_agent_id, 12)
     .Ok(DmPreview {
         kind: .DeveloperMessage
+        sender_agent_id: local_agent_id.clone()
         recipient_agent_id: app.dev_agent_id.clone()
         recipient_label: "Developer ($short_dev...)"
         logical_id: logical_id.clone()
-        message_bytes: raw_message.clone()
+        message_bytes: move trimmed
         created_at
         is_trusted_contact_recipient: is_trusted_recipient
         app_id: app.id.clone()
@@ -1126,7 +1141,7 @@ pub fn build_incident_dm_preview(
         app.clone(),
         .IncidentReport,
         recipient_agent_id.clone(),
-        local_agent_id,
+        local_agent_id.clone(),
         trusted_contacts,
         revoked_ids,
     )?
@@ -1165,6 +1180,7 @@ pub fn build_incident_dm_preview(
     }
     .Ok(DmPreview {
         kind: .IncidentReport
+        sender_agent_id: local_agent_id.clone()
         recipient_agent_id: recipient_agent_id.clone()
         recipient_label: move clean_label
         logical_id: logical_id.clone()
@@ -1216,11 +1232,17 @@ pub fn execute_send_dm(
     {
         return DmActionResult.Blocked("DM refused: target listing changed since preview was created.")
     }
+    if !x0x_base.dm.is_64_lower_hex(preview.sender_agent_id) {
+        return DmActionResult.Blocked("DM refused: preview missing valid sender_agent_id.")
+    }
     if (try x0x_base.dm.validate_logical_id(preview.logical_id.clone())).is_err() {
         return DmActionResult.Blocked("DM refused: invalid logical_id.")
     }
     if (try x0x_base.dm.validate_dm_message(preview.message_bytes.clone())).is_err() {
         return DmActionResult.Blocked("DM refused: message failed client-side size/prefix safety check.")
+    }
+    if x0x_base.text.clean(preview.message_bytes.clone(), x0x_base.dm.MAX_DM_MESSAGE_BYTES) != preview.message_bytes {
+        return DmActionResult.Blocked("DM refused: message bytes are not verbatim displayable (control/hidden Unicode or outer whitespace).")
     }
     if preview.kind == .IncidentReport {
         if (try x0x_app_store.incident.parse_incident_report(preview.message_bytes.clone())).is_err() {
@@ -1232,11 +1254,20 @@ pub fn execute_send_dm(
         .None => return DmActionResult.Blocked("DM blocked: local x0xd is not running.")
     }
     if (try x0x_base.daemon.health(ep.clone())).is_err() {
-        return DmActionResult.Failed("DM failed: local x0xd /health verification failed.")
+        return DmActionResult.SendFailed {
+            logical_id: preview.logical_id.clone()
+            summary: "DM failed: local x0xd /health verification failed."
+        }
     }
     let local_agent = match try x0x_base.daemon.agent(ep.clone()) {
         .Ok(info) => info.agent_id
-        .Err(_) => return DmActionResult.Failed("DM failed: could not verify local x0xd /agent identity.")
+        .Err(_) => return DmActionResult.SendFailed {
+            logical_id: preview.logical_id.clone()
+            summary: "DM failed: could not verify local x0xd /agent identity."
+        }
+    }
+    if local_agent != preview.sender_agent_id {
+        return DmActionResult.Blocked("DM refused: local x0xd agent ID changed since preview was created.")
     }
     // Check cached/snapshot eligibility first, then live revocations + live contacts (if needed).
     let expected_trusted = match check_dm_recipient_allowed(
@@ -1252,10 +1283,16 @@ pub fn execute_send_dm(
     }
     let rev_resp = match try x0x_base.stores.list_revocations_checked(ep.clone()) {
         .Ok(r) => r
-        .Err(_) => return DmActionResult.Failed("DM refused: failed to verify live /identity/revocations.")
+        .Err(_) => return DmActionResult.SendFailed {
+            logical_id: preview.logical_id.clone()
+            summary: "DM refused: failed to verify live /identity/revocations."
+        }
     }
     if !rev_resp.complete {
-        return DmActionResult.Failed("DM refused: local x0xd revocations list is incomplete.")
+        return DmActionResult.SendFailed {
+            logical_id: preview.logical_id.clone()
+            summary: "DM refused: local x0xd revocations list is incomplete."
+        }
     }
     let live_revoked = x0x_base.stores.revoked_agent_ids(rev_resp.records)
     if str_in_vec(live_revoked.clone(), app.dev_agent_id) || str_in_vec(live_revoked, preview.recipient_agent_id) {
@@ -1267,7 +1304,10 @@ pub fn execute_send_dm(
         }
         let live_contacts = match try x0x_base.stores.list_contacts(ep.clone()) {
             .Ok(c) => c
-            .Err(_) => return DmActionResult.Failed("Incident report refused: failed to verify live /contacts.")
+            .Err(_) => return DmActionResult.SendFailed {
+                logical_id: preview.logical_id.clone()
+                summary: "Incident report refused: failed to verify live /contacts."
+            }
         }
         if !is_trusted_contact_in(live_contacts, preview.recipient_agent_id) {
             return DmActionResult.Blocked("Incident report refused: recipient is no longer a trusted contact.")
@@ -1291,7 +1331,10 @@ pub fn execute_send_dm(
             }
         }
         .Err(err) => {
-            DmActionResult.Failed("DM send failed: ${x0x_base.text.clean(std.text.show(err), 160)}")
+            DmActionResult.SendFailed {
+                logical_id: preview.logical_id.clone()
+                summary: "DM send failed: ${x0x_base.text.clean(std.text.show(err), 160)}"
+            }
         }
     }
 }
