@@ -1228,7 +1228,7 @@ priv fn ascii_lower_str(s: str) -> str {
 /// quarantine path) where self-upgrade MUST fail closed.
 pub fn is_app_translocation_path(path: str) -> bool {
     let lower = ascii_lower_str(path)
-    lower.contains("/apptranslocation/") || lower.contains("apptranslocation")
+    lower.contains("/apptranslocation/") || lower.starts_with("apptranslocation/")
 }
 
 /// Returns true for shared system or user bin directories that MUST NEVER be swapped as a
@@ -1284,11 +1284,62 @@ pub fn swap_unit_file_name(path: str) -> str {
     move leaf
 }
 
+priv fn is_allowed_linux_package_entry(
+    name: str,
+    exe_name: str,
+    kind: std.sys.FileKind,
+) -> bool {
+    if name == exe_name {
+        return kind == std.sys.FileKind.File
+    }
+    if name == "lib" {
+        return kind == std.sys.FileKind.Dir
+    }
+    if kind != std.sys.FileKind.File {
+        return false
+    }
+    name == "LICENSE-MIT"
+        || name == "LICENSE-APACHE"
+        || name == "README.md"
+        || (name.ends_with(".desktop") && name.len() > 8)
+        || (name.ends_with(".png") && name.len() > 4)
+}
+
+priv fn is_exact_linux_package_dir(exe_dir: str, exe_name: str) -> bool needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(exe_dir.clone()) {
+        .Ok(list) => list
+        .Err(_) => return false
+    }
+    if entries.is_empty() {
+        return false
+    }
+    let saw_exe = false
+    let saw_lib = false
+    for de in entries {
+        let full = std.path.join(exe_dir.clone(), de.name.clone())
+        let kind = match try std.sys.Fs.lstat(full) {
+            .Ok(st) => st.kind
+            .Err(_) => return false
+        }
+        if !is_allowed_linux_package_entry(de.name.clone(), exe_name.clone(), kind) {
+            return false
+        }
+        if de.name == exe_name {
+            saw_exe = true
+        } else if de.name == "lib" {
+            saw_lib = true
+        }
+    }
+    saw_exe && saw_lib
+}
+
 /// Resolves the atomic swap unit from the running executable path (`self_path`) and OS:
 /// - macOS: refuses App Translocation paths; resolves `<Name>.app/Contents/MacOS/<exe>` to
 ///   the whole `.app` bundle (`MacAppBundle`), else falls back to `SingleBinary`.
 /// - Linux: resolves to `LinuxPackageDir` ONLY when the parent directory is NOT a shared
-///   directory (e.g. `~/.local/bin`, `/usr/local/bin`) and contains `lib/libwgpu_native.so`;
+///   directory (e.g. `~/.local/bin`, `/usr/local/bin`), contains `lib/libwgpu_native.so`,
+///   AND its directory entries are strictly a subset of the packaged set (`<exe>`, `lib/`,
+///   optional `.desktop`, `.png`, `LICENSE-MIT`, `LICENSE-APACHE`, `README.md`);
 ///   otherwise falls back to `SingleBinary`.
 /// - Windows: resolves to `SingleBinary` (the `.exe` itself).
 pub fn resolve_swap_unit_for_os(
@@ -1352,7 +1403,7 @@ pub fn resolve_swap_unit_for_os(
                     .Ok(st) => st.kind == std.sys.FileKind.File
                     .Err(_) => false
                 }
-                if dir_is_real && has_wgpu_lib {
+                if dir_is_real && has_wgpu_lib && is_exact_linux_package_dir(exe_dir.clone(), exe_name.clone()) {
                     let (pkg_parent, _) = split_parent_leaf(exe_dir.clone())
                     if !pkg_parent.is_empty() {
                         return SwapUnit {
@@ -1561,8 +1612,39 @@ pub fn cleanup_stale_files(live_path: str) needs { std.sys.Fs } {
     }
 }
 
+/// Best-effort cleanup of superseded `.x0x-upgrade-stage-*` sibling entries in
+/// `live_path`'s parent directory, preserving `keep_staged_path` if non-empty.
+/// Skips symlinks and never fails the caller.
+pub fn cleanup_superseded_stage_dirs(live_path: str, keep_staged_path: str = "") needs { std.sys.Fs } {
+    let (parent, _) = split_parent_leaf(live_path)
+    if parent.is_empty() { return }
+    let entries = match try std.sys.Fs.list(parent.clone()) {
+        .Ok(list) => list
+        .Err(_) => return
+    }
+    for de in entries {
+        if de.name.starts_with(STAGING_LEAF_PREFIX) && de.name.len() > STAGING_LEAF_PREFIX.len() {
+            let full = std.path.join(parent.clone(), de.name)
+            if !keep_staged_path.is_empty() && full == keep_staged_path {
+                continue
+            }
+            match try std.sys.Fs.lstat(full.clone()) {
+                .Ok(st) => {
+                    if st.kind == std.sys.FileKind.Dir {
+                        let _ = try std.sys.Fs.remove_tree(full)
+                    } else if st.kind == std.sys.FileKind.File {
+                        let _ = try std.sys.Fs.remove(full)
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+}
+
 /// Removes `path` if it exists, performing bounded retries on Windows to tolerate brief
 /// file-handle release lag (e.g., an exiting v1 `.previous` image or AV scanner).
+/// Always retries up to `attempts` even when `retry_delay_ms == 0`.
 pub fn remove_path_if_exists_with_retry(
     path: str,
     os: std.os.Os,
@@ -1576,8 +1658,10 @@ pub fn remove_path_if_exists_with_retry(
             .Ok(()) => return
             .Err(err) => {
                 i += 1
-                if i < attempts && retry_delay_ms > 0 {
-                    std.sys.Clock.sleep(std.time.millis(retry_delay_ms.to_i64()))
+                if i < attempts {
+                    if retry_delay_ms > 0 {
+                        std.sys.Clock.sleep(std.time.millis(retry_delay_ms.to_i64()))
+                    }
                 } else {
                     fail err
                 }
@@ -1938,8 +2022,8 @@ pub enum WatchdogOutcome {
     }
 }
 
-priv fn try_relaunch_v1(relaunch_cmd: Option<std.sys.Command>) -> Option<u32> needs { std.sys.Process } {
-    match relaunch_cmd {
+priv fn try_relaunch_detached(cmd_opt: Option<std.sys.Command>) -> Option<u32> needs { std.sys.Process } {
+    match cmd_opt {
         .Some(cmd) => match try spawn_detached(cmd) {
             .Ok(pid) => .Some(pid)
             .Err(_) => .None
@@ -1948,14 +2032,87 @@ priv fn try_relaunch_v1(relaunch_cmd: Option<std.sys.Command>) -> Option<u32> ne
     }
 }
 
+/// Detaches a confirmed v2 child without ever calling `close_exit()` (which would block v1
+/// for v2's lifetime). If `detach()` unexpectedly fails, aborts the non-detachable handle
+/// and relaunches v2 cleanly detached.
+priv fn detach_confirmed_v2(
+    move child: std.sys.IoChild,
+    child_pid: u32,
+    v2_relaunch_cmd: std.sys.Command,
+) -> u32 needs { std.sys.Process } {
+    match (move child).detach() {
+        .Ok(pid) => pid
+        .Err(std.sys.IoDetachError { child: c, .. }) => {
+            (move c).abort()
+            try_relaunch_detached(.Some(v2_relaunch_cmd.clone())) ?? child_pid
+        }
+    }
+}
+
+/// Executes `rollback_pending_restart` for the watchdog, gracefully handling the narrow race
+/// where v2 committed `status == "applied"` right between the journal check and `abort()`:
+/// if `rollback_pending_restart` refuses with `GateRefused` and the journal is already `applied`
+/// for `expected_seq`, treats the outcome as `Confirmed` (relaunching v2 detached if it was
+/// just aborted so nothing is left unrunning).
+priv fn rollback_or_confirm_race(
+    journal_path: str,
+    expected_live_path: str,
+    expected_seq: u64,
+    previous_seq: u64,
+    os: std.os.Os,
+    reason: str,
+    rollback_nonce: str,
+    relaunch_v1_cmd: Option<std.sys.Command>,
+    v2_relaunch_cmd: std.sys.Command,
+    child_pid: u32,
+    relaunch_v2_if_applied: bool,
+) -> WatchdogOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { UpgradeError } {
+    match try rollback_pending_restart(journal_path.clone(), expected_live_path, os, reason.clone(), rollback_nonce) {
+        .Ok(_) => {
+            let pid_opt = try_relaunch_detached(relaunch_v1_cmd)
+            WatchdogOutcome.RolledBack {
+                from_seq: expected_seq
+                to_seq: previous_seq
+                reason: reason.clone()
+                relaunched_pid: pid_opt
+            }
+        }
+        .Err(UpgradeError.GateRefused(msg)) => {
+            if (try read_journal(journal_path)) is .Ok(.Some(j)) {
+                if j.status == "applied" && j.seq == expected_seq {
+                    let final_pid = if relaunch_v2_if_applied {
+                        try_relaunch_detached(.Some(v2_relaunch_cmd.clone())) ?? child_pid
+                    } else {
+                        child_pid
+                    }
+                    return WatchdogOutcome.Confirmed { seq: expected_seq, child_pid: final_pid }
+                }
+                if j.status == "rolled_back" && j.seq == expected_seq {
+                    let pid_opt = try_relaunch_detached(relaunch_v1_cmd)
+                    return WatchdogOutcome.RolledBack {
+                        from_seq: expected_seq
+                        to_seq: previous_seq
+                        reason: j.reason ?? reason
+                        relaunched_pid: pid_opt
+                    }
+                }
+            }
+            fail UpgradeError.GateRefused(msg.clone())
+        }
+        .Err(err) => fail err
+    }
+}
+
 /// v1 watchdog: spawns the swapped v2 process via `std.sys.spawn_io` (detached-capable) and
 /// supervises it for up to `watchdog_timeout_secs` (60s in production):
 /// - Success signal: persisted journal at `journal_path` transitions to `status == "applied"`
 ///   for `expected_seq` (written by v2's `confirm_startup_health`). Once confirmed, detaches v2
-///   so it outlives v1.
+///   so it outlives v1 (never blocking v1 for v2's lifetime).
 /// - Failure: on spawn error, early exit before confirmation, or timeout without confirmation,
 ///   aborts v2 (if running), rolls back `.previous -> live_path` (renaming failed live aside
 ///   on Windows), records `bad_seq` + `bad_seqs`, and optionally relaunches v1 detached.
+///   If v2 committed `applied` in the narrow window before rollback, treats it as `Confirmed`
+///   (relaunching v2 detached if needed).
 /// No `startup_attempts` counter and no helper binary on macOS/Linux.
 pub fn supervise_restarted_v2(
     v2_cmd: std.sys.Command,
@@ -1974,19 +2131,25 @@ pub fn supervise_restarted_v2(
         watchdog_timeout_secs
     }
     let timeout_ns = timeout_secs * 1_000_000_000u64
+    let v2_relaunch_cmd = v2_cmd.clone()
 
     let child = match try std.sys.spawn_io(v2_cmd, detached_spawn_options()) {
         .Ok(c) => c
         .Err(_) => {
             let reason = "failed to spawn upgraded v2 process"
-            let _ = rollback_pending_restart(journal_path, expected_live_path, os, reason.clone(), rollback_nonce)?
-            let pid_opt = try_relaunch_v1(relaunch_v1_cmd)
-            return WatchdogOutcome.RolledBack {
-                from_seq: expected_seq
-                to_seq: previous_seq
-                reason: move reason
-                relaunched_pid: pid_opt
-            }
+            return rollback_or_confirm_race(
+                journal_path,
+                expected_live_path,
+                expected_seq,
+                previous_seq,
+                os,
+                reason,
+                rollback_nonce,
+                relaunch_v1_cmd,
+                v2_relaunch_cmd,
+                0u32,
+                false,
+            )?
         }
     }
     let child_pid = child.pid()
@@ -1995,18 +2158,12 @@ pub fn supervise_restarted_v2(
     loop {
         if (try read_journal(journal_path)) is .Ok(.Some(j)) {
             if j.status == "applied" && j.seq == expected_seq {
-                let detached_pid = match (move child).detach() {
-                    .Ok(pid) => pid
-                    .Err(std.sys.IoDetachError { child: c, .. }) => {
-                        let _ = try (move c).close_exit()
-                        child_pid
-                    }
-                }
+                let detached_pid = detach_confirmed_v2(move child, child_pid, v2_relaunch_cmd)
                 return WatchdogOutcome.Confirmed { seq: expected_seq, child_pid: detached_pid }
             }
             if j.status == "rolled_back" && j.seq == expected_seq {
                 (move child).abort()
-                let pid_opt = try_relaunch_v1(relaunch_v1_cmd)
+                let pid_opt = try_relaunch_detached(relaunch_v1_cmd)
                 return WatchdogOutcome.RolledBack {
                     from_seq: expected_seq
                     to_seq: previous_seq
@@ -2021,18 +2178,12 @@ pub fn supervise_restarted_v2(
             // Re-read the journal before aborting v2 in case v2 confirmed health right at the deadline.
             if (try read_journal(journal_path)) is .Ok(.Some(j)) {
                 if j.status == "applied" && j.seq == expected_seq {
-                    let detached_pid = match (move child).detach() {
-                        .Ok(pid) => pid
-                        .Err(std.sys.IoDetachError { child: c, .. }) => {
-                            let _ = try (move c).close_exit()
-                            child_pid
-                        }
-                    }
+                    let detached_pid = detach_confirmed_v2(move child, child_pid, v2_relaunch_cmd)
                     return WatchdogOutcome.Confirmed { seq: expected_seq, child_pid: detached_pid }
                 }
                 if j.status == "rolled_back" && j.seq == expected_seq {
                     (move child).abort()
-                    let pid_opt = try_relaunch_v1(relaunch_v1_cmd)
+                    let pid_opt = try_relaunch_detached(relaunch_v1_cmd)
                     return WatchdogOutcome.RolledBack {
                         from_seq: expected_seq
                         to_seq: previous_seq
@@ -2043,14 +2194,19 @@ pub fn supervise_restarted_v2(
             }
             (move child).abort()
             let reason = "upgraded build seq $expected_seq did not confirm startup health within ${timeout_secs}s"
-            let _ = rollback_pending_restart(journal_path, expected_live_path, os, reason.clone(), rollback_nonce)?
-            let pid_opt = try_relaunch_v1(relaunch_v1_cmd)
-            return WatchdogOutcome.RolledBack {
-                from_seq: expected_seq
-                to_seq: previous_seq
-                reason: move reason
-                relaunched_pid: pid_opt
-            }
+            return rollback_or_confirm_race(
+                journal_path,
+                expected_live_path,
+                expected_seq,
+                previous_seq,
+                os,
+                reason,
+                rollback_nonce,
+                relaunch_v1_cmd,
+                v2_relaunch_cmd,
+                child_pid,
+                true,
+            )?
         }
 
         let rem = timeout_ns - elapsed
@@ -2064,7 +2220,7 @@ pub fn supervise_restarted_v2(
                         return WatchdogOutcome.Confirmed { seq: expected_seq, child_pid }
                     }
                     if j.status == "rolled_back" && j.seq == expected_seq {
-                        let pid_opt = try_relaunch_v1(relaunch_v1_cmd)
+                        let pid_opt = try_relaunch_detached(relaunch_v1_cmd)
                         return WatchdogOutcome.RolledBack {
                             from_seq: expected_seq
                             to_seq: previous_seq
@@ -2074,14 +2230,19 @@ pub fn supervise_restarted_v2(
                     }
                 }
                 let reason = "upgraded build seq $expected_seq exited before confirming startup health (${std.text.show(exit_status)})"
-                let _ = rollback_pending_restart(journal_path, expected_live_path, os, reason.clone(), rollback_nonce)?
-                let pid_opt = try_relaunch_v1(relaunch_v1_cmd)
-                return WatchdogOutcome.RolledBack {
-                    from_seq: expected_seq
-                    to_seq: previous_seq
-                    reason: move reason
-                    relaunched_pid: pid_opt
-                }
+                return rollback_or_confirm_race(
+                    journal_path,
+                    expected_live_path,
+                    expected_seq,
+                    previous_seq,
+                    os,
+                    reason,
+                    rollback_nonce,
+                    relaunch_v1_cmd,
+                    v2_relaunch_cmd,
+                    child_pid,
+                    false,
+                )?
             }
             .Ok(.None) => {}
             .Err(_) => {

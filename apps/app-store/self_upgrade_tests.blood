@@ -623,7 +623,7 @@ test "real-process CI (all OSes): detached child survives parent exit" {
         std.sys.arg(mut cmd, "--pid-file")
         std.sys.arg(mut cmd, pid_file.clone())
         std.sys.arg(mut cmd, "--delay-ms")
-        std.sys.arg(mut cmd, "350")
+        std.sys.arg(mut cmd, "1500")
 
         // Spawn the parent WITHOUT a KillTree timeout Job Object (Process.run_status with a
         // timeout sets WinGroupMode.KillTree / JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE on Windows,
@@ -647,18 +647,27 @@ test "real-process CI (all OSes): detached child survives parent exit" {
             .Ok(.None) => {
                 (move parent).abort()
                 std.test.fail_msg("detached-child test: parent probe pid=$parent_pid timed out after 10s (os=${su_os_tag(os)})")
-                std.sys.Exit.Unknown
+                return
             }
             .Err(err) => {
                 (move parent).abort()
                 std.test.fail_msg("detached-child test: wait_within failed for parent probe pid=$parent_pid (os=${su_os_tag(os)} err=${std.text.show(err)})")
-                std.sys.Exit.Unknown
+                return
             }
         }
         if !(parent_exit is .Code { code: 0u8 }) {
             let pid_opt: Option<str> = try std.sys.Fs.read_text(pid_file.clone())
             let pid_raw = pid_opt ?? "<missing>"
             std.test.fail_msg("detached-child test: parent probe exited non-zero: exit=${std.text.show(parent_exit)} os=${su_os_tag(os)} pid_file='$pid_raw'")
+            return
+        }
+
+        // PR #11 R2 Fable 2 / Helium 2: assert the survival marker is ABSENT right after parent
+        // is reaped (proving the child genuinely writes it AFTER parent exit, not before).
+        if std.sys.Fs.exists(marker.clone()) ?? false {
+            let early_txt: Option<str> = try std.sys.Fs.read_text(marker.clone())
+            std.test.fail_msg("detached-child test: marker already existed immediately after parent exit (os=${su_os_tag(os)} marker='${early_txt ?? ""}')")
+            return
         }
 
         // Parent has now completely exited and been reaped! Read recorded child PID and wait
@@ -672,6 +681,7 @@ test "real-process CI (all OSes): detached child survives parent exit" {
         }
         if child_pid == 0u32 {
             std.test.fail_msg("detached-child test: invalid/missing child pid (os=${su_os_tag(os)} parent_exit=${std.text.show(parent_exit)} pid_file='$pid_txt')")
+            return
         }
         defer { su_kill_recorded_pid(child_pid, os) }
 
@@ -681,6 +691,7 @@ test "real-process CI (all OSes): detached child survives parent exit" {
                 if !text.contains("SURVIVED_PARENT_EXIT:$child_pid") {
                     let alive = su_pid_is_alive(child_pid)
                     std.test.fail_msg("detached-child test: marker mismatch (os=${su_os_tag(os)} parent_exit=${std.text.show(parent_exit)} child_pid=$child_pid child_alive=$alive marker='$text')")
+                    return
                 }
             }
             .None => {
@@ -688,6 +699,7 @@ test "real-process CI (all OSes): detached child survives parent exit" {
                 let marker_opt: Option<str> = try std.sys.Fs.read_text(marker)
                 let marker_now = marker_opt ?? "<missing>"
                 std.test.fail_msg("detached-child test: survival marker did not appear within 6s (os=${su_os_tag(os)} parent_exit=${std.text.show(parent_exit)} child_pid=$child_pid child_alive=$alive marker='$marker_now')")
+                return
             }
         }
         su_print_ci_line("SELF_UPGRADE_DETACH_TEST os=${su_os_tag(os)} arch=${su_arch_tag()} result=pass child_pid=$child_pid")
@@ -1360,5 +1372,230 @@ test "stage_verified_archive_file and apply_staged_self_upgrade_and_supervise fa
         assert (try apply_staged_self_upgrade_and_supervise(staged, pol_unatt, .Unattended, true, 1, "/su-neg", now, .Linux)) is .Err(.BlockedSoaking { seq: 2, remaining_secs: 3600 })
         // Live binary untouched!
         assert std.sys.Fs.read_text("/apps/app-store")? == "v1"
+    }
+}
+
+test "Slice 7b hardening: stage validates release pin/app_id/target, non-self_keyed writer-verified Scam veto blocks, reverify-before-apply catches post-stage veto/revocation/change, and downloads/stages clean up" {
+    let (rel_pk, rel_id) = su_make_pubkey_and_id(0x91u8)
+    let (_, other_id) = su_make_pubkey_and_id(0x92u8)
+    let (_, rev_id) = su_make_pubkey_and_id(0x93u8)
+    let now: u64 = 1_700_500_000
+    let target = x0x_app_store.manifest.TARGET_LINUX_X86_64
+    let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:19991", token: "tok" }
+    let empty_wot = x0x_base.wot.evaluate(SU_ANT_A, SU_SHA_A, [], [], [], std.BTreeMap.new<str, u64>(), now)
+
+    let bin_b = su_str_bytes("ELF_V2")
+    let tgz = x0x_base.archive.build_ustar_gzip([
+        (x0x_base.archive.ArchiveEntry { path: "app-v2/", kind: .Directory, mode: x0x_base.archive.SAFE_DIR_MODE, size: 0 }, []),
+        (x0x_base.archive.ArchiveEntry { path: "app-v2/app-store", kind: .RegularFile, mode: x0x_base.archive.SAFE_EXEC_MODE, size: bin_b.len() }, move bin_b),
+    ])
+    let tgz_sha = std.enc.hex_32(std.crypto.sha256(tgz.view_of()))
+    let pol = su_test_policy(rel_id.clone(), 0u64, 5u64)
+
+    // 1. stage_verified_archive_file rejects mismatched release_agent_id, app_id, and target BEFORE reading archive.
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        std.sys.Fs.make_dir_all("/apps")?
+        std.sys.Fs.make_dir_all("/dl-root/app-store/self-upgrade-downloads")?
+        std.sys.write_text("/apps/app-store", "v1")?
+        let dl_cur = "/dl-root/app-store/self-upgrade-downloads/app-store-seq-2-linux-x86_64.tar.gz"
+        let dl_old = "/dl-root/app-store/self-upgrade-downloads/app-store-seq-1-linux-x86_64.tar.gz"
+        std.sys.Fs.write(dl_cur.clone(), tgz.clone())?
+        std.sys.write_text(dl_old.clone(), "old-dl")?
+        let old_stage = x0x_base.upgrade.sibling_staging_dir("/apps/app-store", 1, "old")
+        std.sys.write_text(old_stage.clone(), "old-stage")?
+        let unit = x0x_base.upgrade.SwapUnit {
+            kind: .SingleBinary
+            live_path: "/apps/app-store"
+            executable_rel_path: ""
+            parent_dir: "/apps"
+        }
+
+        let bad_rel = DiscoveredRelease {
+            manifest: su_make_manifest(other_id.clone(), 2, target.clone(), SU_ANT_A, tgz_sha.clone(), tgz.len(), now + 3600)
+            source_topic: "x0x/app-store/dir"
+            soak: .SoakComplete { first_seen_at: now }
+            wot: empty_wot.clone()
+        }
+        assert (try stage_verified_archive_file(dl_cur.clone(), bad_rel, pol.clone(), unit.clone(), 1, "/dl-root", "r1", now, .Linux)) is .Err(.SignatureRejected(_))
+
+        let bad_app_m = su_make_manifest(rel_id.clone(), 2, target.clone(), SU_ANT_A, tgz_sha.clone(), tgz.len(), now + 3600)
+        bad_app_m.app_id = "other.app"
+        let bad_app = DiscoveredRelease {
+            manifest: move bad_app_m
+            source_topic: "x0x/app-store/dir"
+            soak: .SoakComplete { first_seen_at: now }
+            wot: empty_wot.clone()
+        }
+        assert (try stage_verified_archive_file(dl_cur.clone(), bad_app, pol.clone(), unit.clone(), 1, "/dl-root", "r2", now, .Linux)) is .Err(.InvalidManifest(_))
+
+        let bad_tgt = DiscoveredRelease {
+            manifest: su_make_manifest(rel_id.clone(), 2, x0x_app_store.manifest.TARGET_MACOS_AARCH64, SU_ANT_A, tgz_sha.clone(), tgz.len(), now + 3600)
+            source_topic: "x0x/app-store/dir"
+            soak: .SoakComplete { first_seen_at: now }
+            wot: empty_wot.clone()
+        }
+        assert (try stage_verified_archive_file(dl_cur.clone(), bad_tgt, pol.clone(), unit.clone(), 1, "/dl-root", "r3", now, .Linux)) is .Err(.InvalidManifest(_))
+
+        // Valid stage succeeds AND cleans up old_stage and dl_old while preserving dl_cur!
+        let good_disc = DiscoveredRelease {
+            manifest: su_make_manifest(rel_id.clone(), 2, target.clone(), SU_ANT_A, tgz_sha.clone(), tgz.len(), now + 3600)
+            source_topic: "x0x/app-store/dir"
+            soak: .SoakComplete { first_seen_at: now }
+            wot: empty_wot.clone()
+        }
+        let staged = stage_verified_archive_file(dl_cur.clone(), good_disc, pol.clone(), unit.clone(), 1, "/dl-root", "ok2", now, .Linux, target.clone())?
+        assert std.sys.Fs.exists(dl_cur)?
+        assert !(std.sys.Fs.exists(dl_old) ?? true)
+        assert !(std.sys.Fs.exists(old_stage) ?? true)
+
+        // 2. Non-self_keyed writer-verified Scam veto blocks discovery AND reverify_staged_before_apply!
+        let sig_b64 = su_make_sig_b64(x0x_base.identity.ML_DSA_65_SIG_LEN)
+        let m2 = su_make_manifest(rel_id.clone(), 2, target.clone(), SU_ANT_A, tgz_sha.clone(), tgz.len(), now + 3600)
+        let env2 = su_make_envelope_json(m2.clone(), rel_pk.clone(), sig_b64)
+        let rel_key = "$rel_id/self-upgrade/$target"
+        let scam_key = "$rev_id/attestation/$SU_ANT_A/$tgz_sha"
+        let scam_val = "{\"ant_id\":\"$SU_ANT_A\",\"sha256\":\"$tgz_sha\",\"rating\":\"scam\",\"funded_by\":\"independent\",\"created_at\":$now}"
+        let enc_rel_topic = x0x_base.stores.encode_path_segment("x0x/app-store/rel")
+        let enc_grp_topic = x0x_base.stores.encode_path_segment("x0x/app-store/group")
+        let enc_rel_key = x0x_base.stores.encode_path_segment(rel_key.clone())
+        let enc_scam_key = x0x_base.stores.encode_path_segment(scam_key.clone())
+
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+            http.ClientStubCtrl.on_get("/contacts", 200, "{\"ok\":true,\"contacts\":[{\"agent_id\":\"$rev_id\",\"trust_level\":\"trusted\"}]}")
+            http.ClientStubCtrl.on_get("/identity/revocations", 200, r#"{"revocations":[],"unsendable_records":0}"#)
+            http.ClientStubCtrl.on_get(
+                "/stores",
+                200,
+                r#"{"ok":true,"stores":[{"id":"s1","topic":"x0x/app-store/rel","policy":"self_keyed"},{"id":"s2","topic":"x0x/app-store/group","policy":"signed"}]}"#,
+            )
+            http.ClientStubCtrl.on_get(
+                "/stores/$enc_rel_topic/keys",
+                200,
+                "{\"ok\":true,\"keys\":[{\"key\":\"$rel_key\",\"size\":${env2.len()}}]}",
+            )
+            http.ClientStubCtrl.on_get(
+                "/stores/$enc_rel_topic/$enc_rel_key",
+                200,
+                su_store_value_reply(rel_key, env2),
+            )
+            http.ClientStubCtrl.on_get(
+                "/stores/$enc_grp_topic/keys",
+                200,
+                "{\"ok\":true,\"keys\":[{\"key\":\"$scam_key\",\"size\":${scam_val.len()}}]}",
+            )
+            let scam_b64 = su_b64_str(scam_val)
+            http.ClientStubCtrl.on_get(
+                "/stores/$enc_grp_topic/$enc_scam_key",
+                200,
+                "{\"ok\":true,\"key\":\"$scam_key\",\"value\":\"$scam_b64\",\"writer\":{\"verified\":true,\"agent\":\"$rev_id\"}}",
+            )
+            http.ClientStubCtrl.on_post("/agent/verify", 200, r#"{"ok":true,"valid":true,"algorithm":"x0x.agent-sign.v2.ml-dsa-65"}"#)
+
+            // Post-stage Scam veto in non-self_keyed store (writer_verified: true) MUST block reverify_staged_before_apply!
+            let rv = try reverify_staged_before_apply(ep.clone(), staged.clone(), pol.clone(), 1, target.clone(), "/dl-root", now + 5)
+            if !(rv is .Err(.BlockedScamVeto { seq: 2, scam_count: 1 })) {
+                std.test.fail_msg("expected BlockedScamVeto, got ${std.text.show(rv)}")
+                return
+            }
+        }
+
+        // 3. Release key revoked after staging MUST block reverify_staged_before_apply!
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+            http.ClientStubCtrl.on_get("/contacts", 200, r#"{"ok":true,"contacts":[]}"#)
+            http.ClientStubCtrl.on_get(
+                "/identity/revocations",
+                200,
+                "{\"revocations\":[{\"subject\":\"$rel_id\",\"subject_kind\":\"agent\",\"issuer\":\"$rel_id\",\"revoked_at\":1,\"agent_id\":\"$rel_id\"}],\"unsendable_records\":0}",
+            )
+            let rv = try reverify_staged_before_apply(ep.clone(), staged.clone(), pol.clone(), 1, target.clone(), "/dl-root", now + 5)
+            assert rv is .Err(.BlockedReleaseKeyRevoked)
+        }
+
+        // 4. Shipped check_and_stage_shipped + reverify_and_apply_staged_self_upgrade_shipped ignore
+        //    fake override env vars and issue ZERO HTTP requests while UnsetPreAlpha!
+        let fake_env: Vec<(str, str)> = [
+            ("X0X_DEVNET_PROOF_OPT_IN", "1")
+            ("X0X_APP_STORE_RELEASE_KEY", rel_id.clone())
+            ("X0X_SELF_UPGRADE_PIN", rel_id.clone())
+        ]
+        provide { http.Client.Stub(.empty()) } {
+            let chk = check_and_stage_shipped(
+                .Some(ep.clone()),
+                "ant",
+                .Some(unit),
+                1,
+                target.clone(),
+                "/dl-shipped-noop",
+                "n1",
+                now,
+                .Linux,
+                fake_env,
+            )
+            assert chk is .UnpinnedPreAlpha(_)
+            assert http.ClientStubCtrl.requests().is_empty()
+            assert !(std.sys.Fs.exists("/dl-shipped-noop") ?? true)
+
+            let ap = try reverify_and_apply_staged_self_upgrade_shipped(
+                ep,
+                staged,
+                .UserConfirmed,
+                true,
+                1,
+                target,
+                "/dl-shipped-noop",
+                now,
+                .Linux,
+            )
+            assert ap is .Err(.PinUnsetPreAlpha(_))
+            assert http.ClientStubCtrl.requests().is_empty()
+        }
+    }
+
+    // 5. relaunch_args_for_data_dir forwards custom data dir and omits default data dir.
+    assert relaunch_args_for_data_dir("/tmp/custom-x0x", true) == ["/tmp/custom-x0x"]
+    assert relaunch_args_for_data_dir("/tmp/custom-x0x", false).is_empty()
+    assert relaunch_args_for_data_dir("", true).is_empty()
+}
+
+test "PR #11 Fable 13: host tar with COPYFILE_DISABLE=1 --format=ustar produces plain ustar accepted by archive.blood" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let os = std.os.target()
+        if os == .Windows {
+            // Windows packages as .zip (tested in real-process swap test); nothing to run for tar.
+            return
+        }
+        let root = su_temp_root("x0x-ustar-tar")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let src_dir = std.path.join(root.clone(), "pkg-src")
+        let bundle = std.path.join(src_dir.clone(), "App Store.app")
+        std.sys.Fs.make_dir_all(std.path.join(std.path.join(bundle.clone(), "Contents"), "MacOS"))?
+        std.sys.Fs.make_dir_all(std.path.join(std.path.join(bundle.clone(), "Contents"), "Resources"))?
+        std.sys.write_text(std.path.join(std.path.join(bundle.clone(), "Contents"), "Info.plist"), "<plist/>")?
+        su_write_exec_file(std.path.join(std.path.join(std.path.join(bundle.clone(), "Contents"), "MacOS"), "app-store"), su_str_bytes("BIN").view_of())?
+        std.sys.write_text(std.path.join(std.path.join(std.path.join(bundle.clone(), "Contents"), "Resources"), "icon.icns"), "ICNS")?
+
+        let out_tgz = std.path.join(root.clone(), "app-store-ustar.tar.gz")
+        let tar_prog = if std.sys.Fs.exists("/usr/bin/tar") ?? false { "/usr/bin/tar" } else { "tar" }
+        let cmd = std.sys.command(tar_prog)
+        std.sys.arg(mut cmd, "--format=ustar")
+        std.sys.arg(mut cmd, "-C")
+        std.sys.arg(mut cmd, src_dir)
+        std.sys.arg(mut cmd, "-czf")
+        std.sys.arg(mut cmd, out_tgz.clone())
+        std.sys.arg(mut cmd, "App Store.app")
+        cmd.env = .Some(["COPYFILE_DISABLE=1", "PATH=/usr/bin:/bin", "LANG=C.UTF-8"])
+        std.sys.timeout(mut cmd, 15_000_000_000u64)
+        let out = std.sys.Process.run_status(cmd)?
+        assert out.status == .Code { code: 0u8 }
+
+        let bytes = std.sys.Fs.read(out_tgz)?
+        let dest = std.path.join(root, "unwrapped-app")
+        let (root_name, extracted) = x0x_base.archive.extract_archive_unwrap_root_bytes(.TarGz, bytes.view_of(), dest.clone())?
+        assert root_name == "App Store.app"
+        assert extracted.len() >= 3u64
+        assert std.sys.Fs.read_text(std.path.join(std.path.join(dest, "Contents"), "Info.plist"))? == "<plist/>"
     }
 }

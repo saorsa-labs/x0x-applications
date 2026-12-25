@@ -65,7 +65,7 @@ Icon=$APP
 Categories=Network;Monitor;
 DESKTOP
   docs "$dir"
-  tar -C "$DIST" -czf "$DIST/$NAME.tar.gz" "$NAME"
+  COPYFILE_DISABLE=1 tar --format=ustar -C "$DIST" -czf "$DIST/$NAME.tar.gz" "$NAME"
   echo "packaged dist/$NAME.tar.gz"
 }
 

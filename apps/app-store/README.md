@@ -15,43 +15,67 @@
 
 ## What is live
 
-- **Startup journal recovery, health confirmation & core self-upgrade engine (`packages/x0x_base/upgrade.blood`, `packages/x0x_base/archive.blood`, `apps/app-store/startup.blood`, `apps/app-store/self_upgrade.blood`, `main.blood`):**
+- **Startup journal recovery, health confirmation & App Store self-upgrade (`packages/x0x_base/upgrade.blood`, `packages/x0x_base/archive.blood`, `apps/app-store/startup.blood`, `apps/app-store/self_upgrade.blood`, `view.blood`, `main.blood`):**
   - App Store resolves its atomic swap unit once at startup from `std.sys.Process.self_path()` + OS
-    (macOS `.app` bundle, refusing App Translocation paths; Linux package dir when
-    `lib/libwgpu_native.so` is present and never swapping shared parent dirs like `~/.local/bin`,
-    falling back to single binary; Windows `.exe`) and validates the self-upgrade journal at
+    (macOS `.app` bundle, refusing App Translocation paths; Linux package dir ONLY when the parent
+    is not a shared dir like `~/.local/bin`, contains `lib/libwgpu_native.so`, and its directory
+    entries are strictly a subset of the packaged set, otherwise falling back to single binary;
+    Windows `.exe`) and validates the self-upgrade journal at
     `<x0x-data-dir>/app-store/self-upgrade.journal.json` against that resolved swap unit. When no
-    journal exists, both recovery and confirmation are pure no-ops that create nothing on disk.
+    journal exists, both recovery and confirmation are pure no-ops that create nothing on disk and
+    do not list the install folder (leftover `.stale-<nonce>` cleanup runs only when a journal
+    exists, which any rollback leaves behind).
   - On normal launches, `upgrade.recover_startup_journal` runs synchronously **before** opening
     the window (immediately restoring `.previous -> live` when `live` is missing during
     `pending_health`, even before the 60 s deadline). Recovery errors disable self-upgrade and
     display a warning banner while still opening the window; rollbacks display a restart-required
-    banner.
+    banner, and on the next launch of the restored build both the recovery banner and the
+    Self-Upgrade panel honestly surface the prior rollback (`rolled back to version X`, `seq <= N`
+    recorded bad and refused afterwards).
   - After the first rendered frame (independent of `x0xd` availability), `upgrade.confirm_startup_health`
-    validates paths/seq/deadline/`sha256_hex` (refusing `bad_seq == seq` or membership in `bad_seqs`
-    even if the wall clock steps backwards) and atomically transitions a matching `pending_health`
-    journal for the running build sequence to `applied` while preserving `bad_seq` floor + `bad_seqs`
-    history.
-  - **Core self-upgrade engine (Slice 7a — inactive in shipped builds, NO UI apply action yet):**
-    `apps/app-store/self_upgrade.blood` implements distinct `SelfUpgradeManifest` (`deny_unknown_fields`,
-    <= 4096 B) signed under context `"x0x-app-store.self-upgrade.v1"`, discovery at
-    `<release_agent64>/self-upgrade/<target>` across joined `self_keyed` `x0x/app-store/*` stores
-    (ignored by `live.parse_store_key`, refusing conflicting digests at the same `seq`), exact
-    3309 B ML-DSA-65 verification + local `agent_id` derivation + complete revocation check,
-    Scam veto on exact `(ant_id, sha256)`, 24 h local `first_seen_at` soak, single-root ustar/zip
-    unwrap, macOS `codesign --verify --strict`, parent writability preflight (never elevates),
-    exclusive non-blocking `<data_dir>/app-store/self-upgrade.lock`, `swap_staged_for_restart`
-    (Windows running-`.exe` rename + `.stale-<nonce>` rename-aside rollback), and a 60 s v1
-    watchdog via detached `std.sys.spawn_io`.
-  - In shipped builds, the compiled-in release key pin is `ReleaseKeyPin.UnsetPreAlpha` (pre-alpha /
-    pre-launch test; zero env/CLI/file override; zero network calls, joins, downloads, staging, or
-    writes while unset), and there is **no UI apply action yet** (the shipped app cannot apply a
-    self-upgrade in Slice 7a). Linux arm64 fails closed cleanly (`manifest.host_target_for` returns
-    `""`; no v1 manifest target). Mandatory auto-upgrade is **not yet met** for the App Store
-    itself until Slice 7b wires the UI and live proof and a production release key is pinned.
+    validates paths/seq/deadline/`sha256_hex` (refusing `seq <= bad_seq` floor or membership in
+    `bad_seqs` even if the wall clock steps backwards) and atomically transitions a matching
+    `pending_health` journal for the running build sequence to `applied` while preserving `bad_seq`
+    floor + `bad_seqs` history and cleaning up superseded stage dirs and downloads. Note: the
+    `bad_seq` floor (`seq <= bad_seq`) also applies to third-party app upgrades, and a transient
+    rename failure during `staged -> live` burns that `seq` in `bad_seq`/`bad_seqs`.
+  - **App Store self-upgrade engine + UI panel (Slice 7a + 7b — wired end-to-end; inactive in shipped builds until release key is pinned):**
+    - `apps/app-store/self_upgrade.blood` implements distinct `SelfUpgradeManifest` (`deny_unknown_fields`,
+      <= 4096 B) signed under context `"x0x-app-store.self-upgrade.v1"`, discovery at
+      `<release_agent64>/self-upgrade/<target>` across joined `self_keyed` `x0x/app-store/*` stores
+      (ignored by `live.parse_store_key`, refusing conflicting digests at the same `seq`), exact
+      3309 B ML-DSA-65 verification + local `agent_id` derivation + complete revocation check,
+      Scam veto on exact `(ant_id, sha256)` (including writer-verified Scam flags in non-`self_keyed`
+      `x0x/app-store/*` stores), 24 h local `first_seen_at` soak, plain-ustar single-root `.tar.gz`/`.zip`
+      unwrap, macOS `codesign --verify --strict`, parent writability preflight (never elevates),
+      exclusive non-blocking `<data_dir>/app-store/self-upgrade.lock`, pre-apply discovery and
+      trust re-verification, `swap_staged_for_restart` (Windows running-`.exe` rename + `.stale-<nonce>`
+      rename-aside rollback), and a 60 s v1 watchdog via detached `std.sys.spawn_io` (forwarding
+      custom `data-dir` CLI arguments to v2). Note: on Windows, if the App Store is launched inside
+      an enclosing kill-on-close Job Object, v2 dies when v1 exits and is then rolled back cleanly
+      by startup recovery.
+    - The **App Store Self-Upgrade** panel shows honest state-driven status text for unpinned/pre-alpha,
+      checking, up to date, staged, soaking, Scam-blocked, trust incomplete, expired, bad seq,
+      revoked release key, rolled back, not writable, and unsupported host (Linux arm64 fails closed).
+      When a release key is pinned (reachable only via test policy in tests / non-shipping
+      `devnet_runner`), a background worker automatically checks, downloads, verifies, and stages
+      off the UI thread; the user gets an explicit two-step preview (new version & seq, shortened
+      release signer, `ant_id`, `sha256`, soak status — soaking is displayed but does not block a
+      user-confirmed apply, reviewer Scam veto result, and install-folder writability; invalidated on
+      any candidate/trust/selection/agent change) and ONE **Apply & Restart** confirm button. On
+      confirm, the window closes first, discovery & trust are re-verified right before swap, and v1
+      swaps and supervises v2 detached for 60 s.
+    - In shipped builds, the compiled-in release key pin stays `ReleaseKeyPin.UnsetPreAlpha`
+      (`"App Store self-upgrade is inactive until the release key is pinned"` — zero env/CLI/file
+      override; zero join, download, stage, or disk write while unset). Mandatory auto-upgrade is
+      **wired end-to-end** (automatic check/download/verify/stage, confirmed Apply & Restart) and
+      only waits on the real launch release-key pin for unattended apply. Linux and Windows have
+      real-process CI swap/detach/rollback tests but no live-network proof; Linux arm64 fails closed
+      (`manifest.host_target_for` returns `""`); the live `studio1` devnet proof is macOS arm64 only.
   - `--help` / `-h` prints usage and exits with zero filesystem, network, journal, window, or
     daemon work. `--picture <png>` (CI smoke) is strictly passive and offline (no journal writes
-    or recovery, no auto-install, no daemon start, no `ant` bootstrap; loopback GET-only probes).
+    or recovery, no auto-install, no daemon start, no `ant` bootstrap, no self-upgrade worker or
+    UI actions; loopback GET-only probes).
 - **Hardened local `x0xd` probe, auto-install, and stopped-daemon startup (`packages/x0x_base/daemon.blood`, `packages/x0x_base/bootstrap.blood`, `apps/app-store/main.blood`):**
   - Classifies installation strictly by `x0x` CLI binary presence (user bin dir first, then
     `PATH`, matching `locate_x0x_binary`) so an existing data directory (or `x0xd` alone without
@@ -173,8 +197,9 @@
     identity); otherwise `x0xd` may refuse unverified senders with `reject_unverified_sender`,
     so stranger replies never appear as held. `POST /agents/connect` is never called automatically.
   - Zero local DM thread storage in App Store; if local `x0xd` history is disabled/ephemeral
-    (HTTP 503), the panel reports that honestly. The thread view shows the latest 8 messages
-    and displays a `"Showing latest 8 of N messages"` hint when more than 8 exist.
+    (HTTP 503), the panel reports that honestly. The thread view shows the latest 8 messages and
+    displays a `"Showing latest 8 of N messages"` hint when more than 8 exist (or `"Showing latest
+    8 of at least 50 fetched messages"` when the 50-message fetch cap is reached).
   - Recipient is locked to the selected live listing's verified `dev_agent_id` (no free-form
     recipient; disabled for seeded fixtures, revoked developers, and self).
   - Two-step **Preview -> Confirm** off the UI thread: Preview shows verbatim message bytes
@@ -204,9 +229,11 @@
     `dev_agent_id`, `seq`, `target`, `ant_id`, `sha256`, `exit_kind`, `exit_value`, `os`,
     `os_arch`, optional `note` <= 256 chars), excludes `backend`, `duration_ms`, timestamps,
     stdout/stderr, env, host paths, tokens, and wallet keys, enforces `<= 2048` B +
-    `deny_unknown_fields`, and **fails closed** before preview if any absolute POSIX path,
-    `~`, Windows drive/UNC path, bearer token, `0x`/bare 32+-hex wallet key, or secret marker
-    is detected.
+    `deny_unknown_fields`, and **fails closed** before preview if any multi-segment absolute POSIX
+    path (such as `/Users/...` or `/etc/passwd`), `~`, Windows drive (`C:\...`) or UNC (`\\...`)
+    path, URL containing a path, bearer token, `0x`/bare 32+-hex wallet key, or secret marker is
+    detected (single-segment POSIX paths such as `/etc` and driveless rooted Windows paths such as
+    `\Users\name\x` are not refused by the note path detector).
   - Hidden, ignored, and worker-refused in `--picture` and `--help` passive modes (zero
     `/direct/*` or `/history` calls in `--picture`).
 - **Fail-closed OS-sandboxed CLI launcher (`packages/x0x_base/sandbox.blood`, `apps/app-store/launch.blood`, `view.blood`, `main.blood`):**
@@ -275,52 +302,42 @@
   - Surfaces local-only crash warnings as a badge on the app listing card, a warning line in the
     listing detail panel, and a warning on the pre-launch Sandbox & Permission Summary (Confirm)
     card. Strictly warning-only: no auto-rollback, no launch blocking, never transmitted anywhere.
-- **Reproducible local devnet E2E harness (`fixtures/toy-hello/`, `fixtures/hostile-probe/`, `apps/app-store/devnet_runner.blood`, `scripts/devnet-proof.sh`):**
+- **Reproducible local devnet E2E harness (`fixtures/toy-hello/`, `fixtures/hostile-probe/`, `fixtures/upgrade-probe/`, `apps/app-store/devnet_runner.blood`, `scripts/devnet-proof.sh`):**
   - Non-shipping devnet runner (`x0x_app_store.devnet_runner.main`, unreachable from the shipped
     `x0x_app_store.main` binary, which remains strictly `--evm-network arbitrum-one` only) plus
-    `fixtures/toy-hello/` and `fixtures/hostile-probe/` (including `--exit-code <N>` crash mode)
-    and `scripts/devnet-proof.sh` for isolated 3-node `x0xd` + local Autonomi devnet verification
-    on `studio1`.
-  - Proves end-to-end: fresh consumer `join_store` + post-join `GET /stores` `self_keyed` policy
-    check via the same path the UI uses; cross-writer refusal asserting exact HTTP `403` on
-    developer PUTs under reviewer prefix (never visible on consumer); reviewer attestation and
-    manual heartbeat publishing through the exact UI preview/confirm path (Good + fresh heartbeat
-    -> Trusted; replacing Good with Scam -> Flagged; developer-funded Good excluded from
-    auto-apply; unconfirmed writes nothing; non-`self_keyed` store refused; Good without fresh
-    heartbeat stays Unranked; attestation for a different `(ant_id, sha256)` leaves listing
-    Unranked); `toy.hello` publish/discovery/download/verify/install + negative tampered-sig /
-    wrong-SHA256 / scam-WoT / mainnet-guardrail checks; real sandboxed launch of installed
-    `bin/toy.hello` through `launch.blood` / `sandbox.blood` (exit 0, output verified; zero
-    unsandboxed toy execution); installed `bin/hostile.probe` denied consumer's real
-    `<con_data_dir>/api-token` and `api.port` (read & stat), planted `api-token` / fake `~/.x0x`
-    (read & stat), and loopback TCP (paired with an unsandboxed positive control, printing only
-    `ALLOWED`/`DENIED`); sandboxed crashing probe (`--exit-code 42`) recorded in
-    `launch-records.jsonl` and reported by the crash-history reader; Slice 6b live DM & opt-in
-    incident report E2E (unconfirmed DM & incident report send nothing; injected secret/path in
-    incident note refused; stranger gating reported honestly; confirmed consumer -> developer DM
-    delivered + receipt read; reused `logical_id` with different bytes returns HTTP 409;
-    developer reply accepted once via `trust_sender: false` leaves developer not Trusted on
-    consumer and readable via `/history`; opt-in incident report built from real local crash
-    record delivered verbatim with zero paths, tokens, HOME, or output; stopping developer `x0xd`
-    by recorded PID produces HTTP 202 `queued` which cancels cleanly via
-    `DELETE /direct/receipts`); validated 40-hex `GIT_SHA` (with dirty-tree check) + binary
-    SHA-256 hashes in `summary.json`; fail-closed report/log redaction; and clean PID/PGID-only
-    teardown with zero real spend.
+    `fixtures/toy-hello/`, `fixtures/hostile-probe/` (including `--exit-code <N>` crash mode),
+    `fixtures/upgrade-probe/` (packaged into real ad-hoc-codesigned macOS `.app` probe bundles as
+    plain ustar `.tar.gz` archives: `v1`, `v2-good`, `v2-crash`, `v2-hang`, `v2-scam`), and
+    `scripts/devnet-proof.sh` for isolated 3-node `x0xd` + local Autonomi devnet verification on
+    `studio1` (macOS arm64).
+  - Proves end-to-end: all Slice 4b/5b/6a/6b proofs (fresh consumer `join_store`, cross-writer
+    HTTP 403 refusal, reviewer attestation & manual heartbeat UI path, `toy.hello` / `hostile.probe`
+    sandboxed launch + crash history, Developer DM & opt-in incident reports + offline queued-send
+    cancel) PLUS all Slice 7b live self-upgrade proofs (signed `v2-good` upload/read-back/publish
+    under `<release64>/self-upgrade/macos-aarch64`, UI discover/verify/stage/preview/confirm,
+    whole `.app` bundle swap + detached v2 health confirm + `.previous` holds v1 + staging cleaned;
+    crashing `v2-crash` rollback + `bad_seq` + restored boot + retry refused; hanging `v2-hang`
+    watchdog abort + rollback; and all 10 negative controls leaving the live bundle unchanged:
+    shipped `UnsetPreAlpha` with fake override env vars, bad signature, valid signature from
+    unpinned key, wrong SHA-256, `seq <= installed`, expired manifest, Scam veto by chosen
+    reviewer, unconfirmed apply, read-only install dir, and cross-context `AppManifest` replay).
+    Validates 40-hex `GIT_SHA` (with dirty-tree check), snapshots `devnet-manifest.json`
+    atomically as soon as it exists for fail-closed redaction, and asserts clean PID/PGID-only
+    teardown with zero surviving processes, open ports, leftover stage/`.previous`/`.stale-*`/lock
+    files, or real spend.
 - **Untrusted text sanitization (`view.blood`):** every rendered app and status field is passed
   through `x0x_base.text.clean` before drawing.
 
 ## What comes in next slices
 
-- **App Store self-upgrade UI & live `studio1` proof (Slice 7b):** Slice 7a ships the core
-  self-upgrade engine (`apps/app-store/self_upgrade.blood`, `packages/x0x_base/upgrade.blood`)
-  and real-process CI swap/detach/rollback tests across all four CI legs (`macos-arm64`,
-  `linux-x64`, `linux-arm64`, `windows-x64`), but the engine is **inactive in shipped builds**
-  (`ReleaseKeyPin.UnsetPreAlpha`, zero runtime override) with **no UI apply action yet**.
-  Slice 7b will wire automatic check/download/verify/stage + explicit "Apply & Restart" UI
-  confirmation and run the live `studio1` macOS arm64 devnet proof (Linux and Windows have
-  real-process CI swap tests but no live-network proof; Linux arm64 fails closed cleanly because
-  there is no `linux-aarch64` manifest target). Mandatory auto-upgrade is **not yet met** for
-  the App Store itself until UI wiring, live proof, and production release key pinning land.
+- **Production launch release-key pin & unattended App Store auto-apply:** App Store self-upgrade
+  is wired end-to-end (background check/download/verify/stage, explicit two-step preview +
+  "Apply & Restart" confirm, pre-apply trust re-verification, post-close swap + 60 s v1 watchdog,
+  rollback surfacing, 4-leg CI swap tests, and `studio1` macOS arm64 live devnet proof), while
+  shipped builds remain inactive (`ReleaseKeyPin.UnsetPreAlpha`, zero runtime override) until the
+  real launch release-key pin is set for unattended auto-apply. Linux and Windows have CI swap
+  tests but no live-network proof; Linux arm64 fails closed cleanly (`host_target_for` returns
+  `""`). Recovery-key rotation and Tier-1 equivocation notices come later.
 - **Cross-OS sandboxing & app launching (remaining before public/third-party gate):** fail-closed
   macOS Seatbelt and Linux `bwrap` CLI sandboxing, `join_store` UI, local crash-history warnings,
   and the `studio1` sandboxed devnet E2E harness are wired, gated behind an empty compiled-in
@@ -359,13 +376,15 @@ X0X_DEVNET_PROOF_OPT_IN=1 \
 GIT_SHA="$(git rev-parse HEAD)" \
 TOY_BIN=/path/to/toy.hello \
 HOSTILE_PROBE_BIN=/path/to/hostile.probe \
+UPGRADE_PROBE_BIN=/path/to/upgrade.probe \
 DEVNET_RUNNER=/path/to/app-store-devnet-runner \
+APP_STORE_BIN="/path/to/App Store.app/Contents/MacOS/app-store" \
 scripts/devnet-proof.sh
 ```
 
 Evidence (redacted logs, redacted `runner-report.json`, `summary.json`, `teardown.json`) is
 written outside git to `EVIDENCE_DIR` (default
-`~/x0x-review/app-store-gates/slice6b/devnet-evidence/<run-id>`).
+`~/x0x-review/app-store-gates/slice7b/devnet-evidence/<run-id>`).
 
 ## Run
 
@@ -390,7 +409,7 @@ Options: `app-store [data-dir] [--picture file.png]` (or `app-store --help` / `-
 |---|---|
 | `startup.blood` | CLI option parsing (`--help`, `--picture`, normal), swap-unit `live_path` resolution, pre-window startup journal recovery, post-render health confirmation, and deterministic `x0x`/`ant` bootstrap state machines |
 | `startup_tests.blood` | offline cross-platform tests for swap-unit resolution, recovery ordering, confirmation, once-per-launch guards, Cancel/Retry, and `--picture`/`--help` passivity |
-| `self_upgrade.blood` | core App Store self-upgrade engine (Slice 7a, inactive in shipped builds with `ReleaseKeyPin.UnsetPreAlpha`, no UI apply action yet): `SelfUpgradeManifest` under `x0x-app-store.self-upgrade.v1`, discovery in joined `self_keyed` stores, exact 3309 B ML-DSA-65 + revocation + Scam veto + 24 h soak gates, single-root unwrap + `codesign --verify --strict`, exclusive lock, writability preflight, swap-for-restart, and 60 s v1 watchdog |
+| `self_upgrade.blood` | App Store self-upgrade engine (wired end-to-end with UI panel; inactive in shipped builds with `ReleaseKeyPin.UnsetPreAlpha`): `SelfUpgradeManifest` under `x0x-app-store.self-upgrade.v1`, discovery in joined `self_keyed` stores, exact 3309 B ML-DSA-65 + revocation + Scam veto (including writer-verified non-`self_keyed` stores) + 24 h soak gates, plain-ustar single-root unwrap + `codesign --verify --strict`, exclusive lock, writability preflight, pre-apply discovery & trust re-verification, swap-for-restart, 60 s v1 watchdog, and download/stage cleanup |
 | `self_upgrade_tests.blood` | offline/stubbed unit tests for manifest/envelope/pin/soak/Scam/equivocation/Linux-arm64 fail-closed gates plus real-process CI tests across all 4 legs (`fixtures/upgrade-probe`: detached child survival, cross-process lock & writability preflight, real OS swap + health confirm + crash/timeout rollback) |
 | `manifest.blood` | `AppManifest` v1 parser, 64 KiB cap, strict field/hex validation, Windows reserved name rejection, canonical bare-hex `ant_id`, and host-aware fail-closed `decide_install` / `decide_auto_apply` |
 | `manifest_tests.blood` | unit tests for v1 manifest schema, field rules, reserved names, and host-aware target decisions |
@@ -406,7 +425,7 @@ Options: `app-store [data-dir] [--picture file.png]` (or `app-store --help` / `-
 | `publish_tests.blood` | offline unit tests for canonical manifest round-trip, topic/key validation, confirmation gate, `SavedNotPublished` failure handling, 300-char note cap, empty policy check, preview expiry, and read-only cost quotes |
 | `incident.blood` | opt-in incident report (`x0x-app-store.incident.v1`) builder from explicit fields, strict `deny_unknown_fields` parser (<= 2048 B, note <= 256 chars), explicit local crash prefill extractor, and fail-closed host-path/secret detector |
 | `incident_tests.blood` | offline unit tests for incident report round-trip, unknown-field denial, 300-char note cap, fail-closed secret/path rejection, and crash prefill extraction |
-| `devnet_runner.blood` | non-shipping `x0x_app_store.devnet_runner.main` CLI called by `scripts/devnet-proof.sh` on `studio1` (opt-in gated, `--evm-network local` + `--devnet-manifest` only, fresh consumer `join_store`, cross-writer refusal, real sandboxed `toy.hello` + `hostile.probe` + crash-probe E2E, never packaged) |
+| `devnet_runner.blood` | non-shipping `x0x_app_store.devnet_runner.main` CLI called by `scripts/devnet-proof.sh` on `studio1` (opt-in gated, `--evm-network local` + `--devnet-manifest` only, proving 4b/5b/6a/6b plus Slice 7b macOS `.app` self-upgrade positive, crash/hang rollback, and all 10 negative controls; never packaged) |
 | `view.blood` | pure Blood UI layout, pre-alpha banner, startup recovery banners, `x0xd` + `ant` status bar with Cancel/Retry/Start controls, incomplete-trust warning, sanitized catalog cards + local crash badges, on-demand `ant` confirm box, Join Store (`self_keyed`) panel, pre-alpha POC Publish panel, Sandbox Launch Summary Card (with crash history and multiline AppArmor instructions), and action controls |
 | `view_tests.blood` | unit tests for status formatting, selection preservation & transient `/stores` preservation, recovery/bootstrap rendering, seeded/incomplete-trust button hiding, Join Store UI, crash-history warnings, and ConfirmCard invalidation/preservation |
 | `main.blood` | CLI options (`--help`/`-h`, `--picture`), pre-window recovery, fast `x0xd`/`ant` probe worker, `/health`-re-verified cached live-store worker, guaranteed-delivery action worker (including confirmed reviewer attestation/heartbeat and session-only blocked-topic join_store), off-UI bootstrap worker, and window runner |

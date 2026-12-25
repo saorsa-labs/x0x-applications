@@ -95,6 +95,66 @@ def cmd_pack_ustar(src_path: str, arcname: str, out_path: str, mode_oct: str = "
     return 0
 
 
+def cmd_pack_dir_ustar(src_dir: str, root_name: str, out_path: str) -> int:
+    """Packs a directory tree (e.g. a codesigned macOS .app bundle) into a deterministic
+    plain USTAR .tar.gz archive (no PAX headers, no AppleDouble ._* entries)."""
+    import io
+    src_dir = os.path.abspath(src_dir)
+    if not os.path.isdir(src_dir):
+        print(f"pack-dir-ustar: not a directory: {src_dir}", file=sys.stderr)
+        return 1
+    root_name = root_name.strip("/")
+    with open(out_path, "wb") as raw_f:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, compresslevel=9, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+                root_info = tarfile.TarInfo(name=f"{root_name}/")
+                root_info.type = tarfile.DIRTYPE
+                root_info.mode = 0o755
+                root_info.mtime = 0
+                root_info.uid = 0
+                root_info.gid = 0
+                root_info.uname = ""
+                root_info.gname = ""
+                tf.addfile(root_info)
+                for dirpath, dirnames, filenames in os.walk(src_dir):
+                    dirnames[:] = sorted(d for d in dirnames if not d.startswith("._"))
+                    filenames = sorted(f for f in filenames if not f.startswith("._") and f != ".DS_Store")
+                    rel_dir = os.path.relpath(dirpath, src_dir)
+                    for d in dirnames:
+                        arc_d = f"{root_name}/{d}/" if rel_dir == "." else f"{root_name}/{rel_dir}/{d}/"
+                        dinfo = tarfile.TarInfo(name=arc_d)
+                        dinfo.type = tarfile.DIRTYPE
+                        dinfo.mode = 0o755
+                        dinfo.mtime = 0
+                        dinfo.uid = 0
+                        dinfo.gid = 0
+                        dinfo.uname = ""
+                        dinfo.gname = ""
+                        tf.addfile(dinfo)
+                    for fname in filenames:
+                        full = os.path.join(dirpath, fname)
+                        if os.path.islink(full):
+                            print(f"pack-dir-ustar: refusing symlink {full}", file=sys.stderr)
+                            return 1
+                        arc_f = f"{root_name}/{fname}" if rel_dir == "." else f"{root_name}/{rel_dir}/{fname}"
+                        data = open(full, "rb").read()
+                        st = os.stat(full)
+                        finfo = tarfile.TarInfo(name=arc_f)
+                        finfo.type = tarfile.REGTYPE
+                        finfo.size = len(data)
+                        finfo.mode = 0o755 if (st.st_mode & 0o111) else 0o644
+                        finfo.mtime = 0
+                        finfo.uid = 0
+                        finfo.gid = 0
+                        finfo.uname = ""
+                        finfo.gname = ""
+                        tf.addfile(finfo, io.BytesIO(data))
+    sha = hashlib.sha256(open(out_path, "rb").read()).hexdigest()
+    size = os.path.getsize(out_path)
+    print(json.dumps({"path": out_path, "sha256": sha, "byte_size": size}))
+    return 0
+
+
 def read_node_endpoint(data_dir: str):
     port_file = os.path.join(data_dir, "api.port")
     tok_file = os.path.join(data_dir, "api-token")
@@ -203,9 +263,17 @@ def cmd_setup_cluster(dev_dir: str, rev_dir: str, con_dir: str, topic: str) -> i
         if not link:
             continue
         try:
-            http_json("POST", f"{base}/agent/card/import", tok, {"card": link, "trust_level": trust})
-        except Exception:
-            pass
+            st_imp, imp_body = http_json("POST", f"{base}/agent/card/import", tok, {"card": link, "trust_level": trust})
+            if st_imp not in (200, 201):
+                print(
+                    f"warning: POST {base}/agent/card/import (trust={trust}) returned HTTP {st_imp}: {imp_body}",
+                    file=sys.stderr,
+                )
+        except Exception as exc:
+            print(
+                f"warning: POST {base}/agent/card/import (trust={trust}) raised {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
 
     # Consumer explicitly trusts Reviewer (Web-of-Trust setup) via PATCH /contacts/:id
     # so imported machines and dm_capabilities from the card are preserved.
@@ -469,6 +537,21 @@ REQUIRED_REPORT_BOOLS = (
     "dm_dev_reply_read_via_history",
     "incident_report_delivered_verbatim_clean",
     "neg_queued_offline_send_cancels",
+    "su_neg_shipped_unpinned_noop",
+    "su_v2_uploaded_and_readback_matched",
+    "su_neg_bad_signature_rejected",
+    "su_neg_unpinned_key_rejected",
+    "su_neg_cross_context_listing_replay_rejected",
+    "su_neg_seq_not_above_installed_rejected",
+    "su_neg_expired_manifest_rejected",
+    "su_neg_wrong_sha256_rejected",
+    "su_neg_scam_veto_rejected",
+    "su_neg_readonly_install_dir_rejected",
+    "su_neg_unconfirmed_apply_noop",
+    "su_pos_v2_applied_and_confirmed",
+    "su_rollback_crash_restores_v1_and_blocks_retry",
+    "su_rollback_hang_aborts_and_restores",
+    "su_cleanup_artifacts_verified",
 )
 
 
@@ -480,7 +563,7 @@ def cmd_verify_report(report_path: str) -> int:
     failed = [k for k in REQUIRED_REPORT_BOOLS if report.get(k) is not True]
     if failed:
         print(
-            f"runner-report.json failed required Slice 6b assertions: {', '.join(failed)} "
+            f"runner-report.json failed required Slice 7b assertions: {', '.join(failed)} "
             f"(error={report.get('error')!r})",
             file=sys.stderr,
         )
@@ -543,6 +626,8 @@ def main() -> int:
         return cmd_pick_ports(*args)
     if sub == "pack-ustar":
         return cmd_pack_ustar(*args)
+    if sub == "pack-dir-ustar":
+        return cmd_pack_dir_ustar(*args)
     if sub == "wait-x0xd":
         return cmd_wait_x0xd(*args)
     if sub == "setup-cluster":
