@@ -10,13 +10,23 @@ Blood library packages live in `packages/` (starting with `packages/x0x_base`).
   `x0x`/`x0xd` on startup if missing (building on `packages/x0x_base`). Constellation's
   auto-upgrade and `x0x` auto-install are a tracked follow-up; in App Store, startup journal
   recovery, post-render startup health confirmation (`upgrade.confirm_startup_health`),
-  once-per-launch `x0x` auto-install / stopped-daemon startup, and on-demand `ant` bootstrap
-  (`x0x_base.ant_bootstrap`) are wired into normal launches (failing closed on
-  `ChecksumPin.UnsetPreAlpha` before any network call; `--picture` and `--help` remain strictly
-  passive and offline), while applying a new App Store build as a self-upgrade is a next slice.
-  App Store also provides signed manifest/attestation/heartbeat publishing (`apps/app-store/publish.blood`
-  + pre-alpha POC Publish panel with zero Autonomi upload capability) and a non-shipping local
-  devnet proof harness (`fixtures/toy-hello/`, `scripts/devnet-proof.sh`).
+  once-per-launch `x0x` auto-install / stopped-daemon startup, on-demand `ant` bootstrap
+  (`x0x_base.ant_bootstrap`), and the App Store self-upgrade engine + UI panel
+  (`apps/app-store/self_upgrade.blood`, `view.blood`, `main.blood`: automatic background
+  check/download/verify/stage, explicit two-step preview + "Apply & Restart" confirmation,
+  pre-apply trust re-verification, post-close swap + 60 s v1 watchdog, rollback/`bad_seq`
+  surfacing) are wired end-to-end into normal launches — staying inactive in shipped builds
+  while `ReleaseKeyPin.UnsetPreAlpha` and `ChecksumPin.UnsetPreAlpha` remain active with zero
+  network calls (`--picture` and `--help` remain strictly passive and offline), waiting only on
+  the real launch release-key pin for unattended auto-apply. App Store also provides signed
+  manifest publishing (`apps/app-store/publish.blood` + pre-alpha POC Publish panel with zero
+  Autonomi upload capability), confirmed `self_keyed` store joining, reviewer attestation and
+  manual heartbeat publishing, a Developer DM panel with held-request Accept Once / Drop and
+  opt-in crash incident reports (`apps/app-store/incident.blood`), fail-closed OS-sandboxed CLI
+  launching (`packages/x0x_base/sandbox.blood`, `apps/app-store/launch.blood`, empty shipped
+  first-party allowlist), and a non-shipping local devnet proof harness
+  (`fixtures/toy-hello/`, `fixtures/hostile-probe/`, `fixtures/upgrade-probe/`,
+  `apps/app-store/devnet_runner.blood`, `scripts/devnet-proof.sh`).
 - The Blood version is pinned in `workspace.blood` and `scripts/toolchain.env`; change both, then
   run `blood pkg update`.
 - Pictures committed here come from `smoke.py`, never from a live network: real agent and space

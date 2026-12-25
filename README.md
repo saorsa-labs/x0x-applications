@@ -28,10 +28,12 @@ Every app in this repository must:
 Constellation's auto-upgrade and `x0x` auto-install are a tracked follow-up. In App Store,
 startup journal recovery (`upgrade.recover_startup_journal`), post-render health confirmation
 (`upgrade.confirm_startup_health`), once-per-launch pin-gated `x0x` auto-install / stopped-daemon
-startup, and on-demand `ant` bootstrap (`ant_bootstrap`) are wired into normal launches (failing
-closed on `ChecksumPin.UnsetPreAlpha` before any network call; `--picture` and `--help` remain
-strictly passive and offline), while applying a new App Store build as a self-upgrade is a next
-slice.
+startup, on-demand `ant` bootstrap (`ant_bootstrap`), and App Store self-upgrade (automatic
+background check/download/verify/stage, explicit two-step preview + "Apply & Restart" confirm,
+post-close swap + 60 s v1 watchdog, rollback surfacing) are wired end-to-end into normal launches,
+staying inactive in shipped builds while `ChecksumPin.UnsetPreAlpha` and
+`ReleaseKeyPin.UnsetPreAlpha` remain active (`--picture` and `--help` remain strictly passive and
+offline) and waiting only on the real launch release-key pin for unattended apply.
 
 ## Build an app
 

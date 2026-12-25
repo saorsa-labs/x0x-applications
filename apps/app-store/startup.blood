@@ -9,7 +9,8 @@
 /// confirmation are pure no-ops that create nothing on disk.
 namespace x0x_app_store.startup
 
-/// Compiled-in monotonic sequence number for this App Store build.
+/// Compiled-in version string and monotonic sequence number for this App Store build.
+pub const APP_STORE_VERSION: str = "0.1.0"
 pub const APP_STORE_RELEASE_SEQ: u64 = 1
 
 @derive(Copy, Eq, Show)
@@ -111,12 +112,20 @@ pub struct StartupRecoveryOutcome {
     pub state: StartupRecoveryState = .Clean
     pub self_upgrade_disabled: bool = false
     pub needs_health_confirm: bool = false
+    /// Non-empty summary when a previous self-upgrade rolled back (persisted in `rolled_back`
+    /// journal with `bad_seq`), surfaced honestly on the next launch of the restored build.
+    pub prior_rollback_from_seq: Option<u64> = .None
+    pub prior_rollback_to_seq: Option<u64> = .None
+    pub prior_rollback_bad_seq: Option<u64> = .None
+    pub prior_rollback_reason: str = ""
 }
 
-/// Runs startup journal recovery BEFORE opening the window, and cleans up any leftover
-/// `.stale-<nonce>` files on every normal launch after recovery.
+/// Runs startup journal recovery BEFORE opening the window.
 /// - In `PassivePicture` or `HelpOnly` modes: pure no-op (zero FS reads or writes).
-/// - If the journal does not exist: creates nothing on disk, still cleans leftover `.stale-*`.
+/// - If no journal exists: pure no-op (creates nothing and does NOT list `live_path`'s parent dir).
+/// - When a journal exists (a rollback always leaves one): cleans up leftover `.stale-<nonce>`
+///   files (e.g. from a prior Windows rollback) and surfaces prior `rolled_back` + `bad_seq`
+///   details honestly for the UI.
 /// - On `RolledBack`: returns `RolledBackRestartRequired` so the UI shows a restart-required banner.
 /// - On error (corrupt/tampered journal or IO failure): returns `RecoveryError` and sets
 ///   `self_upgrade_disabled = true`, while still allowing the window to open.
@@ -133,20 +142,6 @@ pub fn run_pre_window_recovery(
             needs_health_confirm: false
         }
     }
-    let outcome = run_pre_window_recovery_inner(journal_path, live_path, now_secs)
-    // Best-effort cleanup of leftover `.stale-<nonce>` files (e.g., from a prior Windows rollback)
-    // on every normal launch after recovery; creates nothing if none exist.
-    if !live_path.trim().is_empty() {
-        x0x_base.upgrade.cleanup_stale_files(live_path)
-    }
-    move outcome
-}
-
-priv fn run_pre_window_recovery_inner(
-    journal_path: str,
-    live_path: str,
-    now_secs: u64,
-) -> StartupRecoveryOutcome needs { std.sys.Fs } {
     if journal_path.trim().is_empty() {
         return StartupRecoveryOutcome {
             state: .Clean
@@ -154,9 +149,10 @@ priv fn run_pre_window_recovery_inner(
             needs_health_confirm: false
         }
     }
-    // Check existence via read_journal first so a missing journal is a strict no-op
-    // even if live_path could not be resolved, and creates nothing on disk.
-    match try x0x_base.upgrade.read_journal(journal_path) {
+    // Check existence via read_journal first so a missing journal is a strict pure no-op:
+    // creates nothing on disk and does NOT list live_path's parent directory (avoiding macOS
+    // folder-access prompts if the app sits in ~/Downloads or ~/Desktop).
+    match try x0x_base.upgrade.read_journal(journal_path.clone()) {
         .Ok(.None) => return StartupRecoveryOutcome {
             state: .Clean
             self_upgrade_disabled: false
@@ -169,6 +165,20 @@ priv fn run_pre_window_recovery_inner(
         }
         .Ok(.Some(_)) => {}
     }
+    let outcome = run_pre_window_recovery_with_journal(journal_path, live_path.clone(), now_secs)
+    // A journal exists (including any rolled_back journal from a prior Windows rollback):
+    // run best-effort cleanup of leftover `.stale-<nonce>` files.
+    if !live_path.trim().is_empty() && !outcome.self_upgrade_disabled {
+        x0x_base.upgrade.cleanup_stale_files(live_path)
+    }
+    move outcome
+}
+
+priv fn run_pre_window_recovery_with_journal(
+    journal_path: str,
+    live_path: str,
+    now_secs: u64,
+) -> StartupRecoveryOutcome needs { std.sys.Fs } {
     if live_path.trim().is_empty() {
         return StartupRecoveryOutcome {
             state: .RecoveryError { message: "Cannot validate upgrade journal: running executable path unavailable." }
@@ -181,6 +191,10 @@ priv fn run_pre_window_recovery_inner(
             state: .RolledBackRestartRequired { from_seq, to_seq, reason: x0x_base.text.clean(reason, 120) }
             self_upgrade_disabled: false
             needs_health_confirm: false
+            prior_rollback_from_seq: .Some(from_seq)
+            prior_rollback_to_seq: .Some(to_seq)
+            prior_rollback_bad_seq: .Some(from_seq)
+            prior_rollback_reason: x0x_base.text.clean(reason, 120)
         }
         .Ok(_) => {
             match try x0x_base.upgrade.read_journal(journal_path) {
@@ -191,11 +205,37 @@ priv fn run_pre_window_recovery_inner(
                             self_upgrade_disabled: false
                             needs_health_confirm: true
                         }
+                    } else if j.status == "rolled_back" {
+                        if !j.rollback_notice_seen {
+                            // Surface the prior rollback warning on the next launch of the restored
+                            // build, then mark `rollback_notice_seen = true` so it does not repeat
+                            // on every subsequent launch while preserving `bad_seq` / `bad_seqs`.
+                            let seen_j = j.clone()
+                            seen_j.rollback_notice_seen = true
+                            let _ = try x0x_base.upgrade.write_journal_atomic(journal_path, seen_j)
+                            StartupRecoveryOutcome {
+                                state: .Clean
+                                self_upgrade_disabled: false
+                                needs_health_confirm: false
+                                prior_rollback_from_seq: .Some(j.seq)
+                                prior_rollback_to_seq: .Some(j.previous_seq)
+                                prior_rollback_bad_seq: match j.bad_seq { .Some(b) => .Some(b), .None => .Some(j.seq) }
+                                prior_rollback_reason: x0x_base.text.clean(j.reason ?? "previous self-upgrade rolled back", 120)
+                            }
+                        } else {
+                            StartupRecoveryOutcome {
+                                state: .Clean
+                                self_upgrade_disabled: false
+                                needs_health_confirm: false
+                                prior_rollback_bad_seq: j.bad_seq
+                            }
+                        }
                     } else {
                         StartupRecoveryOutcome {
                             state: .Clean
                             self_upgrade_disabled: false
                             needs_health_confirm: false
+                            prior_rollback_bad_seq: j.bad_seq
                         }
                     }
                 }
@@ -242,7 +282,8 @@ pub fn run_post_render_health_confirm(
     }
     match try x0x_base.upgrade.confirm_startup_health(journal_path, live_path, running_seq, now_secs) {
         .Ok(.Some(.Applied { seq, .. })) => {
-            x0x_base.upgrade.cleanup_stale_files(live_path)
+            x0x_base.upgrade.cleanup_stale_files(live_path.clone())
+            x0x_base.upgrade.cleanup_superseded_stage_dirs(live_path)
             StartupRecoveryOutcome {
                 state: .HealthConfirmed { seq }
                 self_upgrade_disabled: false
@@ -262,14 +303,44 @@ pub fn run_post_render_health_confirm(
     }
 }
 
+/// Formats a restored build label: uses `v$APP_STORE_VERSION (seq $to_seq)` only when
+/// `to_seq` matches the running build's sequence, avoiding a wrong version string otherwise.
+pub fn format_restored_build_label(to_seq: u64) -> str {
+    if to_seq == APP_STORE_RELEASE_SEQ {
+        "v$APP_STORE_VERSION (seq $to_seq)"
+    } else {
+        "build seq $to_seq"
+    }
+}
+
 /// Returns an honest banner message for startup recovery status, or `.None` when nothing needs display.
+/// Also surfaces a prior self-upgrade rollback (and its recorded `bad_seq` floor) on the next launch
+/// of the restored build.
 pub fn recovery_banner_text(r: StartupRecoveryOutcome) -> Option<(str, bool)> {
     match r.state {
-        .PassiveSkipped | .Clean => .None
+        .PassiveSkipped => .None
+        .Clean => {
+            if r.prior_rollback_from_seq is .Some(from_seq) {
+                let to_seq = r.prior_rollback_to_seq ?? APP_STORE_RELEASE_SEQ
+                let bad_seq = r.prior_rollback_bad_seq ?? from_seq
+                let restored_lbl = format_restored_build_label(to_seq)
+                let why = if r.prior_rollback_reason.is_empty() {
+                    ""
+                } else {
+                    " (${x0x_base.text.clean(r.prior_rollback_reason, 80)})"
+                }
+                .Some((
+                    "Previous self-upgrade seq $from_seq rolled back to $restored_lbl$why; seq <= $bad_seq is recorded bad and refused afterwards.",
+                    true,
+                ))
+            } else {
+                .None
+            }
+        }
         .PendingHealthConfirm { seq } => .Some(("Confirming startup health for App Store build seq $seq...", false))
         .HealthConfirmed { seq } => .Some(("Startup health confirmed for App Store build seq $seq.", false))
         .RolledBackRestartRequired { from_seq, to_seq, reason } => .Some((
-            "RESTART REQUIRED — Startup recovery rolled back upgrade seq $from_seq to seq $to_seq (${x0x_base.text.clean(reason, 96)}). Restart the App Store to run the restored build.",
+            "RESTART REQUIRED — Startup recovery rolled back upgrade seq $from_seq to previous build seq $to_seq (${x0x_base.text.clean(reason, 96)}); seq <= $from_seq recorded bad and refused afterwards. Restart the App Store to run the restored build.",
             true,
         ))
         .RecoveryError { message } => .Some((

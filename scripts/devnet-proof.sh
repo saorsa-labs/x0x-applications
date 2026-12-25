@@ -22,13 +22,14 @@
 #   DEVNET_START_BIN   Path to start-local-devnet (default: ~/x0x-review/app-store-gates/ant-target/release/examples/start-local-devnet)
 #   X0XD_BIN           Path to x0xd daemon (default: ~/.local/bin/x0xd)
 #   ANVIL_BIN          Path to anvil (default: /opt/homebrew/bin/anvil)
-#   BLOOD              Path to blood compiler (optional if DEVNET_RUNNER, TOY_BIN, and HOSTILE_PROBE_BIN are prebuilt)
+#   BLOOD              Path to blood compiler (optional if DEVNET_RUNNER, TOY_BIN, HOSTILE_PROBE_BIN, and UPGRADE_PROBE_BIN are prebuilt)
 #   DEVNET_RUNNER      Path to prebuilt app-store-devnet-runner binary (from Mac or built via BLOOD)
 #   TOY_BIN            Path to prebuilt toy.hello binary (from Mac or built via BLOOD)
 #   HOSTILE_PROBE_BIN  Path to prebuilt hostile.probe binary (from Mac or built via BLOOD)
-#   APP_STORE_BIN      Optional packaged App Store binary to run in --picture mode against consumer
+#   UPGRADE_PROBE_BIN  Path to prebuilt upgrade.probe binary (from Mac or built via BLOOD; packaged into macOS .app probe bundles)
+#   APP_STORE_BIN      Required packaged App Store binary (default: dist/App Store.app/Contents/MacOS/app-store if present; verified in passive --picture and brief normal mode with fake override env vars)
 #   GIT_SHA            Optional explicit 40-hex git commit SHA (validated & cross-checked vs .git)
-#   EVIDENCE_DIR       Output directory outside git (default: ~/x0x-review/app-store-gates/slice6b/devnet-evidence/<run-id>)
+#   EVIDENCE_DIR       Output directory outside git (default: ~/x0x-review/app-store-gates/slice7b/devnet-evidence/<run-id>)
 #   SYNC_TIMEOUT_SECS  Catalog sync timeout in seconds (default: 90)
 set -euo pipefail
 
@@ -56,12 +57,13 @@ BLOOD="${BLOOD:-}"
 DEVNET_RUNNER="${DEVNET_RUNNER:-}"
 TOY_BIN="${TOY_BIN:-}"
 HOSTILE_PROBE_BIN="${HOSTILE_PROBE_BIN:-}"
+UPGRADE_PROBE_BIN="${UPGRADE_PROBE_BIN:-}"
 APP_STORE_BIN="${APP_STORE_BIN:-}"
 GIT_SHA="${GIT_SHA:-}"
 SYNC_TIMEOUT_SECS="${SYNC_TIMEOUT_SECS:-90}"
 
 RUN_ID="$(date -u +%Y%m%dt%H%M%Sz)-$$"
-EVIDENCE_BASE="${EVIDENCE_DIR:-$HOME/x0x-review/app-store-gates/slice6b/devnet-evidence/$RUN_ID}"
+EVIDENCE_BASE="${EVIDENCE_DIR:-$HOME/x0x-review/app-store-gates/slice7b/devnet-evidence/$RUN_ID}"
 
 # Validate GIT_SHA (Fable 6 / PR #9 Fable 5): resolve from git when unset, require exact 40 lowercase hex,
 # cross-check against `git rev-parse HEAD`, and refuse a dirty tracked working tree whenever .git exists.
@@ -183,20 +185,23 @@ cleanup() {
 
   set +e
   # 1. Collect secret files BEFORE stopping devnet (SIGINT removes devnet-manifest.json).
-  # Always redact from the pre-stop snapshot (DEVNET_MANIFEST_SNAP), never the live
-  # DEVNET_MANIFEST path that start-local-devnet itself deletes on SIGINT.
-  # Stay fail-closed (PR #9 Fable 4): once devnet produced a manifest or an x0xd node
-  # became ready, unconditionally pass its expected secret file path so cmd_redact_file
-  # returns non-zero if an expected secret is genuinely missing.
-  if [[ -n "$DEVNET_MANIFEST" && -f "$DEVNET_MANIFEST" && -d "$RUN_DIR/work" ]]; then
-    DEVNET_MANIFEST_SNAP="$RUN_DIR/work/.devnet-manifest.snapshot.json"
-    cp "$DEVNET_MANIFEST" "$DEVNET_MANIFEST_SNAP" 2>/dev/null || true
-    chmod 600 "$DEVNET_MANIFEST_SNAP" 2>/dev/null || true
+  # PR #10 Fable 9: if DEVNET_MANIFEST_SNAP was already captured as soon as the manifest appeared,
+  # preserve it untouched so a later devnet failure still leaves scrubbed diagnostic logs in evidence.
+  # Otherwise snapshot atomically now if possible; stay fail-closed if no snapshot was ever possible.
+  if [[ -z "$DEVNET_MANIFEST_SNAP" || ! -s "$DEVNET_MANIFEST_SNAP" ]]; then
+    if [[ -n "$DEVNET_MANIFEST" && -f "$DEVNET_MANIFEST" && -d "$RUN_DIR/work" ]]; then
+      local snap_tmp="$RUN_DIR/work/.devnet-manifest.snapshot.tmp.$$"
+      if cp "$DEVNET_MANIFEST" "$snap_tmp" 2>/dev/null && chmod 600 "$snap_tmp" 2>/dev/null && mv -f "$snap_tmp" "$RUN_DIR/work/.devnet-manifest.snapshot.json" 2>/dev/null; then
+        DEVNET_MANIFEST_SNAP="$RUN_DIR/work/.devnet-manifest.snapshot.json"
+      else
+        rm -f "$snap_tmp" 2>/dev/null || true
+      fi
+    fi
   fi
   local secret_files=()
   if [[ -n "$DEVNET_MANIFEST_SNAP" ]]; then
     secret_files+=("$DEVNET_MANIFEST_SNAP")
-  elif [[ -n "$DEVNET_MANIFEST" ]]; then
+  elif [[ -n "$DEVNET_MANIFEST" || -n "$DEVNET_PID" ]]; then
     secret_files+=("$RUN_DIR/work/.devnet-manifest.snapshot.json")
   fi
   if (( X0XD_DEV_STARTED == 1 )) || [[ -f "$RUN_DIR/x0x-dev/api-token" ]]; then
@@ -300,21 +305,22 @@ mkdir -p \
   "$RUN_DIR/x0x-rev/identity" "$RUN_DIR/x0x-rev/x0x-home" "$RUN_DIR/x0x-rev/home" "$RUN_DIR/x0x-rev/xdg-config" "$RUN_DIR/x0x-rev/xdg-data" \
   "$RUN_DIR/x0x-con/identity" "$RUN_DIR/x0x-con/x0x-home" "$RUN_DIR/x0x-con/home" "$RUN_DIR/x0x-con/xdg-config" "$RUN_DIR/x0x-con/xdg-data"
 
-# Determine host target string.
+# Determine host target string. Slice 7b live self-upgrade proof packages and codesigns macOS .app
+# bundles (plutil + codesign + MacAppBundle swap unit) and runs on macOS arm64 (studio1) only;
+# Linux and Windows are covered by real-process CI swap tests.
 TARGET=""
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64|Darwin-aarch64) TARGET="macos-aarch64" ;;
-  Linux-x86_64) TARGET="linux-x86_64" ;;
-  *) echo "ERROR: unsupported devnet proof host $(uname -s)-$(uname -m)" >&2; exit 1 ;;
+  *) echo "ERROR: devnet-proof.sh Slice 7b live self-upgrade proof supports macOS arm64 (studio1) only (got $(uname -s)-$(uname -m)); Linux/Windows use CI real-process swap tests" >&2; exit 1 ;;
 esac
 
-# Step 1: Build or validate prebuilt toy.hello, hostile.probe, and app-store-devnet-runner binaries.
+# Step 1: Build or validate prebuilt toy.hello, hostile.probe, upgrade.probe, and app-store-devnet-runner binaries.
 if [[ -z "$TOY_BIN" ]]; then
   if [[ -z "$BLOOD" ]]; then
     if command -v blood >/dev/null 2>&1; then
       BLOOD="$(command -v blood)"
     else
-      echo "ERROR: neither TOY_BIN nor BLOOD is set; pass prebuilt TOY_BIN, HOSTILE_PROBE_BIN, and DEVNET_RUNNER or set BLOOD=/path/to/blood" >&2
+      echo "ERROR: neither TOY_BIN nor BLOOD is set; pass prebuilt TOY_BIN, HOSTILE_PROBE_BIN, UPGRADE_PROBE_BIN, and DEVNET_RUNNER or set BLOOD=/path/to/blood" >&2
       exit 1
     fi
   fi
@@ -333,6 +339,18 @@ if [[ -z "$HOSTILE_PROBE_BIN" ]]; then
   HOSTILE_PROBE_BIN="$RUN_DIR/work/hostile.probe"
   (cd "$ROOT/fixtures/hostile-probe" && "$BLOOD" build hostile_probe.main -o "$HOSTILE_PROBE_BIN")
 fi
+if [[ -z "$UPGRADE_PROBE_BIN" ]]; then
+  if [[ -z "$BLOOD" ]]; then
+    if command -v blood >/dev/null 2>&1; then
+      BLOOD="$(command -v blood)"
+    else
+      echo "ERROR: neither UPGRADE_PROBE_BIN nor BLOOD is set; pass prebuilt UPGRADE_PROBE_BIN or set BLOOD=/path/to/blood" >&2
+      exit 1
+    fi
+  fi
+  UPGRADE_PROBE_BIN="$RUN_DIR/work/upgrade.probe"
+  (cd "$ROOT/fixtures/upgrade-probe" && "$BLOOD" build upgrade_probe.main -o "$UPGRADE_PROBE_BIN")
+fi
 if [[ -z "$DEVNET_RUNNER" ]]; then
   if [[ -z "$BLOOD" ]]; then
     if command -v blood >/dev/null 2>&1; then
@@ -347,20 +365,27 @@ if [[ -z "$DEVNET_RUNNER" ]]; then
 fi
 [[ -x "$TOY_BIN" ]] || { echo "ERROR: TOY_BIN not executable: $TOY_BIN" >&2; exit 1; }
 [[ -x "$HOSTILE_PROBE_BIN" ]] || { echo "ERROR: HOSTILE_PROBE_BIN not executable: $HOSTILE_PROBE_BIN" >&2; exit 1; }
+[[ -x "$UPGRADE_PROBE_BIN" ]] || { echo "ERROR: UPGRADE_PROBE_BIN not executable: $UPGRADE_PROBE_BIN" >&2; exit 1; }
 [[ -x "$DEVNET_RUNNER" ]] || { echo "ERROR: DEVNET_RUNNER not executable: $DEVNET_RUNNER" >&2; exit 1; }
 
+if [[ -z "$APP_STORE_BIN" && -x "$ROOT/dist/App Store.app/Contents/MacOS/app-store" ]]; then
+  APP_STORE_BIN="$ROOT/dist/App Store.app/Contents/MacOS/app-store"
+fi
+if [[ -z "$APP_STORE_BIN" || ! -x "$APP_STORE_BIN" ]]; then
+  echo "ERROR: APP_STORE_BIN is required and must be executable (build/package app-store first or set APP_STORE_BIN)" >&2
+  exit 1
+fi
 TOY_BIN_SHA="$(sha256_file "$TOY_BIN")"
 HOSTILE_PROBE_BIN_SHA="$(sha256_file "$HOSTILE_PROBE_BIN")"
+UPGRADE_PROBE_BIN_SHA="$(sha256_file "$UPGRADE_PROBE_BIN")"
 DEVNET_RUNNER_SHA="$(sha256_file "$DEVNET_RUNNER")"
-APP_STORE_BIN_SHA=""
-if [[ -n "$APP_STORE_BIN" && -x "$APP_STORE_BIN" ]]; then
-  APP_STORE_BIN_SHA="$(sha256_file "$APP_STORE_BIN")"
-fi
+APP_STORE_BIN_SHA="$(sha256_file "$APP_STORE_BIN")"
 TOY_OUT="$("$TOY_BIN")"
 echo "toy-hello output: $TOY_OUT"
 
 # Step 2: Deterministically package toy.hello (bin/toy.hello), hostile.probe (bin/hostile.probe),
-# and scam negative-control archive as USTAR .tar.gz.
+# scam negative-control archive, and Slice 7b macOS .app probe bundles (v1, v2-good, v2-crash,
+# v2-hang, v2-scam) as plain USTAR .tar.gz archives (zero PAX / AppleDouble entries).
 TOY_ARCHIVE="$RUN_DIR/work/toy-hello-0.1.0-$TARGET.tar.gz"
 python3 "$HELPERS" pack-ustar "$TOY_BIN" "bin/toy.hello" "$TOY_ARCHIVE" "0755" > "$EVIDENCE_BASE/toy-archive.json"
 
@@ -371,6 +396,55 @@ SCAM_PAYLOAD="$RUN_DIR/work/scam-fixture.txt"
 printf 'scam negative control fixture %s\n' "$RUN_ID" > "$SCAM_PAYLOAD"
 SCAM_ARCHIVE="$RUN_DIR/work/toy-scam-0.1.0-$TARGET.tar.gz"
 python3 "$HELPERS" pack-ustar "$SCAM_PAYLOAD" "README.txt" "$SCAM_ARCHIVE" "0644" > "$EVIDENCE_BASE/scam-archive.json"
+
+build_probe_mac_bundle() {
+  local bundle_dir="$1"
+  local cf_ver="$2"
+  local ver_tag="$3"
+  rm -rf "$bundle_dir"
+  mkdir -p "$bundle_dir/Contents/MacOS" "$bundle_dir/Contents/Resources"
+  cp "$UPGRADE_PROBE_BIN" "$bundle_dir/Contents/MacOS/upgrade.probe"
+  chmod 755 "$bundle_dir/Contents/MacOS/upgrade.probe"
+  printf '%s\n' "$ver_tag" > "$bundle_dir/Contents/Resources/version.txt"
+  cat > "$bundle_dir/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>upgrade.probe</string>
+  <key>CFBundleIdentifier</key><string>com.saorsalabs.appstore.probe</string>
+  <key>CFBundleName</key><string>App Store Probe</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$cf_ver</string>
+  <key>CFBundleVersion</key><string>$cf_ver</string>
+</dict>
+</plist>
+PLIST
+  plutil -lint "$bundle_dir/Contents/Info.plist" >/dev/null
+  codesign --force --options runtime --sign - "$bundle_dir" >/dev/null 2>&1
+  codesign --verify --strict "$bundle_dir"
+}
+
+SU_V1_BUNDLE="$RUN_DIR/work/su-bundles/v1/App Store Probe.app"
+SU_V2_GOOD_BUNDLE="$RUN_DIR/work/su-bundles/v2-good/App Store Probe.app"
+SU_V2_CRASH_BUNDLE="$RUN_DIR/work/su-bundles/v2-crash/App Store Probe.app"
+SU_V2_HANG_BUNDLE="$RUN_DIR/work/su-bundles/v2-hang/App Store Probe.app"
+SU_V2_SCAM_BUNDLE="$RUN_DIR/work/su-bundles/v2-scam/App Store Probe.app"
+
+build_probe_mac_bundle "$SU_V1_BUNDLE" "1.0.0" "v1"
+build_probe_mac_bundle "$SU_V2_GOOD_BUNDLE" "2.0.0" "v2-good"
+build_probe_mac_bundle "$SU_V2_CRASH_BUNDLE" "3.0.0" "v2-crash"
+build_probe_mac_bundle "$SU_V2_HANG_BUNDLE" "4.0.0" "v2-hang"
+build_probe_mac_bundle "$SU_V2_SCAM_BUNDLE" "2.0.0-scam" "v2-scam"
+
+SU_V2_GOOD_ARCHIVE="$RUN_DIR/work/su-v2-good-$TARGET.tar.gz"
+SU_V2_CRASH_ARCHIVE="$RUN_DIR/work/su-v2-crash-$TARGET.tar.gz"
+SU_V2_HANG_ARCHIVE="$RUN_DIR/work/su-v2-hang-$TARGET.tar.gz"
+SU_V2_SCAM_ARCHIVE="$RUN_DIR/work/su-v2-scam-$TARGET.tar.gz"
+python3 "$HELPERS" pack-dir-ustar "$SU_V2_GOOD_BUNDLE" "App Store Probe.app" "$SU_V2_GOOD_ARCHIVE" > "$EVIDENCE_BASE/su-v2-good-archive.json"
+python3 "$HELPERS" pack-dir-ustar "$SU_V2_CRASH_BUNDLE" "App Store Probe.app" "$SU_V2_CRASH_ARCHIVE" > "$EVIDENCE_BASE/su-v2-crash-archive.json"
+python3 "$HELPERS" pack-dir-ustar "$SU_V2_HANG_BUNDLE" "App Store Probe.app" "$SU_V2_HANG_ARCHIVE" > "$EVIDENCE_BASE/su-v2-hang-archive.json"
+python3 "$HELPERS" pack-dir-ustar "$SU_V2_SCAM_BUNDLE" "App Store Probe.app" "$SU_V2_SCAM_ARCHIVE" > "$EVIDENCE_BASE/su-v2-scam-archive.json"
 
 # Step 3: Start local Autonomi devnet with isolated HOME (never touches user ant data dir).
 echo "Starting isolated local Autonomi devnet..."
@@ -400,12 +474,15 @@ if [[ -z "$DEVNET_MANIFEST" ]]; then
   echo "ERROR: timed out waiting for devnet-manifest.json" >&2
   exit 1
 fi
-# Snapshot manifest inside RUN_DIR (mode 0600; deleted by cleanup) so secret values stay
-# available for redaction even if start-local-devnet exits early and removes the manifest.
+# Snapshot manifest atomically inside RUN_DIR (mode 0600; deleted by cleanup) AS SOON AS it exists
+# (PR #10 Fable 9), so secret values stay available for redaction even if a later failure kills
+# start-local-devnet and removes the manifest.
+SNAP_TMP="$RUN_DIR/work/.devnet-manifest.snapshot.tmp.$$"
+cp "$DEVNET_MANIFEST" "$SNAP_TMP"
+chmod 600 "$SNAP_TMP"
+mv -f "$SNAP_TMP" "$RUN_DIR/work/.devnet-manifest.snapshot.json"
 DEVNET_MANIFEST_SNAP="$RUN_DIR/work/.devnet-manifest.snapshot.json"
-cp "$DEVNET_MANIFEST" "$DEVNET_MANIFEST_SNAP"
-chmod 600 "$DEVNET_MANIFEST_SNAP"
-echo "Local Autonomi devnet ready (manifest present; redacted from logs)."
+echo "Local Autonomi devnet ready (manifest present and snapshotted; redacted from logs)."
 
 # Step 4: Allocate 6 ephemeral loopback ports and start 3 isolated x0xd nodes.
 read -r DEV_API DEV_P2P REV_API REV_P2P CON_API CON_P2P < <(python3 "$HELPERS" pick-ports 6)
@@ -488,7 +565,8 @@ python3 "$HELPERS" setup-cluster "$RUN_DIR/x0x-dev" "$RUN_DIR/x0x-rev" "$RUN_DIR
 SPEC_FILE="$RUN_DIR/work/spec.json"
 python3 - "$SPEC_FILE" "$ANT_BIN" "$DEVNET_MANIFEST" "$STORE_TOPIC" "$TARGET" \
   "$RUN_DIR/x0x-dev" "$RUN_DIR/x0x-rev" "$RUN_DIR/x0x-con" \
-  "$TOY_ARCHIVE" "$HOSTILE_ARCHIVE" "$SCAM_ARCHIVE" "$TOY_BIN_SHA" "$TOY_OUT" "$RUN_DIR/work" "$SYNC_TIMEOUT_SECS" <<'PY'
+  "$TOY_ARCHIVE" "$HOSTILE_ARCHIVE" "$SCAM_ARCHIVE" "$TOY_BIN_SHA" "$TOY_OUT" "$RUN_DIR/work" "$SYNC_TIMEOUT_SECS" \
+  "$SU_V1_BUNDLE" "$SU_V2_GOOD_ARCHIVE" "$SU_V2_CRASH_ARCHIVE" "$SU_V2_HANG_ARCHIVE" "$SU_V2_SCAM_ARCHIVE" "$APP_STORE_BIN" <<'PY'
 import json, sys
 spec = {
     "ant_bin": sys.argv[2],
@@ -505,12 +583,18 @@ spec = {
     "expected_toy_output": sys.argv[13],
     "work_dir": sys.argv[14],
     "sync_timeout_secs": int(sys.argv[15]),
+    "su_v1_bundle_path": sys.argv[16],
+    "su_v2_good_archive_path": sys.argv[17],
+    "su_v2_crash_archive_path": sys.argv[18],
+    "su_v2_hang_archive_path": sys.argv[19],
+    "su_v2_scam_archive_path": sys.argv[20],
+    "app_store_bin": sys.argv[21],
 }
 with open(sys.argv[1], "w", encoding="utf-8") as f:
     json.dump(spec, f, indent=2)
 PY
 
-echo "Running x0x_app_store.devnet_runner (Phase 1: online 4b/5b/6a/6b proofs)..."
+echo "Running x0x_app_store.devnet_runner (Phase 1: online 4b/5b/6a/6b/7b proofs)..."
 if ! python3 "$HELPERS" run-runner "$DEVNET_RUNNER" "$SPEC_FILE" "$REPORT_FILE" "$DEVNET_MANIFEST"; then
   PROOF_EXIT=1
   echo "ERROR: devnet_runner Phase 1 failed (see $REPORT_FILE)" >&2
@@ -543,11 +627,11 @@ if ! python3 "$HELPERS" redact-file "$REPORT_FILE" "$REPORT_FILE" \
   exit 1
 fi
 
-# Step 6: Verify every Slice 6b (and carried-over Slice 4b/5b/6a) assertion in runner-report.json.
+# Step 6: Verify every Slice 7b (and carried-over Slice 4b/5b/6a/6b) assertion in runner-report.json.
 # The installed toy is NEVER executed unsandboxed here.
 if ! python3 "$HELPERS" verify-report "$REPORT_FILE"; then
   PROOF_EXIT=1
-  echo "ERROR: Slice 6b runner-report.json verification failed" >&2
+  echo "ERROR: Slice 7b runner-report.json verification failed" >&2
   exit 1
 fi
 
@@ -571,6 +655,7 @@ cat > "$EVIDENCE_BASE/summary.json" <<JSON
   "store_topic": "$STORE_TOPIC",
   "toy_binary_sha256": "$TOY_BIN_SHA",
   "hostile_probe_binary_sha256": "$HOSTILE_PROBE_BIN_SHA",
+  "upgrade_probe_binary_sha256": "$UPGRADE_PROBE_BIN_SHA",
   "devnet_runner_binary_sha256": "$DEVNET_RUNNER_SHA",
   "app_store_binary_sha256": "$APP_STORE_BIN_SHA",
   "consumer_joined_store_verified": true,
@@ -590,6 +675,21 @@ cat > "$EVIDENCE_BASE/summary.json" <<JSON
   "neg_accept_once_leaves_not_trusted": true,
   "neg_reused_logical_id_409": true,
   "neg_queued_offline_send_cancels": true,
+  "su_neg_shipped_unpinned_noop": true,
+  "su_v2_uploaded_and_readback_matched": true,
+  "su_neg_bad_signature_rejected": true,
+  "su_neg_unpinned_key_rejected": true,
+  "su_neg_cross_context_listing_replay_rejected": true,
+  "su_neg_seq_not_above_installed_rejected": true,
+  "su_neg_expired_manifest_rejected": true,
+  "su_neg_wrong_sha256_rejected": true,
+  "su_neg_scam_veto_rejected": true,
+  "su_neg_readonly_install_dir_rejected": true,
+  "su_neg_unconfirmed_apply_noop": true,
+  "su_pos_v2_applied_and_confirmed": true,
+  "su_rollback_crash_restores_v1_and_blocks_retry": true,
+  "su_rollback_hang_aborts_and_restores": true,
+  "su_cleanup_artifacts_verified": true,
   "ui_picture_captured": $UI_PICTURE_CAPTURED,
   "runner_report": "runner-report.json",
   "teardown_report": "teardown.json"
