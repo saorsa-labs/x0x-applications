@@ -188,6 +188,24 @@ priv fn su_wait_for_file_contains(path: str, substr: str, max_ms: u64) -> Option
     .None
 }
 
+priv fn su_pid_is_alive(pid_u32: u32) -> bool needs { std.sys.Process } {
+    if pid_u32 == 0u32 { return false }
+    (try std.sys.Process.kill(pid_u32.to_u64(), 0i32)).is_ok()
+}
+
+priv fn su_wait_for_pid_exit(pid_u32: u32, max_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if pid_u32 == 0u32 { return true }
+    let waited: u64 = 0
+    while waited < max_ms {
+        if !su_pid_is_alive(pid_u32) {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+        waited += 50
+    }
+    !su_pid_is_alive(pid_u32)
+}
+
 priv fn su_kill_recorded_pid(pid_u32: u32, os: std.os.Os) needs { std.sys.Process } {
     if pid_u32 == 0u32 { return }
     if os != .Windows {
@@ -606,26 +624,71 @@ test "real-process CI (all OSes): detached child survives parent exit" {
         std.sys.arg(mut cmd, pid_file.clone())
         std.sys.arg(mut cmd, "--delay-ms")
         std.sys.arg(mut cmd, "350")
-        std.sys.timeout(mut cmd, 10_000_000_000u64)
 
-        let out = std.sys.Process.run_status(cmd)?
-        assert !out.timed_out
-        assert out.status == .Code { code: 0u8 }
+        // Spawn the parent WITHOUT a KillTree timeout Job Object (Process.run_status with a
+        // timeout sets WinGroupMode.KillTree / JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE on Windows,
+        // which would terminate the parent's detached grandchild the moment run_status reaps
+        // the parent's enclosing job handle!).
+        let parent_opts = std.sys.SpawnOptions {
+            stdin: .Null
+            stdout: .Null
+            stderr: .Null
+            own_group: false
+            reset_sigpipe: true
+            detached: true
+        }
+        let parent = std.sys.spawn_io(cmd, parent_opts)?
+        let parent_pid = parent.pid()
+        let parent_exit = match try parent.wait_within(10_000_000_000u64) {
+            .Ok(.Some(st)) => {
+                let _ = try (move parent).close_exit()
+                st
+            }
+            .Ok(.None) => {
+                (move parent).abort()
+                std.test.fail_msg("detached-child test: parent probe pid=$parent_pid timed out after 10s (os=${su_os_tag(os)})")
+                std.sys.Exit.Unknown
+            }
+            .Err(err) => {
+                (move parent).abort()
+                std.test.fail_msg("detached-child test: wait_within failed for parent probe pid=$parent_pid (os=${su_os_tag(os)} err=${std.text.show(err)})")
+                std.sys.Exit.Unknown
+            }
+        }
+        if !(parent_exit is .Code { code: 0u8 }) {
+            let pid_opt: Option<str> = try std.sys.Fs.read_text(pid_file.clone())
+            let pid_raw = pid_opt ?? "<missing>"
+            std.test.fail_msg("detached-child test: parent probe exited non-zero: exit=${std.text.show(parent_exit)} os=${su_os_tag(os)} pid_file='$pid_raw'")
+        }
 
-        // Parent has now completely exited! Read recorded child PID and wait for child to write marker AFTER parent exit.
-        let pid_txt = std.sys.Fs.read_text(pid_file)?.trim()
+        // Parent has now completely exited and been reaped! Read recorded child PID and wait
+        // for the detached child to write its survival marker AFTER parent exit.
+        let pid_txt_opt: Option<str> = try std.sys.Fs.read_text(pid_file)
+        let pid_txt = (pid_txt_opt ?? "").trim()
         let pid_parsed: Option<u64> = try std.num.parse_u64(pid_txt)
         let child_pid: u32 = match pid_parsed {
             .Some(v) => v.to_u32()
             .None => 0u32
         }
-        assert child_pid > 0u32
+        if child_pid == 0u32 {
+            std.test.fail_msg("detached-child test: invalid/missing child pid (os=${su_os_tag(os)} parent_exit=${std.text.show(parent_exit)} pid_file='$pid_txt')")
+        }
         defer { su_kill_recorded_pid(child_pid, os) }
 
-        let got = su_wait_for_file_contains(marker, "SURVIVED_PARENT_EXIT:", 6000u64)
-        assert got.is_some()
-        if got is .Some(text) {
-            assert text.contains("SURVIVED_PARENT_EXIT:$child_pid")
+        let got = su_wait_for_file_contains(marker.clone(), "SURVIVED_PARENT_EXIT:", 6000u64)
+        match got {
+            .Some(text) => {
+                if !text.contains("SURVIVED_PARENT_EXIT:$child_pid") {
+                    let alive = su_pid_is_alive(child_pid)
+                    std.test.fail_msg("detached-child test: marker mismatch (os=${su_os_tag(os)} parent_exit=${std.text.show(parent_exit)} child_pid=$child_pid child_alive=$alive marker='$text')")
+                }
+            }
+            .None => {
+                let alive = su_pid_is_alive(child_pid)
+                let marker_opt: Option<str> = try std.sys.Fs.read_text(marker)
+                let marker_now = marker_opt ?? "<missing>"
+                std.test.fail_msg("detached-child test: survival marker did not appear within 6s (os=${su_os_tag(os)} parent_exit=${std.text.show(parent_exit)} child_pid=$child_pid child_alive=$alive marker='$marker_now')")
+            }
         }
         su_print_ci_line("SELF_UPGRADE_DETACH_TEST os=${su_os_tag(os)} arch=${su_arch_tag()} result=pass child_pid=$child_pid")
     }
@@ -1148,6 +1211,13 @@ test "real-process CI (all OSes): real swap of executable/bundle/package dir, he
             }
             defer { su_kill_recorded_pid(wd2_pid, os) }
             assert su_wait_for_file_contains(m2, "V2_CONFIRMED:", 2000u64).is_some()
+            // Wait for the held v1 process (now running from `.previous`) to exit before seq-3
+            // removes `.previous`, eliminating the Windows file-lock race.
+            if !su_wait_for_pid_exit(v1_pid, 3000u64) {
+                su_kill_recorded_pid(v1_pid, os)
+                let _ = su_wait_for_pid_exit(v1_pid, 1500u64)
+            }
+            let _ = su_wait_for_pid_exit(wd2_pid, 2000u64)
 
             // Rollback while v2 is running/hanging (seq 3): aborts v2, renames failed live aside to .stale-<nonce>, restores .previous, relaunches!
             let disc3 = DiscoveredRelease {
@@ -1249,7 +1319,33 @@ test "stage_verified_archive_file and apply_staged_self_upgrade_and_supervise fa
         }
         assert (try stage_verified_archive_file("/tmp/pax.tar.gz", pax_disc, pol.clone(), unit.clone(), 1, "/su-neg", "p1", now, .Linux)) is .Err(.ArchiveInvalid(.SpecialEntryKind))
 
-        // 4. Valid stage succeeds, then unconfirmed UserConfirmed and soaking Unattended are refused!
+        // 4. Corrupt or live_path-mismatched journal fails closed in stage_verified_archive_file BEFORE extraction.
+        let ok_disc = DiscoveredRelease {
+            manifest: su_make_manifest(rel_id.clone(), 2, target.clone(), SU_ANT_A, good_sha.clone(), tgz.len(), now + 3600)
+            source_topic: "x0x/app-store/dir"
+            soak: .SoakComplete { first_seen_at: now }
+            wot: empty_wot.clone()
+        }
+        let corrupt_jpath = x0x_app_store.startup.self_upgrade_journal_path("/su-corrupt")
+        std.sys.Fs.make_dir_all(std.path.parent(corrupt_jpath.clone()) ?? "")?
+        std.sys.write_text(corrupt_jpath, "{not valid json")?
+        assert (try stage_verified_archive_file("/tmp/good.tar.gz", ok_disc.clone(), pol.clone(), unit.clone(), 1, "/su-corrupt", "c1", now, .Linux)) is .Err(.UpgradeFailed(.JournalCorrupt(_)))
+
+        let mismatch_jpath = x0x_app_store.startup.self_upgrade_journal_path("/su-mismatch")
+        x0x_base.upgrade.write_journal_atomic(mismatch_jpath, x0x_base.upgrade.UpgradeJournal {
+            status: "applied"
+            seq: 1
+            previous_seq: 0
+            live_path: "/other/app-store"
+            previous_path: x0x_base.upgrade.previous_backup_path("/other/app-store")
+            staged_path: x0x_base.upgrade.sibling_staging_dir("/other/app-store", 1, "m1")
+            sha256_hex: SU_SHA_A
+            started_at: now - 100
+            deadline: now - 40
+        })?
+        assert (try stage_verified_archive_file("/tmp/good.tar.gz", ok_disc, pol.clone(), unit.clone(), 1, "/su-mismatch", "m1", now, .Linux)) is .Err(.UpgradeFailed(.JournalCorrupt(_)))
+
+        // 5. Valid stage succeeds, then unconfirmed UserConfirmed and soaking Unattended are refused!
         let soaking_disc = DiscoveredRelease {
             manifest: su_make_manifest(rel_id.clone(), 2, target, SU_ANT_A, good_sha, tgz.len(), now + 3600)
             source_topic: "x0x/app-store/dir"

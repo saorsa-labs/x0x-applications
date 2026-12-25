@@ -10,4 +10,4 @@ Used by `apps/app-store/self_upgrade_tests.blood` to prove real-process behaviou
 - Cross-process exclusive non-blocking lock contention (`--hold-lock`).
 - Real executable / macOS `.app` bundle / Linux package-dir / Windows running-`.exe` self-swap,
   health confirmation (`--v2-confirm`), early-crash rollback (`--crash-exit`), timeout/hang
-  rollback (`--hang-ms`), and detached relaunch of the restored build (`--relaunch-marker`).
+  rollback (`--hang` with `--hold-ms`), and detached relaunch of the restored build (`--relaunch-marker`).

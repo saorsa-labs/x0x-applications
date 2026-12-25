@@ -1089,9 +1089,9 @@ pub fn confirm_startup_health(
             "cannot confirm startup health: journal seq ${j.seq} does not match running seq $running_seq"
         )
     }
-    if j.bad_seq == .Some(j.seq) || bad_seqs_contains(j.bad_seqs.clone(), j.seq) {
+    if is_seq_blocked(j.clone(), j.seq) {
         fail UpgradeError.GateRefused(
-            "cannot confirm startup health: seq ${j.seq} is already recorded as bad_seq"
+            "cannot confirm startup health: seq ${j.seq} is blocked by bad_seq floor/history"
         )
     }
     if now >= j.deadline {
@@ -1561,6 +1561,31 @@ pub fn cleanup_stale_files(live_path: str) needs { std.sys.Fs } {
     }
 }
 
+/// Removes `path` if it exists, performing bounded retries on Windows to tolerate brief
+/// file-handle release lag (e.g., an exiting v1 `.previous` image or AV scanner).
+pub fn remove_path_if_exists_with_retry(
+    path: str,
+    os: std.os.Os,
+    max_attempts: u64 = WINDOWS_RENAME_MAX_ATTEMPTS,
+    retry_delay_ms: u64 = WINDOWS_RENAME_RETRY_DELAY_MS,
+) needs { std.sys.Fs, std.sys.Clock } fails { UpgradeError } {
+    let attempts = if os == .Windows && max_attempts > 1 { max_attempts } else { 1u64 }
+    let i: u64 = 0
+    while i < attempts {
+        match try remove_path_if_exists(path) {
+            .Ok(()) => return
+            .Err(err) => {
+                i += 1
+                if i < attempts && retry_delay_ms > 0 {
+                    std.sys.Clock.sleep(std.time.millis(retry_delay_ms.to_i64()))
+                } else {
+                    fail err
+                }
+            }
+        }
+    }
+}
+
 /// Renames `src -> dst`, performing bounded retries on Windows to tolerate brief AV/SmartScreen
 /// file-handle locks, and failing closed once retries are exhausted.
 pub fn rename_with_retry(
@@ -1683,8 +1708,8 @@ pub fn swap_staged_for_restart(
     let previous_path = previous_backup_path(live_path)
     let deadline = now + timeout_secs
 
-    // Remove any stale .previous backup while live is intact.
-    remove_path_if_exists(previous_path)?
+    // Remove any stale .previous backup while live is intact (bounded retry on Windows).
+    remove_path_if_exists_with_retry(previous_path, os)?
 
     // Phase 1: write `prepared` before mutating live_path.
     let prepared = UpgradeJournal {
@@ -1832,6 +1857,11 @@ pub fn rollback_pending_restart(
         .None => fail UpgradeError.JournalCorrupt("cannot roll back: upgrade journal is missing")
     }
     validate_journal(j.clone(), expected_live_path)?
+    if j.status != "pending_health" {
+        fail UpgradeError.GateRefused(
+            "cannot roll back restart upgrade: journal status is '${j.status}', expected 'pending_health'"
+        )
+    }
     let (next_bad_seq, next_bad_seqs) = record_bad_seq(j.bad_seq, j.bad_seqs.clone(), j.seq)
     let pre_rb = UpgradeJournal {
         status: "pending_health"
@@ -1988,6 +2018,29 @@ pub fn supervise_restarted_v2(
 
         let elapsed = timer.elapsed_ns()
         if elapsed >= timeout_ns {
+            // Re-read the journal before aborting v2 in case v2 confirmed health right at the deadline.
+            if (try read_journal(journal_path)) is .Ok(.Some(j)) {
+                if j.status == "applied" && j.seq == expected_seq {
+                    let detached_pid = match (move child).detach() {
+                        .Ok(pid) => pid
+                        .Err(std.sys.IoDetachError { child: c, .. }) => {
+                            let _ = try (move c).close_exit()
+                            child_pid
+                        }
+                    }
+                    return WatchdogOutcome.Confirmed { seq: expected_seq, child_pid: detached_pid }
+                }
+                if j.status == "rolled_back" && j.seq == expected_seq {
+                    (move child).abort()
+                    let pid_opt = try_relaunch_v1(relaunch_v1_cmd)
+                    return WatchdogOutcome.RolledBack {
+                        from_seq: expected_seq
+                        to_seq: previous_seq
+                        reason: j.reason ?? "rolled back during startup"
+                        relaunched_pid: pid_opt
+                    }
+                }
+            }
             (move child).abort()
             let reason = "upgraded build seq $expected_seq did not confirm startup health within ${timeout_secs}s"
             let _ = rollback_pending_restart(journal_path, expected_live_path, os, reason.clone(), rollback_nonce)?
@@ -2005,10 +2058,19 @@ pub fn supervise_restarted_v2(
         match try child.wait_within(slice) {
             .Ok(.Some(exit_status)) => {
                 let _ = try (move child).close_exit()
-                // Double-check journal once after exit in case v2 confirmed health right before exiting.
+                // Double-check journal once after exit in case v2 confirmed health (or rolled back) right before exiting.
                 if (try read_journal(journal_path)) is .Ok(.Some(j)) {
                     if j.status == "applied" && j.seq == expected_seq {
                         return WatchdogOutcome.Confirmed { seq: expected_seq, child_pid }
+                    }
+                    if j.status == "rolled_back" && j.seq == expected_seq {
+                        let pid_opt = try_relaunch_v1(relaunch_v1_cmd)
+                        return WatchdogOutcome.RolledBack {
+                            from_seq: expected_seq
+                            to_seq: previous_seq
+                            reason: j.reason ?? "rolled back during startup"
+                            relaunched_pid: pid_opt
+                        }
                     }
                 }
                 let reason = "upgraded build seq $expected_seq exited before confirming startup health (${std.text.show(exit_status)})"
