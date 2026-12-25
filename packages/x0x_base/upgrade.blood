@@ -1,11 +1,19 @@
-/// Auto-upgrade monotonicity, expiry, staging state, and fail-closed reviewer freshness.
-/// Both `stage` and `apply` require a fresh reviewer heartbeat (<= 24h old, not missing,
-/// and not beyond the small future clock-skew tolerance) as well as bounded sync age.
+/// Auto-upgrade monotonicity, expiry, per-reviewer freshness gates, sibling staging,
+/// pure-Blood archive extraction, atomic swap, persisted journal, and 60s health rollback.
+///
+/// Both `stage` and `apply` bind heartbeat freshness strictly to the specific reviewers
+/// whose votes were counted (same per-reviewer discipline as `x0x_base.wot`): at least one
+/// counted attester must have its OWN fresh heartbeat (<= 24h old, not missing/zero, and
+/// within the 300s future skew tolerance) alongside bounded sync age (<= 600s).
 namespace x0x_base.upgrade
 
 pub const MAX_HEARTBEAT_AGE_SECS: u64 = 86400
 pub const MAX_FUTURE_SKEW_SECS: u64 = 300
 pub const MAX_SYNC_AGE_SECS: u64 = 600
+pub const HEALTH_CHECK_TIMEOUT_SECS: u64 = 60
+pub const MAX_HEALTH_PROBES: u64 = 64
+priv const U64_MAX: u64 = 18446744073709551615u64
+priv const STAGING_LEAF_PREFIX: str = ".x0x-upgrade-stage-"
 
 pub fn accept_seq(candidate: u64, installed: u64) -> bool {
     candidate > installed
@@ -36,7 +44,7 @@ priv fn is_64_lower_hex(s: str) -> bool {
     s.len() == 64 && std.enc.is_lower_hex(s)
 }
 
-/// Fail-closed check on a reviewer heartbeat timestamp (`last_heartbeat_at`) relative to `now`.
+/// Fail-closed check on a single reviewer heartbeat timestamp (`last_heartbeat_at`) relative to `now`.
 /// Refuses missing heartbeats, zero timestamps, heartbeats older than 24h (86400s),
 /// and timestamps more than `MAX_FUTURE_SKEW_SECS` (300s) in the future.
 pub fn heartbeat_fresh(last_heartbeat_at: Option<u64>, now: u64) -> bool {
@@ -65,9 +73,32 @@ pub fn reviewer_fresh_opt(heartbeat_age_secs: Option<u64>, sync_age_secs: Option
     }
 }
 
-/// Combined reviewer freshness check enforced by `stage` and `apply`.
-pub fn reviewer_ready(last_heartbeat_at: Option<u64>, now: u64, sync_age_secs: u64) -> bool {
-    heartbeat_fresh(last_heartbeat_at, now) && sync_age_secs <= MAX_SYNC_AGE_SECS
+/// Requires at least one reviewer in `counted_attesters` (valid 64-lower-hex ID) whose OWN
+/// heartbeat in `reviewer_heartbeats` is present and fresh relative to `now`.
+/// An uncounted trusted contact with a fresh heartbeat cannot make a stale counted attester fresh.
+pub fn counted_reviewers_fresh(
+    counted_attesters: Vec<str>,
+    reviewer_heartbeats: std.BTreeMap<str, u64>,
+    now: u64,
+) -> bool {
+    for attester in counted_attesters {
+        if !is_64_lower_hex(attester) { continue }
+        let hb = reviewer_heartbeats.get_cloned(attester)
+        if heartbeat_fresh(hb, now) {
+            return true
+        }
+    }
+    false
+}
+
+/// Combined per-reviewer freshness check enforced by `stage` and `apply`.
+pub fn reviewer_ready(
+    counted_attesters: Vec<str>,
+    reviewer_heartbeats: std.BTreeMap<str, u64>,
+    now: u64,
+    sync_age_secs: u64,
+) -> bool {
+    counted_reviewers_fresh(counted_attesters, reviewer_heartbeats, now) && sync_age_secs <= MAX_SYNC_AGE_SECS
 }
 
 @derive(Eq, Show)
@@ -78,7 +109,7 @@ pub enum StageState {
 }
 
 /// Stages a verified upgrade candidate. Fails closed on rollback/replay, expiry,
-/// non-64-lower-hex sha256, missing/stale/future-skewed reviewer heartbeat, or stale sync.
+/// non-64-lower-hex sha256, stale/missing counted-attester heartbeats, or stale sync.
 pub fn stage(
     candidate_seq: u64,
     installed_seq: u64,
@@ -86,7 +117,8 @@ pub fn stage(
     expires_at: u64,
     artifact_path: str,
     sha256_hex: str,
-    last_heartbeat_at: Option<u64>,
+    counted_attesters: Vec<str>,
+    reviewer_heartbeats: std.BTreeMap<str, u64>,
     sync_age_secs: u64,
 ) -> Option<StageState> {
     if !accept_update(candidate_seq, installed_seq, now, expires_at) {
@@ -95,7 +127,7 @@ pub fn stage(
     if !is_64_lower_hex(sha256_hex) {
         return .None
     }
-    if !reviewer_ready(last_heartbeat_at, now, sync_age_secs) {
+    if !reviewer_ready(counted_attesters, reviewer_heartbeats, now, sync_age_secs) {
         return .None
     }
     .Some(StageState.Staged {
@@ -106,16 +138,17 @@ pub fn stage(
     })
 }
 
-/// Applies a previously staged upgrade. Re-checks monotonicity, expiry, and reviewer
-/// heartbeat freshness fail-closed at apply time.
+/// Applies a previously staged upgrade. Re-checks monotonicity, expiry, and per-reviewer
+/// counted-attester heartbeat freshness fail-closed at apply time.
 pub fn apply(
     state: StageState,
     installed_seq: u64,
     now: u64,
-    last_heartbeat_at: Option<u64>,
+    counted_attesters: Vec<str>,
+    reviewer_heartbeats: std.BTreeMap<str, u64>,
     sync_age_secs: u64,
 ) -> Option<StageState> {
-    if !reviewer_ready(last_heartbeat_at, now, sync_age_secs) {
+    if !reviewer_ready(counted_attesters, reviewer_heartbeats, now, sync_age_secs) {
         return .None
     }
     match state {
@@ -136,4 +169,741 @@ pub fn rollback(state: StageState, fallback_seq: u64, reason: str) -> StageState
         .Applied { seq, previous_seq } => StageState.RolledBack { from_seq: seq, to_seq: previous_seq, reason: reason.clone() }
         .RolledBack { from_seq, to_seq, .. } => StageState.RolledBack { from_seq, to_seq, reason: reason.clone() }
     }
+}
+
+// ============================================================================
+// Filesystem staging, atomic swap, persisted journal, and 60s health rollback
+// ============================================================================
+
+@derive(std.Json, Eq, Show)
+pub struct UpgradeJournal {
+    pub status: str
+    pub seq: u64
+    pub previous_seq: u64
+    pub live_path: str
+    pub previous_path: str
+    pub staged_path: str
+    pub sha256_hex: str
+    pub started_at: u64
+    pub deadline: u64
+    pub bad_seq: Option<u64> = .None
+    pub reason: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum UpgradeError {
+    GateRefused(str)
+    HashMismatch
+    ArchiveInvalid(x0x_base.archive.ArchiveError)
+    IoError(str)
+    JournalCorrupt(str)
+}
+
+/// Computes the sibling staging path prefix in the same parent directory as `live_path`.
+pub fn sibling_staging_prefix(live_path: str) -> str {
+    let parent = std.path.parent(live_path) ?? ""
+    if parent.is_empty() {
+        STAGING_LEAF_PREFIX
+    } else {
+        std.path.join(parent, STAGING_LEAF_PREFIX)
+    }
+}
+
+priv fn sanitize_nonce(nonce: str, max_len: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in nonce.chars() {
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+        if !ok { continue }
+        if n >= max_len { break }
+        std.text.push_scalar(mut out, c)
+        n += 1
+    }
+    out
+}
+
+/// Computes a sibling staging directory on the same filesystem as `live_path`.
+/// Nonce is restricted strictly to `[A-Za-z0-9_-]` and truncated to 24 chars without ellipsis.
+pub fn sibling_staging_dir(live_path: str, seq: u64, nonce: str) -> str {
+    let parent = std.path.parent(live_path) ?? ""
+    let clean_nonce = sanitize_nonce(nonce, 24)
+    let leaf = if clean_nonce.is_empty() {
+        "$STAGING_LEAF_PREFIX$seq"
+    } else {
+        "$STAGING_LEAF_PREFIX$seq-$clean_nonce"
+    }
+    if parent.is_empty() { leaf } else { std.path.join(parent, leaf) }
+}
+
+/// Computes the sibling `.previous` backup path on the same filesystem as `live_path`.
+pub fn previous_backup_path(live_path: str) -> str {
+    "$live_path.previous"
+}
+
+/// Returns true iff `staged_path` is strictly a sibling staging directory derived from
+/// `expected_live_path` (same parent directory, starts with `.x0x-upgrade-stage-<digit>`,
+/// single clean path component with no separators, `..`, or control characters).
+pub fn is_valid_sibling_staging_path(staged_path: str, expected_live_path: str) -> bool {
+    if expected_live_path.trim().is_empty() || staged_path.is_empty() {
+        return false
+    }
+    if staged_path == expected_live_path || staged_path == previous_backup_path(expected_live_path) {
+        return false
+    }
+    let expected_parent = std.path.parent(expected_live_path) ?? ""
+    let staged_parent = std.path.parent(staged_path) ?? ""
+    if staged_parent != expected_parent {
+        return false
+    }
+    let prefix = sibling_staging_prefix(expected_live_path)
+    if !staged_path.starts_with(prefix) || staged_path.len() <= prefix.len() {
+        return false
+    }
+    let rest_v: view str = staged_path[prefix.len()..staged_path.len()]
+    let rest = "$rest_v"
+    let first = rest.byte(0)
+    if first < '0' || first > '9' {
+        return false
+    }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '\\' || b < 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+    }
+    if rest.contains("..") {
+        return false
+    }
+    true
+}
+
+priv fn validate_journal(j: UpgradeJournal, expected_live_path: str) fails { UpgradeError } {
+    if expected_live_path.trim().is_empty() {
+        fail UpgradeError.JournalCorrupt("expected live path must not be empty")
+    }
+    if j.live_path != expected_live_path {
+        fail UpgradeError.JournalCorrupt("journal live_path does not match expected live path")
+    }
+    if j.previous_path != previous_backup_path(expected_live_path) {
+        fail UpgradeError.JournalCorrupt("journal previous_path does not match expected sibling backup path")
+    }
+    if !is_valid_sibling_staging_path(j.staged_path, expected_live_path) {
+        fail UpgradeError.JournalCorrupt("journal staged_path is not a valid sibling staging directory")
+    }
+    if j.started_at > U64_MAX - HEALTH_CHECK_TIMEOUT_SECS {
+        fail UpgradeError.JournalCorrupt("journal started_at overflows deadline range")
+    }
+    if j.deadline < j.started_at {
+        fail UpgradeError.JournalCorrupt("journal deadline precedes started_at")
+    }
+    if (j.deadline - j.started_at) > HEALTH_CHECK_TIMEOUT_SECS {
+        fail UpgradeError.JournalCorrupt("journal deadline exceeds HEALTH_CHECK_TIMEOUT_SECS")
+    }
+    let valid_status = j.status == "prepared"
+        || j.status == "pending_health"
+        || j.status == "applied"
+        || j.status == "rolled_back"
+        || j.status == "aborted"
+    if !valid_status {
+        fail UpgradeError.JournalCorrupt("journal has unknown status")
+    }
+}
+
+priv fn remove_path_if_exists(path: str) needs { std.sys.Fs } fails { UpgradeError } {
+    match try std.sys.Fs.lstat(path) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Dir {
+                try { std.sys.Fs.remove_tree(path)? } catch {
+                    _ => fail UpgradeError.IoError("failed to remove directory at $path")
+                }
+            } else {
+                try { std.sys.Fs.remove(path)? } catch {
+                    _ => fail UpgradeError.IoError("failed to remove file at $path")
+                }
+            }
+        }
+        .Err(_) => fail UpgradeError.IoError("failed to stat $path")
+    }
+}
+
+/// Removes a validated sibling staging directory without following symlinks.
+priv fn remove_staged_dir_safe(staged_path: str, expected_live_path: str) needs { std.sys.Fs } {
+    if !is_valid_sibling_staging_path(staged_path, expected_live_path) {
+        return
+    }
+    match try std.sys.Fs.lstat(staged_path) {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Dir {
+                let _ = try std.sys.Fs.remove_tree(staged_path)
+            } else if st.kind == std.sys.FileKind.File {
+                let _ = try std.sys.Fs.remove(staged_path)
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Atomically persists the upgrade journal using `std.sys.Fs.write_atomic`.
+pub fn write_journal_atomic(journal_path: str, journal: UpgradeJournal) needs { std.sys.Fs } fails { UpgradeError } {
+    let parent = std.path.parent(journal_path) ?? ""
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            _ => fail UpgradeError.IoError("failed to create journal directory")
+        }
+    }
+    let json = std.json.encode<UpgradeJournal>(journal)
+    let bytes = std.bytes.Bytes.with_capacity(json.len())
+    bytes.push_str(json)
+    try { std.sys.Fs.write_atomic(journal_path, bytes.view_of())? } catch {
+        _ => fail UpgradeError.IoError("failed to atomically write upgrade journal")
+    }
+}
+
+/// Reads the persisted upgrade journal, returning `.None` if absent.
+pub fn read_journal(journal_path: str) -> Option<UpgradeJournal> needs { std.sys.Fs } fails { UpgradeError } {
+    let text = try { std.sys.Fs.read_text(journal_path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        _ => fail UpgradeError.IoError("failed to read upgrade journal")
+    }
+    let decoded = try { std.json.decode<UpgradeJournal>(text)? } catch {
+        _ => fail UpgradeError.JournalCorrupt("upgrade journal JSON is malformed")
+    }
+    .Some(move decoded)
+}
+
+/// Stages an upgrade archive into a sibling directory on the same filesystem as `live_path`:
+/// 1. Refuses if `journal_path` has unresolved status (`prepared` or `pending_health`),
+///    fails journal validation against `live_path`, or records `bad_seq == Some(candidate_seq)`.
+/// 2. Computes and validates the sibling staging path before touching disk.
+/// 3. Enforces `stage(...)` gates (monotonic seq, expiry, sha256 format, per-reviewer freshness).
+/// 4. Stats (`lstat`) `archive_path` as a regular file <= `MAX_DOWNLOAD_BYTES`, then reads and
+///    verifies constant-time SHA-256 BEFORE decompression.
+/// 5. Extracts in pure Blood via `x0x_base.archive.extract_archive_bytes` (cleaning up on error).
+pub fn stage_archive(
+    archive_path: str,
+    format: x0x_base.archive.ArchiveFormat,
+    live_path: str,
+    journal_path: str,
+    nonce: str,
+    candidate_seq: u64,
+    installed_seq: u64,
+    now: u64,
+    expires_at: u64,
+    expected_sha256: str,
+    counted_attesters: Vec<str>,
+    reviewer_heartbeats: std.BTreeMap<str, u64>,
+    sync_age_secs: u64,
+) -> StageState needs { std.sys.Fs } fails { UpgradeError } {
+    if read_journal(journal_path)? is .Some(prev_j) {
+        if prev_j.status == "prepared" || prev_j.status == "pending_health" {
+            fail UpgradeError.GateRefused(
+                "unresolved upgrade journal (status '${prev_j.status}'); run startup recovery first"
+            )
+        }
+        validate_journal(prev_j.clone(), live_path)?
+        if prev_j.bad_seq == .Some(candidate_seq) {
+            fail UpgradeError.GateRefused("candidate seq $candidate_seq was previously rolled back")
+        }
+    }
+    let staged_dir = sibling_staging_dir(live_path, candidate_seq, nonce)
+    if !is_valid_sibling_staging_path(staged_dir, live_path) {
+        fail UpgradeError.GateRefused("staged path is not a valid sibling staging directory for live_path")
+    }
+    let state = match stage(
+        candidate_seq,
+        installed_seq,
+        now,
+        expires_at,
+        staged_dir.clone(),
+        expected_sha256.clone(),
+        counted_attesters,
+        reviewer_heartbeats,
+        sync_age_secs,
+    ) {
+        .Some(st) => st
+        .None => fail UpgradeError.GateRefused("upgrade stage gates refused candidate seq $candidate_seq")
+    }
+    let archive_stat = try { std.sys.Fs.lstat(archive_path)? } catch {
+        _ => fail UpgradeError.IoError("cannot stat upgrade archive at $archive_path")
+    }
+    if archive_stat.kind != std.sys.FileKind.File {
+        fail UpgradeError.IoError("upgrade archive path is not a regular file: $archive_path")
+    }
+    if archive_stat.len > x0x_base.ant.MAX_DOWNLOAD_BYTES {
+        fail UpgradeError.IoError("upgrade archive exceeds maximum allowed size")
+    }
+    let bytes = try { std.sys.Fs.read(archive_path)? } catch {
+        _ => fail UpgradeError.IoError("cannot read upgrade archive at $archive_path")
+    }
+    if bytes.len() > x0x_base.ant.MAX_DOWNLOAD_BYTES {
+        fail UpgradeError.IoError("upgrade archive exceeds maximum allowed size")
+    }
+    if !x0x_base.bootstrap.verify_sha256(bytes.view_of(), expected_sha256) {
+        fail UpgradeError.HashMismatch
+    }
+    remove_path_if_exists(staged_dir)?
+    match try x0x_base.archive.extract_archive_bytes(format, bytes.view_of(), staged_dir) {
+        .Ok(_) => move state
+        .Err(err) => {
+            let _ = try remove_path_if_exists(staged_dir)
+            fail UpgradeError.ArchiveInvalid(err)
+        }
+    }
+}
+
+priv fn restore_previous_to_live(live_path: str, previous_path: str) needs { std.sys.Fs } fails { UpgradeError } {
+    let prev_exists = path_exists_lstat(previous_path)?
+    if !prev_exists {
+        fail UpgradeError.IoError("backup path missing for rollback: $previous_path")
+    }
+    remove_path_if_exists(live_path)?
+    try { std.sys.Fs.rename(previous_path, live_path)? } catch {
+        _ => fail UpgradeError.IoError("failed to restore $previous_path to $live_path")
+    }
+}
+
+priv enum RenameFault {
+    None
+    FailFirst
+    FailSecond
+    FailSecondAndRestore
+}
+
+priv fn do_rename_with_fault(src: str, dst: str, step: u8, fault: RenameFault) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    match fault {
+        .None => try std.sys.Fs.rename(src, dst)
+        .FailFirst => {
+            if step == 1u8 { .Err(std.sys.io(.Denied, src)) } else { try std.sys.Fs.rename(src, dst) }
+        }
+        .FailSecond => {
+            if step == 2u8 { .Err(std.sys.io(.Denied, src)) } else { try std.sys.Fs.rename(src, dst) }
+        }
+        .FailSecondAndRestore => {
+            if step == 2u8 || step == 3u8 { .Err(std.sys.io(.Denied, src)) } else { try std.sys.Fs.rename(src, dst) }
+        }
+    }
+}
+
+priv fn apply_staged_impl(
+    state: StageState,
+    installed_seq: u64,
+    live_path: str,
+    journal_path: str,
+    counted_attesters: Vec<str>,
+    reviewer_heartbeats: std.BTreeMap<str, u64>,
+    sync_age_secs: u64,
+    clock_now: () -> u64,
+    health_probe: u64 -> bool,
+    fault: RenameFault,
+) -> StageState needs { std.sys.Fs } fails { UpgradeError } {
+    let start_now = clock_now()
+    if start_now > U64_MAX - HEALTH_CHECK_TIMEOUT_SECS {
+        fail UpgradeError.GateRefused("clock timestamp overflows health check deadline")
+    }
+    let apply_check = apply(
+        state.clone(),
+        installed_seq,
+        start_now,
+        counted_attesters,
+        reviewer_heartbeats,
+        sync_age_secs,
+    )
+    if apply_check.is_none() {
+        fail UpgradeError.GateRefused("upgrade apply gates refused staged state")
+    }
+    let (seq, staged_path, sha256_hex) = match state {
+        .Staged { seq, artifact_path, sha256_hex, .. } => (seq, artifact_path.clone(), sha256_hex.clone())
+        _ => fail UpgradeError.GateRefused("cannot apply non-Staged state")
+    }
+    if !is_valid_sibling_staging_path(staged_path, live_path) {
+        fail UpgradeError.GateRefused("staged path is not a valid sibling staging directory for live_path")
+    }
+    let prev_bad_seq: Option<u64> = match read_journal(journal_path)? {
+        .Some(prev_j) => {
+            if prev_j.status == "prepared" || prev_j.status == "pending_health" {
+                fail UpgradeError.GateRefused(
+                    "unresolved upgrade journal (status '${prev_j.status}'); run startup recovery first"
+                )
+            }
+            validate_journal(prev_j.clone(), live_path)?
+            if prev_j.bad_seq == .Some(seq) {
+                fail UpgradeError.GateRefused("candidate seq $seq was previously rolled back")
+            }
+            prev_j.bad_seq
+        }
+        .None => .None
+    }
+    if !(std.sys.Fs.exists(staged_path) ?? false) {
+        fail UpgradeError.IoError("staged path missing: $staged_path")
+    }
+    if !(std.sys.Fs.exists(live_path) ?? false) {
+        fail UpgradeError.IoError("live path missing: $live_path")
+    }
+
+    let previous_path = previous_backup_path(live_path)
+    let deadline = start_now + HEALTH_CHECK_TIMEOUT_SECS
+
+    // Remove any stale .previous backup BEFORE writing the `prepared` journal while live
+    // is completely intact, so a crash can never leave live good with an older .previous
+    // exposed to recovery.
+    remove_path_if_exists(previous_path)?
+
+    // Phase 1: persist `prepared` before mutating live_path.
+    let prepared = UpgradeJournal {
+        status: "prepared"
+        seq
+        previous_seq: installed_seq
+        live_path: live_path.clone()
+        previous_path: previous_path.clone()
+        staged_path: staged_path.clone()
+        sha256_hex: sha256_hex.clone()
+        started_at: start_now
+        deadline
+        bad_seq: prev_bad_seq
+    }
+    write_journal_atomic(journal_path, prepared)?
+
+    // Swap step 1: live -> .previous. On failure, mark journal aborted so it is never left pending.
+    if do_rename_with_fault(live_path, previous_path, 1u8, fault).is_err() {
+        let aborted = UpgradeJournal {
+            status: "aborted"
+            seq
+            previous_seq: installed_seq
+            live_path: live_path.clone()
+            previous_path: previous_path.clone()
+            staged_path: staged_path.clone()
+            sha256_hex: move sha256_hex
+            started_at: start_now
+            deadline
+            bad_seq: prev_bad_seq
+            reason: .Some("pre-swap failed moving live path to .previous")
+        }
+        let _ = try write_journal_atomic(journal_path, aborted)
+        fail UpgradeError.IoError("failed to move live path to $previous_path")
+    }
+
+    // Phase 2: only AFTER `rename(live -> .previous)` succeeds, persist `pending_health`.
+    let pending = UpgradeJournal {
+        status: "pending_health"
+        seq
+        previous_seq: installed_seq
+        live_path: live_path.clone()
+        previous_path: previous_path.clone()
+        staged_path: staged_path.clone()
+        sha256_hex: sha256_hex.clone()
+        started_at: start_now
+        deadline
+        bad_seq: prev_bad_seq
+    }
+    if (try write_journal_atomic(journal_path, pending)).is_err() {
+        if do_rename_with_fault(previous_path, live_path, 3u8, fault).is_ok() {
+            let aborted = UpgradeJournal {
+                status: "aborted"
+                seq
+                previous_seq: installed_seq
+                live_path: live_path.clone()
+                previous_path: previous_path.clone()
+                staged_path: staged_path.clone()
+                sha256_hex: move sha256_hex
+                started_at: start_now
+                deadline
+                bad_seq: prev_bad_seq
+                reason: .Some("failed to persist pending_health journal; restored live")
+            }
+            let _ = try write_journal_atomic(journal_path, aborted)
+        }
+        fail UpgradeError.IoError("failed to atomically write pending_health journal")
+    }
+
+    // Swap step 2: staged -> live.
+    if do_rename_with_fault(staged_path, live_path, 2u8, fault).is_err() {
+        // Persist immediate deadline + bad_seq before attempting restore so a crash between
+        // restore and the rolled_back journal write is immediately recoverable on restart.
+        let pending_immediate = UpgradeJournal {
+            status: "pending_health"
+            seq
+            previous_seq: installed_seq
+            live_path: live_path.clone()
+            previous_path: previous_path.clone()
+            staged_path: staged_path.clone()
+            sha256_hex: sha256_hex.clone()
+            started_at: start_now
+            deadline: start_now
+            bad_seq: .Some(seq)
+            reason: .Some("swap failed moving staged path into live; attempting restore")
+        }
+        let _ = try write_journal_atomic(journal_path, pending_immediate)
+
+        if do_rename_with_fault(previous_path, live_path, 3u8, fault).is_ok() {
+            let rb_swap = UpgradeJournal {
+                status: "rolled_back"
+                seq
+                previous_seq: installed_seq
+                live_path: live_path.clone()
+                previous_path: previous_path.clone()
+                staged_path: staged_path.clone()
+                sha256_hex: move sha256_hex
+                started_at: start_now
+                deadline
+                bad_seq: .Some(seq)
+                reason: .Some("swap failed moving staged path into live; restored previous")
+            }
+            write_journal_atomic(journal_path, rb_swap)?
+            fail UpgradeError.IoError("failed to swap staged path into $live_path")
+        }
+        // Restore also failed: leave journal in valid `pending_health` state (with
+        // immediate deadline = start_now so next startup recovery restores .previous -> live
+        // right away; if this write fails, the already-persisted pending_health journal
+        // remains valid on disk).
+        let pending_failed_restore = UpgradeJournal {
+            status: "pending_health"
+            seq
+            previous_seq: installed_seq
+            live_path: live_path.clone()
+            previous_path: previous_path.clone()
+            staged_path: staged_path.clone()
+            sha256_hex: move sha256_hex
+            started_at: start_now
+            deadline: start_now
+            bad_seq: .Some(seq)
+            reason: .Some("swap and immediate restore failed; awaiting startup recovery")
+        }
+        let _ = try write_journal_atomic(journal_path, pending_failed_restore)
+        fail UpgradeError.IoError("failed to swap staged path into $live_path and failed to restore $previous_path")
+    }
+
+    // Only AFTER `rename(staged -> live)` succeeds does health polling start.
+    let healthy = false
+    let timed_out = false
+    let attempt: u64 = 0
+    while attempt < MAX_HEALTH_PROBES {
+        if health_probe(attempt) {
+            healthy = true
+            break
+        }
+        attempt += 1
+        let now_after = clock_now()
+        if now_after >= deadline {
+            timed_out = true
+            break
+        }
+    }
+
+    if healthy {
+        let done_journal = UpgradeJournal {
+            status: "applied"
+            seq
+            previous_seq: installed_seq
+            live_path: live_path.clone()
+            previous_path: previous_path.clone()
+            staged_path: staged_path.clone()
+            sha256_hex: move sha256_hex
+            started_at: start_now
+            deadline
+            bad_seq: prev_bad_seq
+        }
+        write_journal_atomic(journal_path, done_journal)?
+        return StageState.Applied { seq, previous_seq: installed_seq }
+    }
+
+    // Health check failed or timed out => mark immediate recovery deadline + bad_seq before
+    // restoring .previous, so a crash between restore and the rolled_back write is immediately
+    // finalized on next startup without losing bad_seq.
+    let reason = if timed_out {
+        "health check timed out after ${HEALTH_CHECK_TIMEOUT_SECS}s"
+    } else {
+        "health check failed after $attempt probes"
+    }
+    let pre_rb = UpgradeJournal {
+        status: "pending_health"
+        seq
+        previous_seq: installed_seq
+        live_path: live_path.clone()
+        previous_path: previous_path.clone()
+        staged_path: staged_path.clone()
+        sha256_hex: sha256_hex.clone()
+        started_at: start_now
+        deadline: start_now
+        bad_seq: .Some(seq)
+        reason: .Some("rolling back: $reason")
+    }
+    let _ = try write_journal_atomic(journal_path, pre_rb)
+    restore_previous_to_live(live_path, previous_path)?
+    let rb_journal = UpgradeJournal {
+        status: "rolled_back"
+        seq
+        previous_seq: installed_seq
+        live_path: live_path.clone()
+        previous_path: previous_path.clone()
+        staged_path: staged_path.clone()
+        sha256_hex: move sha256_hex
+        started_at: start_now
+        deadline
+        bad_seq: .Some(seq)
+        reason: .Some(reason.clone())
+    }
+    write_journal_atomic(journal_path, rb_journal)?
+    StageState.RolledBack { from_seq: seq, to_seq: installed_seq, reason }
+}
+
+/// Applies a staged upgrade using a two-phase journal (`prepared` -> `pending_health`)
+/// and sibling atomic rename swap (`live -> .previous`, `staged -> live`), then polls
+/// `health_probe` up to the 60s deadline.
+/// Refuses previously rolled-back `bad_seq`, cleans up pre-swap failures cleanly, and on
+/// health failure or timeout restores `.previous -> live` and records `bad_seq`.
+pub fn apply_staged_with_health(
+    state: StageState,
+    installed_seq: u64,
+    live_path: str,
+    journal_path: str,
+    counted_attesters: Vec<str>,
+    reviewer_heartbeats: std.BTreeMap<str, u64>,
+    sync_age_secs: u64,
+    clock_now: () -> u64,
+    health_probe: u64 -> bool,
+) -> StageState needs { std.sys.Fs } fails { UpgradeError } {
+    apply_staged_impl(
+        state,
+        installed_seq,
+        live_path,
+        journal_path,
+        counted_attesters,
+        reviewer_heartbeats,
+        sync_age_secs,
+        clock_now,
+        health_probe,
+        .None,
+    )?
+}
+
+priv fn path_exists_lstat(path: str) -> bool needs { std.sys.Fs } fails { UpgradeError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(_) => true
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => false
+        .Err(_) => fail UpgradeError.IoError("failed to stat $path")
+    }
+}
+
+/// Startup recovery hook with fail-closed journal validation against caller-supplied
+/// `expected_live_path`:
+/// - Rejects any journal whose paths or deadline do not match `expected_live_path` or
+///   `[started_at, started_at + HEALTH_CHECK_TIMEOUT_SECS]` with `UpgradeError.JournalCorrupt`
+///   without touching any directory.
+/// - For `prepared`:
+///   - If `expected_live_path` exists (`lstat`): leaves `live_path` and `.previous` untouched,
+///     safely removes any leftover sibling staged directory, rewrites journal to `aborted`
+///     (preserving `bad_seq`), and returns `.None`.
+///   - If `expected_live_path` is missing and `.previous` exists (`lstat`): restores
+///     `.previous -> live`, safely removes any leftover sibling staged directory, rewrites
+///     journal to `aborted` (preserving `bad_seq`), and returns `.Some(RolledBack)`.
+///   - If both `expected_live_path` and `.previous` are missing: fails closed with
+///     `UpgradeError.IoError` without deleting anything or rewriting the journal.
+/// - For `pending_health`: once `now >= deadline`:
+///   - If `.previous` exists (`lstat`): restores `.previous -> live`, safely removes any
+///     leftover sibling staged directory, marks the journal `rolled_back` with `bad_seq`,
+///     and returns `.Some(RolledBack)`.
+///   - If `expected_live_path` exists (`lstat`) and `.previous` is absent: treats this as an
+///     already-completed rollback (crash between restore rename and journal write), safely
+///     removes any leftover sibling staged directory, marks the journal `rolled_back` with
+///     `bad_seq = Some(j.seq)`, and returns `.Some(RolledBack)`.
+///   - If both `expected_live_path` and `.previous` are missing: fails closed with
+///     `UpgradeError.IoError` without deleting anything or rewriting the journal.
+pub fn recover_startup_journal(
+    journal_path: str,
+    expected_live_path: str,
+    now: u64,
+) -> Option<StageState> needs { std.sys.Fs } fails { UpgradeError } {
+    let j = match read_journal(journal_path)? {
+        .Some(val) => val
+        .None => return .None
+    }
+    validate_journal(j.clone(), expected_live_path)?
+    if j.status == "prepared" {
+        let expected_prev = previous_backup_path(expected_live_path)
+        let live_present = path_exists_lstat(expected_live_path)?
+        if live_present {
+            remove_staged_dir_safe(j.staged_path, expected_live_path)
+            let aborted = UpgradeJournal {
+                status: "aborted"
+                seq: j.seq
+                previous_seq: j.previous_seq
+                live_path: expected_live_path.clone()
+                previous_path: move expected_prev
+                staged_path: j.staged_path.clone()
+                sha256_hex: j.sha256_hex.clone()
+                started_at: j.started_at
+                deadline: j.deadline
+                bad_seq: j.bad_seq
+                reason: .Some("startup recovery: aborted unfinished prepared upgrade; live left intact")
+            }
+            write_journal_atomic(journal_path, aborted)?
+            return .None
+        }
+        let prev_present = path_exists_lstat(expected_prev)?
+        if !prev_present {
+            fail UpgradeError.IoError(
+                "prepared recovery failed: both $expected_live_path and $expected_prev are missing"
+            )
+        }
+        try { std.sys.Fs.rename(expected_prev, expected_live_path)? } catch {
+            _ => fail UpgradeError.IoError("failed to restore $expected_prev to $expected_live_path")
+        }
+        remove_staged_dir_safe(j.staged_path, expected_live_path)
+        let reason = "startup recovery: restored live from .previous after prepared crash"
+        let aborted = UpgradeJournal {
+            status: "aborted"
+            seq: j.seq
+            previous_seq: j.previous_seq
+            live_path: expected_live_path.clone()
+            previous_path: move expected_prev
+            staged_path: j.staged_path.clone()
+            sha256_hex: j.sha256_hex.clone()
+            started_at: j.started_at
+            deadline: j.deadline
+            bad_seq: j.bad_seq
+            reason: .Some(reason.clone())
+        }
+        write_journal_atomic(journal_path, aborted)?
+        return .Some(StageState.RolledBack { from_seq: j.seq, to_seq: j.previous_seq, reason })
+    }
+    if j.status != "pending_health" {
+        return .None
+    }
+    if now < j.deadline {
+        return .None
+    }
+    let expected_prev = previous_backup_path(expected_live_path)
+    let prev_present = path_exists_lstat(expected_prev)?
+    let live_present = path_exists_lstat(expected_live_path)?
+    let reason = if prev_present {
+        restore_previous_to_live(expected_live_path, expected_prev)?
+        "startup recovery: unfinished upgrade passed ${HEALTH_CHECK_TIMEOUT_SECS}s health deadline"
+    } else if live_present {
+        "startup recovery: finalized already-restored rollback after ${HEALTH_CHECK_TIMEOUT_SECS}s health deadline"
+    } else {
+        fail UpgradeError.IoError(
+            "pending_health recovery failed: both $expected_live_path and $expected_prev are missing"
+        )
+    }
+    remove_staged_dir_safe(j.staged_path, expected_live_path)
+    let rb = UpgradeJournal {
+        status: "rolled_back"
+        seq: j.seq
+        previous_seq: j.previous_seq
+        live_path: expected_live_path.clone()
+        previous_path: move expected_prev
+        staged_path: j.staged_path.clone()
+        sha256_hex: j.sha256_hex.clone()
+        started_at: j.started_at
+        deadline: j.deadline
+        bad_seq: .Some(j.seq)
+        reason: .Some(reason.clone())
+    }
+    write_journal_atomic(journal_path, rb)?
+    .Some(StageState.RolledBack { from_seq: j.seq, to_seq: j.previous_seq, reason })
 }

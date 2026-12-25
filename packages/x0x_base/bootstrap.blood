@@ -1,6 +1,25 @@
-/// Pure planning specification and verification primitives for the `x0x` auto-install bootstrapper.
-/// Performs no network downloads or filesystem mutations.
+/// Planning specification, SHA-256 verification, and fail-closed runtime bootstrapper
+/// for `x0x` / `x0xd` auto-install.
+///
+/// Security invariants:
+/// - `pinned_release()` remains `ChecksumPin.UnsetPreAlpha` in pre-alpha and fails closed
+///   BEFORE any network socket or HTTP request is opened.
+/// - Production entry point (`auto_install`) takes NO URL, pin, or
+///   HTTP fetch-config override; no CLI flag, env var, or config file can override the pin.
+/// - Remote downloads always use a dedicated HTTPS-only `http.ClientFetchConfig`
+///   (`allow_http: false, allow_private_ips: false`), never inheriting loopback settings.
+/// - Archives are SHA-256 verified before decompression, validated and extracted in pure
+///   Blood via `x0x_base.archive` (never shelling out to system `tar`/`unzip`), verified
+///   via `x0x --verify-release-manifest <manifest> <sig>` (scrubbed env, 15s timeout),
+///   installed atomically into `user_bin_dir` without overwriting existing binaries, and
+///   probed via bare unauthenticated `GET /health`.
 namespace x0x_base.bootstrap
+
+pub const PRODUCTION_RELEASE_BASE_URL: str = "https://github.com/saorsa-labs/x0x/releases/download"
+pub const MAX_ARCHIVE_DOWNLOAD_BYTES: u64 = 100_663_296  // 96 MiB
+pub const MAX_MANIFEST_DOWNLOAD_BYTES: u64 = 262_144     // 256 KiB
+pub const MANIFEST_VERIFY_TIMEOUT_NS: u64 = 15_000_000_000
+pub const PRE_ALPHA_DISABLED_MESSAGE: str = "x0x auto-install disabled in pre-alpha: release checksum not pinned"
 
 @derive(Copy, Eq, Show)
 pub enum Arch {
@@ -63,8 +82,47 @@ pub struct InstallPlan {
     pub steps: Vec<PlanStep>
 }
 
+@derive(Eq, Show)
+pub enum BootstrapError {
+    PinUnsetPreAlpha
+    UnsupportedPlatform
+    AlreadyInstalled(str)
+    UnsafeUrl(str)
+    DownloadFailed(str)
+    HashMismatch
+    ArchiveInvalid(x0x_base.archive.ArchiveError)
+    MissingBinary(str)
+    ManifestVerifyFailed(str)
+    InstallFailed(str)
+    DaemonProbeFailed(str)
+}
+
+@derive(Eq, Show)
+pub struct InstallResult {
+    pub version: str
+    pub x0x_path: str
+    pub x0xd_path: str
+    pub sha256: str
+    pub daemon_healthy: bool
+}
+
 /// Subprocess step invoked after extraction to verify the signed x0x release manifest.
 pub const VERIFY_RELEASE_MANIFEST_STEP: str = "x0x --verify-release-manifest"
+
+/// Dedicated HTTPS-only fetch configuration for production release downloads.
+/// Never allows plaintext HTTP or private/loopback IP addresses.
+pub fn production_fetch_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
+}
+
+/// Returns the running host CPU architecture mapped to `Arch`.
+pub fn current_arch() -> Option<Arch> {
+    match std.os.host_arch_raw() {
+        .Some(.Aarch64) => .Some(.Arm64)
+        .Some(.X86_64) => .Some(.X64)
+        .None => .None
+    }
+}
 
 /// Pinned pre-alpha release description matching real `saorsa-labs/x0x` v0.67.2 asset names.
 /// Checksums remain `UnsetPreAlpha` until release artifacts are pinned.
@@ -90,12 +148,30 @@ pub fn asset_for(spec: ReleaseSpec, os: std.os.Os, arch: Arch) -> Option<AssetSp
     .None
 }
 
+pub fn binary_names(os: std.os.Os) -> (str, str) {
+    match os {
+        .Windows => ("x0x.exe", "x0xd.exe")
+        _ => ("x0x", "x0xd")
+    }
+}
+
 pub fn install_path(os: std.os.Os, homes: x0x_base.places.Homes) -> str {
     let dir = x0x_base.places.user_bin_dir(os, homes)
     if dir.is_empty() { return "" }
+    let (cli_name, _) = binary_names(os)
     match os {
-        .Windows => std.path.join_in(.Windows, dir, "x0x.exe")
-        _ => std.path.join_in(.Posix, dir, "x0x")
+        .Windows => std.path.join_in(.Windows, dir, cli_name)
+        _ => std.path.join_in(.Posix, dir, cli_name)
+    }
+}
+
+pub fn daemon_install_path(os: std.os.Os, homes: x0x_base.places.Homes) -> str {
+    let dir = x0x_base.places.user_bin_dir(os, homes)
+    if dir.is_empty() { return "" }
+    let (_, daemon_name) = binary_names(os)
+    match os {
+        .Windows => std.path.join_in(.Windows, dir, daemon_name)
+        _ => std.path.join_in(.Posix, dir, daemon_name)
     }
 }
 
@@ -112,12 +188,12 @@ pub fn plan_install(spec: ReleaseSpec, os: std.os.Os, arch: Arch, homes: x0x_bas
     }
     let steps: Vec<PlanStep> = [
         PlanStep { kind: .SelectAsset, name: "select pinned release asset", status: .Ready }
-        PlanStep { kind: .DownloadAssetTodo, name: "TODO: download release archive over HTTPS", status: .TodoRuntime }
+        PlanStep { kind: .DownloadAssetTodo, name: "download release archive over HTTPS", status: .Ready }
         PlanStep { kind: .VerifySha256, name: "verify archive sha256 pin", status: sha_status }
         PlanStep { kind: .ValidateArchivePaths, name: "validate archive entry paths and modes", status: .Ready }
-        PlanStep { kind: .ExtractArchiveTodo, name: "TODO: extract archive into staging directory", status: .TodoRuntime }
-        PlanStep { kind: .VerifyReleaseManifest, name: spec.verify_manifest_step.clone(), status: .TodoRuntime }
-        PlanStep { kind: .InstallBinaryTodo, name: "TODO: atomically install x0x binary into user bin dir", status: .TodoRuntime }
+        PlanStep { kind: .ExtractArchiveTodo, name: "extract archive in pure Blood into staging directory", status: .Ready }
+        PlanStep { kind: .VerifyReleaseManifest, name: spec.verify_manifest_step.clone(), status: sha_status }
+        PlanStep { kind: .InstallBinaryTodo, name: "atomically install x0x and x0xd into user bin dir", status: sha_status }
     ]
     .Some(InstallPlan {
         version: spec.version.clone()
@@ -149,4 +225,352 @@ pub fn verify_pin(bytes: [u8], pin: ChecksumPin) -> bool {
         .Pinned(hex) => verify_sha256(bytes, hex)
         .UnsetPreAlpha => false
     }
+}
+
+/// Human-readable status summary for the compiled-in `x0x` pin on the current host.
+pub fn pin_status_summary(os: std.os.Os, arch: Option<Arch>) -> str {
+    let a = match arch {
+        .Some(v) => v
+        .None => return "x0x auto-install unavailable: unsupported host architecture"
+    }
+    let spec = pinned_release()
+    match asset_for(spec, os, a) {
+        .None => "x0x auto-install unavailable: unsupported host platform"
+        .Some(asset) => match asset.sha256 {
+            .UnsetPreAlpha => PRE_ALPHA_DISABLED_MESSAGE
+            .Pinned(hex) => "x0x v${spec.version} pinned (${x0x_base.text.short_id(hex, 12)}...)"
+        }
+    }
+}
+
+// ============================================================================
+// Runtime execution pipeline (production entry point hardcodes pinned_release
+// + HTTPS; loopback test seam is strictly `priv` inside `x0x_base.bootstrap`)
+// ============================================================================
+
+priv enum DownloadPolicy {
+    ProductionHttps
+    LoopbackTestOnly
+}
+
+priv fn validate_download_url(url: str, policy: DownloadPolicy) fails { BootstrapError } {
+    match policy {
+        .ProductionHttps => {
+            if !url.starts_with("https://") {
+                fail BootstrapError.UnsafeUrl("production release downloads require https://")
+            }
+        }
+        .LoopbackTestOnly => {
+            if !url.starts_with("http://127.0.0.1:") {
+                fail BootstrapError.UnsafeUrl("test fixture downloads must target http://127.0.0.1:<port>")
+            }
+        }
+    }
+}
+
+priv fn download_bytes(
+    url: str,
+    policy: DownloadPolicy,
+    max_bytes: u64,
+) -> Vec<u8> needs { http.Client } fails { BootstrapError } {
+    validate_download_url(url, policy)?
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 600_000, idle_ms: 30_000 })
+        .with_max_response_bytes(max_bytes)
+    let rcfg = http.RedirectConfig {
+        max_redirects: 5u32
+        strip_sensitive_cross_origin: true
+        allow_https_downgrade: false
+    }
+    let resp = try { http.execute_with_redirects(req, rcfg)? } catch {
+        _ => fail BootstrapError.DownloadFailed("failed to download $url")
+    }
+    if resp.status != 200u16 {
+        fail BootstrapError.DownloadFailed("unexpected HTTP status ${resp.status} for $url")
+    }
+    if resp.body.len() > max_bytes {
+        fail BootstrapError.DownloadFailed("downloaded payload exceeds limit")
+    }
+    move resp.body
+}
+
+priv fn ends_with_path_name(entry_path: str, filename: str) -> bool {
+    if entry_path == filename { return true }
+    let suffix = "/$filename"
+    entry_path.ends_with(suffix)
+}
+
+priv fn find_extracted_file(entries: Vec<x0x_base.archive.ArchiveEntry>, tree_dir: str, filename: str) -> Option<str> {
+    for e in entries {
+        if e.kind == .RegularFile && ends_with_path_name(e.path, filename) {
+            return .Some(std.path.join(tree_dir, e.path))
+        }
+    }
+    .None
+}
+
+priv fn run_verify_release_manifest(
+    x0x_bin: str,
+    manifest_path: str,
+    sig_path: str,
+    env_vars: Vec<(str, str)>,
+) needs { std.sys.Process } fails { BootstrapError } {
+    let args: Vec<str> = ["--verify-release-manifest", manifest_path.clone(), sig_path.clone()]
+    let cmd = std.sys.Command {
+        program: x0x_bin.clone()
+        args: move args
+        cwd: ""
+        env: .Some(x0x_base.ant.scrub_env(env_vars, true))
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: MANIFEST_VERIFY_TIMEOUT_NS
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        _ => fail BootstrapError.ManifestVerifyFailed("failed to spawn x0x --verify-release-manifest")
+    }
+    if out.timed_out {
+        fail BootstrapError.ManifestVerifyFailed("x0x --verify-release-manifest timed out")
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 {
+                let msg = x0x_base.text.clean(out.stderr, 160)
+                fail BootstrapError.ManifestVerifyFailed("x0x --verify-release-manifest exited with $code: $msg")
+            }
+        }
+        _ => fail BootstrapError.ManifestVerifyFailed("x0x --verify-release-manifest terminated abnormally")
+    }
+}
+
+priv fn cleanup_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+/// Internal runtime pipeline. Reachable ONLY from `namespace x0x_base.bootstrap`
+/// (production `auto_install` + `bootstrap_tests.blood`).
+priv fn run_install_pipeline(
+    spec: ReleaseSpec,
+    os: std.os.Os,
+    arch: Arch,
+    homes: x0x_base.places.Homes,
+    data_dir: str,
+    base_url: str,
+    fetch_cfg: http.ClientFetchConfig,
+    policy: DownloadPolicy,
+    env_vars: Vec<(str, str)>,
+    nonce: str,
+) -> InstallResult needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { BootstrapError } {
+    let asset = match asset_for(spec.clone(), os, arch) {
+        .Some(a) => a
+        .None => fail BootstrapError.UnsupportedPlatform
+    }
+    // Check ChecksumPin BEFORE any network request or filesystem mutation.
+    let expected_hex = match asset.sha256.clone() {
+        .UnsetPreAlpha => fail BootstrapError.PinUnsetPreAlpha
+        .Pinned(h) => h
+    }
+    if expected_hex.len() != 64 || !std.enc.is_lower_hex(expected_hex) {
+        fail BootstrapError.HashMismatch
+    }
+
+    let bin_dir = x0x_base.places.user_bin_dir(os, homes.clone())
+    let x0x_dest = install_path(os, homes.clone())
+    let x0xd_dest = daemon_install_path(os, homes)
+    if bin_dir.is_empty() || x0x_dest.is_empty() || x0xd_dest.is_empty() {
+        fail BootstrapError.InstallFailed("cannot determine user bin directory")
+    }
+    // Never overwrite an existing x0x or x0xd install.
+    if (std.sys.Fs.exists(x0x_dest) ?? false) || (std.sys.Fs.exists(x0xd_dest) ?? false) {
+        fail BootstrapError.AlreadyInstalled("x0x or x0xd already exists in $bin_dir")
+    }
+
+    let format = match x0x_base.archive.detect_format(asset.filename) {
+        .Some(f) => f
+        .None => fail BootstrapError.ArchiveInvalid(x0x_base.archive.ArchiveError.UnsupportedArchiveFormat)
+    }
+
+    let archive_url = "$base_url/v${spec.version}/${asset.filename}"
+    let manifest_url = "$base_url/v${spec.version}/release-manifest.json"
+    let sig_url = "$base_url/v${spec.version}/release-manifest.json.sig"
+
+    // Perform remote downloads under the dedicated fetch_cfg (HTTPS-only in production).
+    let (archive_bytes, manifest_bytes_opt, sig_bytes_opt) = provide { http.ClientFetch(fetch_cfg) } {
+        let ab = download_bytes(archive_url, policy, MAX_ARCHIVE_DOWNLOAD_BYTES)?
+        let mb: Option<Vec<u8>> = match try download_bytes(manifest_url, policy, MAX_MANIFEST_DOWNLOAD_BYTES) {
+            .Ok(b) => .Some(move b)
+            .Err(_) => .None
+        }
+        let sb: Option<Vec<u8>> = match try download_bytes(sig_url, policy, MAX_MANIFEST_DOWNLOAD_BYTES) {
+            .Ok(b) => .Some(move b)
+            .Err(_) => .None
+        }
+        (move ab, move mb, move sb)
+    }
+
+    // Verify compiled-in SHA-256 pin BEFORE creating staging dirs or writing archive.part.
+    if !verify_pin(archive_bytes.view_of(), asset.sha256) {
+        fail BootstrapError.HashMismatch
+    }
+
+    // Create sibling staging directory on the same filesystem as user_bin_dir.
+    try { std.sys.Fs.make_dir_all(bin_dir)? } catch {
+        _ => fail BootstrapError.InstallFailed("failed to create user bin directory $bin_dir")
+    }
+    let clean_nonce = x0x_base.text.clean(nonce, 24)
+    let stage_leaf = if clean_nonce.is_empty() { ".x0x-stage" } else { ".x0x-stage-$clean_nonce" }
+    let stage_dir = std.path.join(bin_dir, stage_leaf)
+    cleanup_dir_quiet(stage_dir)
+    try { std.sys.Fs.create_dir_mode(stage_dir, 0x01C0u32)? } catch {
+        _ => fail BootstrapError.InstallFailed("failed to create staging directory")
+    }
+
+    let archive_part = std.path.join(stage_dir, "archive.part")
+    try { std.sys.Fs.write(archive_part, archive_bytes.clone())? } catch {
+        _ => {
+            cleanup_dir_quiet(stage_dir)
+            fail BootstrapError.InstallFailed("failed to write staged archive")
+        }
+    }
+
+    // Two-pass pure-Blood archive validation and extraction.
+    let tree_dir = std.path.join(stage_dir, "tree")
+    let extracted = match try x0x_base.archive.extract_archive_bytes(format, archive_bytes.view_of(), tree_dir) {
+        .Ok(entries) => entries
+        .Err(err) => {
+            cleanup_dir_quiet(stage_dir)
+            fail BootstrapError.ArchiveInvalid(err)
+        }
+    }
+
+    let (cli_name, daemon_name) = binary_names(os)
+    let staged_x0x = match find_extracted_file(extracted.clone(), tree_dir, cli_name) {
+        .Some(p) => p
+        .None => {
+            cleanup_dir_quiet(stage_dir)
+            fail BootstrapError.MissingBinary("archive missing $cli_name")
+        }
+    }
+    let staged_x0xd = match find_extracted_file(extracted.clone(), tree_dir, daemon_name) {
+        .Some(p) => p
+        .None => {
+            cleanup_dir_quiet(stage_dir)
+            fail BootstrapError.MissingBinary("archive missing $daemon_name")
+        }
+    }
+
+    // Locate release-manifest.json and release-manifest.json.sig (from archive or release download).
+    let manifest_path = match find_extracted_file(extracted.clone(), tree_dir, "release-manifest.json") {
+        .Some(p) => p
+        .None => match manifest_bytes_opt {
+            .Some(mb) => {
+                let p = std.path.join(stage_dir, "release-manifest.json")
+                try { std.sys.Fs.write(p, mb)? } catch {
+                    _ => {
+                        cleanup_dir_quiet(stage_dir)
+                        fail BootstrapError.ManifestVerifyFailed("failed to stage release-manifest.json")
+                    }
+                }
+                move p
+            }
+            .None => {
+                cleanup_dir_quiet(stage_dir)
+                fail BootstrapError.ManifestVerifyFailed("release-manifest.json not found in archive or release")
+            }
+        }
+    }
+    let sig_path = match find_extracted_file(extracted, tree_dir, "release-manifest.json.sig") {
+        .Some(p) => p
+        .None => match sig_bytes_opt {
+            .Some(sb) => {
+                let p = std.path.join(stage_dir, "release-manifest.json.sig")
+                try { std.sys.Fs.write(p, sb)? } catch {
+                    _ => {
+                        cleanup_dir_quiet(stage_dir)
+                        fail BootstrapError.ManifestVerifyFailed("failed to stage release-manifest.json.sig")
+                    }
+                }
+                move p
+            }
+            .None => {
+                cleanup_dir_quiet(stage_dir)
+                fail BootstrapError.ManifestVerifyFailed("release-manifest.json.sig not found in archive or release")
+            }
+        }
+    }
+
+    // Verify signed release manifest using the extracted binary with scrubbed env and timeout.
+    match try run_verify_release_manifest(staged_x0x, manifest_path, sig_path, env_vars) {
+        .Ok(_) => {}
+        .Err(err) => {
+            cleanup_dir_quiet(stage_dir)
+            fail err
+        }
+    }
+
+    // Re-check before atomic install so we never clobber a concurrent existing install.
+    if (std.sys.Fs.exists(x0x_dest) ?? false) || (std.sys.Fs.exists(x0xd_dest) ?? false) {
+        cleanup_dir_quiet(stage_dir)
+        fail BootstrapError.AlreadyInstalled("x0x or x0xd appeared before install swap")
+    }
+
+    try { std.sys.Fs.rename(staged_x0x, x0x_dest)? } catch {
+        _ => {
+            cleanup_dir_quiet(stage_dir)
+            fail BootstrapError.InstallFailed("failed to atomically install $cli_name")
+        }
+    }
+    match try std.sys.Fs.rename(staged_x0xd, x0xd_dest) {
+        .Ok(_) => {}
+        .Err(_) => {
+            let _ = try std.sys.Fs.remove(x0x_dest)
+            cleanup_dir_quiet(stage_dir)
+            fail BootstrapError.InstallFailed("failed to atomically install $daemon_name")
+        }
+    }
+
+    cleanup_dir_quiet(stage_dir)
+
+    // Probe local x0xd via bare unauthenticated /health if data_dir has api.port.
+    let daemon_healthy = if !data_dir.trim().is_empty() {
+        let loopback_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.ClientFetch(loopback_cfg) } {
+            let probe_res = x0x_base.daemon.probe_with_endpoint(data_dir, x0x_dest)
+            probe_res.status is .Running(_)
+        }
+    } else {
+        false
+    }
+
+    InstallResult {
+        version: spec.version.clone()
+        x0x_path: move x0x_dest
+        x0xd_path: move x0xd_dest
+        sha256: move expected_hex
+        daemon_healthy
+    }
+}
+
+/// Production entry point for `x0x` auto-install.
+/// Hardcodes `pinned_release()`, `PRODUCTION_RELEASE_BASE_URL`, and HTTPS-only
+/// `production_fetch_config()`. Takes NO URL, pin, or HTTP config overrides.
+/// In pre-alpha (`UnsetPreAlpha`), fails closed immediately before any network call.
+pub fn auto_install(
+    os: std.os.Os,
+    arch: Arch,
+    homes: x0x_base.places.Homes,
+    data_dir: str,
+    env_vars: Vec<(str, str)>,
+) -> InstallResult needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { BootstrapError } {
+    run_install_pipeline(
+        pinned_release(),
+        os,
+        arch,
+        homes,
+        data_dir,
+        PRODUCTION_RELEASE_BASE_URL,
+        production_fetch_config(),
+        DownloadPolicy.ProductionHttps,
+        env_vars,
+        "prod",
+    )?
 }

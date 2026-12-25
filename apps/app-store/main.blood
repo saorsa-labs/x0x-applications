@@ -1,50 +1,153 @@
 /// Pre-alpha x0x App Store desktop shell.
-/// Probes local `x0xd` (bare `/health` first, then authenticated loopback reads),
-/// checks `ant` CLI availability, and loads/verifies live x0x store listings through
-/// subjective Web-of-Trust with fallback to the 3 pre-alpha seeded toy apps.
+/// Probes local `x0xd` (bare `/health` first, then authenticated loopback reads) on a
+/// responsive fast worker, runs cached live x0x store discovery + subjective WoT on a
+/// decoupled slower cadence with backoff, and executes interactive pre-alpha actions
+/// (`Download & Verify`, `Install Verified`, `Check Updates / Auto-Install x0x`) off the UI thread.
 namespace x0x_app_store
 
 pub enum Reading {
     Status(x0x_base.daemon.DaemonStatus)
     Ant(x0x_base.ant.AntStatus)
     Catalog(x0x_app_store.live.LiveCatalogResult)
+    Action(x0x_app_store.actions.ActionStatus)
 }
+
+const PROBE_INTERVAL_MS: u64 = 2000
+const CATALOG_BASE_INTERVAL_MS: u64 = 20_000
+const CATALOG_MAX_BACKOFF_MS: u64 = 60_000
 
 priv fn now_unix_secs() -> u64 needs { std.sys.Clock } {
     let ns = std.time.wall_ns()
     if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
 }
 
-priv fn watch(
+priv struct SharedEndpointState {
+    endpoint: Option<x0x_base.daemon.Endpoint> = .None
+    generation: u64 = 0
+}
+
+/// Fast daemon + `ant` probe worker (runs every 2s; never delayed by catalog scans).
+priv fn probe_watch(
     dir: str,
     bin_path: str,
     ant_fallback: str,
-    host_target: str,
     env_vars: Vec<(str, str)>,
     feed: std.sync.Channel<Reading>,
+    shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks } {
     let cycle: u64 = 0
     loop {
-        if cycle == 0 || (cycle % 15) == 0 {
-            let _ = feed.try_send(Reading.Ant(x0x_base.ant.probe_with_env(ant_fallback, env_vars.clone())))
-        }
         let probed = x0x_base.daemon.probe_with_endpoint(dir, bin_path)
         let _ = feed.try_send(Reading.Status(move probed.status))
 
-        if probed.endpoint is .Some(ep) {
-            let live = x0x_app_store.live.load_live_catalog(ep, now_unix_secs(), host_target)
-            let _ = feed.try_send(Reading.Catalog(move live))
-        } else {
-            let _ = feed.try_send(Reading.Catalog(x0x_app_store.live.LiveCatalogResult {
-                apps: []
-                stores_scanned: 0
-                live_mode: false
-            }))
+        let ep_opt = move probed.endpoint
+        let had_ep = ep_opt.is_some()
+        shared_ep.with_mutex({ mut st =>
+            let was_some = st.endpoint.is_some()
+            st.endpoint = move ep_opt
+            if had_ep != was_some {
+                st.generation += 1
+            }
+        })
+
+        if cycle == 0 || (cycle % 15) == 0 {
+            let _ = feed.try_send(Reading.Ant(x0x_base.ant.probe_with_env(ant_fallback, env_vars.clone())))
         }
 
         cycle += 1
-        let done = try { std.tasks.sleep(std.time.millis(2000))?; false } catch { std.tasks.Cancelled {} => true }
+        let done = try { std.tasks.sleep(std.time.millis(PROBE_INTERVAL_MS.to_i64()))?; false } catch { std.tasks.Cancelled {} => true }
         if done { break }
+    }
+}
+
+/// Decoupled live catalog worker: scans on a 20s cadence with exponential backoff (up to 60s)
+/// using `(topic, key, content_hash)` caching so unchanged entries are not re-fetched/re-verified.
+priv fn catalog_watch(
+    host_target: str,
+    feed: std.sync.Channel<Reading>,
+    shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
+) needs { std.sys.Clock, http.Client, std.tasks.Tasks } {
+    let cache = x0x_app_store.live.CatalogCache.new()
+    let backoff_ms = CATALOG_BASE_INTERVAL_MS
+    let last_gen: u64 = 0
+    let have_scanned = false
+
+    loop {
+        let (ep_opt, gen) = shared_ep.with_mutex({ mut st =>
+            let cloned: Option<x0x_base.daemon.Endpoint> = match st.endpoint {
+                .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                .None => Option.None
+            }
+            (move cloned, st.generation)
+        })
+
+        match ep_opt {
+            .Some(ep) => {
+                let live = x0x_app_store.live.load_live_catalog_cached(ep, now_unix_secs(), host_target, mut cache)
+                let ok = live.trust_complete
+                let _ = feed.try_send(Reading.Catalog(move live))
+                have_scanned = true
+                last_gen = gen
+                if ok {
+                    backoff_ms = CATALOG_BASE_INTERVAL_MS
+                } else {
+                    backoff_ms = std.num.min(backoff_ms * 2, CATALOG_MAX_BACKOFF_MS)
+                }
+                // Sleep in 500ms slices so cancellation or endpoint changes wake promptly.
+                let slept: u64 = 0
+                let cancelled = false
+                while slept < backoff_ms {
+                    let cur_gen = shared_ep.with_mutex({ mut st => st.generation })
+                    if cur_gen != last_gen { break }
+                    let stop = try { std.tasks.sleep(std.time.millis(500))?; false } catch { std.tasks.Cancelled {} => true }
+                    if stop {
+                        cancelled = true
+                        break
+                    }
+                    slept += 500
+                }
+                if cancelled { break }
+            }
+            .None => {
+                if have_scanned || gen != last_gen {
+                    let _ = feed.try_send(Reading.Catalog(x0x_app_store.live.LiveCatalogResult {
+                        apps: []
+                        stores_scanned: 0
+                        live_mode: false
+                    }))
+                    have_scanned = false
+                    last_gen = gen
+                    backoff_ms = CATALOG_BASE_INTERVAL_MS
+                }
+                let stop = try { std.tasks.sleep(std.time.millis(250))?; false } catch { std.tasks.Cancelled {} => true }
+                if stop { break }
+            }
+        }
+    }
+}
+
+/// Off-UI-thread worker executing user-triggered pre-alpha actions (`Download & Verify`,
+/// `Install Verified`, `Check Updates / Auto-Install x0x`).
+priv fn action_worker(
+    data_dir: str,
+    ant_fallback: str,
+    env_vars: Vec<(str, str)>,
+    os: std.os.Os,
+    arch: Option<x0x_base.bootstrap.Arch>,
+    requests: std.sync.Channel<x0x_app_store.actions.ActionRequest>,
+    feed: std.sync.Channel<Reading>,
+) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    loop {
+        match requests.try_recv() {
+            .Ok(req) => {
+                let res = x0x_app_store.actions.run_action(req, data_dir, ant_fallback, env_vars.clone(), os, arch)
+                let _ = feed.try_send(Reading.Action(move res))
+            }
+            .Err(_) => {
+                let stop = try { std.tasks.sleep(std.time.millis(100))?; false } catch { std.tasks.Cancelled {} => true }
+                if stop { break }
+            }
+        }
     }
 }
 
@@ -57,7 +160,7 @@ struct Options {
 }
 
 pub fn help_text() -> str {
-    "PRE-ALPHA / PRE-LAUNCH TEST\n\nx0x App Store desktop client (read-only live x0xd store discovery + subjective WoT, with seeded toy fallback; no automatic downloads, installs, uploads, or payments).\n\nUsage:\n  app-store [data-dir] [--picture file.png]\n  app-store --help | -h\n\nOptions:\n  data-dir            Override the default x0xd data directory (loopback read-only)\n  --picture file.png  Render the window, save a PNG screenshot after first draw, and exit\n  -h, --help          Show this usage text and exit\n"
+    "PRE-ALPHA / PRE-LAUNCH TEST\n\nx0x App Store desktop client (live x0xd store discovery + subjective WoT, manual download/verify/install pre-alpha actions, seeded toy fallback; no automatic installs, launches, uploads, or payments).\n\nUsage:\n  app-store [data-dir] [--picture file.png]\n  app-store --help | -h\n\nOptions:\n  data-dir            Override the default x0xd data directory (loopback read-only)\n  --picture file.png  Render the window, save a PNG screenshot after first draw, and exit\n  -h, --help          Show this usage text and exit\n"
 }
 
 /// `[data-dir] [--picture file.png]`; default data-dir matches `x0xd`.
@@ -91,8 +194,8 @@ priv fn options() -> Options needs { std.sys.Env } {
 const SNAP_READY: u64 = 8
 /// Fallback ticks before saving a screenshot if probe is slow.
 const SNAP_FALLBACK: u64 = 20
-/// Longer hold on non-macOS so external smoke capture can photograph the window.
-const SNAP_EXTERNAL: u64 = 48
+/// Longer hold on non-macOS (~40s) so external smoke capture's 30s retry loop never races an early exit.
+const SNAP_EXTERNAL: u64 = 160
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots } {
     let opts = options()
@@ -101,14 +204,29 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
             std.sys.IoError { .. } => 1
         }
     }
+    let os = std.os.target()
+    let arch = x0x_base.bootstrap.current_arch()
     let env_snapshot = std.sys.Env.vars()
     let host_target = x0x_app_store.manifest.current_host_target()
     let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { ui.WindowHost, http.DnsLookup, std.tasks.PoolTasks, http.ClientFetch(cfg) } {
-        let feed = std.sync.Channel.new<Reading>(16)
+        let feed = std.sync.Channel.new<Reading>(32)
         defer std.sync.Channel.release(move feed)
+        let action_tx = std.sync.Channel.new<x0x_app_store.actions.ActionRequest>(8)
+        defer std.sync.Channel.release(move action_tx)
+        let shared_ep = std.sync.Shared.new_mutex<SharedEndpointState>(SharedEndpointState {})
+        defer std.sync.Shared.release_mutex(move shared_ep)
+
         scope {
-            let reader = fork { watch(opts.dir, opts.bin_path, opts.ant_fallback, host_target, env_snapshot, feed) }
+            let probe_task = fork {
+                probe_watch(opts.dir, opts.bin_path, opts.ant_fallback, env_snapshot, feed, shared_ep)
+            }
+            let catalog_task = fork {
+                catalog_watch(host_target, feed, shared_ep)
+            }
+            let action_task = fork {
+                action_worker(opts.dir, opts.ant_fallback, env_snapshot, os, arch, action_tx, feed)
+            }
             let r = ui.app.Runner.open<ui.app.Main, x0x_app_store.view.Msg>()
             defer r.close()
             let s = x0x_app_store.view.State { data_dir: opts.dir.clone() }
@@ -121,29 +239,59 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                 },
                 { _, s, mut v => x0x_app_store.view.draw(s, mut v) },
                 { mut s, move msg, mut cmds =>
-                    if msg is .Tick {
-                        s.ticks += 1
-                        while feed.try_recv() is .Ok(got) {
-                            match move got {
-                                .Status(st) => { s.status = .Some(move st); s.probed = true }
-                                .Ant(ast) => { s.ant_status = .Some(move ast) }
-                                .Catalog(cat) => {
-                                    s.stores_scanned = cat.stores_scanned
-                                    if cat.live_mode && !cat.apps.is_empty() {
-                                        s.apps = move cat.apps
-                                        s.live_mode = true
-                                    } else {
-                                        s.apps = x0x_app_store.catalog.seeded_apps()
-                                        s.live_mode = false
+                    match msg {
+                        .Tick => {
+                            s.ticks += 1
+                            while feed.try_recv() is .Ok(got) {
+                                match move got {
+                                    .Status(st) => { s.status = .Some(move st); s.probed = true }
+                                    .Ant(ast) => { s.ant_status = .Some(move ast) }
+                                    .Catalog(cat) => x0x_app_store.view.apply_catalog_update(mut s, cat)
+                                    .Action(act) => { s.action_status = move act }
+                                }
+                            }
+                        }
+                        .DownloadSelected => {
+                            if s.action_status is .Working(_) {
+                                // Ignore duplicate click while an action is already in flight.
+                            } else if !s.selection_cleared && s.selected < s.apps.len() {
+                                let app = s.apps[s.selected].clone()
+                                match x0x_app_store.actions.check_listing_installable(app.clone(), s.trust_complete) {
+                                    .Err(reason) => {
+                                        s.action_status = .Blocked(reason)
                                     }
-                                    if s.selected >= s.apps.len() {
-                                        s.selected = 0
+                                    .Ok(()) => {
+                                        s.action_status = .Working("Downloading & verifying ${x0x_base.text.clean(app.name, 32)} via ant (PRE-ALPHA)...")
+                                        let _ = action_tx.try_send(.DownloadAndVerify { app: move app, trust_complete: s.trust_complete })
                                     }
                                 }
                             }
                         }
-                    } else {
-                        x0x_app_store.view.on(mut s, msg, mut cmds)
+                        .InstallSelected => {
+                            if s.action_status is .Working(_) {
+                                // Ignore duplicate click while an action is already in flight.
+                            } else if !s.selection_cleared && s.selected < s.apps.len() {
+                                let app = s.apps[s.selected].clone()
+                                match x0x_app_store.actions.check_listing_installable(app.clone(), s.trust_complete) {
+                                    .Err(reason) => {
+                                        s.action_status = .Blocked(reason)
+                                    }
+                                    .Ok(()) => {
+                                        if x0x_app_store.actions.is_verified_for_app(s.action_status.clone(), app.clone()) is .Some(arch_path) {
+                                            s.action_status = .Working("Installing verified ${x0x_base.text.clean(app.name, 32)} (PRE-ALPHA, will not launch)...")
+                                            let _ = action_tx.try_send(.InstallVerified { app: move app, archive_path: move arch_path, trust_complete: s.trust_complete })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .CheckUpdates => {
+                            if !(s.action_status is .Working(_)) {
+                                s.action_status = .Working("Checking pre-alpha x0x / App Store update pin state...")
+                                let _ = action_tx.try_send(.CheckUpdatesAndAutoInstallX0x)
+                            }
+                        }
+                        other => x0x_app_store.view.on(mut s, other, mut cmds)
                     }
                 },
             ) {
@@ -157,7 +305,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                     break
                 }
             }
-            std.tasks.Task.cancel(move reader)
+            std.tasks.Task.cancel(move probe_task)
+            std.tasks.Task.cancel(move catalog_task)
+            std.tasks.Task.cancel(move action_task)
         }
         0
     }

@@ -1,5 +1,11 @@
 namespace x0x_base.bootstrap
 
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.into_vec()
+}
+
 test "pinned release matches real v0.67.2 assets with unset pre-alpha pins" {
     let spec = pinned_release()
     assert spec.version == "0.67.2"
@@ -19,6 +25,10 @@ test "pinned release matches real v0.67.2 assets with unset pre-alpha pins" {
 
     let win_x64 = asset_for(spec, .Windows, .X64)
     assert win_x64 == .Some(AssetSpec { os: .Windows, arch: .X64, filename: "x0x-windows-x64.zip", sha256: .UnsetPreAlpha })
+
+    let cfg = production_fetch_config()
+    assert !cfg.allow_http && !cfg.allow_private_ips
+    assert pin_status_summary(.MacOs, .Some(.Arm64)) == PRE_ALPHA_DISABLED_MESSAGE
 }
 
 test "verify_sha256 checks digest and rejects bad hex or unset pin" {
@@ -34,7 +44,7 @@ test "verify_sha256 checks digest and rejects bad hex or unset pin" {
     assert !verify_pin(hello.view_of(), .UnsetPreAlpha)
 }
 
-test "install_path and plan_install follow install.sh paths and mark unpinned verification TodoRuntime" {
+test "install_path, daemon_install_path, and plan_install follow install.sh paths" {
     let h = x0x_base.places.Homes {
         home: "/Users/alice"
         appdata: "C:\\Users\\alice\\AppData\\Roaming"
@@ -43,8 +53,11 @@ test "install_path and plan_install follow install.sh paths and mark unpinned ve
         xdg_config: ""
     }
     assert install_path(.MacOs, h) == "/Users/alice/.local/bin/x0x"
+    assert daemon_install_path(.MacOs, h) == "/Users/alice/.local/bin/x0xd"
     assert install_path(.Linux, h) == "/Users/alice/.local/bin/x0x"
+    assert daemon_install_path(.Linux, h) == "/Users/alice/.local/bin/x0xd"
     assert install_path(.Windows, h) == "C:\\Users\\alice\\AppData\\Local\\x0x\\bin\\x0x.exe"
+    assert daemon_install_path(.Windows, h) == "C:\\Users\\alice\\AppData\\Local\\x0x\\bin\\x0xd.exe"
     assert install_path(.MacOs, x0x_base.places.Homes {}).is_empty()
     assert plan_install(pinned_release(), .MacOs, .Arm64, x0x_base.places.Homes {}).is_none()
 
@@ -61,27 +74,257 @@ test "install_path and plan_install follow install.sh paths and mark unpinned ve
         }
         assert sha_todo && manifest_todo
     }
+}
 
-    let pinned_spec = ReleaseSpec {
+priv struct FixtureStats {
+    hits: u64 = 0
+    health_had_auth: bool = false
+    verify_calls: u64 = 0
+}
+
+/// Loopback HTTP fixture server for end-to-end offline bootstrap tests.
+/// Serves release archive + manifest + sig + bare `/health` + bearer `/agent`,
+/// counting hits and recording any auth header leak on `/health`.
+priv layer FixtureReleaseEx(
+    archive_payload: Vec<u8>,
+    manifest_payload: Vec<u8>,
+    sig_payload: Vec<u8>,
+    move stats: std.sync.Shared<std.sync.Mutex<FixtureStats>>,
+): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/v0.67.2/x0x-macos-arm64.tar.gz", 1u32)?
+        b.add(http.Method.Get, "/v0.67.2/release-manifest.json", 2u32)?
+        b.add(http.Method.Get, "/v0.67.2/release-manifest.json.sig", 3u32)?
+        b.add(http.Method.Get, "/health", 4u32)?
+        b.add(http.Method.Get, "/agent", 5u32)?
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        stats.with_mutex({ mut st => st.hits += 1 })
+        let id = req.route_id()
+        if id == 1u32 {
+            return http.Outcome.Reply(http.Response.bytes(200u16, archive_payload.clone()))
+        }
+        if id == 2u32 {
+            return http.Outcome.Reply(http.Response.bytes(200u16, manifest_payload.clone()))
+        }
+        if id == 3u32 {
+            return http.Outcome.Reply(http.Response.bytes(200u16, sig_payload.clone()))
+        }
+        if id == 4u32 {
+            if req.header("Authorization").is_some() {
+                stats.with_mutex({ mut st => st.health_had_auth = true })
+            }
+            return http.Outcome.Reply(http.Response.text(200u16, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#))
+        }
+        if id == 5u32 {
+            if req.header("Authorization") != .Some("Bearer boot-test-tok") {
+                return http.Outcome.Reply(http.Response.status(401u16))
+            }
+            return http.Outcome.Reply(http.Response.text(200u16, r#"{"agent_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","machine_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#))
+        }
+        http.Outcome.Reply(http.Response.status(404u16))
+    }
+}
+
+/// Mock process runner that verifies `x0x --verify-release-manifest <manifest> <sig>`
+/// invocation arguments, scrubbed env, and readable staged files.
+priv layer MockVerifyProcess(
+    should_succeed: bool,
+    move stats: std.sync.Shared<std.sync.Mutex<FixtureStats>>,
+): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        stats.with_mutex({ mut st => st.verify_calls += 1 })
+        if cmd.args.len() != 3 || cmd.args[0] != "--verify-release-manifest" {
+            return std.sys.Output { status: std.sys.Exit.Code { code: 2u8 }, stdout: "", stderr: "bad args" }
+        }
+        // Confirm scrubbed env removed EVM_RPC_URL and SECRET_KEY.
+        if cmd.env is .Some(env_list) {
+            for kv in env_list {
+                if kv.starts_with("EVM_") || kv.starts_with("SECRET_KEY=") {
+                    return std.sys.Output { status: std.sys.Exit.Code { code: 3u8 }, stdout: "", stderr: "env not scrubbed" }
+                }
+            }
+        }
+        // Confirm both manifest and signature files actually exist on disk.
+        let m_ok = std.sys.Fs.exists(cmd.args[1]) ?? false
+        let s_ok = std.sys.Fs.exists(cmd.args[2]) ?? false
+        if !m_ok || !s_ok {
+            return std.sys.Output { status: std.sys.Exit.Code { code: 4u8 }, stdout: "", stderr: "missing manifest/sig" }
+        }
+        if should_succeed {
+            std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: "verified\n", stderr: "" }
+        } else {
+            std.sys.Output { status: std.sys.Exit.Code { code: 1u8 }, stdout: "", stderr: "invalid signature" }
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/test" }
+    fn pid() -> u32 { 1u32 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+priv fn make_test_spec(pin: ChecksumPin) -> ReleaseSpec {
+    ReleaseSpec {
         version: "0.67.2"
         repository: "saorsa-labs/x0x"
         verify_manifest_step: VERIFY_RELEASE_MANIFEST_STEP
         assets: [
-            AssetSpec {
-                os: .MacOs
-                arch: .Arm64
-                filename: "x0x-macos-arm64.tar.gz"
-                sha256: .Pinned("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
-            }
+            AssetSpec { os: .MacOs, arch: .Arm64, filename: "x0x-macos-arm64.tar.gz", sha256: pin.clone() }
         ]
     }
-    let pinned_plan = plan_install(pinned_spec, .MacOs, .Arm64, h)
-    assert pinned_plan.is_some()
-    if pinned_plan is .Some(p) {
-        let sha_ready = false
-        for st in p.steps {
-            if st.kind == .VerifySha256 && st.status == .Ready { sha_ready = true }
+}
+
+test "bootstrap e2e against loopback HTTP fixture: unset pin makes zero requests, wrong hash and malicious archives clean up, valid install succeeds and probes bare /health" {
+    let valid_tar = x0x_base.archive.build_ustar_gzip([
+        (x0x_base.archive.ArchiveEntry { path: "x0x", kind: .RegularFile, mode: 0x01EDu32, size: 7 }, str_bytes("x0x-cli"))
+        (x0x_base.archive.ArchiveEntry { path: "x0xd", kind: .RegularFile, mode: 0x01EDu32, size: 10 }, str_bytes("x0xd-daemn"))
+    ])
+    let valid_sha = std.enc.hex_32(std.crypto.sha256(valid_tar.view_of()))
+    let wrong_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+
+    let malicious_tar = x0x_base.archive.build_ustar_gzip([
+        (x0x_base.archive.ArchiveEntry { path: "x0x", kind: .RegularFile, mode: 0x01EDu32, size: 7 }, str_bytes("x0x-cli"))
+        (x0x_base.archive.ArchiveEntry { path: "evil", kind: .Symlink, mode: 0x01FFu32, size: 0 }, [])
+    ])
+    let malicious_sha = std.enc.hex_32(std.crypto.sha256(malicious_tar.view_of()))
+
+    let manifest_bytes = str_bytes(r#"{"version":"0.67.2"}"#)
+    let sig_bytes = str_bytes("mldsa65-sig-bytes")
+    let loopback_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let env_vars: Vec<(str, str)> = [("PATH", "/usr/bin"), ("EVM_RPC_URL", "https://evil"), ("SECRET_KEY", "0xdead")]
+
+    // 1..5: UnsetPreAlpha, wrong hash, success + bare /health, already installed, bad manifest sig.
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, http.WorkerLane.None, http.PipeLane.None, std.tasks.PoolTasks } {
+        let stats = std.sync.Shared.new_mutex<FixtureStats>(FixtureStats {})
+        defer std.sync.Shared.release_mutex(move stats)
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 0u16, drain_ms: 100u64 })?
+        defer handle.release()
+        let port = srv.port()
+        let base_url = "http://127.0.0.1:$port"
+        let h_cli = handle.share()
+        defer h_cli.release()
+
+        let cli_passed = scope {
+            let client_task = fork {
+                while !h_cli.is_ready() && !h_cli.is_done() {
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                }
+                let homes_a = x0x_base.places.Homes { home: "/home/unset" }
+                let proc_stats_ok = stats.share()
+                let ok1 = provide { MockVerifyProcess(true, move proc_stats_ok) } {
+                    let r_prod = try auto_install(.MacOs, .Arm64, homes_a.clone(), "", env_vars.clone())
+                    assert r_prod is .Err(.PinUnsetPreAlpha)
+                    let r_unset = try run_install_pipeline(
+                        make_test_spec(.UnsetPreAlpha), .MacOs, .Arm64, homes_a, "", base_url, loopback_cfg, .LoopbackTestOnly, env_vars.clone(), "u1",
+                    )
+                    assert r_unset is .Err(.PinUnsetPreAlpha)
+                    assert stats.with_mutex({ mut st => st.hits }) == 0u64
+
+                    // 2. Wrong hash => HashMismatch, staging cleaned up, nothing installed.
+                    let homes_b = x0x_base.places.Homes { home: "/home/wronghash" }
+                    let r_hash = try run_install_pipeline(
+                        make_test_spec(.Pinned(wrong_sha.clone())), .MacOs, .Arm64, homes_b.clone(), "", base_url, loopback_cfg, .LoopbackTestOnly, env_vars.clone(), "h1",
+                    )
+                    assert r_hash is .Err(.HashMismatch)
+                    assert !(std.sys.Fs.exists("/home/wronghash/.local/bin/x0x") ?? true)
+                    assert !(std.sys.Fs.exists("/home/wronghash/.local/bin/.x0x-stage-h1") ?? true)
+
+                    // 3. Success path => downloads over loopback, verifies sha256, extracts, runs
+                    //    x0x --verify-release-manifest, installs x0x + x0xd, and probes bare /health.
+                    let homes_ok = x0x_base.places.Homes { home: "/home/ok" }
+                    let _: Option<()> = try std.sys.Fs.make_dir_all("/home/ok/x0x-data")
+                    let _: Option<()> = try std.sys.write_text("/home/ok/x0x-data/api.port", "127.0.0.1:$port\n")
+                    let _: Option<()> = try std.sys.write_text("/home/ok/x0x-data/api-token", "boot-test-tok\n")
+                    let inst_res = try run_install_pipeline(
+                        make_test_spec(.Pinned(valid_sha.clone())), .MacOs, .Arm64, homes_ok.clone(), "/home/ok/x0x-data", base_url, loopback_cfg, .LoopbackTestOnly, env_vars.clone(), "ok1",
+                    )
+                    assert inst_res.is_ok()
+                    if inst_res is .Ok(installed) {
+                        assert installed.version == "0.67.2"
+                        assert installed.x0x_path == "/home/ok/.local/bin/x0x"
+                        assert installed.x0xd_path == "/home/ok/.local/bin/x0xd"
+                        assert installed.sha256 == valid_sha
+                        assert installed.daemon_healthy
+                    }
+                    assert !stats.with_mutex({ mut st => st.health_had_auth })
+                    assert stats.with_mutex({ mut st => st.verify_calls }) == 1u64
+                    assert (std.sys.Fs.read_text("/home/ok/.local/bin/x0x") ?? "") == "x0x-cli"
+                    assert (std.sys.Fs.read_text("/home/ok/.local/bin/x0xd") ?? "") == "x0xd-daemn"
+                    assert !(std.sys.Fs.exists("/home/ok/.local/bin/.x0x-stage-ok1") ?? true)
+
+                    // 4. Existing install => refused without overwriting.
+                    let r_dup = try run_install_pipeline(
+                        make_test_spec(.Pinned(valid_sha.clone())), .MacOs, .Arm64, homes_ok, "", base_url, loopback_cfg, .LoopbackTestOnly, env_vars.clone(), "dup",
+                    )
+                    assert r_dup is .Err(.AlreadyInstalled(_))
+                    true
+                }
+
+                // 5. Manifest signature verification failure => refused and nothing installed.
+                let homes_bad_sig = x0x_base.places.Homes { home: "/home/badsig" }
+                let proc_stats_bad = stats.share()
+                let ok2 = provide { MockVerifyProcess(false, move proc_stats_bad) } {
+                    let r_sig = try run_install_pipeline(
+                        make_test_spec(.Pinned(valid_sha.clone())), .MacOs, .Arm64, homes_bad_sig, "", base_url, loopback_cfg, .LoopbackTestOnly, env_vars.clone(), "s1",
+                    )
+                    assert r_sig is .Err(.ManifestVerifyFailed(_))
+                    assert !(std.sys.Fs.exists("/home/badsig/.local/bin/x0x") ?? true)
+                    assert !(std.sys.Fs.exists("/home/badsig/.local/bin/.x0x-stage-s1") ?? true)
+                    true
+                }
+
+                h_cli.shutdown()
+                ok1 && ok2
+            }
+
+            let ex_stats = stats.share()
+            provide { FixtureReleaseEx(valid_tar.clone(), manifest_bytes.clone(), sig_bytes.clone(), move ex_stats), http.Ticker.None, http.SseHub.None } {
+                let _: Option<()> = try srv.run()
+            }
+            std.tasks.Task.join_ok(move client_task)
         }
-        assert sha_ready
+        assert cli_passed
+    }
+
+    // 6. Malicious archive (symlink even with matching SHA-256) => ArchiveInvalid, cleaned up, nothing installed.
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, http.WorkerLane.None, http.PipeLane.None, std.tasks.PoolTasks } {
+        let stats = std.sync.Shared.new_mutex<FixtureStats>(FixtureStats {})
+        defer std.sync.Shared.release_mutex(move stats)
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 0u16, drain_ms: 100u64 })?
+        defer handle.release()
+        let port = srv.port()
+        let base_url = "http://127.0.0.1:$port"
+        let h_cli = handle.share()
+        defer h_cli.release()
+
+        let mal_passed = scope {
+            let client_task = fork {
+                while !h_cli.is_ready() && !h_cli.is_done() {
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                }
+                let homes_mal = x0x_base.places.Homes { home: "/home/mal" }
+                let proc_stats = stats.share()
+                let ok = provide { MockVerifyProcess(true, move proc_stats) } {
+                    let r_mal = try run_install_pipeline(
+                        make_test_spec(.Pinned(malicious_sha.clone())), .MacOs, .Arm64, homes_mal, "", base_url, loopback_cfg, .LoopbackTestOnly, env_vars.clone(), "m1",
+                    )
+                    assert r_mal is .Err(.ArchiveInvalid(x0x_base.archive.ArchiveError.SpecialEntryKind))
+                    assert !(std.sys.Fs.exists("/home/mal/.local/bin/x0x") ?? true)
+                    assert !(std.sys.Fs.exists("/home/mal/.local/bin/.x0x-stage-m1") ?? true)
+                    assert stats.with_mutex({ mut st => st.verify_calls }) == 0u64
+                    true
+                }
+                h_cli.shutdown()
+                ok
+            }
+
+            let ex_stats = stats.share()
+            provide { FixtureReleaseEx(malicious_tar, manifest_bytes, sig_bytes, move ex_stats), http.Ticker.None, http.SseHub.None } {
+                let _: Option<()> = try srv.run()
+            }
+            std.tasks.Task.join_ok(move client_task)
+        }
+        assert mal_passed
     }
 }

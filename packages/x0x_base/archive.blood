@@ -1,6 +1,17 @@
-/// Fail-closed archive path, entry, size-cap, and collision validator
-/// (zip-slip, symlinks, special files, mode bits, Windows reserved names,
-/// trailing dots/spaces, case-insensitive collisions, and checked byte caps).
+/// Fail-closed archive path, entry, size-cap, collision validator, and pure-Blood
+/// two-pass USTAR `.tar.gz` / Central-Directory `.zip` extractor.
+///
+/// Safety invariants:
+/// - ASCII-only safe relative paths (blocks non-ASCII / Unicode case-fold collisions).
+/// - Rejects absolute paths, backslashes, colons/drive prefixes, `..`/`.` components,
+///   Windows-illegal characters (`< > " | ? *`), control chars, trailing dots/spaces,
+///   Windows reserved DOS device names, case-insensitive collisions, and file/dir prefix clashes.
+/// - Two-pass pure-Blood extraction (never shells out to system `tar` or `unzip`):
+///   Pass 1 maps every entry to `ArchiveEntry` and runs `validate_archive_with_limits`
+///   (rejecting symlinks, hardlinks, special files, PAX/sparse headers, and over-budget archives).
+///   Pass 2 enforces live decompressed byte caps + CRC-32 and writes only `RegularFile`/`Directory`
+///   with fixed safe modes (`0755` executables, `0644` regular files), exclusive create (`CreateNew`),
+///   and symlink-free parent checks.
 namespace x0x_base.archive
 
 pub const MODE_SETUID: u32 = 0x0800u32
@@ -10,6 +21,11 @@ pub const MODE_SPECIAL_BITS: u32 = 0x0E00u32
 pub const MODE_FILE_TYPE_MASK: u32 = 0xF000u32
 pub const MODE_TYPE_REG: u32 = 0x8000u32
 pub const MODE_TYPE_DIR: u32 = 0x4000u32
+pub const MODE_TYPE_SYMLINK: u32 = 0xA000u32
+
+pub const SAFE_DIR_MODE: u32 = 0x01EDu32   // 0o755
+pub const SAFE_EXEC_MODE: u32 = 0x01EDu32  // 0o755
+pub const SAFE_FILE_MODE: u32 = 0x01A4u32  // 0o644
 
 pub const DEFAULT_MAX_ENTRIES: u64 = 4096
 pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 268_435_456   // 256 MiB
@@ -23,6 +39,12 @@ pub struct ArchiveLimits {
 }
 
 pub const DEFAULT_LIMITS: ArchiveLimits = ArchiveLimits {}
+
+@derive(Copy, Eq, Show)
+pub enum ArchiveFormat {
+    TarGz
+    Zip
+}
 
 @derive(Copy, Eq, Show)
 pub enum EntryKind {
@@ -52,6 +74,8 @@ pub enum ArchiveError {
     DriveLetter
     ParentTraversal
     ControlCharacter
+    NonAsciiPath
+    IllegalCharacter
     EmptyComponent
     TrailingDotOrSpace
     ReservedDeviceName
@@ -62,6 +86,14 @@ pub enum ArchiveError {
     TotalSizeTooLarge
     SizeOverflow
     CaseInsensitiveCollision
+    PathPrefixConflict
+    UnsupportedArchiveFormat
+    MalformedArchive
+    DecompressionFailed
+    CrcMismatch
+    DestinationExists
+    SymlinkParent
+    IoError
 }
 
 priv fn ascii_upper_byte(b: u8) -> u8 {
@@ -72,8 +104,13 @@ priv fn ascii_lower_byte(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
 }
 
+priv fn is_windows_illegal_char(b: u8) -> bool {
+    b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*'
+}
+
 /// Checks if a path component's stem (before the first '.', ignoring trailing spaces,
-/// case-insensitive) is a Windows reserved DOS device name: CON, PRN, AUX, NUL, COM1..COM9, LPT1..LPT9.
+/// case-insensitive) is a Windows reserved DOS device name:
+/// CON, PRN, AUX, NUL, COM1..COM9, LPT1..LPT9, CONIN$, CONOUT$.
 pub fn is_windows_reserved_name(component: str) -> bool {
     let stem_end = component.len()
     for i in 0..component.len() {
@@ -104,6 +141,31 @@ pub fn is_windows_reserved_name(component: str) -> bool {
             if a == 'C' && b == 'O' && c == 'M' { return true }
             if a == 'L' && b == 'P' && c == 'T' { return true }
         }
+        return false
+    }
+    if stem_end == 6 {
+        let b0 = ascii_upper_byte(component.byte(0))
+        let b1 = ascii_upper_byte(component.byte(1))
+        let b2 = ascii_upper_byte(component.byte(2))
+        let b3 = ascii_upper_byte(component.byte(3))
+        let b4 = ascii_upper_byte(component.byte(4))
+        let b5 = component.byte(5)
+        if b0 == 'C' && b1 == 'O' && b2 == 'N' && b3 == 'I' && b4 == 'N' && b5 == '$' {
+            return true
+        }
+        return false
+    }
+    if stem_end == 7 {
+        let b0 = ascii_upper_byte(component.byte(0))
+        let b1 = ascii_upper_byte(component.byte(1))
+        let b2 = ascii_upper_byte(component.byte(2))
+        let b3 = ascii_upper_byte(component.byte(3))
+        let b4 = ascii_upper_byte(component.byte(4))
+        let b5 = ascii_upper_byte(component.byte(5))
+        let b6 = component.byte(6)
+        if b0 == 'C' && b1 == 'O' && b2 == 'N' && b3 == 'O' && b4 == 'U' && b5 == 'T' && b6 == '$' {
+            return true
+        }
     }
     false
 }
@@ -113,8 +175,10 @@ priv fn check_path(path: str, allow_trailing_slash: bool) fails { ArchiveError }
 
     for i in 0..path.len() {
         let b = path.byte(i)
+        if b >= 0x80u8 { fail ArchiveError.NonAsciiPath }
         if b < 0x20u8 || b == 0x7Fu8 { fail ArchiveError.ControlCharacter }
         if b == 92u8 { fail ArchiveError.BackslashSeparator }
+        if is_windows_illegal_char(b) { fail ArchiveError.IllegalCharacter }
     }
 
     if path.byte(0) == 47u8 { fail ArchiveError.AbsolutePath }
@@ -193,8 +257,8 @@ pub fn is_safe_entry(entry: ArchiveEntry) -> bool {
     (try validate_entry(entry)).is_ok()
 }
 
-/// Normalizes an already-validated archive path to ASCII lowercase with any trailing '/'
-/// stripped, for cross-platform case-insensitive collision detection.
+/// Normalizes an already-validated ASCII archive path to lowercase with any trailing '/'
+/// stripped, for cross-platform case-insensitive collision and prefix-clash detection.
 priv fn canonical_collision_key(path: str) -> str {
     let end = path.len()
     if end > 1 && path.byte(end - 1) == 47u8 {
@@ -212,17 +276,37 @@ priv fn canonical_collision_key(path: str) -> str {
 /// - per-entry path, kind, mode, and uncompressed size cap (`limits.max_entry_bytes`)
 /// - checked-addition total uncompressed size cap (`limits.max_total_bytes`)
 /// - case-insensitive path collision rejection across all entries
+/// - file/directory prefix clash rejection (e.g., file `a` plus `a/b` in either order)
 pub fn validate_archive_with_limits(entries: Vec<ArchiveEntry>, limits: ArchiveLimits) -> u64 fails { ArchiveError } {
     if entries.len() > limits.max_entries {
         fail ArchiveError.TooManyEntries
     }
     let seen = std.BTreeSet.new<str>()
+    let file_paths = std.BTreeSet.new<str>()
+    let dir_prefixes = std.BTreeSet.new<str>()
     let total: u64 = 0
     for e in entries {
         validate_entry_with_limits(e, limits)?
         let key = canonical_collision_key(e.path)
         if seen.contains(key) {
             fail ArchiveError.CaseInsensitiveCollision
+        }
+        // Check every ancestor prefix against previously seen regular files.
+        for i in 0..key.len() {
+            if key.byte(i) == 47u8 {
+                let prefix_v: view str = key[0..i]
+                let prefix = "$prefix_v"
+                if file_paths.contains(prefix) {
+                    fail ArchiveError.PathPrefixConflict
+                }
+                let _ = dir_prefixes.insert(move prefix)
+            }
+        }
+        if e.kind == .RegularFile {
+            if dir_prefixes.contains(key) {
+                fail ArchiveError.PathPrefixConflict
+            }
+            let _ = file_paths.insert(key.clone())
         }
         let _ = seen.insert(move key)
         let next_total = try { std.u64.checked_add(total, e.size)? } catch {
@@ -242,4 +326,803 @@ pub fn validate_archive(entries: Vec<ArchiveEntry>) -> u64 fails { ArchiveError 
 
 pub fn is_safe_archive(entries: Vec<ArchiveEntry>) -> bool {
     (try validate_archive(entries)).is_ok()
+}
+
+// ============================================================================
+// Pure-Blood USTAR `.tar.gz` and Central-Directory `.zip` inspection & extraction
+// ============================================================================
+
+priv fn ends_with_ascii_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if ascii_lower_byte(s.byte(off + i)) != ascii_lower_byte(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Detects archive format from a filename extension (`.tar.gz`, `.tgz`, `.zip`).
+pub fn detect_format(filename: str) -> Option<ArchiveFormat> {
+    if ends_with_ascii_ci(filename, ".tar.gz") || ends_with_ascii_ci(filename, ".tgz") {
+        return .Some(.TarGz)
+    }
+    if ends_with_ascii_ci(filename, ".zip") {
+        return .Some(.Zip)
+    }
+    .None
+}
+
+/// Detects archive format from leading magic bytes (`1F 8B` for gzip, `50 4B 03 04`/`05 06` for zip).
+pub fn detect_format_bytes(data: [u8]) -> Option<ArchiveFormat> {
+    if data.len >= 2 && data[0] == 0x1Fu8 && data[1] == 0x8Bu8 {
+        return .Some(.TarGz)
+    }
+    if data.len >= 4 && data[0] == 0x50u8 && data[1] == 0x4Bu8
+        && ((data[2] == 0x03u8 && data[3] == 0x04u8) || (data[2] == 0x05u8 && data[3] == 0x06u8))
+    {
+        return .Some(.Zip)
+    }
+    .None
+}
+
+priv fn read_u16_le(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8u32)
+        | (data[at + 2].to_u32() << 16u32)
+        | (data[at + 3].to_u32() << 24u32)
+}
+
+priv fn push_u16_le(mut buf: std.bytes.Bytes, v: u16) {
+    buf.push_byte((v & 0xFFu16).to_u8())
+    buf.push_byte(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut buf: std.bytes.Bytes, v: u32) {
+    buf.push_byte((v & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn parse_nul_string(data: [u8], start: u64, len: u64) -> str fails { ArchiveError } {
+    let end = start
+    let limit = start + len
+    while end < limit && data[end] != 0u8 {
+        end += 1
+    }
+    let slice: [u8] = data[start..end]
+    try { std.bytes.to_str(slice)? } catch {
+        _ => fail ArchiveError.MalformedArchive
+    }
+}
+
+priv fn parse_octal_u64(data: [u8], start: u64, len: u64) -> u64 fails { ArchiveError } {
+    if len == 0 { fail ArchiveError.MalformedArchive }
+    // Refuse GNU base-256 high-bit binary numbers fail-closed.
+    if (data[start] & 0x80u8) != 0u8 {
+        fail ArchiveError.MalformedArchive
+    }
+    let i = start
+    let end = start + len
+    while i < end && (data[i] == ' ' || data[i] == 0u8) {
+        i += 1
+    }
+    let digits_seen = false
+    let acc: u64 = 0
+    while i < end && data[i] != 0u8 && data[i] != ' ' {
+        let b = data[i]
+        if b < '0' || b > '7' {
+            fail ArchiveError.MalformedArchive
+        }
+        let mul = try { std.u64.checked_mul(acc, 8u64)? } catch {
+            std.Overflow {} => fail ArchiveError.SizeOverflow
+        }
+        acc = try { std.u64.checked_add(mul, (b - '0').to_u64())? } catch {
+            std.Overflow {} => fail ArchiveError.SizeOverflow
+        }
+        digits_seen = true
+        i += 1
+    }
+    while i < end {
+        if data[i] != 0u8 && data[i] != ' ' {
+            fail ArchiveError.MalformedArchive
+        }
+        i += 1
+    }
+    if !digits_seen { 0u64 } else { acc }
+}
+
+priv fn is_zero_block(data: [u8], at: u64) -> bool {
+    for i in 0..512u64 {
+        if data[at + i] != 0u8 { return false }
+    }
+    true
+}
+
+priv fn verify_tar_checksum(data: [u8], at: u64) -> bool {
+    let expected = match try parse_octal_u64(data, at + 148, 8) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    let sum: u64 = 0
+    for i in 0..512u64 {
+        let b = if i >= 148 && i < 156 { 32u8 } else { data[at + i] }
+        sum += b.to_u64()
+    }
+    sum == expected
+}
+
+priv struct TarSpan {
+    entry: ArchiveEntry
+    data_offset: u64
+    data_len: u64
+}
+
+priv fn max_decompressed_tar_cap(limits: ArchiveLimits) -> u64 {
+    // Allow header (512B) + worst-case padding (511B) per entry + 2 EOF blocks (1024B).
+    let per_entry_overhead = match try std.u64.checked_mul(limits.max_entries, 1024u64) {
+        .Ok(v) => v
+        .Err(_) => 1_073_741_824u64
+    }
+    let with_eof = match try std.u64.checked_add(per_entry_overhead, 2048u64) {
+        .Ok(v) => v
+        .Err(_) => 1_073_741_824u64
+    }
+    match try std.u64.checked_add(limits.max_total_bytes, with_eof) {
+        .Ok(v) => v
+        .Err(_) => 1_073_741_824u64
+    }
+}
+
+priv fn parse_tar_gz(archive_bytes: [u8], limits: ArchiveLimits) -> (Vec<u8>, Vec<TarSpan>) fails { ArchiveError } {
+    let max_tar = max_decompressed_tar_cap(limits)
+    let raw = try { std.compress.gzip.decompress(archive_bytes, max_tar)? } catch {
+        std.compress.gzip.Error.OutputTooLarge => fail ArchiveError.TotalSizeTooLarge
+        _ => fail ArchiveError.DecompressionFailed
+    }
+    let data = raw.view_of()
+    if (data.len % 512) != 0 {
+        fail ArchiveError.MalformedArchive
+    }
+    let spans: Vec<TarSpan> = []
+    let entries: Vec<ArchiveEntry> = []
+    let pos: u64 = 0
+    while pos + 512 <= data.len {
+        if is_zero_block(data, pos) {
+            break
+        }
+        if !verify_tar_checksum(data, pos) {
+            fail ArchiveError.MalformedArchive
+        }
+        let name = parse_nul_string(data, pos, 100)?
+        let mode_u64 = parse_octal_u64(data, pos + 100, 8)?
+        let size = parse_octal_u64(data, pos + 124, 12)?
+        let typeflag = data[pos + 156]
+        let magic = parse_nul_string(data, pos + 257, 6) ?? ""
+        let prefix = if magic.starts_with("ustar") {
+            parse_nul_string(data, pos + 345, 155)?
+        } else {
+            ""
+        }
+        let full_path = if prefix.is_empty() { move name } else { "$prefix/$name" }
+        let kind = if typeflag == 0u8 || typeflag == '0' {
+            EntryKind.RegularFile
+        } else if typeflag == '5' {
+            EntryKind.Directory
+        } else if typeflag == '2' {
+            EntryKind.Symlink
+        } else if typeflag == '1' {
+            EntryKind.HardLink
+        } else if typeflag == '3' {
+            EntryKind.CharDevice
+        } else if typeflag == '4' {
+            EntryKind.BlockDevice
+        } else if typeflag == '6' {
+            EntryKind.Fifo
+        } else {
+            // PAX ('x', 'g'), GNU long ('L', 'K'), sparse ('S'), and unknown flags are rejected fail-closed.
+            EntryKind.Special
+        }
+        let entry = ArchiveEntry {
+            path: move full_path
+            kind
+            mode: (mode_u64 & 0xFFFFu64).to_u32()
+            size
+        }
+        let data_offset = pos + 512
+        let padded = match try std.u64.checked_add(size, 511u64) {
+            .Ok(v) => (v / 512u64) * 512u64
+            .Err(_) => fail ArchiveError.SizeOverflow
+        }
+        let next_pos = match try std.u64.checked_add(data_offset, padded) {
+            .Ok(v) => v
+            .Err(_) => fail ArchiveError.SizeOverflow
+        }
+        if next_pos > data.len {
+            fail ArchiveError.MalformedArchive
+        }
+        if entries.len() >= limits.max_entries {
+            fail ArchiveError.TooManyEntries
+        }
+        entries.push(entry.clone())
+        spans.push(TarSpan {
+            entry: move entry
+            data_offset
+            data_len: size
+        })
+        pos = next_pos
+    }
+    let _ = validate_archive_with_limits(entries, limits)?
+    (move raw, move spans)
+}
+
+priv struct ZipRecord {
+    entry: ArchiveEntry
+    method: u16
+    crc32: u32
+    comp_size: u64
+    uncomp_size: u64
+    data_offset: u64
+}
+
+priv fn find_zip_eocd(data: [u8]) -> u64 fails { ArchiveError } {
+    if data.len < 22 {
+        fail ArchiveError.MalformedArchive
+    }
+    let max_back = std.num.min(data.len - 22, 65_535u64)
+    let start_pos = data.len - 22
+    let step: u64 = 0
+    while step <= max_back {
+        let pos = start_pos - step
+        if read_u32_le(data, pos) == 0x06054B50u32 {
+            let comment_len = read_u16_le(data, pos + 20).to_u64()
+            if pos + 22 + comment_len == data.len {
+                return pos
+            }
+        }
+        step += 1
+    }
+    fail ArchiveError.MalformedArchive
+}
+
+priv fn parse_zip_records(data: [u8], limits: ArchiveLimits) -> Vec<ZipRecord> fails { ArchiveError } {
+    let eocd = find_zip_eocd(data)?
+    let disk_num = read_u16_le(data, eocd + 4)
+    let cd_disk = read_u16_le(data, eocd + 6)
+    let disk_entries = read_u16_le(data, eocd + 8).to_u64()
+    let total_entries = read_u16_le(data, eocd + 10).to_u64()
+    let cd_size = read_u32_le(data, eocd + 12).to_u64()
+    let cd_offset = read_u32_le(data, eocd + 16).to_u64()
+
+    if disk_num != 0u16 || cd_disk != 0u16 || disk_entries != total_entries {
+        fail ArchiveError.MalformedArchive
+    }
+    if total_entries > limits.max_entries {
+        fail ArchiveError.TooManyEntries
+    }
+    let cd_end = match try std.u64.checked_add(cd_offset, cd_size) {
+        .Ok(v) => v
+        .Err(_) => fail ArchiveError.SizeOverflow
+    }
+    if cd_end > eocd {
+        fail ArchiveError.MalformedArchive
+    }
+
+    let records: Vec<ZipRecord> = []
+    let entries: Vec<ArchiveEntry> = []
+    let pos = cd_offset
+    for _ in 0..total_entries {
+        if pos + 46 > cd_end || read_u32_le(data, pos) != 0x02014B50u32 {
+            fail ArchiveError.MalformedArchive
+        }
+        let version_made_by = read_u16_le(data, pos + 4)
+        let flags = read_u16_le(data, pos + 8)
+        let method = read_u16_le(data, pos + 10)
+        let crc32 = read_u32_le(data, pos + 16)
+        let comp_u32 = read_u32_le(data, pos + 20)
+        let uncomp_u32 = read_u32_le(data, pos + 24)
+        let name_len = read_u16_le(data, pos + 28).to_u64()
+        let extra_len = read_u16_le(data, pos + 30).to_u64()
+        let comment_len = read_u16_le(data, pos + 32).to_u64()
+        let ext_attrs = read_u32_le(data, pos + 38)
+        let local_offset = read_u32_le(data, pos + 42).to_u64()
+
+        // Refuse encrypted entries, unsupported methods, and ZIP64 0xFFFFFFFF sentinels.
+        if (flags & 0x0001u16) != 0u16 {
+            fail ArchiveError.MalformedArchive
+        }
+        if method != 0u16 && method != 8u16 {
+            fail ArchiveError.MalformedArchive
+        }
+        if comp_u32 == 0xFFFFFFFFu32 || uncomp_u32 == 0xFFFFFFFFu32 {
+            fail ArchiveError.EntryTooLarge
+        }
+        let comp_size = comp_u32.to_u64()
+        let uncomp_size = uncomp_u32.to_u64()
+
+        let header_end = pos + 46 + name_len + extra_len + comment_len
+        if header_end > cd_end {
+            fail ArchiveError.MalformedArchive
+        }
+        let name_slice: [u8] = data[(pos + 46)..(pos + 46 + name_len)]
+        let path = try { std.bytes.to_str(name_slice)? } catch {
+            _ => fail ArchiveError.MalformedArchive
+        }
+
+        // Cross-check Local File Header against Central Directory to defeat parser differentials.
+        if local_offset + 30 > cd_offset || read_u32_le(data, local_offset) != 0x04034B50u32 {
+            fail ArchiveError.MalformedArchive
+        }
+        let lfh_method = read_u16_le(data, local_offset + 8)
+        let lfh_name_len = read_u16_le(data, local_offset + 26).to_u64()
+        let lfh_extra_len = read_u16_le(data, local_offset + 28).to_u64()
+        if lfh_method != method || lfh_name_len != name_len {
+            fail ArchiveError.MalformedArchive
+        }
+        let data_offset = local_offset + 30 + lfh_name_len + lfh_extra_len
+        let data_end = match try std.u64.checked_add(data_offset, comp_size) {
+            .Ok(v) => v
+            .Err(_) => fail ArchiveError.SizeOverflow
+        }
+        if data_end > cd_offset {
+            fail ArchiveError.MalformedArchive
+        }
+        for i in 0..name_len {
+            if data[local_offset + 30 + i] != data[pos + 46 + i] {
+                fail ArchiveError.MalformedArchive
+            }
+        }
+
+        let is_unix = (version_made_by >> 8u16) == 3u16
+        let unix_mode = ext_attrs >> 16u32
+        let has_trailing_slash = !path.is_empty() && path.byte(path.len() - 1) == '/'
+        let (kind, mode) = if is_unix && unix_mode != 0u32 {
+            let ftype = unix_mode & MODE_FILE_TYPE_MASK
+            if ftype == MODE_TYPE_SYMLINK {
+                (EntryKind.Symlink, unix_mode)
+            } else if ftype == MODE_TYPE_DIR {
+                (EntryKind.Directory, unix_mode)
+            } else if ftype == MODE_TYPE_REG || ftype == 0u32 {
+                if has_trailing_slash {
+                    (EntryKind.Directory, unix_mode)
+                } else {
+                    (EntryKind.RegularFile, unix_mode)
+                }
+            } else if ftype == 0x2000u32 {
+                (EntryKind.CharDevice, unix_mode)
+            } else if ftype == 0x6000u32 {
+                (EntryKind.BlockDevice, unix_mode)
+            } else if ftype == 0x1000u32 {
+                (EntryKind.Fifo, unix_mode)
+            } else {
+                (EntryKind.Special, unix_mode)
+            }
+        } else if has_trailing_slash || (ext_attrs & 0x10u32) != 0u32 {
+            (EntryKind.Directory, SAFE_DIR_MODE)
+        } else {
+            (EntryKind.RegularFile, SAFE_FILE_MODE)
+        }
+
+        let entry = ArchiveEntry {
+            path: move path
+            kind
+            mode
+            size: uncomp_size
+        }
+        entries.push(entry.clone())
+        records.push(ZipRecord {
+            entry: move entry
+            method
+            crc32
+            comp_size
+            uncomp_size
+            data_offset
+        })
+        pos = header_end
+    }
+    let _ = validate_archive_with_limits(entries, limits)?
+    move records
+}
+
+priv fn inflate_zip_record(
+    data: [u8],
+    rec: ZipRecord,
+    max_entry_bytes: u64,
+    remaining_total: u64,
+) -> Vec<u8> fails { ArchiveError } {
+    let cap = std.num.min(max_entry_bytes, remaining_total)
+    let comp_slice: [u8] = data[rec.data_offset..(rec.data_offset + rec.comp_size)]
+    let plain: Vec<u8> = if rec.method == 0u16 {
+        if rec.comp_size != rec.uncomp_size {
+            fail ArchiveError.MalformedArchive
+        }
+        if rec.comp_size > cap {
+            fail ArchiveError.TotalSizeTooLarge
+        }
+        let b = std.bytes.Bytes.with_capacity(rec.comp_size)
+        b.push_bytes(comp_slice)
+        b.into_vec()
+    } else {
+        let opts = std.compress.deflate.Options { max_out: cap }
+        try { std.compress.deflate.inflate(comp_slice, opts)? } catch {
+            std.compress.deflate.Error.OutputTooLarge => {
+                if cap < max_entry_bytes {
+                    fail ArchiveError.TotalSizeTooLarge
+                } else {
+                    fail ArchiveError.EntryTooLarge
+                }
+            }
+            _ => fail ArchiveError.DecompressionFailed
+        }
+    }
+    if plain.len() != rec.uncomp_size {
+        fail ArchiveError.MalformedArchive
+    }
+    if std.hash.crc32(plain.view_of()) != rec.crc32 {
+        fail ArchiveError.CrcMismatch
+    }
+    move plain
+}
+
+/// Validates an archive buffer completely in memory (Pass 1 + decompression/CRC bounds)
+/// without writing anything to disk.
+pub fn inspect_archive_bytes(
+    format: ArchiveFormat,
+    archive_bytes: [u8],
+    limits: ArchiveLimits = DEFAULT_LIMITS,
+) -> Vec<ArchiveEntry> fails { ArchiveError } {
+    match format {
+        .TarGz => {
+            let (_, spans) = parse_tar_gz(archive_bytes, limits)?
+            let out: Vec<ArchiveEntry> = []
+            for sp in spans {
+                out.push(sp.entry.clone())
+            }
+            move out
+        }
+        .Zip => {
+            let records = parse_zip_records(archive_bytes, limits)?
+            let out: Vec<ArchiveEntry> = []
+            let total: u64 = 0
+            for rec in records {
+                if rec.entry.kind == .RegularFile {
+                    let rem = limits.max_total_bytes - total
+                    let plain = inflate_zip_record(archive_bytes, rec.clone(), limits.max_entry_bytes, rem)?
+                    total += plain.len()
+                }
+                out.push(rec.entry.clone())
+            }
+            move out
+        }
+    }
+}
+
+priv fn safe_file_mode(entry_mode: u32) -> u32 {
+    if (entry_mode & 0x0049u32) != 0u32 { SAFE_EXEC_MODE } else { SAFE_FILE_MODE }
+}
+
+/// Ensures `dest_root` exists (creating parent directories if needed) and is a real directory
+/// (never a symlink).
+priv fn ensure_dest_root(dest_root: str) needs { std.sys.Fs } fails { ArchiveError } {
+    match try std.sys.Fs.lstat(dest_root) {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                fail ArchiveError.SymlinkParent
+            }
+            if st.kind != std.sys.FileKind.Dir {
+                fail ArchiveError.PathPrefixConflict
+            }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            try { std.sys.Fs.make_dir_all(dest_root)? } catch {
+                _ => fail ArchiveError.IoError
+            }
+            let st = try { std.sys.Fs.lstat(dest_root)? } catch {
+                _ => fail ArchiveError.IoError
+            }
+            if st.kind == std.sys.FileKind.Symlink {
+                fail ArchiveError.SymlinkParent
+            }
+            if st.kind != std.sys.FileKind.Dir {
+                fail ArchiveError.PathPrefixConflict
+            }
+        }
+        .Err(_) => fail ArchiveError.IoError
+    }
+}
+
+/// Ensures `dir_path` exists and is a real directory (never a symlink).
+priv fn ensure_real_dir(dir_path: str) needs { std.sys.Fs } fails { ArchiveError } {
+    match try std.sys.Fs.lstat(dir_path) {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                fail ArchiveError.SymlinkParent
+            }
+            if st.kind != std.sys.FileKind.Dir {
+                fail ArchiveError.PathPrefixConflict
+            }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            try { std.sys.Fs.create_dir_mode(dir_path, SAFE_DIR_MODE)? } catch {
+                _ => fail ArchiveError.IoError
+            }
+        }
+        .Err(_) => fail ArchiveError.IoError
+    }
+}
+
+/// Ensures every directory component under `dest_root` for relative `rel_path` exists and
+/// is a real directory (never traverses or creates through a symlink).
+priv fn ensure_parent_dirs_nofollow(dest_root: str, rel_path: str, is_dir_entry: bool) needs { std.sys.Fs } fails { ArchiveError } {
+    ensure_dest_root(dest_root)?
+    let end = rel_path.len()
+    if end > 0 && rel_path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let cur = dest_root.clone()
+    let start: u64 = 0
+    for i in 0..=end {
+        let at_end = i == end
+        if at_end || rel_path.byte(i) == '/' {
+            if at_end && !is_dir_entry {
+                break
+            }
+            let seg: view str = rel_path[start..i]
+            cur = std.path.join(cur, "$seg")
+            ensure_real_dir(cur)?
+            start = i + 1
+        }
+    }
+}
+
+/// Writes a regular file exclusively (`CreateNew`, never following symlinks, fixed safe mode).
+priv fn write_file_exclusive(full_path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { ArchiveError } {
+    let os_path = std.path.OsPath.from_str(full_path)
+    let fd = try { std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.CreateNew, mode)? } catch {
+        std.sys.IoError { kind: .Exists, .. } => fail ArchiveError.DestinationExists
+        _ => fail ArchiveError.IoError
+    }
+    let write_res = try std.sys.Fs.write_all(fd, data)
+    let close_res = try std.sys.Fs.close(move fd)
+    match write_res {
+        .Ok(_) => {}
+        .Err(_) => fail ArchiveError.IoError
+    }
+    match close_res {
+        .Ok(_) => {}
+        .Err(_) => fail ArchiveError.IoError
+    }
+}
+
+/// Two-pass pure-Blood archive extractor:
+/// Pass 1 parses all entries and validates paths, kinds, modes, collisions, prefix clashes,
+/// and size caps before touching disk.
+/// Pass 2 writes only `RegularFile` and `Directory` entries with fixed safe modes (`0755`/`0644`),
+/// exclusive file creation, symlink-free parent checks, and live decompression/CRC-32 checks.
+pub fn extract_archive_bytes(
+    format: ArchiveFormat,
+    archive_bytes: [u8],
+    dest_dir: str,
+    limits: ArchiveLimits = DEFAULT_LIMITS,
+) -> Vec<ArchiveEntry> needs { std.sys.Fs } fails { ArchiveError } {
+    if dest_dir.trim().is_empty() {
+        fail ArchiveError.EmptyPath
+    }
+    match format {
+        .TarGz => {
+            let (raw, spans) = parse_tar_gz(archive_bytes, limits)?
+            let tar_bytes = raw.view_of()
+            ensure_dest_root(dest_dir)?
+            let out: Vec<ArchiveEntry> = []
+            for sp in spans {
+                match sp.entry.kind {
+                    .Directory => {
+                        ensure_parent_dirs_nofollow(dest_dir, sp.entry.path, true)?
+                    }
+                    .RegularFile => {
+                        ensure_parent_dirs_nofollow(dest_dir, sp.entry.path, false)?
+                        let full = std.path.join(dest_dir, sp.entry.path)
+                        let slice: [u8] = tar_bytes[sp.data_offset..(sp.data_offset + sp.data_len)]
+                        write_file_exclusive(full, slice, safe_file_mode(sp.entry.mode))?
+                    }
+                    _ => fail ArchiveError.SpecialEntryKind
+                }
+                out.push(sp.entry.clone())
+            }
+            move out
+        }
+        .Zip => {
+            let records = parse_zip_records(archive_bytes, limits)?
+            ensure_dest_root(dest_dir)?
+            let out: Vec<ArchiveEntry> = []
+            let total: u64 = 0
+            for rec in records {
+                match rec.entry.kind {
+                    .Directory => {
+                        ensure_parent_dirs_nofollow(dest_dir, rec.entry.path, true)?
+                    }
+                    .RegularFile => {
+                        let rem = limits.max_total_bytes - total
+                        let plain = inflate_zip_record(archive_bytes, rec.clone(), limits.max_entry_bytes, rem)?
+                        total += plain.len()
+                        ensure_parent_dirs_nofollow(dest_dir, rec.entry.path, false)?
+                        let full = std.path.join(dest_dir, rec.entry.path)
+                        write_file_exclusive(full, plain.view_of(), safe_file_mode(rec.entry.mode))?
+                    }
+                    _ => fail ArchiveError.SpecialEntryKind
+                }
+                out.push(rec.entry.clone())
+            }
+            move out
+        }
+    }
+}
+
+// ============================================================================
+// Pure-Blood USTAR `.tar.gz` and `.zip` builders (for offline fixture tests)
+// ============================================================================
+
+priv fn write_octal_field(mut hdr: std.bytes.Bytes, offset: u64, width: u64, val: u64) {
+    let digits = width - 1
+    let v = val
+    let i = digits
+    while i > 0 {
+        i -= 1
+        hdr.set(offset + i, 48u8 + (v & 7u64).to_u8())
+        v = v >> 3u64
+    }
+    hdr.set(offset + digits, 0u8)
+}
+
+/// Builds a USTAR `.tar.gz` archive in pure Blood (supports regular files, dirs, and symlinks
+/// so both positive and negative security tests can generate real archives offline).
+pub fn build_ustar_gzip(items: Vec<(ArchiveEntry, Vec<u8>)>) -> Vec<u8> {
+    let tar_buf = std.bytes.Bytes.new()
+    for pair in items {
+        let (entry, content) = pair
+        let hdr = std.bytes.Bytes.zeroed(512)
+        let name_len = std.num.min(entry.path.len(), 100u64)
+        for i in 0..name_len {
+            hdr.set(i, entry.path.byte(i))
+        }
+        write_octal_field(mut hdr, 100, 8, entry.mode.to_u64())
+        write_octal_field(mut hdr, 108, 8, 0u64)
+        write_octal_field(mut hdr, 116, 8, 0u64)
+        let file_size = if entry.kind == .RegularFile { content.len() } else { 0u64 }
+        write_octal_field(mut hdr, 124, 12, file_size)
+        write_octal_field(mut hdr, 136, 12, 0u64)
+        for i in 148..156u64 {
+            hdr.set(i, 32u8)
+        }
+        let tf: u8 = match entry.kind {
+            .RegularFile => '0'
+            .Directory => '5'
+            .Symlink => '2'
+            .HardLink => '1'
+            .CharDevice => '3'
+            .BlockDevice => '4'
+            .Fifo => '6'
+            .Special => 'x'
+        }
+        hdr.set(156, tf)
+        // USTAR magic + version
+        let magic = "ustar"
+        for i in 0..5u64 { hdr.set(257 + i, magic.byte(i)) }
+        hdr.set(262, 0u8)
+        hdr.set(263, '0')
+        hdr.set(264, '0')
+        let sum: u64 = 0
+        for i in 0..512u64 {
+            sum += hdr.byte(i).to_u64()
+        }
+        write_octal_field(mut hdr, 148, 7, sum)
+        hdr.set(155, 32u8)
+
+        tar_buf.push_bytes(hdr.view_of())
+        if file_size > 0 {
+            tar_buf.push_bytes(content.view_of())
+            let rem = file_size % 512
+            if rem != 0 {
+                let pad = std.bytes.Bytes.zeroed(512 - rem)
+                tar_buf.push_bytes(pad.view_of())
+            }
+        }
+    }
+    let eof = std.bytes.Bytes.zeroed(1024)
+    tar_buf.push_bytes(eof.view_of())
+    std.compress.gzip.compress(tar_buf.view_of())
+}
+
+/// Builds a `.zip` archive in pure Blood (Stored or Deflated, with Unix external_attrs so
+/// symlinks, modes, and directories can be tested faithfully offline).
+pub fn build_zip(items: Vec<(ArchiveEntry, Vec<u8>)>, deflate: bool = true) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let cd = std.bytes.Bytes.new()
+    let count: u16 = 0u16
+
+    for pair in items {
+        let (entry, content) = pair
+        let local_offset = out.len().to_u32()
+        let plain = if entry.kind == .RegularFile { content.view_of() } else { [] }
+        let crc = std.hash.crc32(plain)
+        let comp: Vec<u8> = if deflate && plain.len > 0 {
+            std.compress.deflate.deflate(plain)
+        } else {
+            let b = std.bytes.Bytes.with_capacity(plain.len)
+            b.push_bytes(plain)
+            b.into_vec()
+        }
+        let method: u16 = if deflate && plain.len > 0 { 8u16 } else { 0u16 }
+        let name_len = entry.path.len().to_u16()
+
+        // Local File Header
+        push_u32_le(mut out, 0x04034B50u32)
+        push_u16_le(mut out, 20u16)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, method)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 0u16)
+        push_u32_le(mut out, crc)
+        push_u32_le(mut out, comp.len().to_u32())
+        push_u32_le(mut out, plain.len.to_u32())
+        push_u16_le(mut out, name_len)
+        push_u16_le(mut out, 0u16)
+        out.push_str(entry.path)
+        out.push_bytes(comp.view_of())
+
+        // Central Directory Header
+        let unix_ftype: u32 = match entry.kind {
+            .RegularFile => MODE_TYPE_REG
+            .Directory => MODE_TYPE_DIR
+            .Symlink => MODE_TYPE_SYMLINK
+            .CharDevice => 0x2000u32
+            .BlockDevice => 0x6000u32
+            .Fifo => 0x1000u32
+            _ => 0xC000u32
+        }
+        let ext_mode = ((unix_ftype | (entry.mode & 0x0FFFu32)) << 16u32)
+            | (if entry.kind == .Directory { 0x10u32 } else { 0u32 })
+
+        push_u32_le(mut cd, 0x02014B50u32)
+        push_u16_le(mut cd, (3u16 << 8u16) | 20u16) // Unix made-by
+        push_u16_le(mut cd, 20u16)
+        push_u16_le(mut cd, 0u16)
+        push_u16_le(mut cd, method)
+        push_u16_le(mut cd, 0u16)
+        push_u16_le(mut cd, 0u16)
+        push_u32_le(mut cd, crc)
+        push_u32_le(mut cd, comp.len().to_u32())
+        push_u32_le(mut cd, plain.len.to_u32())
+        push_u16_le(mut cd, name_len)
+        push_u16_le(mut cd, 0u16)
+        push_u16_le(mut cd, 0u16)
+        push_u16_le(mut cd, 0u16)
+        push_u16_le(mut cd, 0u16)
+        push_u32_le(mut cd, ext_mode)
+        push_u32_le(mut cd, local_offset)
+        cd.push_str(entry.path)
+        count += 1u16
+    }
+
+    let cd_offset = out.len().to_u32()
+    let cd_size = cd.len().to_u32()
+    out.push_bytes(cd.view_of())
+
+    // End of Central Directory
+    push_u32_le(mut out, 0x06054B50u32)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, count)
+    push_u16_le(mut out, count)
+    push_u32_le(mut out, cd_size)
+    push_u32_le(mut out, cd_offset)
+    push_u16_le(mut out, 0u16)
+
+    out.into_vec()
 }
