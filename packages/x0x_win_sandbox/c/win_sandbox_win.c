@@ -22,8 +22,9 @@
  *   UNC/device paths, forward slashes, ADS (`:`), trailing dots/spaces, reserved DOS
  *   names, and MAX_PATH overflows.
  * - Pre-creates `<data>\home\AppData\Local\Packages\<profile>\AC\Temp` inside the private
- *   data dir (reparse-checked and protected-DACL'd, when within MAX_PATH) because Windows
- *   rewrites AppContainer/LPAC `LOCALAPPDATA` to `...\AC` and `TEMP`/`TMP` to `...\AC\Temp`.
+ *   data dir (long-path-safe via `\\?\` up to 512 WCHARs, reparse-checked against the data
+ *   root and protected-DACL'd, failing closed if even the extended limit is exceeded) because
+ *   Windows rewrites AppContainer/LPAC `LOCALAPPDATA` to `...\AC` and `TEMP`/`TMP` to `...\AC\Temp`.
  * - `CreateProcessW` with `EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED |
  *   CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW`, `bInheritHandles = TRUE` with
  *   `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` containing ONLY the 3 stdio handles (`NUL` stdin,
@@ -131,6 +132,7 @@ _Static_assert((X0X_DATA_PKG_ACCESS & (WRITE_DAC | WRITE_OWNER)) == 0u,
                "Data dir package SID must never receive WRITE_DAC or WRITE_OWNER");
 
 #define X0X_MAX_PATH_CHARS      259u
+#define X0X_MAX_EXT_PATH_CHARS  512u
 #define X0X_MAX_ROOT_DIR_CHARS  220u
 #define X0X_MAX_PROBE_PARENT    150u
 #define X0X_MAX_PROFILE_CHARS   64u
@@ -596,17 +598,60 @@ static bool validate_profile_name_w(const WCHAR *name)
     return true;
 }
 
-static bool join_win_paths_w(const WCHAR *base, const WCHAR *child, WCHAR *out, size_t out_cap)
+static bool join_win_paths_limit_w(
+    const WCHAR *base,
+    const WCHAR *child,
+    size_t max_chars,
+    WCHAR *out,
+    size_t out_cap)
 {
     size_t blen = wcslen(base);
     size_t clen = wcslen(child);
-    if (blen + 1u + clen >= out_cap || blen + 1u + clen > X0X_MAX_PATH_CHARS) {
+    if (blen + 1u + clen >= out_cap || blen + 1u + clen > max_chars) {
         return false;
     }
     memcpy(out, base, blen * sizeof(WCHAR));
     out[blen] = L'\\';
     memcpy(out + blen + 1u, child, (clen + 1u) * sizeof(WCHAR));
     return true;
+}
+
+static bool join_win_paths_w(const WCHAR *base, const WCHAR *child, WCHAR *out, size_t out_cap)
+{
+    return join_win_paths_limit_w(base, child, X0X_MAX_PATH_CHARS, out, out_cap);
+}
+
+/* Returns `dos_path` directly when within MAX_PATH (`<= X0X_MAX_PATH_CHARS`), or formats
+ * an extended-length Win32 path (`\\?\X:\...`) into `ext_buf` when in
+ * `(X0X_MAX_PATH_CHARS, X0X_MAX_EXT_PATH_CHARS]`. Input MUST already be a validated
+ * drive-rooted DOS path (`X:\...`, no `/`, `.`, or `..`). */
+static const WCHAR *select_win_api_path_w(
+    const WCHAR *dos_path,
+    WCHAR *ext_buf,
+    size_t ext_cap)
+{
+    if (dos_path == NULL) {
+        return NULL;
+    }
+    size_t len = wcslen(dos_path);
+    if (len < 4u || len > X0X_MAX_EXT_PATH_CHARS) {
+        return NULL;
+    }
+    if (len <= X0X_MAX_PATH_CHARS) {
+        return dos_path;
+    }
+    if (!is_ascii_alpha_w(dos_path[0]) || dos_path[1] != L':' || dos_path[2] != L'\\') {
+        return NULL;
+    }
+    if (len + 5u > ext_cap) {
+        return NULL;
+    }
+    ext_buf[0] = L'\\';
+    ext_buf[1] = L'\\';
+    ext_buf[2] = L'?';
+    ext_buf[3] = L'\\';
+    memcpy(ext_buf + 4u, dos_path, (len + 1u) * sizeof(WCHAR));
+    return ext_buf;
 }
 
 static bool path_is_equal_or_under_ci_w(const WCHAR *child, const WCHAR *root)
@@ -627,9 +672,13 @@ static bool path_is_equal_or_under_ci_w(const WCHAR *child, const WCHAR *root)
 /* ---------------------------------------------------------------------------
  * Reparse-point refusal & handle-based final path verification
  * --------------------------------------------------------------------------- */
-static bool get_final_dos_path_w(HANDLE h, WCHAR *out_path, size_t out_cap)
+static bool get_final_dos_path_limit_w(
+    HANDLE h,
+    WCHAR *out_path,
+    size_t out_cap,
+    size_t max_chars)
 {
-    WCHAR raw[520];
+    WCHAR raw[X0X_MAX_EXT_PATH_CHARS + 16u];
     DWORD n = GetFinalPathNameByHandleW(h, raw, (DWORD)(sizeof(raw) / sizeof(raw[0])),
                                         FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
     if (n == 0u || n >= (DWORD)(sizeof(raw) / sizeof(raw[0]))) {
@@ -641,7 +690,7 @@ static bool get_final_dos_path_w(HANDLE h, WCHAR *out_path, size_t out_cap)
     }
     const WCHAR *dos = raw + 4u;
     size_t dlen = wcslen(dos);
-    if (dlen < 4u || dlen >= out_cap || dlen > X0X_MAX_PATH_CHARS) {
+    if (dlen < 4u || dlen >= out_cap || dlen > max_chars || dlen > X0X_MAX_EXT_PATH_CHARS) {
         return false;
     }
     if (!is_ascii_alpha_w(dos[0]) || dos[1] != L':' || dos[2] != L'\\') {
@@ -653,19 +702,27 @@ static bool get_final_dos_path_w(HANDLE h, WCHAR *out_path, size_t out_cap)
 
 /* Verifies that EVERY existing component along `path` (from `X:\<comp1>` to leaf)
  * is NOT a reparse point (refusing symlinks, junctions, and mount points). */
-static int32_t check_components_no_reparse_w(const WCHAR *path, bool require_all_exist)
+static int32_t check_components_no_reparse_limit_w(
+    const WCHAR *path,
+    bool require_all_exist,
+    size_t max_chars)
 {
     size_t len = wcslen(path);
-    WCHAR prefix[X0X_MAX_PATH_CHARS + 2u];
-    if (len < 4u || len > X0X_MAX_PATH_CHARS) {
+    WCHAR prefix[X0X_MAX_EXT_PATH_CHARS + 2u];
+    WCHAR ext_buf[X0X_MAX_EXT_PATH_CHARS + 8u];
+    if (len < 4u || len > max_chars || len > X0X_MAX_EXT_PATH_CHARS) {
         return X0X_WIN_ERR_UNSAFE_PATH;
     }
     for (size_t i = 3u; i <= len; ++i) {
         if (i == len || path[i] == L'\\') {
             memcpy(prefix, path, i * sizeof(WCHAR));
             prefix[i] = L'\0';
+            const WCHAR *api_prefix = select_win_api_path_w(prefix, ext_buf, sizeof(ext_buf) / sizeof(ext_buf[0]));
+            if (api_prefix == NULL) {
+                return X0X_WIN_ERR_UNSAFE_PATH;
+            }
             HANDLE h = CreateFileW(
-                prefix,
+                api_prefix,
                 FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 NULL,
@@ -697,12 +754,18 @@ static int32_t check_components_no_reparse_w(const WCHAR *path, bool require_all
     return 0;
 }
 
-static int32_t open_verified_handle_w(
+static int32_t check_components_no_reparse_w(const WCHAR *path, bool require_all_exist)
+{
+    return check_components_no_reparse_limit_w(path, require_all_exist, X0X_MAX_PATH_CHARS);
+}
+
+static int32_t open_verified_handle_limit_w(
     const WCHAR *path,
     DWORD desired_access,
     bool expect_dir,
     bool refuse_hardlinks,
     const WCHAR *required_root_final, /* NULL to skip containment check */
+    size_t max_final_chars,
     HANDLE *out_handle,
     WCHAR *out_final,
     size_t out_final_cap,
@@ -712,12 +775,17 @@ static int32_t open_verified_handle_w(
     if (out_winerr != NULL) {
         *out_winerr = ERROR_SUCCESS;
     }
+    WCHAR ext_buf[X0X_MAX_EXT_PATH_CHARS + 8u];
+    const WCHAR *api_path = select_win_api_path_w(path, ext_buf, sizeof(ext_buf) / sizeof(ext_buf[0]));
+    if (api_path == NULL) {
+        return X0X_WIN_ERR_UNSAFE_PATH;
+    }
     DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT;
     if (expect_dir) {
         flags |= FILE_FLAG_BACKUP_SEMANTICS;
     }
     HANDLE h = CreateFileW(
-        path,
+        api_path,
         desired_access | FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         NULL,
@@ -752,8 +820,8 @@ static int32_t open_verified_handle_w(
         CloseHandle(h);
         return X0X_WIN_ERR_HARDLINK;
     }
-    WCHAR final_buf[X0X_MAX_PATH_CHARS + 2u];
-    if (!get_final_dos_path_w(h, final_buf, sizeof(final_buf) / sizeof(final_buf[0]))) {
+    WCHAR final_buf[X0X_MAX_EXT_PATH_CHARS + 2u];
+    if (!get_final_dos_path_limit_w(h, final_buf, sizeof(final_buf) / sizeof(final_buf[0]), max_final_chars)) {
         DWORD e = GetLastError();
         CloseHandle(h);
         if (out_winerr != NULL) {
@@ -777,28 +845,60 @@ static int32_t open_verified_handle_w(
     return 0;
 }
 
-static int32_t ensure_dir_no_reparse_w(
+static int32_t open_verified_handle_w(
+    const WCHAR *path,
+    DWORD desired_access,
+    bool expect_dir,
+    bool refuse_hardlinks,
+    const WCHAR *required_root_final, /* NULL to skip containment check */
+    HANDLE *out_handle,
+    WCHAR *out_final,
+    size_t out_final_cap,
+    DWORD *out_winerr)
+{
+    return open_verified_handle_limit_w(
+        path, desired_access, expect_dir, refuse_hardlinks, required_root_final,
+        X0X_MAX_PATH_CHARS, out_handle, out_final, out_final_cap, out_winerr);
+}
+
+static int32_t ensure_dir_no_reparse_limit_w(
     const WCHAR *path,
     const WCHAR *required_root_final,
+    size_t max_chars,
     WCHAR *out_final,
     size_t out_final_cap)
 {
-    int32_t rc = check_components_no_reparse_w(path, false);
+    int32_t rc = check_components_no_reparse_limit_w(path, false, max_chars);
     if (rc != 0) {
         return rc;
     }
-    if (!CreateDirectoryW(path, NULL)) {
+    WCHAR ext_buf[X0X_MAX_EXT_PATH_CHARS + 8u];
+    const WCHAR *api_path = select_win_api_path_w(path, ext_buf, sizeof(ext_buf) / sizeof(ext_buf[0]));
+    if (api_path == NULL) {
+        return X0X_WIN_ERR_UNSAFE_PATH;
+    }
+    if (!CreateDirectoryW(api_path, NULL)) {
         DWORD e = GetLastError();
         if (e != ERROR_ALREADY_EXISTS) {
             return X0X_WIN_ERR_IO;
         }
     }
     HANDLE h = INVALID_HANDLE_VALUE;
-    rc = open_verified_handle_w(path, 0u, true, false, required_root_final, &h, out_final, out_final_cap, NULL);
+    rc = open_verified_handle_limit_w(
+        path, 0u, true, false, required_root_final, max_chars, &h, out_final, out_final_cap, NULL);
     if (h != INVALID_HANDLE_VALUE) {
         CloseHandle(h);
     }
     return rc;
+}
+
+static int32_t ensure_dir_no_reparse_w(
+    const WCHAR *path,
+    const WCHAR *required_root_final,
+    WCHAR *out_final,
+    size_t out_final_cap)
+{
+    return ensure_dir_no_reparse_limit_w(path, required_root_final, X0X_MAX_PATH_CHARS, out_final, out_final_cap);
 }
 
 /* ---------------------------------------------------------------------------
@@ -918,19 +1018,24 @@ static int32_t validate_tree_no_reparse_w(
     (*node_count)++;
 
     HANDLE hDir = INVALID_HANDLE_VALUE;
-    int32_t rc = open_verified_handle_w(
-        dir_path, 0u, true, false, root_final, &hDir, NULL, 0u, out_winerr);
+    int32_t rc = open_verified_handle_limit_w(
+        dir_path, 0u, true, false, root_final, X0X_MAX_EXT_PATH_CHARS, &hDir, NULL, 0u, out_winerr);
     if (rc != 0) {
         return rc;
     }
     CloseHandle(hDir);
 
-    WCHAR pattern[X0X_MAX_PATH_CHARS + 4u];
-    if (!join_win_paths_w(dir_path, L"*", pattern, sizeof(pattern) / sizeof(pattern[0]))) {
+    WCHAR pattern[X0X_MAX_EXT_PATH_CHARS + 4u];
+    WCHAR ext_pattern[X0X_MAX_EXT_PATH_CHARS + 8u];
+    if (!join_win_paths_limit_w(dir_path, L"*", X0X_MAX_EXT_PATH_CHARS, pattern, sizeof(pattern) / sizeof(pattern[0]))) {
+        return X0X_WIN_ERR_UNSAFE_PATH;
+    }
+    const WCHAR *api_pattern = select_win_api_path_w(pattern, ext_pattern, sizeof(ext_pattern) / sizeof(ext_pattern[0]));
+    if (api_pattern == NULL) {
         return X0X_WIN_ERR_UNSAFE_PATH;
     }
     WIN32_FIND_DATAW fd;
-    HANDLE hFind = FindFirstFileW(pattern, &fd);
+    HANDLE hFind = FindFirstFileW(api_pattern, &fd);
     if (hFind == INVALID_HANDLE_VALUE) {
         DWORD e = GetLastError();
         if (e == ERROR_FILE_NOT_FOUND) {
@@ -951,8 +1056,8 @@ static int32_t validate_tree_no_reparse_w(
             result = X0X_WIN_ERR_REPARSE_POINT;
             break;
         }
-        WCHAR child[X0X_MAX_PATH_CHARS + 2u];
-        if (!join_win_paths_w(dir_path, fd.cFileName, child, sizeof(child) / sizeof(child[0]))) {
+        WCHAR child[X0X_MAX_EXT_PATH_CHARS + 2u];
+        if (!join_win_paths_limit_w(dir_path, fd.cFileName, X0X_MAX_EXT_PATH_CHARS, child, sizeof(child) / sizeof(child[0]))) {
             result = X0X_WIN_ERR_UNSAFE_PATH;
             break;
         }
@@ -969,8 +1074,8 @@ static int32_t validate_tree_no_reparse_w(
             }
             (*node_count)++;
             HANDLE hFile = INVALID_HANDLE_VALUE;
-            result = open_verified_handle_w(
-                child, 0u, false, true, root_final, &hFile, NULL, 0u, out_winerr);
+            result = open_verified_handle_limit_w(
+                child, 0u, false, true, root_final, X0X_MAX_EXT_PATH_CHARS, &hFile, NULL, 0u, out_winerr);
             if (result != 0) {
                 break;
             }
@@ -1008,8 +1113,8 @@ static int32_t apply_tree_dacl_w(
     (*node_count)++;
 
     HANDLE hDir = INVALID_HANDLE_VALUE;
-    int32_t rc = open_verified_handle_w(
-        dir_path, READ_CONTROL | WRITE_DAC, true, false, root_final, &hDir, NULL, 0u, out_winerr);
+    int32_t rc = open_verified_handle_limit_w(
+        dir_path, READ_CONTROL | WRITE_DAC, true, false, root_final, X0X_MAX_EXT_PATH_CHARS, &hDir, NULL, 0u, out_winerr);
     if (rc != 0) {
         return rc;
     }
@@ -1022,12 +1127,17 @@ static int32_t apply_tree_dacl_w(
         return X0X_WIN_ERR_ACL_FAILED;
     }
 
-    WCHAR pattern[X0X_MAX_PATH_CHARS + 4u];
-    if (!join_win_paths_w(dir_path, L"*", pattern, sizeof(pattern) / sizeof(pattern[0]))) {
+    WCHAR pattern[X0X_MAX_EXT_PATH_CHARS + 4u];
+    WCHAR ext_pattern[X0X_MAX_EXT_PATH_CHARS + 8u];
+    if (!join_win_paths_limit_w(dir_path, L"*", X0X_MAX_EXT_PATH_CHARS, pattern, sizeof(pattern) / sizeof(pattern[0]))) {
+        return X0X_WIN_ERR_UNSAFE_PATH;
+    }
+    const WCHAR *api_pattern = select_win_api_path_w(pattern, ext_pattern, sizeof(ext_pattern) / sizeof(ext_pattern[0]));
+    if (api_pattern == NULL) {
         return X0X_WIN_ERR_UNSAFE_PATH;
     }
     WIN32_FIND_DATAW fd;
-    HANDLE hFind = FindFirstFileW(pattern, &fd);
+    HANDLE hFind = FindFirstFileW(api_pattern, &fd);
     if (hFind == INVALID_HANDLE_VALUE) {
         DWORD e = GetLastError();
         if (e == ERROR_FILE_NOT_FOUND) {
@@ -1048,8 +1158,8 @@ static int32_t apply_tree_dacl_w(
             result = X0X_WIN_ERR_REPARSE_POINT;
             break;
         }
-        WCHAR child[X0X_MAX_PATH_CHARS + 2u];
-        if (!join_win_paths_w(dir_path, fd.cFileName, child, sizeof(child) / sizeof(child[0]))) {
+        WCHAR child[X0X_MAX_EXT_PATH_CHARS + 2u];
+        if (!join_win_paths_limit_w(dir_path, fd.cFileName, X0X_MAX_EXT_PATH_CHARS, child, sizeof(child) / sizeof(child[0]))) {
             result = X0X_WIN_ERR_UNSAFE_PATH;
             break;
         }
@@ -1067,8 +1177,8 @@ static int32_t apply_tree_dacl_w(
             }
             (*node_count)++;
             HANDLE hFile = INVALID_HANDLE_VALUE;
-            result = open_verified_handle_w(
-                child, READ_CONTROL | WRITE_DAC, false, true, root_final, &hFile, NULL, 0u, out_winerr);
+            result = open_verified_handle_limit_w(
+                child, READ_CONTROL | WRITE_DAC, false, true, root_final, X0X_MAX_EXT_PATH_CHARS, &hFile, NULL, 0u, out_winerr);
             if (result != 0) {
                 break;
             }
@@ -1210,10 +1320,16 @@ static bool env_append(WCHAR *buf, size_t cap, size_t *pos, const WCHAR *key, co
 
 /* Builds sorted case-insensitive Unicode environment block (double-NUL terminated)
  * with strictly allowlisted entries and zero inherited host secrets.
+ *
+ * Intentional lockstep mirror: MUST stay identical in ordered keys and constant values
+ * (`LANG`, `NO_COLOR`, `TERM`) to `packages/x0x_base/sandbox.blood:build_windows_child_env`
+ * (pinned by a cross-platform test in `packages/x0x_win_sandbox/win_sandbox_tests.blood` so
+ * `x0x_base` stays 100% FFI-free while C builds from kernel-verified final paths).
+ *
  * Note: Windows automatically rewrites LOCALAPPDATA to
  * `<data>\home\AppData\Local\Packages\<profile>\AC` and TEMP/TMP to `...\AC\Temp`
  * inside AppContainer/LPAC child processes; `spawn_internal_w` pre-creates `...\AC\Temp`
- * inside the private data directory when within MAX_PATH. */
+ * inside the private data directory (long-path-safe via `\\?\` up to 512 WCHARs). */
 static WCHAR *build_unicode_env_block(
     const WCHAR *sys_root,
     const WCHAR *home_dir,
@@ -1884,34 +2000,39 @@ static int32_t spawn_internal_w(
     }
 
     /* Pre-create <data>\home\AppData\Local\Packages\<profile>\AC\Temp inside the private data dir
-     * (reparse-checked against data_final, when within MAX_PATH) because Windows rewrites
-     * AppContainer/LPAC LOCALAPPDATA to ...\AC and TEMP/TMP to ...\AC\Temp. Created BEFORE
-     * tree validation and DACL setup so it is reparse-checked and receives the protected DACL. */
+     * (long-path-safe via `\\?\` up to X0X_MAX_EXT_PATH_CHARS, reparse-checked against data_final)
+     * because Windows rewrites AppContainer/LPAC LOCALAPPDATA to ...\AC and TEMP/TMP to ...\AC\Temp.
+     * Created BEFORE tree validation and DACL setup so it is reparse-checked and receives the
+     * protected DACL. Never silently skipped: fails closed if even the extended limit is exceeded. */
     {
-        WCHAR ac_pkgs[X0X_MAX_PATH_CHARS + 2u];
-        WCHAR ac_prof[X0X_MAX_PATH_CHARS + 2u];
-        WCHAR ac_dir[X0X_MAX_PATH_CHARS + 2u];
-        WCHAR ac_temp[X0X_MAX_PATH_CHARS + 2u];
-        if (join_win_paths_w(local_appdata_final, L"Packages", ac_pkgs, sizeof(ac_pkgs) / sizeof(ac_pkgs[0])) &&
-            join_win_paths_w(ac_pkgs, profile_w, ac_prof, sizeof(ac_prof) / sizeof(ac_prof[0])) &&
-            join_win_paths_w(ac_prof, L"AC", ac_dir, sizeof(ac_dir) / sizeof(ac_dir[0])) &&
-            join_win_paths_w(ac_dir, L"Temp", ac_temp, sizeof(ac_temp) / sizeof(ac_temp[0]))) {
-            int32_t ac_rc = ensure_dir_no_reparse_w(ac_pkgs, data_final, NULL, 0u);
-            if (ac_rc == 0) {
-                ac_rc = ensure_dir_no_reparse_w(ac_prof, data_final, NULL, 0u);
-            }
-            if (ac_rc == 0) {
-                ac_rc = ensure_dir_no_reparse_w(ac_dir, data_final, NULL, 0u);
-            }
-            if (ac_rc == 0) {
-                ac_rc = ensure_dir_no_reparse_w(ac_temp, data_final, NULL, 0u);
-            }
-            if (ac_rc != 0) {
-                write_diag_str("AppContainer AC\\Temp subdir failed creation or reparse-point check",
-                               diag_ptr, diag_len, diag_written_ptr, diag_written_len);
-                ret = ac_rc;
-                goto cleanup;
-            }
+        WCHAR ac_pkgs[X0X_MAX_EXT_PATH_CHARS + 2u];
+        WCHAR ac_prof[X0X_MAX_EXT_PATH_CHARS + 2u];
+        WCHAR ac_dir[X0X_MAX_EXT_PATH_CHARS + 2u];
+        WCHAR ac_temp[X0X_MAX_EXT_PATH_CHARS + 2u];
+        if (!join_win_paths_limit_w(local_appdata_final, L"Packages", X0X_MAX_EXT_PATH_CHARS, ac_pkgs, sizeof(ac_pkgs) / sizeof(ac_pkgs[0])) ||
+            !join_win_paths_limit_w(ac_pkgs, profile_w, X0X_MAX_EXT_PATH_CHARS, ac_prof, sizeof(ac_prof) / sizeof(ac_prof[0])) ||
+            !join_win_paths_limit_w(ac_prof, L"AC", X0X_MAX_EXT_PATH_CHARS, ac_dir, sizeof(ac_dir) / sizeof(ac_dir[0])) ||
+            !join_win_paths_limit_w(ac_dir, L"Temp", X0X_MAX_EXT_PATH_CHARS, ac_temp, sizeof(ac_temp) / sizeof(ac_temp[0]))) {
+            write_diag_str("AppContainer AC\\Temp path exceeds MAX_PATH / extended path limit",
+                           diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            ret = X0X_WIN_ERR_UNSAFE_PATH;
+            goto cleanup;
+        }
+        int32_t ac_rc = ensure_dir_no_reparse_limit_w(ac_pkgs, data_final, X0X_MAX_EXT_PATH_CHARS, NULL, 0u);
+        if (ac_rc == 0) {
+            ac_rc = ensure_dir_no_reparse_limit_w(ac_prof, data_final, X0X_MAX_EXT_PATH_CHARS, NULL, 0u);
+        }
+        if (ac_rc == 0) {
+            ac_rc = ensure_dir_no_reparse_limit_w(ac_dir, data_final, X0X_MAX_EXT_PATH_CHARS, NULL, 0u);
+        }
+        if (ac_rc == 0) {
+            ac_rc = ensure_dir_no_reparse_limit_w(ac_temp, data_final, X0X_MAX_EXT_PATH_CHARS, NULL, 0u);
+        }
+        if (ac_rc != 0) {
+            write_diag_str("AppContainer AC\\Temp subdir failed creation or reparse-point check",
+                           diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            ret = ac_rc;
+            goto cleanup;
         }
     }
 
@@ -2014,9 +2135,13 @@ static int32_t spawn_internal_w(
         goto cleanup;
     }
 
-    /* Create the 3 stdio handles NON-INHERITABLE first so concurrent spawns in the host
-     * process cannot inherit them during env/cmdline/attribute setup; inheritability is
-     * enabled strictly around the locked CreateProcessW call below and immediately closed. */
+    /* Create the 3 stdio handles NON-INHERITABLE first to keep the inheritability window
+     * as narrow as possible (enabled strictly around CreateProcessW below, with parent
+     * write ends closed immediately afterward). `g_spawn_inherit_lock` serializes concurrent
+     * spawns inside this shim only; unrelated host spawns via Blood's `std.sys` on other
+     * threads do not take this lock (our sandboxed child is still protected from foreign
+     * handles by `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, and the launcher detects completion
+     * via process exit rather than waiting for pipe EOF). */
     {
         SECURITY_ATTRIBUTES sa;
         memset(&sa, 0, sizeof(sa));
@@ -2131,7 +2256,8 @@ static int32_t spawn_internal_w(
         si.StartupInfo.hStdError = hStderrWrite;
         si.lpAttributeList = attr_list;
 
-        /* Narrow locked inheritability window strictly around HANDLE_LIST + CreateProcessW */
+        /* Narrow shim-locked inheritability window strictly around HANDLE_LIST + CreateProcessW
+         * (serializes shim spawns; unrelated host spawns outside the shim do not take this lock). */
         AcquireSRWLockExclusive(&g_spawn_inherit_lock);
         bool inh_ok =
             SetHandleInformation(hStdin, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) &&
@@ -2318,42 +2444,51 @@ static void remove_tree_no_reparse_w(const WCHAR *path, uint32_t depth)
     if (depth > X0X_MAX_TREE_DEPTH) {
         return;
     }
-    DWORD attrs = GetFileAttributesW(path);
+    WCHAR ext_path[X0X_MAX_EXT_PATH_CHARS + 8u];
+    const WCHAR *api_path = select_win_api_path_w(path, ext_path, sizeof(ext_path) / sizeof(ext_path[0]));
+    if (api_path == NULL) {
+        return;
+    }
+    DWORD attrs = GetFileAttributesW(api_path);
     if (attrs == INVALID_FILE_ATTRIBUTES) {
         return;
     }
     if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
         /* Never traverse into a reparse point during cleanup */
         if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
-            RemoveDirectoryW(path);
+            RemoveDirectoryW(api_path);
         } else {
-            DeleteFileW(path);
+            DeleteFileW(api_path);
         }
         return;
     }
     if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
-        SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL);
-        DeleteFileW(path);
+        SetFileAttributesW(api_path, FILE_ATTRIBUTE_NORMAL);
+        DeleteFileW(api_path);
         return;
     }
-    WCHAR pattern[X0X_MAX_PATH_CHARS + 4u];
-    if (join_win_paths_w(path, L"*", pattern, sizeof(pattern) / sizeof(pattern[0]))) {
-        WIN32_FIND_DATAW fd;
-        HANDLE hFind = FindFirstFileW(pattern, &fd);
-        if (hFind != INVALID_HANDLE_VALUE) {
-            do {
-                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
-                    continue;
-                }
-                WCHAR child[X0X_MAX_PATH_CHARS + 2u];
-                if (join_win_paths_w(path, fd.cFileName, child, sizeof(child) / sizeof(child[0]))) {
-                    remove_tree_no_reparse_w(child, depth + 1u);
-                }
-            } while (FindNextFileW(hFind, &fd));
-            FindClose(hFind);
+    WCHAR pattern[X0X_MAX_EXT_PATH_CHARS + 4u];
+    WCHAR ext_pattern[X0X_MAX_EXT_PATH_CHARS + 8u];
+    if (join_win_paths_limit_w(path, L"*", X0X_MAX_EXT_PATH_CHARS, pattern, sizeof(pattern) / sizeof(pattern[0]))) {
+        const WCHAR *api_pattern = select_win_api_path_w(pattern, ext_pattern, sizeof(ext_pattern) / sizeof(ext_pattern[0]));
+        if (api_pattern != NULL) {
+            WIN32_FIND_DATAW fd;
+            HANDLE hFind = FindFirstFileW(api_pattern, &fd);
+            if (hFind != INVALID_HANDLE_VALUE) {
+                do {
+                    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+                        continue;
+                    }
+                    WCHAR child[X0X_MAX_EXT_PATH_CHARS + 2u];
+                    if (join_win_paths_limit_w(path, fd.cFileName, X0X_MAX_EXT_PATH_CHARS, child, sizeof(child) / sizeof(child[0]))) {
+                        remove_tree_no_reparse_w(child, depth + 1u);
+                    }
+                } while (FindNextFileW(hFind, &fd));
+                FindClose(hFind);
+            }
         }
     }
-    RemoveDirectoryW(path);
+    RemoveDirectoryW(api_path);
 }
 
 static bool buf_contains_ascii(const uint8_t *buf, size_t len, const char *needle)
@@ -2639,7 +2774,10 @@ static int32_t run_canary_for_mode_w(
     result = 0;
 
 cleanup_profile:
-    /* Ephemeral probe profile MUST always be deleted */
+    /* Ephemeral probe profile MUST always be deleted on every normal and error path.
+     * Note: We intentionally do NOT sweep orphaned `x0x.probe.*` profiles via undocumented
+     * AppContainer registry enumeration because Windows provides no official enumeration API
+     * and registry sweeping risks racing concurrent probes or PID reuse. */
     (void)DeleteAppContainerProfile(profile);
     free(out_buf);
     free(err_buf);
