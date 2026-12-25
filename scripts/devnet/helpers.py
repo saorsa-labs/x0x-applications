@@ -305,13 +305,13 @@ def cmd_run_runner(runner_bin: str, spec_path: str, out_path: str, devnet_manife
         print("devnet-manifest.json missing evm.wallet_private_key", file=sys.stderr)
         return 1
 
-    # Scrub any inherited EVM_* overrides or unrelated wallet secrets before running.
+    # Scrub any inherited EVM_* overrides, X0X_HOME, or unrelated wallet secrets before running.
     child_env = {}
     for k, v in os.environ.items():
         ku = k.upper()
         if ku.startswith("EVM_") or ku.startswith("AUTONOMI_EVM_"):
             continue
-        if ku in ("SECRET_KEY", "AUTONOMI_WALLET_KEY", "X0X_API_TOKEN"):
+        if ku in ("SECRET_KEY", "AUTONOMI_WALLET_KEY", "X0X_API_TOKEN", "X0X_HOME"):
             continue
         child_env[k] = v
     child_env["X0X_DEVNET_PROOF_OPT_IN"] = "1"
@@ -364,6 +364,8 @@ REQUIRED_REPORT_BOOLS = (
     "reviewer_heartbeat_published",
     "reviewer_good_attestation_published",
     "consumer_discovered_trusted",
+    "consumer_auto_apply_eligible",
+    "saw_tampered_key_on_con",
     "installed_binary_sha256_matched",
     "duplicate_install_refused",
     "neg_tampered_sig_rejected",
@@ -371,11 +373,21 @@ REQUIRED_REPORT_BOOLS = (
     "neg_scam_blocked_by_wot",
     "neg_mainnet_devnet_manifest_refused",
     "neg_cross_writer_refused",
+    "neg_cross_writer_http_403",
     "neg_cross_writer_not_visible_on_con",
+    "neg_unconfirmed_attestation_and_heartbeat_no_write",
+    "neg_non_self_keyed_attestation_and_heartbeat_refused",
+    "neg_good_without_heartbeat_not_trusted",
+    "neg_wrong_digest_attestation_leaves_unranked",
+    "reviewer_ui_path_good_trusted",
+    "reviewer_dev_funded_good_excluded_auto_apply",
+    "reviewer_replace_good_with_scam_flagged",
     "toy_sandboxed_launch_ok",
     "toy_sandboxed_output_matched",
     "hostile_unsandboxed_control_ok",
     "hostile_sandboxed_denied_token_and_loopback",
+    "hostile_sandboxed_denied_home_marker_stat",
+    "hostile_sandboxed_denied_real_con_token_and_port",
     "crash_probe_recorded",
     "crash_history_warning_reported",
 )
@@ -389,7 +401,7 @@ def cmd_verify_report(report_path: str) -> int:
     failed = [k for k in REQUIRED_REPORT_BOOLS if report.get(k) is not True]
     if failed:
         print(
-            f"runner-report.json failed required Slice 5b assertions: {', '.join(failed)} "
+            f"runner-report.json failed required Slice 6a assertions: {', '.join(failed)} "
             f"(error={report.get('error')!r})",
             file=sys.stderr,
         )

@@ -27,8 +27,8 @@
 #   TOY_BIN            Path to prebuilt toy.hello binary (from Mac or built via BLOOD)
 #   HOSTILE_PROBE_BIN  Path to prebuilt hostile.probe binary (from Mac or built via BLOOD)
 #   APP_STORE_BIN      Optional packaged App Store binary to run in --picture mode against consumer
-#   GIT_SHA            Optional explicit git commit SHA to bind into summary.json (for no-.git exports)
-#   EVIDENCE_DIR       Output directory outside git (default: ~/x0x-review/app-store-gates/slice5b/devnet-evidence/<run-id>)
+#   GIT_SHA            Optional explicit 40-hex git commit SHA (validated & cross-checked vs .git)
+#   EVIDENCE_DIR       Output directory outside git (default: ~/x0x-review/app-store-gates/slice6a/devnet-evidence/<run-id>)
 #   SYNC_TIMEOUT_SECS  Catalog sync timeout in seconds (default: 90)
 set -euo pipefail
 
@@ -60,7 +60,26 @@ GIT_SHA="${GIT_SHA:-}"
 SYNC_TIMEOUT_SECS="${SYNC_TIMEOUT_SECS:-90}"
 
 RUN_ID="$(date -u +%Y%m%dt%H%M%Sz)-$$"
-EVIDENCE_BASE="${EVIDENCE_DIR:-$HOME/x0x-review/app-store-gates/slice5b/devnet-evidence/$RUN_ID}"
+EVIDENCE_BASE="${EVIDENCE_DIR:-$HOME/x0x-review/app-store-gates/slice6a/devnet-evidence/$RUN_ID}"
+
+# Validate GIT_SHA (Fable 6): resolve from git when unset, require exact 40 lowercase hex,
+# and cross-check against `git rev-parse HEAD` whenever .git exists.
+if [[ -z "$GIT_SHA" ]]; then
+  if [[ -e "$ROOT/.git" ]]; then
+    GIT_SHA="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)"
+  fi
+fi
+if [[ ! "$GIT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "ERROR: GIT_SHA must be a valid 40-character lowercase hex commit SHA (got '${GIT_SHA:-<empty>}')" >&2
+  exit 2
+fi
+if [[ -e "$ROOT/.git" ]]; then
+  HEAD_SHA="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)"
+  if [[ "$GIT_SHA" != "$HEAD_SHA" ]]; then
+    echo "ERROR: GIT_SHA='$GIT_SHA' does not match git rev-parse HEAD ('$HEAD_SHA')" >&2
+    exit 2
+  fi
+fi
 
 # Ensure evidence directory is outside this git checkout.
 case "$EVIDENCE_BASE" in
@@ -117,6 +136,7 @@ DEVNET_MANIFEST_SNAP=""
 REPORT_FILE="$EVIDENCE_BASE/runner-report.json"
 PROOF_EXIT=0
 CLEANUP_RAN=0
+REDACTION_OK=true
 
 stop_pgrp() {
   local pid="$1"
@@ -174,14 +194,25 @@ cleanup() {
   stop_pgrp "$DEVNET_PID" INT 15
 
   # 3. Copy and redact logs + runner-report.json into evidence BEFORE removing temp dirs.
+  # Fail closed (Fable 7): if redaction fails, DELETE any unredacted destination file and fail the run.
   # Bash 3.2 safe empty-array expansion under set -u.
   for name in devnet x0xd-dev x0xd-rev x0xd-con; do
     if [[ -f "$RUN_DIR/logs/$name.log" ]]; then
-      python3 "$HELPERS" redact-file "$RUN_DIR/logs/$name.log" "$EVIDENCE_BASE/$name.log" ${secret_files[@]+"${secret_files[@]}"} || true
+      if ! python3 "$HELPERS" redact-file "$RUN_DIR/logs/$name.log" "$EVIDENCE_BASE/$name.log" ${secret_files[@]+"${secret_files[@]}"}; then
+        rm -f "$EVIDENCE_BASE/$name.log"
+        REDACTION_OK=false
+        PROOF_EXIT=1
+        echo "ERROR: fail-closed redaction failed for $name.log; removed destination file" >&2
+      fi
     fi
   done
   if [[ -f "$REPORT_FILE" ]]; then
-    python3 "$HELPERS" redact-file "$REPORT_FILE" "$REPORT_FILE" ${secret_files[@]+"${secret_files[@]}"} || true
+    if ! python3 "$HELPERS" redact-file "$REPORT_FILE" "$REPORT_FILE" ${secret_files[@]+"${secret_files[@]}"}; then
+      rm -f "$REPORT_FILE"
+      REDACTION_OK=false
+      PROOF_EXIT=1
+      echo "ERROR: fail-closed redaction failed for runner-report.json; deleted unredacted report" >&2
+    fi
   fi
 
   # 4. Verify zero surviving recorded PIDs/PGIDs.
@@ -209,7 +240,7 @@ cleanup() {
   fi
 
   local teardown_ok=true
-  if (( ${#surviving[@]} > 0 || ports_ok != 0 )) || [[ "$temp_removed" != "true" ]]; then
+  if (( ${#surviving[@]} > 0 || ports_ok != 0 )) || [[ "$temp_removed" != "true" ]] || [[ "$REDACTION_OK" != "true" ]]; then
     teardown_ok=false
   fi
 
@@ -221,6 +252,7 @@ cleanup() {
   cat > "$EVIDENCE_BASE/teardown.json" <<JSON
 {
   "ok": $teardown_ok,
+  "redaction_ok": $REDACTION_OK,
   "surviving_pids": "$surv_csv",
   "ports_check": $ports_json,
   "temp_dir_removed": $temp_removed
@@ -296,6 +328,12 @@ fi
 [[ -x "$DEVNET_RUNNER" ]] || { echo "ERROR: DEVNET_RUNNER not executable: $DEVNET_RUNNER" >&2; exit 1; }
 
 TOY_BIN_SHA="$(sha256_file "$TOY_BIN")"
+HOSTILE_PROBE_BIN_SHA="$(sha256_file "$HOSTILE_PROBE_BIN")"
+DEVNET_RUNNER_SHA="$(sha256_file "$DEVNET_RUNNER")"
+APP_STORE_BIN_SHA=""
+if [[ -n "$APP_STORE_BIN" && -x "$APP_STORE_BIN" ]]; then
+  APP_STORE_BIN_SHA="$(sha256_file "$APP_STORE_BIN")"
+fi
 TOY_OUT="$("$TOY_BIN")"
 echo "toy-hello output: $TOY_OUT"
 
@@ -447,18 +485,21 @@ if ! python3 "$HELPERS" run-runner "$DEVNET_RUNNER" "$SPEC_FILE" "$REPORT_FILE" 
   exit 1
 fi
 
-# Redact runner-report.json immediately as well as in cleanup().
-python3 "$HELPERS" redact-file "$REPORT_FILE" "$REPORT_FILE" \
-  "$DEVNET_MANIFEST_SNAP" "$RUN_DIR/x0x-dev/api-token" "$RUN_DIR/x0x-rev/api-token" "$RUN_DIR/x0x-con/api-token"
+# Redact runner-report.json immediately as well as in cleanup(); fail closed (delete on failure).
+if ! python3 "$HELPERS" redact-file "$REPORT_FILE" "$REPORT_FILE" \
+  "$DEVNET_MANIFEST_SNAP" "$RUN_DIR/x0x-dev/api-token" "$RUN_DIR/x0x-rev/api-token" "$RUN_DIR/x0x-con/api-token"; then
+  rm -f "$REPORT_FILE"
+  REDACTION_OK=false
+  PROOF_EXIT=1
+  echo "ERROR: fail-closed redaction failed for runner-report.json; deleted unredacted report" >&2
+  exit 1
+fi
 
-# Step 6: Verify every Slice 5b proof assertion in runner-report.json (including sandboxed launch
-# of installed bin/toy.hello through launch.blood / sandbox.blood, hostile-probe denial of
-# planted api-token & loopback, crashing probe recorded in launch-records.jsonl + crash warning,
-# fresh consumer join_store + GET /stores self_keyed verification, and cross-writer refusal).
+# Step 6: Verify every Slice 6a (and carried-over Slice 4b/5b) assertion in runner-report.json.
 # The installed toy is NEVER executed unsandboxed here.
 if ! python3 "$HELPERS" verify-report "$REPORT_FILE"; then
   PROOF_EXIT=1
-  echo "ERROR: Slice 5b runner-report.json verification failed" >&2
+  echo "ERROR: Slice 6a runner-report.json verification failed" >&2
   exit 1
 fi
 
@@ -470,10 +511,7 @@ if [[ -n "$APP_STORE_BIN" && -x "$APP_STORE_BIN" ]]; then
   fi
 fi
 
-# Step 8: Write redacted summary metadata (bind GIT_SHA from env, else git rev-parse, else unknown).
-if [[ -z "$GIT_SHA" ]]; then
-  GIT_SHA="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
-fi
+# Step 8: Write redacted summary metadata with validated GIT_SHA and binary SHA-256 hashes (Fable 6).
 cat > "$EVIDENCE_BASE/summary.json" <<JSON
 {
   "run_id": "$RUN_ID",
@@ -484,11 +522,18 @@ cat > "$EVIDENCE_BASE/summary.json" <<JSON
   "zero_real_spend": true,
   "store_topic": "$STORE_TOPIC",
   "toy_binary_sha256": "$TOY_BIN_SHA",
+  "hostile_probe_binary_sha256": "$HOSTILE_PROBE_BIN_SHA",
+  "devnet_runner_binary_sha256": "$DEVNET_RUNNER_SHA",
+  "app_store_binary_sha256": "$APP_STORE_BIN_SHA",
   "consumer_joined_store_verified": true,
-  "cross_writer_refused": true,
+  "cross_writer_refused_http_403": true,
+  "reviewer_ui_path_good_trusted": true,
+  "reviewer_dev_funded_good_excluded_auto_apply": true,
+  "reviewer_replace_good_with_scam_flagged": true,
   "installed_binary_output_matched": true,
   "sandboxed_toy_launch_ok": true,
   "hostile_sandbox_denied_ok": true,
+  "hostile_sandbox_denied_real_con_token_and_port": true,
   "crash_history_verified": true,
   "ui_picture_captured": $UI_PICTURE_CAPTURED,
   "runner_report": "runner-report.json",

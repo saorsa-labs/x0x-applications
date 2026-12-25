@@ -45,10 +45,10 @@ priv fn now_unix_secs() -> u64 needs { std.sys.Clock } {
     if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
 }
 
-priv struct SharedEndpointState {
-    endpoint: Option<x0x_base.daemon.Endpoint> = .None
-    generation: u64 = 0
-    blocked_topics: Vec<str> = []
+pub struct SharedEndpointState {
+    pub endpoint: Option<x0x_base.daemon.Endpoint> = .None
+    pub generation: u64 = 0
+    pub blocked_topics: Vec<str> = []
 }
 
 priv fn update_shared_endpoint(
@@ -65,7 +65,7 @@ priv fn update_shared_endpoint(
     })
 }
 
-priv fn mark_topic_blocked(
+pub fn mark_topic_blocked(
     shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
     topic: str,
 ) {
@@ -77,11 +77,12 @@ priv fn mark_topic_blocked(
         }
         if !found {
             st.blocked_topics.push(topic.clone())
+            st.generation += 1
         }
     })
 }
 
-priv fn unblock_topic_and_refresh(
+pub fn unblock_topic_and_refresh(
     shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
     topic: str,
 ) {
@@ -93,6 +94,38 @@ priv fn unblock_topic_and_refresh(
         st.blocked_topics = move kept
         st.generation += 1
     })
+}
+
+pub fn bump_catalog_generation(
+    shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
+) {
+    shared_ep.with_mutex({ mut st =>
+        st.generation += 1
+    })
+}
+
+/// Runs `actions.execute_join_store_outcome` and updates session-only `blocked_topics`
+/// and catalog `generation`: blocks `topic` ONLY on `InvalidJoinPolicy` or after `POST /join`
+/// was attempted (NOT on transient pre-POST `/health` failures).
+pub fn run_join_store_and_update_blocked(
+    shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    topic: str,
+    user_confirmed: bool,
+) -> x0x_app_store.actions.ActionStatus needs { http.Client } {
+    let outcome = x0x_app_store.actions.execute_join_store_outcome(ep_opt, topic.clone(), user_confirmed)
+    match outcome.status.clone() {
+        .StoreJoined { topic: joined_topic, .. } => {
+            unblock_topic_and_refresh(shared_ep, joined_topic)
+        }
+        .Failed(_) => {
+            if outcome.should_block_topic {
+                mark_topic_blocked(shared_ep, topic.trim())
+            }
+        }
+        _ => {}
+    }
+    move outcome.status
 }
 
 /// Cancellation-aware guaranteed delivery for terminal worker outcomes so a full channel
@@ -262,17 +295,41 @@ priv fn action_worker(
                                     .None => Option.None
                                 }
                             })
-                            let join_res = x0x_app_store.actions.execute_join_store(ep_opt, topic.clone(), user_confirmed)
-                            match join_res.clone() {
-                                .StoreJoined { topic: joined_topic, .. } => {
-                                    unblock_topic_and_refresh(shared_ep, joined_topic)
+                            run_join_store_and_update_blocked(shared_ep, ep_opt, topic, user_confirmed)
+                        }
+                    }
+                    .PublishAttestation { app, preview, user_confirmed } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.Blocked("Attestation publishing is disabled in passive mode.")
+                        } else {
+                            let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+                                match st.endpoint {
+                                    .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                                    .None => Option.None
                                 }
-                                .Failed(_) => {
-                                    mark_topic_blocked(shared_ep, topic.trim())
-                                }
-                                _ => {}
+                            })
+                            let res = x0x_app_store.actions.execute_publish_attestation(ep_opt, app, preview, user_confirmed)
+                            if res is .AttestationPublished { .. } {
+                                bump_catalog_generation(shared_ep)
                             }
-                            move join_res
+                            move res
+                        }
+                    }
+                    .PublishHeartbeat { app, preview, user_confirmed } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.Blocked("Heartbeat publishing is disabled in passive mode.")
+                        } else {
+                            let ep_opt: Option<x0x_base.daemon.Endpoint> = shared_ep.with_mutex({ mut st =>
+                                match st.endpoint {
+                                    .Some(e) => Option.Some(x0x_base.daemon.Endpoint { base: e.base.clone(), token: e.token.clone() })
+                                    .None => Option.None
+                                }
+                            })
+                            let res = x0x_app_store.actions.execute_publish_heartbeat(ep_opt, app, preview, user_confirmed)
+                            if res is .HeartbeatPublished { .. } {
+                                bump_catalog_generation(shared_ep)
+                            }
+                            move res
                         }
                     }
                     other => x0x_app_store.actions.run_action(other, data_dir, ant_fallback, env_vars.clone(), os, arch)
@@ -678,6 +735,17 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                             while feed.try_recv() is .Ok(got) {
                                 match move got {
                                     .Status(st) => {
+                                        let prev_agent = match s.status {
+                                            .Some(.Running(info)) => info.agent.agent_id.clone()
+                                            _ => ""
+                                        }
+                                        let next_agent = match st {
+                                            .Running(info) => info.agent.agent_id.clone()
+                                            _ => ""
+                                        }
+                                        if prev_agent != next_agent {
+                                            x0x_app_store.view.clear_review_previews(mut s.review)
+                                        }
                                         let next_cmd = x0x_app_store.startup.on_daemon_status(mut s.startup, st.clone())
                                         s.status = .Some(move st)
                                         s.probed = true
@@ -870,6 +938,70 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                     }
                                 } else {
                                     s.action_status = .Blocked("Validate and review the store topic before confirming join.")
+                                }
+                            }
+                        }
+                        .PreviewAttestation => {
+                            if opts.mode == .Normal && !s.selection_cleared && s.selected < s.apps.len() {
+                                let app = s.apps[s.selected].clone()
+                                let writer_id = match s.status {
+                                    .Some(.Running(info)) => info.agent.agent_id.clone()
+                                    _ => ""
+                                }
+                                let _ = x0x_app_store.view.prepare_attestation_preview(mut s.review, app, writer_id, now_unix_secs())
+                            }
+                        }
+                        .ConfirmPublishAttestation => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                if s.review.pending_attestation is .Some(prev) {
+                                    if s.review.pending_attestation_target is .Some(app) {
+                                        if action_tx.try_send(.PublishAttestation {
+                                            app: app.clone()
+                                            preview: prev.clone()
+                                            user_confirmed: true
+                                        }).is_ok() {
+                                            s.action_status = .Working("Publishing attestation under your agent ID...")
+                                            x0x_app_store.view.clear_review_previews(mut s.review)
+                                        } else {
+                                            s.action_status = .Failed("Action queue busy; please retry.")
+                                        }
+                                    } else {
+                                        s.action_status = .Blocked("Preview the attestation before confirming.")
+                                    }
+                                } else {
+                                    s.action_status = .Blocked("Preview the attestation before confirming.")
+                                }
+                            }
+                        }
+                        .PreviewHeartbeat => {
+                            if opts.mode == .Normal && !s.selection_cleared && s.selected < s.apps.len() {
+                                let app = s.apps[s.selected].clone()
+                                let writer_id = match s.status {
+                                    .Some(.Running(info)) => info.agent.agent_id.clone()
+                                    _ => ""
+                                }
+                                let _ = x0x_app_store.view.prepare_heartbeat_preview(mut s.review, app, writer_id, now_unix_secs())
+                            }
+                        }
+                        .ConfirmPublishHeartbeat => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                if s.review.pending_heartbeat is .Some(prev) {
+                                    if s.review.pending_heartbeat_target is .Some(app) {
+                                        if action_tx.try_send(.PublishHeartbeat {
+                                            app: app.clone()
+                                            preview: prev.clone()
+                                            user_confirmed: true
+                                        }).is_ok() {
+                                            s.action_status = .Working("Publishing manual heartbeat under your agent ID...")
+                                            x0x_app_store.view.clear_review_previews(mut s.review)
+                                        } else {
+                                            s.action_status = .Failed("Action queue busy; please retry.")
+                                        }
+                                    } else {
+                                        s.action_status = .Blocked("Preview the heartbeat before confirming.")
+                                    }
+                                } else {
+                                    s.action_status = .Blocked("Preview the heartbeat before confirming.")
                                 }
                             }
                         }
