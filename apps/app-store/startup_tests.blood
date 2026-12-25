@@ -1,0 +1,276 @@
+namespace x0x_app_store.startup
+
+const TEST_SHA: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+test "parse_options classifies --help, --picture, and normal launches cross-platform without side effects" {
+    let mac_homes = x0x_base.places.Homes { home: "/Users/alice" }
+    let win_homes = x0x_base.places.Homes {
+        appdata: "C:\\Users\\alice\\AppData\\Roaming"
+        local_appdata: "C:\\Users\\alice\\AppData\\Local"
+    }
+
+    let o_help = parse_options(["--help"], .MacOs, mac_homes.clone())
+    assert o_help.mode == .HelpOnly
+    let o_h = parse_options(["-h", "--picture", "/tmp/a.png"], .MacOs, mac_homes.clone())
+    assert o_h.mode == .HelpOnly
+
+    let o_pic = parse_options(["/tmp/fake-x0x", "--picture", "/tmp/shot.png"], .Linux, mac_homes.clone())
+    assert o_pic.mode == .PassivePicture
+    assert o_pic.dir == "/tmp/fake-x0x"
+    assert o_pic.picture == "/tmp/shot.png"
+    assert o_pic.custom_data_dir
+
+    let o_norm = parse_options([], .MacOs, mac_homes)
+    assert o_norm.mode == .Normal
+    assert !o_norm.custom_data_dir
+    assert o_norm.bin_path == "/Users/alice/.local/bin/x0x"
+    assert o_norm.ant_fallback == "/Users/alice/.local/bin/ant"
+
+    let o_win = parse_options([], .Windows, win_homes)
+    assert o_win.mode == .Normal
+    assert o_win.bin_path == "C:\\Users\\alice\\AppData\\Local\\x0x\\bin\\x0x.exe"
+    assert o_win.ant_fallback == "C:\\Users\\alice\\AppData\\Local\\x0x\\bin\\ant.exe"
+}
+
+test "passive --picture and --help modes perform zero journal recovery, confirmation, or bootstrap actions" {
+    let now: u64 = 1_700_500_000
+    provide { std.sys.MemFs } {
+        let live = std.path.join("/apps", "app-store")
+        let prev = "$live.previous"
+        let staged = std.path.join("/apps", ".x0x-upgrade-stage-2-pass")
+        let jpath = self_upgrade_journal_path("/data")
+        std.sys.Fs.make_dir_all("/apps")?
+        std.sys.write_text(live, "v2-unconfirmed")?
+        std.sys.write_text(prev, "v1-backup")?
+        x0x_base.upgrade.write_journal_atomic(jpath, x0x_base.upgrade.UpgradeJournal {
+            status: "pending_health"
+            seq: 2
+            previous_seq: 1
+            live_path: live.clone()
+            previous_path: prev.clone()
+            staged_path: staged
+            sha256_hex: TEST_SHA
+            started_at: now
+            deadline: now + x0x_base.upgrade.HEALTH_CHECK_TIMEOUT_SECS
+        })?
+
+        for mode in [StartupMode.PassivePicture, StartupMode.HelpOnly] {
+            let rec = run_pre_window_recovery(mode, jpath, live, now + 120)
+            assert rec.state == .PassiveSkipped
+            assert !rec.self_upgrade_disabled
+            assert !rec.needs_health_confirm
+            assert recovery_banner_text(rec.clone()).is_none()
+
+            let after = run_post_render_health_confirm(mode, rec, jpath, live, 2, now + 5)
+            assert after.state == .PassiveSkipped
+        }
+        // Journal and live files remained completely untouched!
+        assert std.sys.Fs.read_text(live)? == "v2-unconfirmed"
+        let j = x0x_base.upgrade.read_journal(jpath)?
+        assert j.is_some()
+        if j is .Some(jv) { assert jv.status == "pending_health" }
+    }
+
+    // Tracker in PassivePicture mode never triggers auto-install, daemon start, or ant install.
+    let t = StartupTracker { mode: .PassivePicture }
+    assert on_daemon_status(mut t, .NotInstalled("missing")).is_none()
+    assert on_daemon_status(mut t, .NotRunning("stopped")).is_none()
+    assert on_retry_x0x(mut t, .Some(.NotInstalled("missing"))).is_none()
+    request_ant_confirm(mut t)
+    assert t.ant_state == .Idle
+    assert confirm_ant_install(mut t).is_none()
+}
+
+test "pre-window recovery + post-render health confirmation ordering: missing journal no-op, pending_health confirm, rollback banner, corrupt disables self-upgrade" {
+    let now: u64 = 1_700_600_000
+
+    // 1. Missing journal is a strict no-op and creates nothing on disk.
+    provide { std.sys.MemFs } {
+        let jpath = self_upgrade_journal_path("/fresh-data")
+        let rec = run_pre_window_recovery(.Normal, jpath, "/bin/app-store", now)
+        assert rec.state == .Clean
+        assert !rec.needs_health_confirm
+        assert !rec.self_upgrade_disabled
+        assert !(std.sys.Fs.exists("/fresh-data") ?? true)
+        assert !(std.sys.Fs.exists(jpath) ?? true)
+    }
+
+    // 2. Active pending_health (before deadline, live present):
+    //    pre-window recovery keeps live running with needs_health_confirm = true;
+    //    post-render health confirm marks journal applied (independent of x0xd!).
+    provide { std.sys.MemFs } {
+        let live = std.path.join("/apps", "app-store")
+        let prev = "$live.previous"
+        let staged = std.path.join("/apps", ".x0x-upgrade-stage-2-live")
+        let jpath = self_upgrade_journal_path("/data")
+        std.sys.Fs.make_dir_all("/apps")?
+        std.sys.write_text(live, "v2-bin")?
+        std.sys.write_text(prev, "v1-bin")?
+        x0x_base.upgrade.write_journal_atomic(jpath, x0x_base.upgrade.UpgradeJournal {
+            status: "pending_health"
+            seq: 2
+            previous_seq: 1
+            live_path: live.clone()
+            previous_path: prev.clone()
+            staged_path: staged
+            sha256_hex: TEST_SHA
+            started_at: now
+            deadline: now + x0x_base.upgrade.HEALTH_CHECK_TIMEOUT_SECS
+            bad_seq: .Some(9)
+        })?
+
+        let pre = run_pre_window_recovery(.Normal, jpath, live, now + 5)
+        assert pre.state == .PendingHealthConfirm { seq: 2 }
+        assert pre.needs_health_confirm
+        assert !pre.self_upgrade_disabled
+
+        let post = run_post_render_health_confirm(.Normal, pre, jpath, live, 2, now + 6)
+        assert post.state == .HealthConfirmed { seq: 2 }
+        assert !post.needs_health_confirm
+        assert !post.self_upgrade_disabled
+
+        let j = x0x_base.upgrade.read_journal(jpath)?
+        assert j.is_some()
+        if j is .Some(jv) {
+            assert jv.status == "applied"
+            assert jv.bad_seq == .Some(9)
+        }
+    }
+
+    // 3. Expired pending_health -> pre-window recovery rolls back and surfaces restart-required banner.
+    provide { std.sys.MemFs } {
+        let live = std.path.join("/apps", "app-store")
+        let prev = "$live.previous"
+        let staged = std.path.join("/apps", ".x0x-upgrade-stage-2-exp")
+        let jpath = self_upgrade_journal_path("/data")
+        std.sys.Fs.make_dir_all("/apps")?
+        std.sys.write_text(live, "bad-v2")?
+        std.sys.write_text(prev, "good-v1")?
+        x0x_base.upgrade.write_journal_atomic(jpath, x0x_base.upgrade.UpgradeJournal {
+            status: "pending_health"
+            seq: 2
+            previous_seq: 1
+            live_path: live.clone()
+            previous_path: prev.clone()
+            staged_path: staged
+            sha256_hex: TEST_SHA
+            started_at: now
+            deadline: now + x0x_base.upgrade.HEALTH_CHECK_TIMEOUT_SECS
+        })?
+
+        let pre = run_pre_window_recovery(.Normal, jpath, live, now + 70)
+        assert pre.state is .RolledBackRestartRequired { from_seq: 2, to_seq: 1, .. }
+        assert !pre.needs_health_confirm
+        assert std.sys.Fs.read_text(live)? == "good-v1"
+        let banner = recovery_banner_text(pre)
+        assert banner.is_some()
+        if banner is .Some((msg, is_alert)) {
+            assert is_alert
+            assert msg.contains("RESTART REQUIRED")
+        }
+    }
+
+    // 4. Tampered/corrupt journal -> RecoveryError, self_upgrade_disabled = true, window still opens.
+    provide { std.sys.MemFs } {
+        let jpath = self_upgrade_journal_path("/data")
+        std.sys.Fs.make_dir_all(std.path.join("/data", "app-store"))?
+        std.sys.write_text(jpath, "{not valid json")?
+
+        let pre = run_pre_window_recovery(.Normal, jpath, "/apps/app-store", now)
+        assert pre.state is .RecoveryError { .. }
+        assert pre.self_upgrade_disabled
+        assert !pre.needs_health_confirm
+        let banner = recovery_banner_text(pre)
+        assert banner.is_some()
+        if banner is .Some((msg, is_alert)) {
+            assert is_alert
+            assert msg.contains("self-upgrade disabled")
+        }
+    }
+}
+
+test "x0x once-per-launch guards, Trouble refusal, mid-session stop Start x0xd, and Cancel/Retry transitions" {
+    // 1. NotInstalled triggers AutoInstallX0x ONCE per launch; Cancel & Retry work cleanly.
+    let t1 = StartupTracker { mode: .Normal }
+    assert on_daemon_status(mut t1, .NotInstalled("missing")) == .Some(.AutoInstallX0x)
+    assert t1.auto_install_attempted
+    assert x0x_in_flight(t1.x0x_state.clone())
+    // Second NotInstalled probe while in flight or after pin-block does NOT auto-trigger again.
+    assert on_daemon_status(mut t1, .NotInstalled("missing")).is_none()
+    assert on_cancel_x0x(mut t1)
+    assert t1.x0x_state is .Cancelled(_)
+    assert on_daemon_status(mut t1, .NotInstalled("missing")).is_none()
+    // Explicit Retry triggers again.
+    assert on_retry_x0x(mut t1, .Some(.NotInstalled("missing"))) == .Some(.AutoInstallX0x)
+    t1.x0x_state = state_from_x0x_error(.PinUnsetPreAlpha)
+    assert t1.x0x_state == .PinBlocked(x0x_base.bootstrap.PRE_ALPHA_DISABLED_MESSAGE)
+    assert x0x_bootstrap_line(t1.x0x_state.clone()).contains("pre-alpha")
+
+    // 2. Installed-but-stopped triggers StartDaemon ONCE per launch.
+    let t2 = StartupTracker { mode: .Normal }
+    assert on_daemon_status(mut t2, .NotRunning("no api.port")) == .Some(.StartDaemon)
+    assert t2.auto_start_attempted
+    assert t2.x0x_state == .StartingDaemon
+    assert on_daemon_status(mut t2, .NotRunning("no api.port")).is_none()
+    assert on_cancel_x0x(mut t2)
+    assert t2.x0x_state is .Cancelled(_)
+    assert on_daemon_status(mut t2, .NotRunning("no api.port")).is_none()
+    // Manual Retry / Start x0xd works.
+    assert on_retry_x0x(mut t2, .Some(.NotRunning("no api.port"))) == .Some(.StartDaemon)
+
+    // 3. Mid-session stop: if x0xd was Running and later stops, NO silent auto-restart!
+    let t3 = StartupTracker { mode: .Normal }
+    let running = x0x_base.daemon.DaemonStatus.Running(x0x_base.daemon.RunningInfo {
+        health: x0x_base.daemon.Health { ok: .Some(true), status: .Some("healthy"), version: .Some("0.67.2") }
+        agent: x0x_base.daemon.AgentInfo { agent_id: "aa", machine_id: "bb" }
+    })
+    assert on_daemon_status(mut t3, running).is_none()
+    assert t3.ever_saw_running
+    assert on_daemon_status(mut t3, .NotRunning("stopped mid-session")).is_none()
+    // Explicit user click ("Start x0xd") starts it.
+    assert on_retry_x0x(mut t3, .Some(.NotRunning("stopped mid-session"))) == .Some(.StartDaemon)
+
+    // 4. Trouble: NEVER auto-installs, NEVER auto-starts, NEVER allows manual Retry/Start.
+    let t4 = StartupTracker { mode: .Normal }
+    assert on_daemon_status(mut t4, .Trouble("impostor listener")).is_none()
+    assert on_retry_x0x(mut t4, .Some(.Trouble("impostor listener"))).is_none()
+    assert !t4.auto_install_attempted && !t4.auto_start_attempted
+
+    // 5. Custom data-dir override does not silently launch default `x0x start`.
+    let t5 = StartupTracker { mode: .Normal, custom_data_dir: true }
+    assert on_daemon_status(mut t5, .NotRunning("stopped")).is_none()
+    assert t5.x0x_state is .StartFailed(_)
+}
+
+test "ant bootstrap is strictly on-demand with one-click confirm, Cancel, Retry, and UnsetPreAlpha fail-closed" {
+    let t = StartupTracker { mode: .Normal }
+    // Startup never triggers ant bootstrap automatically.
+    on_ant_status(mut t, .NotInstalled("missing"))
+    assert t.ant_state == .Idle
+
+    // Download & Verify while ant is missing surfaces one-click confirm prompt.
+    request_ant_confirm(mut t)
+    assert t.ant_state == .NeedsConfirm
+    assert ant_bootstrap_line(t.ant_state.clone()).contains("Confirm")
+
+    // Dismissing before confirming returns to Idle without signalling cancellation.
+    assert !cancel_ant_install(mut t)
+    assert t.ant_state == .Idle
+
+    // Confirming triggers InstallAnt; Cancel during Installing signals cancellation.
+    request_ant_confirm(mut t)
+    assert confirm_ant_install(mut t) == .Some(.InstallAnt)
+    assert t.ant_state == .Installing
+    assert confirm_ant_install(mut t).is_none()
+    assert cancel_ant_install(mut t)
+    assert t.ant_state is .Cancelled(_)
+
+    // PinUnsetPreAlpha maps to honest PinBlocked message.
+    t.ant_state = state_from_ant_error(.PinUnsetPreAlpha)
+    assert t.ant_state == .PinBlocked(x0x_base.ant_bootstrap.PRE_ALPHA_DISABLED_MESSAGE)
+    assert ant_bootstrap_line(t.ant_state.clone()).contains("pre-alpha")
+
+    // Becoming Available clears ant_state back to Idle.
+    on_ant_status(mut t, .Available("0.3.4-beta.2"))
+    assert t.ant_state == .Idle
+}

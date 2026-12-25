@@ -11,6 +11,7 @@ pub const MAX_HEARTBEAT_AGE_SECS: u64 = 86400
 pub const MAX_FUTURE_SKEW_SECS: u64 = 300
 pub const MAX_SYNC_AGE_SECS: u64 = 600
 pub const HEALTH_CHECK_TIMEOUT_SECS: u64 = 60
+pub const HEALTH_PROBE_INTERVAL_MS: u64 = 1000
 pub const MAX_HEALTH_PROBES: u64 = 64
 priv const U64_MAX: u64 = 18446744073709551615u64
 priv const STAGING_LEAF_PREFIX: str = ".x0x-upgrade-stage-"
@@ -499,6 +500,7 @@ priv fn apply_staged_impl(
     sync_age_secs: u64,
     clock_now: () -> u64,
     health_probe: u64 -> bool,
+    pace_sleep_ms: u64 -> (),
     fault: RenameFault,
 ) -> StageState needs { std.sys.Fs } fails { UpgradeError } {
     let start_now = clock_now()
@@ -678,6 +680,8 @@ priv fn apply_staged_impl(
     }
 
     // Only AFTER `rename(staged -> live)` succeeds does health polling start.
+    // Probes are paced by `pace_sleep_ms(HEALTH_PROBE_INTERVAL_MS)` (1s in production) so
+    // the 60s health window is honoured instead of exhausting MAX_HEALTH_PROBES immediately.
     let healthy = false
     let timed_out = false
     let attempt: u64 = 0
@@ -691,6 +695,14 @@ priv fn apply_staged_impl(
         if now_after >= deadline {
             timed_out = true
             break
+        }
+        if attempt < MAX_HEALTH_PROBES {
+            pace_sleep_ms(HEALTH_PROBE_INTERVAL_MS)
+            let now_after_sleep = clock_now()
+            if now_after_sleep >= deadline {
+                timed_out = true
+                break
+            }
         }
     }
 
@@ -753,10 +765,10 @@ priv fn apply_staged_impl(
 
 /// Applies a staged upgrade using a two-phase journal (`prepared` -> `pending_health`)
 /// and sibling atomic rename swap (`live -> .previous`, `staged -> live`), then polls
-/// `health_probe` up to the 60s deadline.
+/// `health_probe` paced by `pace_sleep_ms` up to the 60s deadline.
 /// Refuses previously rolled-back `bad_seq`, cleans up pre-swap failures cleanly, and on
 /// health failure or timeout restores `.previous -> live` and records `bad_seq`.
-pub fn apply_staged_with_health(
+pub fn apply_staged_with_health_paced(
     state: StageState,
     installed_seq: u64,
     live_path: str,
@@ -766,6 +778,7 @@ pub fn apply_staged_with_health(
     sync_age_secs: u64,
     clock_now: () -> u64,
     health_probe: u64 -> bool,
+    pace_sleep_ms: u64 -> (),
 ) -> StageState needs { std.sys.Fs } fails { UpgradeError } {
     apply_staged_impl(
         state,
@@ -777,6 +790,35 @@ pub fn apply_staged_with_health(
         sync_age_secs,
         clock_now,
         health_probe,
+        pace_sleep_ms,
+        .None,
+    )?
+}
+
+/// Applies a staged upgrade and paces health probes 1s apart via `std.sys.Clock.sleep`
+/// so the 60s health-check window is honoured before rolling back.
+pub fn apply_staged_with_health(
+    state: StageState,
+    installed_seq: u64,
+    live_path: str,
+    journal_path: str,
+    counted_attesters: Vec<str>,
+    reviewer_heartbeats: std.BTreeMap<str, u64>,
+    sync_age_secs: u64,
+    clock_now: () -> u64,
+    health_probe: u64 -> bool,
+) -> StageState needs { std.sys.Fs, std.sys.Clock } fails { UpgradeError } {
+    apply_staged_impl(
+        state,
+        installed_seq,
+        live_path,
+        journal_path,
+        counted_attesters,
+        reviewer_heartbeats,
+        sync_age_secs,
+        clock_now,
+        health_probe,
+        { ms => std.sys.Clock.sleep(std.time.millis(ms.to_i64())) },
         .None,
     )?
 }
@@ -803,16 +845,23 @@ priv fn path_exists_lstat(path: str) -> bool needs { std.sys.Fs } fails { Upgrad
 ///     journal to `aborted` (preserving `bad_seq`), and returns `.Some(RolledBack)`.
 ///   - If both `expected_live_path` and `.previous` are missing: fails closed with
 ///     `UpgradeError.IoError` without deleting anything or rewriting the journal.
-/// - For `pending_health`: once `now >= deadline`:
-///   - If `.previous` exists (`lstat`): restores `.previous -> live`, safely removes any
-///     leftover sibling staged directory, marks the journal `rolled_back` with `bad_seq`,
-///     and returns `.Some(RolledBack)`.
-///   - If `expected_live_path` exists (`lstat`) and `.previous` is absent: treats this as an
-///     already-completed rollback (crash between restore rename and journal write), safely
-///     removes any leftover sibling staged directory, marks the journal `rolled_back` with
+/// - For `pending_health`:
+///   - If `expected_live_path` is missing (`lstat`), restores `.previous -> live` IMMEDIATELY
+///     even before `deadline` (or fails closed with `UpgradeError.IoError` if `.previous` is
+///     also missing), cleans any validated sibling staged directory, marks `rolled_back` with
 ///     `bad_seq = Some(j.seq)`, and returns `.Some(RolledBack)`.
-///   - If both `expected_live_path` and `.previous` are missing: fails closed with
-///     `UpgradeError.IoError` without deleting anything or rewriting the journal.
+///   - If `expected_live_path` exists (`lstat`) and `now < deadline`: leaves `live` running
+///     so the newly started build can confirm health via `confirm_startup_health`, returning `.None`.
+///   - Once `now >= deadline`:
+///     - If `.previous` exists (`lstat`): restores `.previous -> live`, safely removes any
+///       leftover sibling staged directory, marks the journal `rolled_back` with `bad_seq`,
+///       and returns `.Some(RolledBack)`.
+///     - If `expected_live_path` exists (`lstat`) and `.previous` is absent: treats this as an
+///       already-completed rollback (crash between restore rename and journal write), safely
+///       removes any leftover sibling staged directory, marks the journal `rolled_back` with
+///       `bad_seq = Some(j.seq)`, and returns `.Some(RolledBack)`.
+///     - If both `expected_live_path` and `.previous` are missing: fails closed with
+///       `UpgradeError.IoError` without deleting anything or rewriting the journal.
 pub fn recover_startup_journal(
     journal_path: str,
     expected_live_path: str,
@@ -874,21 +923,26 @@ pub fn recover_startup_journal(
     if j.status != "pending_health" {
         return .None
     }
-    if now < j.deadline {
+    let expected_prev = previous_backup_path(expected_live_path)
+    let live_present = path_exists_lstat(expected_live_path)?
+    if live_present && now < j.deadline {
         return .None
     }
-    let expected_prev = previous_backup_path(expected_live_path)
     let prev_present = path_exists_lstat(expected_prev)?
-    let live_present = path_exists_lstat(expected_live_path)?
-    let reason = if prev_present {
+    let reason = if !live_present {
+        if prev_present {
+            restore_previous_to_live(expected_live_path, expected_prev)?
+            "startup recovery: live path missing during pending_health; restored from .previous"
+        } else {
+            fail UpgradeError.IoError(
+                "pending_health recovery failed: both $expected_live_path and $expected_prev are missing"
+            )
+        }
+    } else if prev_present {
         restore_previous_to_live(expected_live_path, expected_prev)?
         "startup recovery: unfinished upgrade passed ${HEALTH_CHECK_TIMEOUT_SECS}s health deadline"
-    } else if live_present {
-        "startup recovery: finalized already-restored rollback after ${HEALTH_CHECK_TIMEOUT_SECS}s health deadline"
     } else {
-        fail UpgradeError.IoError(
-            "pending_health recovery failed: both $expected_live_path and $expected_prev are missing"
-        )
+        "startup recovery: finalized already-restored rollback after ${HEALTH_CHECK_TIMEOUT_SECS}s health deadline"
     }
     remove_staged_dir_safe(j.staged_path, expected_live_path)
     let rb = UpgradeJournal {
@@ -906,4 +960,69 @@ pub fn recover_startup_journal(
     }
     write_journal_atomic(journal_path, rb)?
     .Some(StageState.RolledBack { from_seq: j.seq, to_seq: j.previous_seq, reason })
+}
+
+/// Confirms startup health for a newly launched upgraded build after its first rendered frame
+/// (independent of `x0xd` availability, so a daemon outage never rolls back a healthy app).
+/// - If `journal_path` does not exist, returns `.Ok(.None)` without creating any files or dirs.
+/// - Validates journal paths and deadline against `expected_live_path` identically to
+///   `recover_startup_journal` (failing closed with `UpgradeError.JournalCorrupt` on tampering).
+/// - Non-`pending_health` journals are a clean no-op returning `.Ok(.None)`.
+/// - Refuses with `UpgradeError.GateRefused` (without mutating the journal) if `running_seq == 0`,
+///   `j.seq != running_seq`, or `now >= j.deadline`.
+/// - Refuses with `UpgradeError.IoError` if `expected_live_path` does not exist on disk.
+/// - Otherwise transitions `pending_health` -> `applied` atomically while preserving `bad_seq`,
+///   cleans any leftover validated sibling staging dir, and returns `.Some(StageState.Applied)`.
+///
+/// Crash-before-applied note (Fable #3): if a healthy upgraded build crashes after passing its
+/// health check but before the `applied` journal write commits, the journal stays `pending_health`.
+/// A restart before `deadline` confirms cleanly via `confirm_startup_health`; a restart at/after
+/// `deadline` triggers `recover_startup_journal` to restore `.previous -> live` and record
+/// `bad_seq = Some(j.seq)` (failing safe).
+pub fn confirm_startup_health(
+    journal_path: str,
+    expected_live_path: str,
+    running_seq: u64,
+    now: u64,
+) -> Option<StageState> needs { std.sys.Fs } fails { UpgradeError } {
+    let j = match read_journal(journal_path)? {
+        .Some(val) => val
+        .None => return .None
+    }
+    validate_journal(j.clone(), expected_live_path)?
+    if j.status != "pending_health" {
+        return .None
+    }
+    if running_seq == 0 || j.seq != running_seq {
+        fail UpgradeError.GateRefused(
+            "cannot confirm startup health: journal seq ${j.seq} does not match running seq $running_seq"
+        )
+    }
+    if now >= j.deadline {
+        fail UpgradeError.GateRefused(
+            "cannot confirm startup health: pending_health deadline already expired"
+        )
+    }
+    let live_present = path_exists_lstat(expected_live_path)?
+    if !live_present {
+        fail UpgradeError.IoError(
+            "cannot confirm startup health: expected live path missing at $expected_live_path"
+        )
+    }
+    remove_staged_dir_safe(j.staged_path, expected_live_path)
+    let done = UpgradeJournal {
+        status: "applied"
+        seq: j.seq
+        previous_seq: j.previous_seq
+        live_path: j.live_path.clone()
+        previous_path: j.previous_path.clone()
+        staged_path: j.staged_path.clone()
+        sha256_hex: j.sha256_hex.clone()
+        started_at: j.started_at
+        deadline: j.deadline
+        bad_seq: j.bad_seq
+        reason: .None
+    }
+    write_journal_atomic(journal_path, done)?
+    .Some(StageState.Applied { seq: j.seq, previous_seq: j.previous_seq })
 }
