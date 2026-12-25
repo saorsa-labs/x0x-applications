@@ -1,3 +1,11 @@
+<p align="center">
+  <img src="assets/header.jpg" alt="Tight banner" width="100%" />
+</p>
+
+<p align="center">
+  <img src="bundle/icon.png" width="76" alt="Tight icon" />
+</p>
+
 # Tight
 
 **Zero-server `x0x` community workspace — *keep your community tight, no slacking*.**

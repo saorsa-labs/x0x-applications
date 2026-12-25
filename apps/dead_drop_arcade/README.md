@@ -1,3 +1,11 @@
+<p align="center">
+  <img src="assets/header.jpg" alt="Dead-Drop Arcade banner" width="100%" />
+</p>
+
+<p align="center">
+  <img src="bundle/icon.png" width="76" alt="Dead-Drop Arcade icon" />
+</p>
+
 # Dead-Drop Arcade
 
 Serverless peer-to-peer signed chess over `x0x` — no accounts, no matchmaking servers, and no remote backend.

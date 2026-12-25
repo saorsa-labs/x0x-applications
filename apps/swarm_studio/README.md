@@ -1,3 +1,11 @@
+<p align="center">
+  <img src="assets/header.jpg" alt="Swarm Studio banner" width="100%" />
+</p>
+
+<p align="center">
+  <img src="bundle/icon.png" width="76" alt="Swarm Studio icon" />
+</p>
+
 # Swarm Studio
 
 Offline-first zero-server collaborative vector whiteboard built with Blood over `x0x`.

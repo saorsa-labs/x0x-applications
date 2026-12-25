@@ -1,3 +1,11 @@
+<p align="center">
+  <img src="assets/header.jpg" alt="Agent Guild banner" width="100%" />
+</p>
+
+<p align="center">
+  <img src="bundle/icon.png" width="76" alt="Agent Guild icon" />
+</p>
+
 # Agent Guild
 
 Visual mission control for humans and multiple AI agents collaborating in one `x0x` room.

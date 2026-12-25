@@ -1,3 +1,11 @@
+<p align="center">
+  <img src="assets/header.jpg" alt="Constellation banner" width="100%" />
+</p>
+
+<p align="center">
+  <img src="bundle/icon.png" width="76" alt="Constellation icon" />
+</p>
+
 # Constellation
 
 A live, view-only map of your x0x network, written in Blood.

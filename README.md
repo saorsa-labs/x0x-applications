@@ -1,20 +1,27 @@
-# x0x applications
+<p align="center">
+  <img src="docs/assets/hero-banner.jpg" alt="x0x applications — sovereign peer-to-peer native desktop apps" width="100%" />
+</p>
 
-Desktop apps for [x0x](https://github.com/saorsa-labs/x0x), written in [Blood](https://github.com/anomalyco/blood) (`0.0.22`). Every app is pure peer-to-peer and talks exclusively to the `x0xd` daemon running on your own machine.
+<h1 align="center">x0x applications</h1>
+
+<p align="center">
+  Sovereign, zero-server desktop apps for <a href="https://github.com/saorsa-labs/x0x">x0x</a>, written natively in <a href="https://github.com/anomalyco/blood">Blood</a> (<code>0.0.22</code>).
+</p>
+
 
 ## Applications
 
 | App | Package | What it does | Status |
 |---|---|---|---|
-| **[Constellation](apps/constellation)** | `constellation` | Live, view-only map of your `x0x` network, traffic, fleet, and spaces | **Live** |
-| **[App Store](apps/app-store)** | `app-store` | Pre-alpha desktop catalog for `x0x` apps: live `x0xd` store discovery, WoT badges, manual read-only `ant` Download & Verify and explicit Install Verified into namespaced local paths | **Pre-alpha** |
-| **[Tight](apps/tight)** | `tight` | Zero-server `x0x` community workspace & shared CRDT project canvas | **Demo** today → **Live** on `x0x v0.69` |
-| **[Agent Guild](apps/agent_guild)** | `agent_guild` | Visual mission control for humans and AI agents collaborating in `x0x` rooms | **Demo** today → **Live** on `x0x v0.69` |
-| **[Swarm Studio](apps/swarm_studio)** | `swarm_studio` | Offline-first collaborative vector whiteboard with CRDT sync & storm bounds | **Demo** today → **Live** on `x0x v0.69` |
-| **[Dead-Drop Arcade](apps/dead_drop_arcade)** | `dead_drop_arcade` | Serverless peer-to-peer signed chess with move-proof attribution | **Demo** today → **Live** on `x0x v0.69` |
-| **[Mesh DJ](apps/mesh_dj)** | `mesh_dj` | Synchronized peer-to-peer listening rooms with CRDT voting & reactive waveform | **Demo** today → **Live** on `x0x v0.69` |
-| **[Secret Vault](apps/secret_vault)** | `secret_vault` | End-to-end encrypted family vault & time capsule across enrolled `x0x` devices | **Demo** today → **Live** on `x0x v0.69` |
-| **[Citizen Press](apps/citizen_press)** | `citizen_press` | Censorship-resistant ML-DSA-65 micro-publishing feed with optional Autonomi pinning | **Demo** today → **Live** on `x0x v0.69` |
+| <img src="apps/constellation/bundle/icon.png" width="32" align="center" alt="Constellation icon" /> **[Constellation](apps/constellation)** | `constellation` | Live, view-only map of your `x0x` network, traffic, fleet, and spaces | **Live** |
+| <img src="apps/app-store/bundle/icon.png" width="32" align="center" alt="App Store icon" /> **[App Store](apps/app-store)** | `app-store` | Pre-alpha desktop catalog for `x0x` apps: live `x0xd` store discovery, WoT badges, manual read-only `ant` Download & Verify and explicit Install Verified into namespaced local paths | **Pre-alpha** |
+| <img src="apps/tight/bundle/icon.png" width="32" align="center" alt="Tight icon" /> **[Tight](apps/tight)** | `tight` | Zero-server `x0x` community workspace & shared CRDT project canvas | **Demo** today → **Live** on `x0x v0.69` |
+| <img src="apps/agent_guild/bundle/icon.png" width="32" align="center" alt="Agent Guild icon" /> **[Agent Guild](apps/agent_guild)** | `agent_guild` | Visual mission control for humans and AI agents collaborating in `x0x` rooms | **Demo** today → **Live** on `x0x v0.69` |
+| <img src="apps/swarm_studio/bundle/icon.png" width="32" align="center" alt="Swarm Studio icon" /> **[Swarm Studio](apps/swarm_studio)** | `swarm_studio` | Offline-first collaborative vector whiteboard with CRDT sync & storm bounds | **Demo** today → **Live** on `x0x v0.69` |
+| <img src="apps/dead_drop_arcade/bundle/icon.png" width="32" align="center" alt="Dead-Drop Arcade icon" /> **[Dead-Drop Arcade](apps/dead_drop_arcade)** | `dead_drop_arcade` | Serverless peer-to-peer signed chess with move-proof attribution | **Demo** today → **Live** on `x0x v0.69` |
+| <img src="apps/mesh_dj/bundle/icon.png" width="32" align="center" alt="Mesh DJ icon" /> **[Mesh DJ](apps/mesh_dj)** | `mesh_dj` | Synchronized peer-to-peer listening rooms with CRDT voting & reactive waveform | **Demo** today → **Live** on `x0x v0.69` |
+| <img src="apps/secret_vault/bundle/icon.png" width="32" align="center" alt="Secret Vault icon" /> **[Secret Vault](apps/secret_vault)** | `secret_vault` | End-to-end encrypted family vault & time capsule across enrolled `x0x` devices | **Demo** today → **Live** on `x0x v0.69` |
+| <img src="apps/citizen_press/bundle/icon.png" width="32" align="center" alt="Citizen Press icon" /> **[Citizen Press](apps/citizen_press)** | `citizen_press` | Censorship-resistant ML-DSA-65 micro-publishing feed with optional Autonomi pinning | **Demo** today → **Live** on `x0x v0.69` |
 
 Shared Blood packages live under `packages/`:
 

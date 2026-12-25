@@ -1,3 +1,11 @@
+<p align="center">
+  <img src="assets/header.jpg" alt="Citizen Press banner" width="100%" />
+</p>
+
+<p align="center">
+  <img src="bundle/icon.png" width="76" alt="Citizen Press icon" />
+</p>
+
 # Verifiable Citizen Press
 
 Zero-server, censorship-resistant micro-publishing feed with `ML-DSA-65` author provenance and optional `Autonomi` pinning.
