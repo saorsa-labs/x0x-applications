@@ -1,54 +1,80 @@
 # x0x applications
 
-Desktop apps for [x0x](https://github.com/saorsa-labs/x0x), written in Blood. Each one talks to
-the `x0xd` daemon on your own machine.
+Desktop apps for [x0x](https://github.com/saorsa-labs/x0x), written in [Blood](https://github.com/anomalyco/blood) (`0.0.22`). Every app is pure peer-to-peer and talks exclusively to the `x0xd` daemon running on your own machine.
 
-| App | What it does |
-|---|---|
-| [Constellation](apps/constellation) | A live, view-only map of your x0x network, with traffic and spaces |
+## Applications
 
-## Build an app
+| App | Package | What it does | Status |
+|---|---|---|---|
+| **[Constellation](apps/constellation)** | `constellation` | Live, view-only map of your `x0x` network, traffic, fleet, and spaces | **Live** |
+| **[Tight](apps/tight)** | `tight` | Zero-server `x0x` community workspace & shared CRDT project canvas | **Demo** today → **Live** on `x0x v0.69` |
+| **[Agent Guild](apps/agent_guild)** | `agent_guild` | Visual mission control for humans and AI agents collaborating in `x0x` rooms | **Demo** today → **Live** on `x0x v0.69` |
+| **[Swarm Studio](apps/swarm_studio)** | `swarm_studio` | Offline-first collaborative vector whiteboard with CRDT sync & storm bounds | **Demo** today → **Live** on `x0x v0.69` |
+| **[Dead-Drop Arcade](apps/dead_drop_arcade)** | `dead_drop_arcade` | Serverless peer-to-peer signed chess with move-proof attribution | **Demo** today → **Live** on `x0x v0.69` |
+| **[Mesh DJ](apps/mesh_dj)** | `mesh_dj` | Synchronized peer-to-peer listening rooms with CRDT voting & reactive waveform | **Demo** today → **Live** on `x0x v0.69` |
+| **[Secret Vault](apps/secret_vault)** | `secret_vault` | End-to-end encrypted family vault & time capsule across enrolled `x0x` devices | **Demo** today → **Live** on `x0x v0.69` |
+| **[Citizen Press](apps/citizen_press)** | `citizen_press` | Censorship-resistant ML-DSA-65 micro-publishing feed with optional Autonomi pinning | **Demo** today → **Live** on `x0x v0.69` |
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.22, and Xcode Command Line Tools 16.3 or
-newer on a Mac. `scripts/setup-ci.sh` lists what Linux needs.
-After cloning, fetch the packages once:
+> **Demo → Live on `x0x v0.69`:** Constellation runs live against `x0xd` today. The seven showcase apps already ship full native Blood UIs, security guards, deterministic unit/scene tests, and smoke fixtures in **Demo** mode with no live daemon required, and switch to **Live** peer-to-peer sync on `x0x v0.69`.
+
+## Zero-Server & Security Guarantees
+
+- **Zero servers, zero federation:** No central servers, no federated servers, no hosted relays, and no cloud APIs. Transport, pub/sub, CRDT state, and encrypted groups run directly peer-to-peer over `x0x` (with optional **Autonomi** immutable storage).
+- **Loopback-only `x0xd` access (`is_loopback`):** HTTP/WebSocket endpoints are restricted to local loopback addresses (`127.0.0.1`, `localhost`, `[::1]`). Remote hosts, userinfo (`@`), and invalid ports are rejected so bearer `api-token` credentials never leave the machine.
+- **Untrusted text sanitization (`clean`):** All peer-supplied names, room titles, messages, and labels pass through `clean()` to strip ASCII control characters and Unicode bidirectional override/BOM scalars before rendering.
+- **Neutral writer provenance:** Verified authors carry post-quantum **ML-DSA-65** attribution; `Unverified`, `Unsigned`, and `Invalid` updates collapse identically to `"Unknown writer"`.
+- **A10 storm-control bounds:** Collaborative canvas apps (`Tight`, `Swarm Studio`) enforce a `32 KiB` (`32768` byte) per-element/block cap and a `400 ms` debounce window.
+
+## Build, Test & Package
+
+You need [Blood](https://github.com/anomalyco/blood) `0.0.22` (pinned in `workspace.blood` and `scripts/toolchain.env`), and Xcode Command Line Tools `16.3` or newer on macOS. `scripts/setup-ci.sh` installs the toolchain on CI runners.
+
+After cloning, fetch the workspace dependencies once:
 
 ```bash
 blood pkg fetch
 ```
 
-Then build and package:
+Check and run all unit and headless `ui.Scene` tests across every app:
 
 ```bash
-scripts/build.sh constellation
+blood check && blood test
 ```
+
+Run an app directly from source:
 
 ```bash
-scripts/package.sh constellation
+blood run apps/<app>
 ```
 
-The result is in `dist/`: `Constellation.app` on a Mac, a zip on Windows, a tar.gz on Linux.
-Run `blood test` for the tests and `scripts/smoke.sh constellation` to try the package against
-a made-up daemon.
+Build, package, and smoke-test an app (using invented mock data, outputting screenshots to `dist/pictures/`):
 
-## Add an app
+```bash
+scripts/build.sh <app>
+scripts/package.sh <app>
+scripts/smoke.sh <app>
+```
 
-Make `apps/<name>/` with a Blood package, a `README.md`, a `smoke.py` and
-`bundle/{app.env,icon.png}`. Copy Constellation's to start. CI finds it by itself.
+`scripts/package.sh` writes platform bundles to `dist/`:
+- **macOS:** `dist/<Name>.app` (converting `bundle/icon.png` into `icon.icns` and ad-hoc signing for local runs)
+- **Linux:** `dist/<app>-<version>-linux-<arch>.tar.gz` (bundling `libwgpu_native.so` and `.desktop` metadata)
+- **Windows:** `dist/<app>-<version>-windows-x64.zip`
 
-## Release an app
+## Add an App
 
-1. Set `version` in `apps/<name>/package.blood` and merge it to `main`.
-2. Push a tag: `<name>-v<version>`, such as `constellation-v0.1.0`.
-3. Approve the `release` environment when GitHub asks.
-4. Check the draft release, then publish it.
+Create `apps/<name>/` with a `package.blood`, `README.md`, `smoke.py`, and `bundle/{app.env,icon.png}` (with a `1024×1024` RGBA PNG icon). CI discovers workspace members under `apps/*` automatically.
 
-Run the Release workflow by hand to rehearse all of it without making a release.
+## Release Flow (Apple Signing & Notarization)
 
-Every file gets a GPG signature (`.asc`) and an ML-DSA-65 signature (`.sig`, context
-`x0x-applications-v1`). The Mac disk image is also signed with Developer ID and notarized.
-The Windows program has no Authenticode signature, because the organization has no
-certificate for it.
+Releases are driven per app by `.github/workflows/release.yml`:
+
+1. Set `version` in `apps/<app>/package.blood` (for example `0.1.0`) and merge to `main`.
+2. Push a matching tag `<app>-v<version>`, such as `constellation-v0.1.0` or `<app>-v0.1.0` (the `plan` job verifies the tag matches `package.blood` and is an ancestor of `origin/main`).
+3. Approve the `release` environment when GitHub Actions pauses for approval.
+4. The workflow builds all four targets (`macos-arm64`, `linux-x64`, `linux-arm64`, `windows-x64`), runs `scripts/sign-mac.sh <app>` on `macos-15` to Developer-ID sign, notarize (`xcrun notarytool`), and staple both `<Name>.app` and `<app>-<version>-macos-arm64.dmg` (verified via `spctl`), and signs all release artifacts plus `SHA256SUMS.txt` with **GPG** (`.asc`, exporting `SAORSA_PUBLIC_KEY.asc`) and **ML-DSA-65** (`.sig`, context `x0x-applications-v1`).
+5. Inspect the drafted GitHub release, then click **Publish**.
+
+Run the **Release** workflow manually (`workflow_dispatch`) to rehearse the full build, signing, and notarization pipeline without creating a GitHub release. Windows binaries do not include an Authenticode signature because the organization has no Windows certificate, though they still receive `SHA256SUMS.txt`, `.asc`, and `.sig` verification files.
 
 ## License
 

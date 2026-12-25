@@ -1,10 +1,48 @@
 # Verifiable Citizen Press
 
-Zero-server, censorship-resistant micro-publishing feed where posts carry ML-DSA-65 author provenance and optional Autonomi pinning.
+Zero-server, censorship-resistant micro-publishing feed with `ML-DSA-65` author provenance and optional `Autonomi` pinning.
 
-- **Zero-server & loopback guarantees:** `is_loopback(url)` accepts only local `x0xd` endpoints (`127.0.0.1`, `localhost`, `[::1]`) and rejects remote hosts, credentials (`@`), and invalid ports; untrusted text passes `clean` before rendering.
-- **Neutral provenance badges:** verified owners show `Verified Owner · ML-DSA-65`; `Unverified`, `Unsigned`, and `Invalid` posts render identically as `"Unknown writer"`.
-- **Signed draft composition & stats:** `Feed.append_signed_draft()` sanitizes title/body with `clean()` and rejects empty drafts; the header displays live `Total · Verified · Muted · Autonomi pinned` counts alongside explicit revision pills (`v1`, `v2`, `v3`).
-- **Local curation:** `All` / `Verified only` and `Show muted` / `Hide muted` filter pills plus per-post `Mute` / `Unmute` toggles.
+`v0.1.0 · Demo mode · Live wiring with x0x v0.69`
 
-Run checks with `blood check apps/citizen_press && blood test apps/citizen_press -k x0x_citizen_press`.
+## Why it's exciting
+
+Publish and verify civic dispatches without central platforms, algorithmic feeds, or federated gatekeepers. Updates travel peer-to-peer over `x0x` with post-quantum `ML-DSA-65` author signatures, explicit revision pills, local-only muting, and optional `Autonomi` archival pinning so verified reporting stays durable and independently checkable.
+
+## What's working in v0.1.0
+
+- **Standalone demo feed:** Launches an `1120×760` (`Verifiable Citizen Press`) dark reader window seeded via `Feed.demo()` with 4 sample dispatches (`Elena Vance`, `Field Relay 07`, `Tariq Al-Mansoor`, and muted `Mirror Bot West`)—no live daemon required.
+- **Live stream header & stats (`Feed.stats`):** Displays visible vs total dispatches (`Showing <shown> of <total> signed dispatches · local curation`) plus live `Total · Verified · Muted · Autonomi pinned` counts.
+- **Provenance, revisions & pinning badges:** Each post card renders author name, short agent ID, signature status (`Verified Owner · ML-DSA-65` or `"Unknown writer"`), revision badge (`v1`, `v2`, `v3`), and `Autonomi pinned` pill when archived.
+- **Signed draft builder (`Feed.append_signed_draft`):** Sanitizes `author`, `agent_short`, `title`, and `body` with `clean()`, rejects drafts with empty cleaned titles or bodies, and appends revision-1 `.VerifiedOwner` posts.
+- **Verified feed & UI tests (`feed_tests.blood`):** 9 passing tests covering `toggle_mute()`, `toggle_verified_only()`, `visible_count()`, `clean()`, `ui.Scene` filter and mute interactions, `is_loopback()`, neutral `"Unknown writer"` provenance, `append_signed_draft()`, and `stats()`.
+
+## Controls & views
+
+- **Header filter pills:** `All`, `Verified only` (shows only `.VerifiedOwner` dispatches), and `Show muted` / `Hide muted` toggle.
+- **Per-post curation:** Click `Mute` / `Unmute` on any post card to hide or restore that dispatch locally without affecting peers.
+- **Keyboard shortcuts:** `Cmd+Q` quits.
+
+## Security & privacy invariants
+
+- **Loopback-only daemon guard (`is_loopback`):** Accepts only `http://`, `https://`, `ws://`, or `wss://` URLs targeting `127.0.0.1`, `localhost`, or `[::1]` with an optional valid port (`1..=65535`), rejecting remote hosts, `@` credentials, control bytes, and invalid ports.
+- **Untrusted text sanitization (`clean` / `clean_to`):** Strips ASCII/C1 control characters and Unicode bidirectional/zero-width overrides, trims whitespace, and caps titles, bodies, and author metadata at `CLEAN_MAX = 240` scalars before rendering or appending drafts.
+- **Neutral writer provenance (`AuthorTier.label` / `UNKNOWN_WRITER`):** `.VerifiedOwner` displays `"Verified Owner · ML-DSA-65"`, while `.Unverified`, `.Unsigned`, and `.Invalid` all render identically as `"Unknown writer"`.
+- **Fictional demo data:** `Feed.demo()` uses invented authors, short agent IDs, and civic dispatches; no real network data is bundled.
+
+## Build, test & release
+
+Run from the repository root:
+
+```bash
+blood check apps/citizen_press
+blood test apps/citizen_press
+```
+
+Build and package for your platform (produces `dist/citizen_press` and `dist/Verifiable Citizen Press.app` on macOS, `.tar.gz` on Linux, `.zip` on Windows):
+
+```bash
+scripts/build.sh citizen_press
+scripts/package.sh citizen_press
+```
+
+Future release tag: `citizen_press-v0.1.0`.
