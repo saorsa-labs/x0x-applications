@@ -1,0 +1,247 @@
+/// Vector whiteboard state, storm-control limits, loopback guard, and label sanitization. Pure: no I/O or UI types.
+namespace x0x_swarm_studio.board
+
+@derive(Copy, Eq, Show)
+pub enum Tool { Box, Arrow, Line }
+
+@derive(Eq)
+pub struct Shape {
+    pub id: u64
+    pub kind: Tool
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub color: u32
+    pub label: str = ""
+}
+
+pub struct Board {
+    pub shapes: Vec<Shape> = []
+    pub undo_stack: Vec<Shape> = []
+    pub zoom: f32 = 1.0
+    pub pan_x: f32 = 0.0
+    pub pan_y: f32 = 0.0
+    pub next_id: u64 = 1
+    pub dirty: bool = false
+    pub pending_sync_ms: u64 = 0
+}
+
+pub const ZOOM_MIN: f32 = 0.25
+pub const ZOOM_MAX: f32 = 4.0
+
+/// A10 storm-control cap: maximum serialized size (32 KiB) for a single stroke or canvas element.
+pub const MAX_ELEMENT_BYTES: u64 = 32768
+
+/// A10 storm-control debounce interval (400 ms) before flushing local edits to peers.
+pub const DEBOUNCE_MS: u64 = 400
+
+const CLEAN_MAX: u64 = 48
+const SHAPE_BASE_BYTES: u64 = 64
+
+/// Sanitizes untrusted canvas node labels before rendering or storing.
+/// Strips control and bidirectional text-direction characters, then trims and caps length.
+pub fn clean(s: str) -> str { clean_to(s, CLEAN_MAX) }
+
+/// [[clean]] with a custom scalar limit.
+pub fn clean_to(s: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        let control = c < 32 || (c >= 127 && c < 160)
+        let direction = (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+        if control || direction { continue }
+        if n == most { out.push("…"); break }
+        std.text.push_scalar(mut out, c)
+        n += 1
+    }
+    out.trim()
+}
+
+priv fn first_delim(s: str) -> u64 {
+    let best = s.len()
+    for sep in ["/", "?", "#"] {
+        try {
+            let idx = s.find(sep)?
+            if idx < best { best = idx }
+        } catch { NotFound {} => {} }
+    }
+    best
+}
+
+priv fn valid_optional_port(tail: view str) -> bool {
+    if tail.is_empty() { return true }
+    if !tail.starts_with(":") { return false }
+    let port_view: view str = tail[1..tail.len()]
+    let port = port_view.clone()
+    if port.is_empty() { return false }
+    for c in port.chars() {
+        if c < 48 || c > 57 { return false }
+    }
+    let n = std.num.parse_u64(port) ?? 0
+    n >= 1 && n <= 65535
+}
+
+/// Loopback-only guard for local `x0xd` endpoints.
+/// Accepts only `http://` or `https://` URLs targeting `127.0.0.1`, `localhost`, or `[::1]`
+/// with an optional valid port (1..=65535), keeping daemon credentials on this machine.
+pub fn is_loopback(url: str) -> bool {
+    for c in url.chars() {
+        if c < 32 || (c >= 127 && c < 160) { return false }
+    }
+    let u = url.trim()
+    if u.is_empty() { return false }
+    for c in u.chars() {
+        if c == 32 { return false }
+    }
+    let rest = if u.starts_with("http://") {
+        let r: view str = u[7..u.len()]
+        r.clone()
+    } else if u.starts_with("https://") {
+        let r: view str = u[8..u.len()]
+        r.clone()
+    } else {
+        return false
+    }
+    if rest.is_empty() { return false }
+    let auth_end = first_delim(rest)
+    let auth_view: view str = rest[0..auth_end]
+    let auth = auth_view.clone()
+    if auth.is_empty() || auth.contains("@") { return false }
+    if auth.starts_with("[::1]") {
+        let tail: view str = auth[5..auth.len()]
+        return valid_optional_port(tail)
+    }
+    if auth.starts_with("127.0.0.1") {
+        let tail: view str = auth[9..auth.len()]
+        return valid_optional_port(tail)
+    }
+    if auth.starts_with("localhost") {
+        let tail: view str = auth[9..auth.len()]
+        return valid_optional_port(tail)
+    }
+    false
+}
+
+/// Returns `true` when an element's serialized byte count fits within [[MAX_ELEMENT_BYTES]].
+pub fn fits_element_cap(bytes: u64) -> bool {
+    bytes <= MAX_ELEMENT_BYTES
+}
+
+/// Returns the sanitized display label for this shape.
+pub fn Shape.clean_label(s: Shape) -> str {
+    clean(s.label)
+}
+
+/// Estimates serialized byte size for a shape element.
+pub fn Shape.estimated_bytes(s: Shape) -> u64 {
+    SHAPE_BASE_BYTES + s.label.len()
+}
+
+/// Appends a new shape with a sanitized label when `payload_bytes` fits within [[MAX_ELEMENT_BYTES]].
+/// Returns `false` without modifying the board if the element exceeds the 32 KiB cap.
+pub fn Board.add_shape_checked(
+    mut b: Board,
+    kind: Tool,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: u32,
+    label: str,
+    payload_bytes: u64,
+) -> bool {
+    if !fits_element_cap(payload_bytes) { return false }
+    let safe_label = clean(label)
+    if !fits_element_cap(SHAPE_BASE_BYTES + safe_label.len()) { return false }
+    let id = b.next_id
+    b.next_id += 1
+    b.shapes.push(Shape { id, kind, x, y, w, h, color, label: safe_label })
+    b.undo_stack.clear()
+    b.dirty = true
+    b.pending_sync_ms = 0
+    true
+}
+
+/// Appends a new unlabeled shape and clears the redo history.
+pub fn Board.add_shape(mut b: Board, kind: Tool, x: f32, y: f32, w: f32, h: f32, color: u32) {
+    let _ = b.add_shape_checked(kind, x, y, w, h, color, "", SHAPE_BASE_BYTES)
+}
+
+/// Moves the latest shape onto `undo_stack` and marks the board dirty.
+pub fn Board.undo(mut b: Board) {
+    if b.shapes.is_empty() { return }
+    try {
+        let s = b.shapes.pop()?
+        b.undo_stack.push(move s)
+        b.dirty = true
+        b.pending_sync_ms = 0
+    } catch { NotFound {} => {} }
+}
+
+/// Restores the latest undone shape onto `shapes` and marks the board dirty.
+pub fn Board.redo(mut b: Board) {
+    if b.undo_stack.is_empty() { return }
+    try {
+        let s = b.undo_stack.pop()?
+        b.shapes.push(move s)
+        b.dirty = true
+        b.pending_sync_ms = 0
+    } catch { NotFound {} => {} }
+}
+
+/// Removes all shapes, clears `undo_stack`, and marks the board dirty if anything was cleared.
+pub fn Board.clear(mut b: Board) {
+    let had_items = !b.shapes.is_empty() || !b.undo_stack.is_empty()
+    b.shapes.clear()
+    b.undo_stack.clear()
+    if had_items {
+        b.dirty = true
+        b.pending_sync_ms = 0
+    }
+}
+
+/// Marks local edits as settled/synced.
+pub fn Board.mark_synced(mut b: Board) {
+    b.dirty = false
+    b.pending_sync_ms = 0
+}
+
+/// Advances the A10 storm-control debounce timer by `dt_ms` when dirty.
+/// Returns `true` and transitions to synced once [[DEBOUNCE_MS]] has elapsed.
+pub fn Board.advance_debounce(mut b: Board, dt_ms: u64) -> bool {
+    if !b.dirty { return false }
+    b.pending_sync_ms += dt_ms
+    if b.pending_sync_ms >= DEBOUNCE_MS {
+        b.mark_synced()
+        return true
+    }
+    false
+}
+
+/// Restores default zoom and pan.
+pub fn Board.reset_view(mut b: Board) {
+    b.zoom = 1.0
+    b.pan_x = 0.0
+    b.pan_y = 0.0
+}
+
+/// Scales `zoom` by `factor`, clamped to `[ZOOM_MIN, ZOOM_MAX]`.
+pub fn Board.zoom_by(mut b: Board, factor: f32) {
+    b.zoom = std.num.clamp(b.zoom * factor, ZOOM_MIN, ZOOM_MAX)
+}
+
+/// A starter sample diagram showing a local x0x swarm flow.
+pub fn Board.sample() -> Board {
+    let b = Board {}
+    let _ = b.add_shape_checked(.Box, -320.0, -90.0, 170.0, 88.0, 0x5fb0ffu32, "Agent A", 80)
+    let _ = b.add_shape_checked(.Box, -85.0, -90.0, 170.0, 88.0, 0x4fe3d1u32, "Coordinator", 84)
+    let _ = b.add_shape_checked(.Box, 150.0, -90.0, 170.0, 88.0, 0xc08cffu32, "Agent B", 80)
+    b.add_shape(.Arrow, -150.0, -46.0, 65.0, 0.0, 0xe8ecffu32)
+    b.add_shape(.Arrow, 85.0, -46.0, 65.0, 0.0, 0xe8ecffu32)
+    b.add_shape(.Line, -320.0, 52.0, 640.0, 0.0, 0x52608eu32)
+    let _ = b.add_shape_checked(.Box, -110.0, 84.0, 220.0, 74.0, 0xffd166u32, "x0x Gossip Mesh", 88)
+    b.add_shape(.Arrow, 0.0, -2.0, 0.0, 86.0, 0xffd166u32)
+    b.mark_synced()
+    b
+}

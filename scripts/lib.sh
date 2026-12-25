@@ -3,7 +3,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP="${1:?usage: $0 APP}"
-[[ "$APP" =~ ^[a-z][a-z0-9-]*$ && -f "$ROOT/apps/$APP/bundle/app.env" ]] || { echo "no such app: $APP" >&2; exit 1; }
+[[ "$APP" =~ ^[a-z][a-z0-9_-]*$ && -f "$ROOT/apps/$APP/bundle/app.env" ]] || { echo "no such app: $APP" >&2; exit 1; }
 # shellcheck disable=SC1090
 source "$ROOT/apps/$APP/bundle/app.env"
 VERSION="$(sed -nE 's/^ *version: "([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' "$ROOT/apps/$APP/package.blood")"
