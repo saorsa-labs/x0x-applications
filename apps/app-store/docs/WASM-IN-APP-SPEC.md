@@ -1,0 +1,213 @@
+# x0x App Store v1.1: In-App WebAssembly Architecture and Slice Plan
+
+> **PRE-ALPHA / PRE-LAUNCH TEST.** This is a design specification. No v1.1 WebAssembly code ships yet.
+> Every shipped safety hold stays in place: the compiled-in first-party allowlist stays empty
+> (`FIRST_PARTY_DEV_AGENTS_COUNT = 0`), the release-key pin stays `ReleaseKeyPin.UnsetPreAlpha`
+> with no runtime override, the App Store spends nothing, and neither `x0x` nor `ant` core changes.
+> Shipping these slices does not lift the hold on public third-party apps.
+
+- **Status:** Locked by 2-of-3 majority consensus.
+- **Date:** 2026-12-25 (London).
+- **Question from David:** "if some apps are webassembly can they run directly in the app store itself?"
+- **Consensus team:** Opus 5.6, Neon, and Helium, run through the ACP harness on `macbook-pro-m5-128gb`.
+- **Rounds:** 2 (Round 1 independent proposals, Round 2 adversarial cross-critique and final vote). All 6 outputs returned `rc=0`.
+- **Rule:** a decision locks on a 2-of-3 majority. No decision split three ways.
+- **Base:** `origin/main` at `d1a1ea1` (Slice 10, PR #17).
+- **Builds on:** the 2026-12-24 Wasm-over-WebRTC research consensus and David's three v1.1 calls: hold the quarantined `LinkListing` External Directory until v1.1, refuse browsers that fail `*.localhost` isolation, and give each new `ant_id` fresh storage with explicit export/import.
+
+## 1. Short answer
+
+Yes. A pinned `wasm-web` app can run in a window the App Store opens itself, with no trip to Chrome or Firefox.
+
+- The window is a separate native top-level window owned by a helper process. The helper is the App Store binary re-executed in a helper mode, so there is no second binary to sign or notarise.
+- The window is not drawn inside the App Store's own Blood canvas. Blood 0.0.22 has no public way to attach a foreign native view (see section 2).
+- The system browser stays available as a fallback and as a user choice. It is the Linux path in v1.1.
+
+## 2. Grounding facts
+
+### Blood 0.0.22 UI and FFI
+
+- `pkg/ui` is a native GPU toolkit: Metal on macOS, D3D12 on Windows, wgpu on Linux. It draws its own widgets. The App Store drives it through `ui.app.Runner`.
+- The public API exposes no native window pointer. `Runner.window_handle(id)` and `Window.host_handle()` return an opaque, generation-tagged host handle, not an `NSWindow*`, `HWND`, or `GtkWindow*`.
+- `View.surface(key, slot_id, w, h)` is documented as "a native subview placeholder slot (`WKWebView`, `NSView`, etc.)". It resolves a rectangle into `Scene.surface(slot_id)`. But the host ABI has no public call to attach or position a foreign subview, and `ui.app.Runner` does not hand the `ui.Scene` to app code. In-canvas embedding is therefore unavailable in Blood 0.0.22. Revisit only if Blood adds host surface attachment.
+- `packages/x0x_win_sandbox/` already proved the C shim pattern: `ffi: Ffi { symbols, c_sources, libs }` with a stub on the other OSes. It compiled and passed on all four CI legs (`macos-arm64`, `linux-x64`, `linux-arm64`, `windows-x64`). `packages/x0x_wasm_host/` reuses that pattern.
+- Only plain C `c_sources` are proven in this repo. The macOS shim is C calling the Objective-C runtime through `objc_msgSend`, not a `.m` file.
+
+### CI runners and WebView runtimes
+
+| Leg | Runner | WebView runtime | Build rule |
+|---|---|---|---|
+| `macos-arm64` | `macos-15` | `WebKit.framework` ships with macOS | C + `libobjc`; `dlopen` WebKit at runtime |
+| `windows-x64` | `windows-2025` | Evergreen WebView2 ships with Windows 11; not guaranteed on Windows Server | Pinned vendored `WebView2.h`; explicit loader strategy; probe at runtime |
+| `linux-x64` | `ubuntu-24.04` | WebKitGTK not guaranteed, and distro builds lack WebRTC | Host stub only in v1.1 |
+| `linux-arm64` | `ubuntu-24.04-arm` | Same as `linux-x64` | Host stub only in v1.1 |
+
+### Engine facts that shape the design
+
+- **macOS:** `WKWebsiteDataStore(forIdentifier:)` (macOS 14+) gives a persistent data store per UUID. Camera and microphone requests go to `WKUIDelegate webView(_:requestMediaCapturePermissionFor:...)`, so the host decides. WebRTC works in WKWebView on macOS.
+- **Windows:** WebView2 supports a per-app user data folder and a `PermissionRequested` event. Its process model has a browser process plus renderer processes; a renderer crash raises `ProcessFailed`.
+- **Linux:** distribution builds of WebKitGTK (Debian/Ubuntu, Fedora, Arch, the GNOME runtime) ship without WebRTC, which sits behind an experimental build flag. An embedded Linux WebView could not run WebRTC apps.
+- **Custom URL schemes:** `WKURLSchemeHandler` responses do not enable cross-origin isolation even with COOP/COEP (WebKit bug 314080), and custom schemes have had origin quirks.
+- **WASI engines:** Wasmtime sandboxes Wasm by design and adds guard regions. Wasmi is an interpreter with no JIT. Engine bugs still happen, so untrusted Wasm belongs in a separate OS-sandboxed process that holds no `x0xd` token.
+
+## 3. Locked decisions
+
+| # | Decision | Vote | Locked choice |
+|---|---|---|---|
+| D1 | Hosting model | 3/3 | Hybrid. A helper-process native WebView window is the default on macOS 14+ and, once Slice 11e lands, on Windows. The `*.localhost` system browser is the fallback and a user option. No in-canvas child view, and no WebView inside the App Store process. |
+| D2 | Serving, origin, storage | 3/3 | One hardened loopback server at `http://<52-char-base32-ant-id>.localhost:<persisted-port>/`, plus a dedicated storage container per `ant_id` in the WebView. No custom schemes, no `SetVirtualHostNameToFolderMapping` as the primary path, never `127.0.0.1`. |
+| D3 | Process isolation | 2/3 (Opus, Neon) | Two tokenless self-re-exec helper modes: `--wasm-serve-helper` (read-only server) and `--wasm-host-helper` (WebView window). Both branch before Blood UI starts and before any `x0xd` token is loaded. No JavaScript bridge. Helium preferred one helper that also serves. |
+| D4 | Permission gating | 3/3 | Default deny. Camera and microphone only when declared in `wasm-app.json` and approved by the user on each launch. Screen capture, geolocation, notifications, clipboard read, popups, downloads, and off-origin navigation are denied. |
+| D5 | Linux and missing runtimes | 3/3 on no WebKitGTK | No WebKitGTK shim in v1.1. Linux uses the verified `*.localhost` system browser. A missing WebView runtime on macOS or Windows falls back to the browser. Browsers that fail `*.localhost` isolation are refused, and the user is prompted to use Chrome or Firefox. |
+| D6 | WASI phasing | 3/3 | v1.1 ships `wasm-web` only. `target: "wasm-wasi"` is refused at parse time. Revisit in v1.2. |
+| D7 | Manifest and bundle contract | 3/3 | `AppManifest` v1 stays frozen at 11 fields with `target: "wasm-web"`. All policy lives in the hashed `wasm-app.json`. The field name `media` won 2/3 (Neon, Helium) over `permissions` (Opus). |
+| D8 | `LinkListing` | 3/3 | Quarantined External Directory as David approved: negative-only WoT, 90-day expiry or less, excluded from default search. Added: `https://` only, and links always open in the system browser, never in the in-app host. |
+| D9 | CI and build | 3/3 | Plain C shims with no link-time WebView dependency, runtime probes, and a Linux stub. A skipped WebView test prints `SKIPPED` and never counts as acceptance proof. |
+| D10 | Slice breakdown | 2/3 (Neon, Helium) | Six slices, 11a to 11f, with 11f able to run in parallel. Opus preferred five slices, folding the `LinkListing` record into 11a and its tab into 11d. |
+
+## 4. Architecture
+
+### 4.1 Processes
+
+1. **App Store process.** Owns the Blood UI, catalog, WoT reads, and `x0xd` access. It never loads a WebView engine. It starts helpers, watches their exit status, and shows crash or close state.
+2. **`--wasm-serve-helper`.** A read-only loopback static server shared by the in-app WebView and the system-browser path. It holds no `x0xd` token, gets an allowlisted environment, and inherits no descriptors except its control pipe.
+3. **`--wasm-host-helper`.** One per running app. It owns the native WebView window, applies the permission and navigation gates, and holds no `x0xd` token. It exits when its control pipe closes; on Windows a kill-on-close Job Object backs that up.
+
+Both helper modes are the App Store binary re-executed with a mode flag. They branch at the very start of `main`, before `ui.app.Runner` opens and before any `x0xd` configuration or token is read.
+
+The page's security boundary is the engine's renderer sandbox. The helper itself is trusted store code running as the user. The spec does not claim a stronger boundary than that.
+
+### 4.2 Server sandbox caveat
+
+Windows AppContainer and LPAC block loopback traffic by default, and `bwrap --unshare-net` cuts the server off from the host loopback. So the server must not be placed in those sandboxes without proof. Slice 11b probes this. If the probe fails, the Windows server runs under a restricted token plus a Job Object, and the docs say so rather than calling it AppContainer. On every OS the loopback-only bind and peer-address checks are what enforce "loopback only".
+
+### 4.3 Serving and origin
+
+- Origin: `http://<52-char-base32-ant-id>.localhost:<persisted-port>/`. The port is persisted per install. If another process holds it, the launch is refused; the port never moves, because a new port would orphan storage.
+- Bind both `127.0.0.1` and `::1`, so another local process cannot squat the `::1` side and serve into an app's origin. Open the window only after the server reports ready over its pipe.
+- The server reads the bundle once, verifies its `sha256` while reading, and caps the bytes it holds, so a large bundle cannot exhaust memory. It serves only paths present in the verified archive.
+- HTTP hardening carried over unchanged: loopback-only peer address; exact `Host` allowlist (anti DNS rebinding); `GET`/`HEAD` only; `Sec-Fetch-Site` of `none` or `same-origin`; reject `Service-Worker: script`; `Referrer-Policy: no-referrer`; `frame-ancestors 'none'`; COOP/COEP only when `wasm-app.json` opts in.
+- **CSP amendment (recorded explicitly).** The earlier research CSP, `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'`, blocks styles, images, fonts, workers, and `fetch()` of the app's own `.wasm`. v1.1 uses:
+
+  ```
+  default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self';
+  img-src 'self' data: blob:; font-src 'self'; media-src 'self' blob:;
+  worker-src 'self'; connect-src 'self' <declared https/wss endpoints>;
+  base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  ```
+
+- **macOS origin probe.** Slice 11c first checks whether WKWebView resolves `*.localhost` and treats it as a secure context. Three outcomes:
+  1. It works: use `*.localhost` everywhere.
+  2. It fails: embedded macOS may use `http://localhost:<persisted-port>/`, only inside WKWebView with that `ant_id`'s own `WKWebsiteDataStore(forIdentifier:)`. In that case "Open in Browser" is disabled on macOS, because browsers share cookies across ports.
+  3. Secure context or cross-origin isolation also fails there: macOS uses the browser path.
+
+  The choice is made once before release and never switched at runtime. `127.0.0.1` is never used as an origin.
+
+### 4.4 Storage
+
+- macOS: `WKWebsiteDataStore(forIdentifier:)`, with the UUID derived from a domain-separated hash of the `ant_id`. macOS older than 14 uses the browser path.
+- Windows: one WebView2 user data folder per `ant_id`.
+- System browser: isolation comes from the `*.localhost` origin.
+- A new version has a new `ant_id`, so it starts with fresh storage. Users move data with explicit export/import. Engines offer no portable profile dump, so export/import is user-driven through a file save/open flow on the app's own origin. Non-extractable keys cannot be exported, and the UI says so. A "Reset App Storage" action is provided. Uninstall deletes the store.
+- In-app and browser storage are separate. The UI warns before switching hosts.
+
+### 4.5 Permissions and WebRTC
+
+- Camera and microphone: denied unless `media` in `wasm-app.json` declares them, then prompted on every launch. macOS also needs camera and microphone usage strings in the packaged app.
+- Denied outright in v1.1: screen capture (`getDisplayMedia`), geolocation, notifications, clipboard read, popups, and downloads, except the user-started storage export.
+- Top-level navigation outside the app's own origin is blocked. External links open in the system browser only after the user confirms.
+- The mandatory pre-launch WebRTC warning stays for apps with `connectivity != "none"`, as previously agreed. Opus argued for showing it on every app; that is a minority view and is not locked.
+- For `connectivity: "none"`, removing `RTCPeerConnection` at document start is defence in depth only. CSP cannot restrict WebRTC, a dead HTTP proxy does not stop STUN/TURN UDP, and WKWebView has no public switch to disable WebRTC. The docs say this plainly.
+- On the browser path the browser controls permission prompts. The UI says so.
+
+### 4.6 Crash containment
+
+- A renderer crash (`webViewWebContentProcessDidTerminate` on macOS, `ProcessFailed` on Windows) is reported by the helper, which offers reload.
+- A helper crash shows "app stopped" in the App Store. The App Store keeps running.
+
+### 4.7 Linux and missing runtimes
+
+- No WebKitGTK shim in v1.1.
+- Linux launches `wasm-web` apps in the system browser on the same `*.localhost` server, after the `*.localhost` isolation check. A browser that fails is refused, and the user is prompted to use Chrome or Firefox.
+- A Chromium `--app=` window with a per-`ant_id` profile is optional, not required. If offered, it must be probed (Snap/Flatpak confinement can redirect `--user-data-dir`), refused when isolation cannot be proven, and labelled as an external app window.
+- If the WebView runtime is missing on macOS or Windows, or the host is older than macOS 14, the app uses the browser path.
+
+## 5. Manifest and bundle contract
+
+### 5.1 `AppManifest` v1
+
+Frozen at its 11 fields: `app_id`, `dev_agent_id`, `version`, `seq`, `target`, `ant_id`, `sha256`, `byte_size`, `recovery_key`, `payout_addr`, `expiry`. `target: "wasm-web"` is the v1.1 target. `target: "wasm-wasi"` and any unknown target are refused.
+
+### 5.2 `wasm-app.json` (inside the hashed bundle)
+
+```json
+{
+  "format_version": 1,
+  "entry": "index.html",
+  "connectivity": "none | manual | external | x0x",
+  "declared_endpoints": ["wss://...", "stun:..."],
+  "cross_origin_isolated": false,
+  "media": []
+}
+```
+
+- `media` is a subset of `["camera", "microphone"]` and defaults to `[]`.
+- Unknown fields, unknown `format_version`, and unknown enum values fail closed.
+- `manual` requires empty `declared_endpoints`. `external` requires at least one.
+- `declared_endpoints` accepts only `https`/`wss` for network endpoints and `stun`/`turn` for disclosure. Loopback, private, and link-local literal hosts are rejected. This is hygiene, not the boundary: a public hostname can still resolve to a loopback address. The real boundary is that the helper holds no `x0xd` token and `x0xd` checks `Origin`/`Host`.
+- `connectivity: "x0x"` parses but refuses to launch in v1.1, because the signalling bridge is v2.
+- No `hosting` field and no `window` field. The bundle never picks the host, and the window title comes from the manifest, so a bundle cannot spoof it.
+- Because `wasm-app.json` is inside the archive, the `(ant_id, sha256)` WoT attestations bind the declared servers and media permissions too.
+- `wasm-web` keeps `good`/`caution`/`scam` WoT on `(ant_id, sha256)`, the "Pinned Web App" badge, the "Third-Party Servers" badge when `connectivity == "external"`, and auto-apply off.
+
+### 5.3 `LinkListing`
+
+`LinkListing { link_id, dev_agent_id, title, summary, url, seq, expiry <= 90d }` stays a separate record with its own signature domain. Rules: `caution`/`scam` only, never `good`; separate External Directory tab; excluded from default search; no favicon or preview fetches; `https://` only; opened in the system browser without shell interpolation; never loaded in the in-app host.
+
+## 6. WASI (v1.2 candidate)
+
+v1.1 refuses `wasm-wasi`. A later design must guarantee:
+
+- a separate OS-sandboxed worker process with no `x0xd` token and a cleared environment;
+- no network and no preopened directories by default, with each capability declared in hashed metadata and granted by the user;
+- memory, CPU, wall-time, and output limits;
+- an interpreter-first evaluation (Wasmi) for untrusted code, with Wasmtime only if its hardening and a pinned version with a security-update policy justify it;
+- the same `(ant_id, sha256)` WoT binding.
+
+## 7. CI and build rules
+
+- `packages/x0x_wasm_host/` declares `ffi` like `packages/x0x_win_sandbox/`, with a stub C file on legs that have no host.
+- No link-time dependency on WebKit, WebView2, WebKitGTK, or GTK. Engines are loaded at runtime and probed.
+- Windows: vendor a pinned `WebView2.h` after checking its licence and hash. `WebView2Loader.dll` ships with apps, not with the Evergreen runtime, and `CreateCoreWebView2EnvironmentWithOptions` is a loader export, not an `EmbeddedBrowserWebView.dll` export. Slice 11e must pick and prove a loader strategy (package the official loader, or link it statically) and must not call undocumented runtime entry points. Hand-written COM vtables are avoided.
+- Parser, CSP, origin, server, and launch-planner tests run on all four legs. Real WebView tests run where the runtime probe succeeds; otherwise they print `SKIPPED: runtime absent`. A skip is not proof. Each native host slice needs one recorded real run.
+
+## 8. Slice plan
+
+| Slice | Scope | Acceptance proof |
+|---|---|---|
+| **11a** Core policy | `apps/app-store/` only: strict `wasm-app.json` parser and validator (`format_version`, `media`, endpoint checks, `connectivity: "x0x"` launch refusal), CSP builder with the amended policy, base32 `*.localhost` origin formatter, launch planner (pure decision: in-app, browser, or refuse, from host facts), and refusal of `wasm-wasi`. `AppManifest` v1 unchanged. Nothing launches. Plus this spec. | Golden and hostile-input unit tests on all four CI legs; `wasm-web` install stays refused until the later slices enable it. |
+| **11b** Server and browser path | `packages/x0x_wasm_host/` package skeleton with stubs; `--wasm-serve-helper`; HTTP hardening; dual-stack bind and port-conflict refusal; bundle size cap and hash check; server sandbox probe (section 4.2); browser launch and `*.localhost` isolation check. | HTTP hardening, traversal, service-worker, squatted-port, and no-token/no-inherited-descriptor tests on all four legs; a Wasm fixture loads under the real CSP; two `ant_id`s cannot read each other's storage in the browser path. |
+| **11c** macOS host | `wasm_host_mac.c` (C + `objc_msgSend`, `dlopen` WebKit); `--wasm-host-helper`; per-`ant_id` `WKWebsiteDataStore(forIdentifier:)`; permission, navigation, popup, and download gates; origin probe first. | Recorded real run on `macos-15`: Wasm fixture renders, two `ant_id` stores are isolated, undeclared camera and screen capture are denied, a killed renderer leaves the App Store alive. |
+| **11d** UI and `studio1` E2E | Badges, WebRTC warning, per-launch media prompt, Open/Stop/Focus, crash recovery, export/import and Reset Storage, host/fallback messaging, auto-apply off. | Headless UI screenshots on all four legs; live `studio1` run of install, warn, launch, persist, fresh storage after update, crash, and uninstall, using a fixture bundle with zero spend. |
+| **11e** Windows host | `wasm_host_win.c`; vendored `WebView2.h` and proven loader strategy; per-`ant_id` user data folder; kill-on-close Job; same gates as 11c; browser fallback when the runtime is absent. Until it lands, Windows uses the browser path. | Recorded real-runtime run passing the 11c checks, plus clean fallback when the runtime is absent. A CI `SKIPPED` does not count. |
+| **11f** `LinkListing` (parallel) | Record parsing, `https://` only, negative-only WoT, 90-day expiry, External Directory tab, excluded from default search, system browser only. | Unit tests on all four legs (`good` rejected, expiry enforced, absent from default search); `studio1` run. |
+
+## 9. Slice 11a brief
+
+- **Branch:** `feat/app-store-wasm-core-policy` from `origin/main`.
+- **Files:** new `apps/app-store/wasm_policy.blood` and `apps/app-store/wasm_policy_tests.blood`. Touch `apps/app-store/manifest.blood` only if a test needs to confirm the frozen 11-field schema; do not add fields. Do not edit `packages/x0x_base/`, `packages/x0x_win_sandbox/`, `apps/constellation/`, or any other app.
+- **Build:**
+  1. Parse `wasm-app.json` with unknown fields denied. Require `format_version == 1`. Validate `entry` as a safe relative archive path using the existing `x0x_base.archive` path rules. Validate `connectivity`, `declared_endpoints`, `cross_origin_isolated`, and `media`.
+  2. Build the amended CSP string from the validated policy.
+  3. Format the origin `http://<52-char-base32-ant-id>.localhost:<port>/` from the canonical 64-hex `ant_id`.
+  4. Write a pure launch planner that takes host facts (OS, macOS version, WebView runtime present, `*.localhost` isolation result, browser isolation result) and returns in-app WebView, system browser, or refuse with a reason. Linux always plans the browser path in v1.1. `connectivity: "x0x"` always refuses.
+  5. Keep `wasm-web` refused for install and auto-apply in this slice, and refuse `wasm-wasi`.
+- **Proof:** golden fixtures plus hostile inputs (unknown fields, bad versions, loopback/private endpoints, undeclared media values, path traversal in `entry`, oversized JSON) on all four CI legs. No network, no process launch, no spend.
+- **Gate:** green 4-OS CI plus exact-head Fable 5.2 and blind Helium `APPROVE`.
+
+## 10. Open probes (not decisions)
+
+- Does WKWebView resolve `*.localhost` as a secure context? Slice 11c decides the macOS origin form.
+- Can the loopback server run inside a Windows sandbox that still reaches loopback? Slice 11b decides the Windows server containment.
+- Which WebView2 loader strategy works without undocumented entry points? Slice 11e decides.
+- Is the WebView2 runtime present on the `windows-2025` runner? Record it in Slice 11e; a skip is not proof.
