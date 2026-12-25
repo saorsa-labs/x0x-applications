@@ -26,11 +26,18 @@ pub enum Reading {
     AntBoot { gen: u64, state: x0x_app_store.startup.AntBootstrapState }
     Recovery(x0x_app_store.startup.StartupRecoveryOutcome)
     SelfUpgrade(x0x_app_store.self_upgrade.SelfUpgradeCheckResult)
+    SelfUpgradePreviewWritable {
+        staged: x0x_app_store.self_upgrade.StagedSelfUpgrade
+        writable: bool
+        summary: str
+    }
     SelfUpgradeApplyVerified(Result<x0x_app_store.self_upgrade.StagedSelfUpgrade, x0x_app_store.self_upgrade.SelfUpgradeCheckResult>)
+    PayoutPins(x0x_app_store.payments.PayoutPinLoadResult)
 }
 
 priv enum SelfUpgradeCmd {
     CheckNow
+    ProbePreviewWritable(x0x_app_store.self_upgrade.StagedSelfUpgrade)
     VerifyBeforeApply(x0x_app_store.self_upgrade.StagedSelfUpgrade)
 }
 
@@ -86,6 +93,18 @@ priv fn self_upgrade_worker(
                     if !send_guaranteed(
                         feed,
                         Reading.SelfUpgrade(.UnpinnedPreAlpha(x0x_app_store.self_upgrade.PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE)),
+                    ) {
+                        break
+                    }
+                }
+                .Ok(.ProbePreviewWritable(staged)) => {
+                    if !send_guaranteed(
+                        feed,
+                        Reading.SelfUpgradePreviewWritable {
+                            staged
+                            writable: false
+                            summary: x0x_app_store.self_upgrade.PRE_ALPHA_SELF_UPGRADE_DISABLED_MESSAGE
+                        },
                     ) {
                         break
                     }
@@ -150,6 +169,16 @@ priv fn self_upgrade_worker(
             }
             match triggers.try_recv() {
                 .Ok(.CheckNow) => break
+                .Ok(.ProbePreviewWritable(staged)) => {
+                    let (writable, summary) = match try x0x_base.upgrade.check_parent_writable(staged.swap_unit.parent_dir.clone()) {
+                        .Ok(()) => (true, "Install folder: writable (no administrator elevation)")
+                        .Err(err) => (false, "Install folder NOT writable (refused; never elevates): ${x0x_base.text.clean(std.text.show(err), 120)}")
+                    }
+                    if !send_guaranteed(feed, Reading.SelfUpgradePreviewWritable { staged, writable, summary }) {
+                        cancelled = true
+                        break
+                    }
+                }
                 .Ok(.VerifyBeforeApply(staged)) => {
                     let (v_ep, v_blocked) = shared_ep.with_mutex({ mut st =>
                         let cloned: Option<x0x_base.daemon.Endpoint> = match st.endpoint {
@@ -515,10 +544,39 @@ priv fn action_worker(
     shared_ep: std.sync.Shared<std.sync.Mutex<SharedEndpointState>>,
     dm_poll: std.sync.Shared<std.sync.Mutex<DmPollTarget>>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } {
+    if mode == .Normal {
+        let initial_pins = x0x_app_store.payments.load_payout_pins(data_dir.clone())
+        if !send_guaranteed(feed, Reading.PayoutPins(move initial_pins)) {
+            return
+        }
+    }
     loop {
         match requests.try_recv() {
             .Ok(req) => {
                 let res = match move req {
+                    .InspectLocalArchive { archive_path } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.Blocked("Inspect archive is disabled in passive mode.")
+                        } else {
+                            x0x_app_store.actions.execute_inspect_local_archive(archive_path)
+                        }
+                    }
+                    .QuoteArchiveCost { archive_path, quoted_at } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.Blocked("Cost quote is disabled in passive mode.")
+                        } else {
+                            let prog = x0x_app_store.actions.resolve_ant_program(ant_fallback.clone(), env_vars.clone())
+                            let ts = if quoted_at > 0u64 { quoted_at } else { now_unix_secs() }
+                            x0x_app_store.actions.execute_quote_archive_cost_bound(archive_path, prog, env_vars.clone(), ts)
+                        }
+                    }
+                    .RecordSeenPayoutAddr { dev_agent_id, app_id, payout_addr, seen_at } => {
+                        if mode != .Normal {
+                            x0x_app_store.actions.ActionStatus.Blocked("Recording payout pins is disabled in passive mode.")
+                        } else {
+                            x0x_app_store.actions.execute_record_seen_payout_addr(data_dir.clone(), dev_agent_id, app_id, payout_addr, seen_at)
+                        }
+                    }
                     .PublishListingPoc { topic, manifest, user_confirmed } => {
                         if mode != .Normal {
                             x0x_app_store.actions.ActionStatus.Blocked("Publish POC is disabled in passive mode.")
@@ -1105,6 +1163,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                     match move msg {
                         .Tick => {
                             s.ticks += 1
+                            if opts.mode == .Normal {
+                                x0x_app_store.view.refresh_publish_bound_quote(mut s.publish, now_unix_secs())
+                            }
                             // After the first rendered frame (independent of x0xd health),
                             // confirm startup health once if a pending_health journal is active.
                             if !health_confirm_dispatched && s.ticks >= 1 && s.recovery.needs_health_confirm && opts.mode == .Normal {
@@ -1125,6 +1186,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                         if prev_agent != next_agent {
                                             x0x_app_store.view.clear_review_previews(mut s.review)
                                             x0x_app_store.view.reset_dm_on_agent_change(mut s.dm)
+                                            x0x_app_store.view.clear_tip_preview(mut s.tip)
                                             x0x_app_store.view.clear_self_upgrade_preview(mut s.self_upgrade)
                                         }
                                         let next_cmd = x0x_app_store.startup.on_daemon_status(mut s.startup, st.clone())
@@ -1151,8 +1213,30 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                         update_dm_poll_target(dm_poll, s.dm.open && !peer.is_empty(), peer, false)
                                     }
                                     .Action(act) => {
-                                        if act.clone() is .DmAction(dm_res) {
-                                            x0x_app_store.view.apply_dm_action_result(mut s.dm, dm_res)
+                                        match act.clone() {
+                                            .DmAction(dm_res) => {
+                                                x0x_app_store.view.apply_dm_action_result(mut s.dm, dm_res)
+                                            }
+                                            .ArchiveInspected { inspection, .. } => {
+                                                x0x_app_store.view.apply_publish_archive_inspection(mut s.publish, inspection, now_unix_secs())
+                                            }
+                                            .CostQuoted { bound, .. } => {
+                                                x0x_app_store.view.apply_publish_cost_quote(mut s.publish, bound, now_unix_secs())
+                                            }
+                                            .PayoutPinRecorded { store, status, .. } => {
+                                                x0x_app_store.view.apply_payout_pins_loaded(
+                                                    mut s.tip,
+                                                    x0x_app_store.payments.PayoutPinLoadResult { store, status },
+                                                )
+                                            }
+                                            .PayoutPinRecordFailed { status, summary } => {
+                                                if status == .CorruptOrUnreadable {
+                                                    s.tip.pin_status = .CorruptOrUnreadable
+                                                    s.tip.pin_warning = summary
+                                                    x0x_app_store.view.clear_tip_preview(mut s.tip)
+                                                }
+                                            }
+                                            _ => {}
                                         }
                                         s.action_status = move act
                                     }
@@ -1189,6 +1273,21 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                             su_res,
                                             s.recovery.clone(),
                                         )
+                                    }
+                                    .SelfUpgradePreviewWritable { staged: _, writable, summary } => {
+                                        if s.self_upgrade.probing_preview {
+                                            let _ = x0x_app_store.view.prepare_self_upgrade_preview_with_writability(
+                                                mut s.self_upgrade,
+                                                opts.mode,
+                                                s.recovery.clone(),
+                                                s.trust_complete,
+                                                writable,
+                                                summary,
+                                            )
+                                        }
+                                    }
+                                    .PayoutPins(pin_res) => {
+                                        x0x_app_store.view.apply_payout_pins_loaded(mut s.tip, pin_res)
                                     }
                                     .SelfUpgradeApplyVerified(v_res) => {
                                         if x0x_app_store.view.complete_self_upgrade_apply_verify(
@@ -1314,6 +1413,16 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                 }
                             }
                         }
+                        .InspectPublishArchive => {
+                            if opts.mode == .Normal && !(s.action_status is .Working(_)) {
+                                s.publish.inspect_error = ""
+                                if action_tx.try_send(.InspectLocalArchive { archive_path: s.publish.archive_path.clone() }).is_ok() {
+                                    s.action_status = .Working("Inspecting local archive off UI thread (sha256 & byte size)...")
+                                } else {
+                                    s.action_status = .Failed("Action queue busy; please retry.")
+                                }
+                            }
+                        }
                         .PreviewPublishManifest => {
                             if opts.mode == .Normal {
                                 let dev_id = match s.status {
@@ -1332,10 +1441,30 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                 if s.ant_status is .Some(.NotInstalled(_)) {
                                     x0x_app_store.startup.request_ant_confirm(mut s.startup)
                                     s.action_status = .Info("ant CLI is not installed. Confirm 'Install ant' to quote archive cost.")
-                                } else if action_tx.try_send(.QuoteArchiveCost { archive_path: s.publish.archive_path.clone() }).is_ok() {
+                                } else if action_tx.try_send(.QuoteArchiveCost { archive_path: s.publish.archive_path.clone(), quoted_at: now_unix_secs() }).is_ok() {
                                     s.action_status = .Working("Running read-only ant file cost quote (zero spend)...")
                                 } else {
                                     s.action_status = .Failed("Action queue busy; please retry.")
+                                }
+                            }
+                        }
+                        .ConfirmSimulatedTip => {
+                            if opts.mode == .Normal && !s.selection_cleared && s.selected < s.apps.len() {
+                                let app = s.apps[s.selected].clone()
+                                if x0x_app_store.view.confirm_tip_poc(
+                                    mut s.tip,
+                                    app,
+                                    opts.mode,
+                                    s.trust_complete,
+                                    s.revoked_ids.clone(),
+                                ) is .Some(rcpt) {
+                                    // Record seen payout address ONLY on explicit confirmed simulated tip (off UI thread).
+                                    let _ = action_tx.try_send(.RecordSeenPayoutAddr {
+                                        dev_agent_id: rcpt.dev_agent_id.clone()
+                                        app_id: rcpt.app_id.clone()
+                                        payout_addr: rcpt.payout_addr.clone()
+                                        seen_at: now_unix_secs()
+                                    })
                                 }
                             }
                         }
@@ -1608,12 +1737,17 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                         .PreviewSelfUpgrade => {
                             if opts.mode == .Normal {
                                 s.self_upgrade.last_apply_error = ""
-                                let _ = x0x_app_store.view.prepare_self_upgrade_preview(
+                                if x0x_app_store.view.begin_self_upgrade_preview_probe(
                                     mut s.self_upgrade,
                                     opts.mode,
                                     s.recovery.clone(),
                                     s.trust_complete,
-                                )
+                                ) is .Some(staged) {
+                                    if self_upgrade_tx.try_send(.ProbePreviewWritable(move staged)).is_err() {
+                                        s.self_upgrade.probing_preview = false
+                                        s.self_upgrade.preview_error = "Self-upgrade worker busy; please retry Preview Self-Upgrade."
+                                    }
+                                }
                             }
                         }
                         .ConfirmApplySelfUpgrade => {
@@ -1676,9 +1810,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
         // Swap happens AFTER the window closes (off the UI thread / after the UI loop exits),
         // re-verifying discovery & trust (release-key revocation + Scam veto) right before swap,
         // and forwarding custom data-dir args so v2 locates the journal.
-        // On any failure before the swap (including x0xd down, veto/revocation, busy lock, or missing
-        // stage dir), records the cleaned reason for next launch and relaunches v1 with
-        // `relaunch_args_for_data_dir` so the user is never left with a closed app.
+        // On pre-swap, during-swap, or post-swap failure (including x0xd down, veto/revocation,
+        // busy lock, missing stage dir, mid-swap restore, or watchdog supervision failure),
+        // records an honest cleaned reason for next launch, attempts to relaunch the live binary
+        // with `relaunch_args_for_data_dir`, and prints manual-start guidance to stderr if
+        // automatic relaunch fails.
         // Shipped builds keep ReleaseKeyPin.UnsetPreAlpha and fail closed with zero disk/network/process work.
         if opts.mode == .Normal {
             if pending_self_upgrade is .Some(staged) {

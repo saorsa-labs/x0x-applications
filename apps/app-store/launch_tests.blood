@@ -739,3 +739,151 @@ test "crash history reader counts non-zero exits and signals per (dev_agent_id, 
         assert check_launch_gate(app.clone(), true, true, [app], [], dir, "macos-aarch64", .MacOs, policy) is .Allowed(_)
     }
 }
+
+priv fn locate_named_fixture(
+    bin_name: str,
+    fixture_subdir: str,
+    entry_fn: str,
+    build_out: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    for cand in ["dist/fixtures/$bin_name", "../../dist/fixtures/$bin_name"] {
+        if (std.sys.Fs.exists(cand) ?? false) {
+            return std.sys.Fs.resolve(cand) ?? cand.clone()
+        }
+    }
+    let fix_dir = ""
+    for d in ["fixtures/$fixture_subdir", "../../fixtures/$fixture_subdir"] {
+        if (std.sys.Fs.exists(d) ?? false) {
+            fix_dir = std.sys.Fs.resolve(d) ?? d.clone()
+            break
+        }
+    }
+    assert !fix_dir.is_empty()
+    let blood_prog = "blood"
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        let pinned = "$home/.blood/toolchains/v0.0.22/blood"
+        if (std.sys.Fs.exists(pinned) ?? false) {
+            blood_prog = pinned
+        }
+    }
+    let cmd = std.sys.Command {
+        program: blood_prog
+        args: ["build", entry_fn.clone(), "-o", build_out.clone()]
+        cwd: fix_dir
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 60_000_000_000u64
+        raw_win_args: .None
+    }
+    let out = try std.sys.Process.run_status(cmd)
+    match out {
+        .Ok(o) => assert o.status is std.sys.Exit.Code { code: 0u8 }
+        .Err(_) => assert false
+    }
+    std.sys.Fs.resolve(build_out) ?? build_out.clone()
+}
+
+test "execute_sandboxed_launch runs toy.calc (stdio-only) and toy.notes (private data dir) on macOS/Linux and refuses on Windows without spawning" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let os = std.os.target()
+        let good_ack = LaunchAcknowledgement { confirmed_tone: .Good, caution_acknowledged: false }
+        let policy = LaunchPolicy { first_party_dev_agents: [L_DEV_A] }
+        if os is .Windows {
+            let (calc_tgz, calc_sha) = build_toy_archive_bytes(l_str_bytes("MZ"), "bin/toy.calc.exe", 0x01EDu32)
+            let calc_app = make_live_listing("toy.calc", L_DEV_A, "windows-x86_64", 1, calc_sha, calc_tgz.len(), .Good)
+            assert (try execute_sandboxed_launch(calc_app.clone(), true, true, [calc_app], [], "C:\\tmp", "windows-x86_64", .Windows, policy.clone(), good_ack, [], || -> bool { false })) is .Err(.GateBlocked(_))
+
+            let (notes_tgz, notes_sha) = build_toy_archive_bytes(l_str_bytes("MZ"), "bin/toy.notes.exe", 0x01EDu32)
+            let notes_app = make_live_listing("toy.notes", L_DEV_A, "windows-x86_64", 1, notes_sha, notes_tgz.len(), .Good)
+            assert (try execute_sandboxed_launch(notes_app.clone(), true, true, [notes_app], [], "C:\\tmp", "windows-x86_64", .Windows, policy, good_ack, [], || -> bool { false })) is .Err(.GateBlocked(_))
+            return
+        }
+
+        let detected = x0x_app_store.manifest.current_host_target()
+        let host_target = if !detected.is_empty() {
+            detected
+        } else if os is .MacOs {
+            x0x_app_store.manifest.TARGET_MACOS_AARCH64
+        } else {
+            x0x_app_store.manifest.TARGET_LINUX_X86_64
+        }
+        let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let (pid_i, seed) = std.sys.Fs.temp_seed("launch-toys-8b")
+        let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+        let root = std.path.join(tmp_base, "x0x-launch-toys-8b-$pid_u-$seed")
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let data_dir = std.path.join(root, "x0x-data")
+
+        // 1. toy.calc (deterministic stdio-only calculator)
+        let calc_bin = locate_named_fixture("toy.calc", "toy-calc", "toy_calc.main", std.path.join(root, "built-toy.calc"))
+        let calc_bytes = std.sys.Fs.read(calc_bin)?
+        let (calc_tgz, calc_sha) = build_toy_archive_bytes(move calc_bytes, "bin/toy.calc", 0x01EDu32)
+        let calc_app = make_live_listing("toy.calc", L_DEV_A, host_target.clone(), 1, calc_sha, calc_tgz.len(), .Good)
+        stage_installed_app(data_dir, calc_app.clone(), calc_tgz.view_of())?
+
+        let calc_res = match try execute_sandboxed_launch(
+            calc_app.clone(),
+            true,
+            true,
+            [calc_app],
+            [],
+            data_dir,
+            host_target.clone(),
+            os,
+            policy.clone(),
+            good_ack,
+            [],
+            || -> bool { false },
+        ) {
+            .Ok(r) => r
+            .Err(err) => {
+                std.test.fail_msg("toy.calc sandboxed launch failed on ${std.text.show(os)}: ${std.text.show(err)}")
+                return
+            }
+        }
+        assert !calc_res.aborted
+        assert calc_res.record.exit_kind == "code" && calc_res.record.exit_value == 0i32
+        assert calc_res.output.contains("toy.calc v0.1.0: 6 * 7 = 42")
+
+        // 2. toy.notes (writes & reads back one note strictly inside its sandboxed private data dir)
+        let notes_bin = locate_named_fixture("toy.notes", "toy-notes", "toy_notes.main", std.path.join(root, "built-toy.notes"))
+        let notes_bytes = std.sys.Fs.read(notes_bin)?
+        let (notes_tgz, notes_sha) = build_toy_archive_bytes(move notes_bytes, "bin/toy.notes", 0x01EDu32)
+        let notes_app = make_live_listing("toy.notes", L_DEV_A, host_target.clone(), 1, notes_sha, notes_tgz.len(), .Good)
+        stage_installed_app(data_dir, notes_app.clone(), notes_tgz.view_of())?
+
+        let notes_res = match try execute_sandboxed_launch(
+            notes_app.clone(),
+            true,
+            true,
+            [notes_app.clone()],
+            [],
+            data_dir,
+            host_target,
+            os,
+            policy,
+            good_ack,
+            [],
+            || -> bool { false },
+        ) {
+            .Ok(r) => r
+            .Err(err) => {
+                std.test.fail_msg("toy.notes sandboxed launch failed on ${std.text.show(os)}: ${std.text.show(err)}")
+                return
+            }
+        }
+        assert !notes_res.aborted
+        assert notes_res.record.exit_kind == "code" && notes_res.record.exit_value == 0i32
+        assert notes_res.output.contains("toy.notes v0.1.0: private note round-trip ok (note.txt)")
+
+        // Verify note.txt landed inside the per-app private data dir (and nowhere in root).
+        let private_dir = unwrap_str_res(namespaced_app_data_dir(data_dir, notes_app))
+        let note_file = std.path.join(private_dir, "note.txt")
+        assert std.sys.Fs.read_text(note_file)? == "toy.notes private note v0.1.0\n"
+        assert !(std.sys.Fs.exists(std.path.join(root, "note.txt")) ?? true)
+    }
+}

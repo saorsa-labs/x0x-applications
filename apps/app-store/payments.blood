@@ -21,6 +21,7 @@ namespace x0x_app_store.payments
 pub const PAYOUT_PINS_FILENAME: str = "payout-pins.json"
 pub const MAX_PAYOUT_PINS_FILE_BYTES: u64 = 131_072
 pub const MAX_PAYOUT_PIN_ENTRIES: u64 = 512
+pub const MAX_RECOVERY_KEY_CHARS: u64 = 128
 
 pub const TOKEN_DECIMALS: u64 = 18
 pub const MAX_TIP_WHOLE_ANT: u64 = 1_000_000_000
@@ -206,6 +207,34 @@ pub fn payout_addrs_equal(a: str, b: str) -> bool {
         .Err(_) => return false
     }
     ascii_lower_str(va) == ascii_lower_str(vb)
+}
+
+/// Cleans and bounds an optional `recovery_key` for display or publish preview.
+/// Returns `.None` if absent or empty after cleaning.
+pub fn clean_recovery_key(raw_opt: Option<str>) -> Option<str> {
+    match raw_opt {
+        .None => .None
+        .Some(raw) => {
+            let cleaned = x0x_base.text.clean(raw, MAX_RECOVERY_KEY_CHARS)
+            if cleaned.is_empty() { .None } else { .Some(move cleaned) }
+        }
+    }
+}
+
+/// Validates a listing's optional `payout_addr` without ever returning the raw untrusted field.
+/// Returns `.Ok(.None)` when undeclared, `.Ok(.Some(valid))` when valid, or `.Err(err)` (zero echo).
+pub fn validated_listing_payout_addr(
+    app: x0x_app_store.catalog.AppListing,
+) -> Result<Option<str>, PayoutAddrError> {
+    match app.payout_addr {
+        .None => .Ok(.None)
+        .Some(raw) => {
+            match try validate_payout_addr(raw) {
+                .Ok(valid) => .Ok(.Some(move valid))
+                .Err(err) => .Err(err)
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -488,7 +517,6 @@ pub fn save_payout_pins(
     if encoded.len() > MAX_PAYOUT_PINS_FILE_BYTES {
         fail PaymentError.StorageError("encoded payout pins file exceeds size cap")
     }
-    let parent = std.path.parent(path.clone()) ?? ""
     if !parent.is_empty() {
         try { std.sys.Fs.make_dir_all(parent)? } catch {
             _ => fail PaymentError.StorageError("failed to create app-store data directory")
@@ -502,8 +530,8 @@ pub fn save_payout_pins(
 }
 
 /// Loads, updates `(dev_agent_id, app_id) -> payout_addr`, and atomically persists the
-/// local payout-pins file. Fails closed if the destination path is a non-regular file
-/// (e.g. symlink) or cannot be written.
+/// local payout-pins file. Fails closed if the existing file is corrupt/unreadable
+/// (never overwriting it) or if the destination path is a non-regular file (e.g. symlink).
 pub fn record_seen_payout_addr(
     data_dir: str,
     dev_agent_id: str,
@@ -511,8 +539,11 @@ pub fn record_seen_payout_addr(
     payout_addr: str,
     seen_at: u64,
 ) -> PayoutPinStore needs { std.sys.Fs } fails { PaymentError } {
-    let existing = load_payout_pins(data_dir.clone()).store
-    let updated = upsert_seen_payout_addr(existing, dev_agent_id, app_id, payout_addr, seen_at)?
+    let loaded = load_payout_pins(data_dir.clone())
+    if loaded.status == .CorruptOrUnreadable {
+        fail PaymentError.StorageError("payout-pins.json is corrupt or unreadable; refusing to overwrite existing file")
+    }
+    let updated = upsert_seen_payout_addr(loaded.store, dev_agent_id, app_id, payout_addr, seen_at)?
     save_payout_pins(data_dir, updated.clone())?
     move updated
 }
@@ -595,9 +626,6 @@ pub fn parse_tip_amount(raw: str) -> TipAmount fails { TipAmountError } {
     if trimmed.is_empty() {
         fail TipAmountError.Empty
     }
-    if trimmed.len() > MAX_DECIMAL_INPUT_LEN {
-        fail TipAmountError.Overflow
-    }
     let dot_pos: Option<u64> = .None
     for i in 0..trimmed.len() {
         let b = trimmed.byte(i)
@@ -609,6 +637,9 @@ pub fn parse_tip_amount(raw: str) -> TipAmount fails { TipAmountError } {
         } else if b < '0' || b > '9' {
             fail TipAmountError.InvalidFormat
         }
+    }
+    if trimmed.len() > MAX_DECIMAL_INPUT_LEN {
+        fail TipAmountError.Overflow
     }
     let (whole_raw, frac_raw): (str, str) = match dot_pos {
         .None => (trimmed.clone(), "")
@@ -666,6 +697,36 @@ pub fn parse_tip_amount(raw: str) -> TipAmount fails { TipAmountError } {
     }
 }
 
+/// Explicit user acknowledgement of a changed payout address, tied strictly to the
+/// exact `(dev_agent_id, app_id, previous_addr, current_addr)` tuple shown to the user.
+/// If either address changes, the acknowledgement is void.
+@derive(Eq, Show)
+pub struct PayoutChangeAck {
+    pub dev_agent_id: str
+    pub app_id: str
+    pub previous_addr: str
+    pub current_addr: str
+}
+
+/// Returns `true` iff `ack_opt` matches the exact `(dev_agent_id, app_id, previous_addr, current_addr)`
+/// pair in a `.Changed` state.
+pub fn payout_change_ack_matches(
+    ack_opt: Option<PayoutChangeAck>,
+    dev_agent_id: str,
+    app_id: str,
+    change: PayoutChangeState,
+) -> bool {
+    match (ack_opt, change) {
+        (.Some(ack), .Changed { previous_addr, current_addr }) => {
+            ack.dev_agent_id == dev_agent_id
+                && ack.app_id == app_id
+                && ack.previous_addr == previous_addr
+                && ack.current_addr == current_addr
+        }
+        _ => false
+    }
+}
+
 @derive(Eq, Show)
 pub enum TipRefusal {
     SeededListingNotTippable
@@ -677,6 +738,8 @@ pub enum TipRefusal {
     InvalidListingIdentity(str)
     InvalidAmount(TipAmountError)
     PayoutAddressChangedNeedsAck { previous_addr: str, current_addr: str }
+    PayoutPinsCorrupt
+    ListingChangedSincePreview
     NotConfirmed
 }
 
@@ -684,13 +747,16 @@ pub fn tip_refusal_message(r: TipRefusal) -> str {
     match r {
         .SeededListingNotTippable => "Tip refused: seeded pre-alpha toy fixtures are not tippable."
         .NoPayoutAddress => "Tip refused: this listing does not declare a developer payout address."
-        .InvalidPayoutAddress(err) => "Tip refused: ${payout_addr_error_message(err)}"
+        .InvalidPayoutAddress(.ZeroAddress) => "Tip refused: this listing declares a zero payout address."
+        .InvalidPayoutAddress(_) => "Tip refused: this listing declares an invalid payout address."
         .ScamFlagged => "Tip refused: a trusted reviewer flagged this listing as Scam."
         .DeveloperRevoked => "Tip refused: this developer's agent ID is revoked."
         .IncompleteTrust => "Tip refused: trust data is incomplete (contacts, revocations, or reviewer scan failed)."
         .InvalidListingIdentity(why) => "Tip refused: ${x0x_base.text.clean(why, 120)}"
         .InvalidAmount(err) => tip_amount_error_message(err)
         .PayoutAddressChangedNeedsAck { .. } => "Tip blocked: this listing's payout address changed since last seen. Acknowledge the change explicitly before continuing."
+        .PayoutPinsCorrupt => "Tip blocked: local payout-pins.json is corrupt or unreadable. Inspect or remove it manually; App Store will not overwrite it."
+        .ListingChangedSincePreview => "Tip blocked: listing, trust state, or payout address changed since preview. Please preview again."
         .NotConfirmed => "Simulated tip refused: explicit user confirmation is required."
     }
 }
@@ -847,6 +913,67 @@ pub fn confirm_simulated_tip(
         nothing_sent: true
         notice: SIMULATED_TIP_NOTICE
     }
+}
+
+/// Builds a `SimulatedTipPreview` with fail-closed pin-file health checking and pair-bound
+/// changed-payout acknowledgement (`PayoutChangeAck`).
+pub fn build_tip_preview_checked(
+    app: x0x_app_store.catalog.AppListing,
+    trust_complete: bool,
+    revoked_ids: Vec<str>,
+    seen_store: PayoutPinStore,
+    pin_status: PayoutPinFileStatus,
+    amount_input: str,
+    ack_opt: Option<PayoutChangeAck>,
+) -> SimulatedTipPreview fails { TipRefusal } {
+    if pin_status == .CorruptOrUnreadable {
+        fail TipRefusal.PayoutPinsCorrupt
+    }
+    let change = compare_listing_payout(
+        seen_store.clone(),
+        app.dev_agent_id.clone(),
+        app.id.clone(),
+        app.payout_addr.clone(),
+    )
+    let acked = payout_change_ack_matches(ack_opt, app.dev_agent_id.clone(), app.id.clone(), change)
+    build_tip_preview(app, trust_complete, revoked_ids, seen_store, amount_input, acked)?
+}
+
+/// Rebuilds the simulated tip preview from the CURRENT listing, trust, revocation, and pin
+/// state right before confirming, so a Scam flag, revocation, payout change, or corrupt pin
+/// file arriving between preview and confirm is always caught fail-closed.
+pub fn rebuild_and_confirm_simulated_tip(
+    expected_preview: SimulatedTipPreview,
+    current_app: x0x_app_store.catalog.AppListing,
+    trust_complete: bool,
+    revoked_ids: Vec<str>,
+    seen_store: PayoutPinStore,
+    pin_status: PayoutPinFileStatus,
+    ack_opt: Option<PayoutChangeAck>,
+    user_confirmed: bool,
+) -> SimulatedTipReceipt fails { TipRefusal } {
+    if !user_confirmed {
+        fail TipRefusal.NotConfirmed
+    }
+    let fresh = build_tip_preview_checked(
+        current_app,
+        trust_complete,
+        revoked_ids,
+        seen_store,
+        pin_status,
+        expected_preview.amount.display_ant.clone(),
+        ack_opt,
+    )?
+    if fresh.app_id != expected_preview.app_id
+        || fresh.dev_agent_id != expected_preview.dev_agent_id
+        || fresh.seq != expected_preview.seq
+        || fresh.payout_addr != expected_preview.payout_addr
+        || fresh.amount != expected_preview.amount
+        || fresh.payout_change != expected_preview.payout_change
+    {
+        fail TipRefusal.ListingChangedSincePreview
+    }
+    confirm_simulated_tip(fresh, true)?
 }
 
 // ============================================================================
@@ -1110,7 +1237,19 @@ priv fn is_safe_display_cmd_path(path: str) -> bool {
     }
     for i in 0..path.len() {
         let b = path.byte(i)
-        if b == '"' || b == '\'' || b == '`' || b == '$' || b == ';' || b == '|' || b == '&' || b == '<' || b == '>' {
+        if b == '"'
+            || b == '\''
+            || b == '`'
+            || b == '$'
+            || b == ';'
+            || b == '|'
+            || b == '&'
+            || b == '<'
+            || b == '>'
+            || b == '\\'
+            || b == '!'
+            || b == '%'
+        {
             return false
         }
     }

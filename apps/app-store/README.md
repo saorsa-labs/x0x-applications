@@ -157,11 +157,36 @@
     (`<agent64>/heartbeat`, <= 512 B) via `stores.put_value`, requires `PutOutcome.Published`
     (reporting `SavedNotPublished` honestly as a failure: `"saved locally, not published"`), and
     runs read-only `ant file cost` quotes.
-  - The GUI **Publish (PRE-ALPHA POC)** panel lets a developer preview a canonical manifest,
-    request a read-only `ant file cost` quote, and (after explicit preview + confirmation off the
-    UI thread) sign and publish a listing to a joined store on local `x0xd` for an archive
-    **already** on Autonomi. It has **zero Autonomi upload capability**, holds no wallet keys,
-    spends nothing, and is completely disabled in `--picture` and `--help` passive modes.
+  - The GUI **Publish (PRE-ALPHA POC)** panel lets a developer optionally specify a validated
+    public `payout_addr` (`0x` + 40 hex; zero-echo refusal for zero address, private keys, WIF,
+    and mnemonics) and cleaned/bounded `recovery_key`, run an off-UI-thread **Inspect Archive**
+    action to fill `sha256` and `byte_size` (leaving `ant_id` manual), request a read-only
+    `ant file cost` quote formatted with exact integer ANT/ETH (`payments.format_atto_ant` /
+    `format_wei_eth`, 0 ANT listing fee, 0% store cut, `"Estimate only"`, bound to
+    `(path, sha256, byte_size)` with a 5-minute expiry), read a display-only external upload
+    notice (`"upload with your own wallet outside the App Store"` — never executed), and after
+    explicit preview + confirmation off the UI thread sign and publish a listing to a joined store
+    on local `x0xd` for an archive **already** on Autonomi. It has **zero Autonomi upload
+    capability**, holds no wallet keys, spends nothing, and is completely disabled in `--picture`
+    and `--help` passive modes.
+- **Tip Developer POC (`apps/app-store/payments.blood`, `view.blood`, `actions.blood`, `main.blood`):**
+  - Replaces the old Donations stub with a strictly simulated-only **Tip Developer (PRE-ALPHA
+    POC)** panel bound to the selected live listing's validated `payout_addr` (never rendering the
+    raw untrusted `AppListing` field; `recovery_key` cleaned and bounded).
+  - Refuses seeded fixtures (`SeededPreAlpha`), listings without `payout_addr` (`"None declared"`),
+    invalid payout addresses (using consumer-facing `"this listing declares an invalid payout
+    address"` wording without echoing input), Scam/Flagged listings, revoked developers, and
+    incomplete trust data.
+  - Parses exact decimal ANT amounts with zero floats (`payments.parse_tip_amount`), requires
+    two-step **Preview -> Confirm**, rebuilds the preview from current listing/trust/pin state
+    right before confirm, and produces an in-memory `SimulatedTipReceipt` marked
+    `"PRE-ALPHA POC / SIMULATION: nothing sent"` with 0% store cut, hidden totals, and no tx
+    hash, copy button, QR code, or payment link.
+  - Detects changed payout addresses via local bounded atomic `<data_dir>/app-store/payout-pins.json`,
+    recording seen addresses ONLY on explicit user confirmation (never on passive viewing), tying
+    changed-payout acknowledgements to the exact `(previous, current)` address pair, and failing
+    closed on corrupt/unreadable pin files without overwriting them. Strictly inert in `--picture`
+    and `--help` (zero pin file IO).
 - **Reviewer attestation & manual heartbeat UI (`apps/app-store/publish.blood`, `actions.blood`, `view.blood`, `main.blood`, `catalog.blood`, `live.blood`):**
   - Each live catalog listing carries its discovered `source_topic` and `source_policy`
     (preferring `self_keyed` on equal `seq` across multiple joined stores; replacements/retractions
@@ -309,29 +334,26 @@
   - Surfaces local-only crash warnings as a badge on the app listing card, a warning line in the
     listing detail panel, and a warning on the pre-launch Sandbox & Permission Summary (Confirm)
     card. Strictly warning-only: no auto-rollback, no launch blocking, never transmitted anywhere.
-- **Reproducible local devnet E2E harness (`fixtures/toy-hello/`, `fixtures/hostile-probe/`, `fixtures/upgrade-probe/`, `apps/app-store/devnet_runner.blood`, `scripts/devnet-proof.sh`):**
+- **Reproducible local devnet E2E harness (`fixtures/toy-hello/`, `fixtures/toy-calc/`, `fixtures/toy-notes/`, `fixtures/hostile-probe/`, `fixtures/upgrade-probe/`, `apps/app-store/devnet_runner.blood`, `scripts/devnet-proof.sh`):**
   - Non-shipping devnet runner (`x0x_app_store.devnet_runner.main`, unreachable from the shipped
     `x0x_app_store.main` binary, which remains strictly `--evm-network arbitrum-one` only) plus
-    `fixtures/toy-hello/`, `fixtures/hostile-probe/` (including `--exit-code <N>` crash mode),
-    `fixtures/upgrade-probe/` (packaged into real ad-hoc-codesigned macOS `.app` probe bundles as
-    plain ustar `.tar.gz` archives: `v1`, `v2-good`, `v2-crash`, `v2-hang`, `v2-scam`), and
-    `scripts/devnet-proof.sh` for isolated 3-node `x0xd` + local Autonomi devnet verification on
-    `studio1` (macOS arm64).
-  - Proves end-to-end: all Slice 4b/5b/6a/6b proofs (fresh consumer `join_store`, cross-writer
-    HTTP 403 refusal, reviewer attestation & manual heartbeat UI path, `toy.hello` / `hostile.probe`
-    sandboxed launch + crash history, Developer DM & opt-in incident reports + offline queued-send
-    cancel) PLUS all Slice 7b live self-upgrade proofs (signed `v2-good` upload/read-back/publish
-    under `<release64>/self-upgrade/macos-aarch64`, UI discover/verify/stage/preview/confirm,
-    whole `.app` bundle swap + detached v2 health confirm + `.previous` holds v1 + staging cleaned;
-    crashing `v2-crash` rollback + `bad_seq` + restored boot + retry refused; hanging `v2-hang`
-    watchdog abort + rollback; and all 10 negative controls leaving the live bundle unchanged:
-    shipped `UnsetPreAlpha` with fake override env vars, bad signature, valid signature from
-    unpinned key, wrong SHA-256, `seq <= installed`, expired manifest, Scam veto by chosen
-    reviewer, unconfirmed apply, read-only install dir, and cross-context `AppManifest` replay).
-    Validates 40-hex `GIT_SHA` (with dirty-tree check), snapshots `devnet-manifest.json`
-    atomically as soon as it exists for fail-closed redaction, and asserts clean PID/PGID-only
-    teardown with zero surviving processes, open ports, leftover stage/`.previous`/`.stale-*`/lock
-    files, or real spend.
+    `fixtures/toy-hello/`, `fixtures/toy-calc/` (deterministic stdio-only calculator),
+    `fixtures/toy-notes/` (writes/reads one note inside its sandboxed private data dir),
+    `fixtures/hostile-probe/` (including `--exit-code <N>` crash mode), `fixtures/upgrade-probe/`
+    (packaged into real ad-hoc-codesigned macOS `.app` probe bundles as plain ustar `.tar.gz`
+    archives: `v1`, `v2-good`, `v2-crash`, `v2-hang`, `v2-scam`), and `scripts/devnet-proof.sh`
+    for isolated 3-node `x0xd` + local Autonomi devnet verification on `studio1` (macOS arm64).
+    Note: shipped builds cannot launch even toy fixtures while the compiled-in first-party
+    allowlist stays empty (`FIRST_PARTY_DEV_AGENTS_COUNT = 0`); sandboxed launches are proven
+    only via an explicit test `LaunchPolicy` in CI tests and the non-shipping devnet runner.
+  - Proves end-to-end: all Slice 4b/5b/6a/6b/7b proofs PLUS all Slice 8b payments/toy proofs
+    (local archive inspect + 5-minute bound read-only cost quote with exact integer ANT/ETH and
+    unchanged Anvil nonce/balance; local-devnet upload/read-back/publish/discovery/install and
+    Seatbelt-sandboxed launches of `toy.calc` and `toy.notes`; simulated tip preview + confirm
+    with zero network/store/DM/Anvil side effects; `seq+1` changed-payout detection, pair-bound
+    acknowledgement, and corrupt pin fail-closed check; full negative control matrix; wallet-key
+    env stripping for shipped binary checks; and unpinned-key signature-path verification under
+    the pinned key prefix).
 - **Untrusted text sanitization (`view.blood`):** every rendered app and status field is passed
   through `x0x_base.text.clean` before drawing.
 
@@ -370,6 +392,8 @@ with local Autonomi devnet binaries (`studio1`):
 ```bash
 mkdir -p dist/fixtures
 (cd fixtures/toy-hello && blood check && blood build toy_hello.main -o ../../dist/fixtures/toy.hello)
+(cd fixtures/toy-calc && blood check && blood build toy_calc.main -o ../../dist/fixtures/toy.calc)
+(cd fixtures/toy-notes && blood check && blood build toy_notes.main -o ../../dist/fixtures/toy.notes)
 (cd fixtures/hostile-probe && blood check && blood build hostile_probe.main -o ../../dist/fixtures/hostile.probe)
 (cd fixtures/upgrade-probe && blood check && blood build upgrade_probe.main -o ../../dist/fixtures/upgrade.probe)
 blood build x0x_app_store.devnet_runner.main -o dist/app-store-devnet-runner
@@ -382,6 +406,8 @@ blood build x0x_app_store.devnet_runner.main -o dist/app-store-devnet-runner
 X0X_DEVNET_PROOF_OPT_IN=1 \
 GIT_SHA="$(git rev-parse HEAD)" \
 TOY_BIN=/path/to/toy.hello \
+TOY_CALC_BIN=/path/to/toy.calc \
+TOY_NOTES_BIN=/path/to/toy.notes \
 HOSTILE_PROBE_BIN=/path/to/hostile.probe \
 UPGRADE_PROBE_BIN=/path/to/upgrade.probe \
 DEVNET_RUNNER=/path/to/app-store-devnet-runner \
@@ -391,7 +417,7 @@ scripts/devnet-proof.sh
 
 Evidence (redacted logs, redacted `runner-report.json`, `summary.json`, `teardown.json`) is
 written outside git to `EVIDENCE_DIR` (default
-`~/x0x-review/app-store-gates/slice7b/devnet-evidence/<run-id>`).
+`~/x0x-review/app-store-gates/slice8b/devnet-evidence/<run-id>`).
 
 ## Run
 
@@ -428,8 +454,10 @@ Options: `app-store [data-dir] [--picture file.png]` (or `app-store --help` / `-
 | `actions_tests.blood` | unit tests for Scam/seeded/incomplete-trust/target blocking, two-developer path isolation, staging nonce isolation, existing-install preservation, verified download/install flows, and confirmed `join_store` + `GET /stores` policy verification |
 | `launch.blood` | fail-closed CLI app launcher: fixed `bin/<app_id>` entrypoint validation, pre-launch archive + installed-tree tamper check, strict launch gate + empty compiled-in first-party allowlist, direct `spawn_io` execution with Stop abort, bounded cleaned output, local bounded JSONL launch records, and fail-quiet local crash-history warnings |
 | `launch_tests.blood` | unit and real OS sandboxed-launch tests covering empty allowlist, entrypoint checks, tamper verification, every gate row, bounded records, local crash-history reader/warnings, and real sandboxed `bin/toy.hello` execution |
-| `publish.blood` | canonical 11-field `AppManifest` v1 builder, `POST /agent/sign` + self-verify `SignedManifestEnvelope` publishing (`put_signed_envelope`), attestation/heartbeat publishing (`put_value`, requiring `Published`), 5-minute preview freshness check, and read-only `ant file cost` quotes (zero upload) |
+| `publish.blood` | canonical 11-field `AppManifest` v1 builder (with strict optional `payout_addr` validation), `POST /agent/sign` + self-verify `SignedManifestEnvelope` publishing (`put_signed_envelope`), attestation/heartbeat publishing (`put_value`, requiring `Published`), 5-minute preview freshness check, and read-only `ant file cost` quotes (zero upload) |
 | `publish_tests.blood` | offline unit tests for canonical manifest round-trip, topic/key validation, confirmation gate, `SavedNotPublished` failure handling, 300-char note cap, empty policy check, preview expiry, and read-only cost quotes |
+| `payments.blood` | strict zero-echo EVM `payout_addr` validation (accepts any-case `0x` + 40 hex; refuses zero address, 64-hex keys, WIF, mnemonics, malformed), cleaned/bounded `recovery_key` helpers, fail-closed bounded atomic `payout-pins.json` change detection, pair-bound `PayoutChangeAck`, pure-integer ANT/ETH formatting and tip amount parsing (no floats), 5-minute `BoundCostQuote`, local archive inspection, display-only external upload notice, and simulation-only Tip Developer POC types (`rebuild_and_confirm_simulated_tip`) |
+| `payments_tests.blood` | offline and temp-FS unit tests for payout validation (zero echo), payout-pin persistence & corrupt-file non-overwrite, pair-bound change ack, rebuild-before-confirm Scam/revocation/rotation checks, exact integer ANT/ETH formatting & tip parsing, archive inspect, bound quote expiry/mutation, and display-command metacharacter filtering |
 | `incident.blood` | opt-in incident report (`x0x-app-store.incident.v1`) builder from explicit fields, strict `deny_unknown_fields` parser (<= 2048 B, note <= 256 chars), explicit local crash prefill extractor, and fail-closed host-path/secret detector |
 | `incident_tests.blood` | offline unit tests for incident report round-trip, unknown-field denial, 300-char note cap, fail-closed secret/path rejection, and crash prefill extraction |
 | `devnet_runner.blood` | non-shipping `x0x_app_store.devnet_runner.main` CLI called by `scripts/devnet-proof.sh` on `studio1` (opt-in gated, `--evm-network local` + `--devnet-manifest` only, proving 4b/5b/6a/6b plus Slice 7b macOS `.app` self-upgrade positive, crash/hang rollback, and all 10 negative controls; never packaged) |
