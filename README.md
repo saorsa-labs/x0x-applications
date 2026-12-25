@@ -12,8 +12,10 @@ Shared Blood packages live under `packages/` (currently `packages/x0x_base` for 
 discovery and daemon startup, untrusted-text sanitization, agent identity signing (`POST /agent/sign`)
 and ML-DSA-65 verification (`POST /agent/verify`), typed `x0xd` store/WoT reads and
 `put_signed_envelope`/`put_value`, read-only verified `ant` CLI downloads/cost quotes/probing,
-pure-Blood archive validation/extraction, pin-gated `bootstrap.auto_install` and `ant_bootstrap`,
-and `upgrade` stage/apply/recovery/health-confirmation primitives).
+pure-Blood archive validation/extraction/tree-verification, cross-OS fail-closed CLI sandboxing
+(`sandbox-exec` Seatbelt on macOS, `bwrap` on Linux, honest refusal on Windows), pin-gated
+`bootstrap.auto_install` and `ant_bootstrap`, and `upgrade` stage/apply/recovery/health-confirmation
+primitives).
 
 ## Mandatory app requirements
 

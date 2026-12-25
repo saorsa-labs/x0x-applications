@@ -256,9 +256,9 @@ TOY_BIN_SHA="$(shasum -a 256 "$TOY_BIN" | awk '{print $1}')"
 TOY_OUT="$("$TOY_BIN")"
 echo "toy-hello output: $TOY_OUT"
 
-# Step 2: Deterministically package toy-hello + scam negative-control archive as USTAR .tar.gz.
+# Step 2: Deterministically package toy-hello (at fixed entrypoint bin/toy.hello) + scam negative-control archive as USTAR .tar.gz.
 TOY_ARCHIVE="$RUN_DIR/work/toy-hello-0.1.0-$TARGET.tar.gz"
-python3 "$HELPERS" pack-ustar "$TOY_BIN" "toy-hello" "$TOY_ARCHIVE" "0755" > "$EVIDENCE_BASE/toy-archive.json"
+python3 "$HELPERS" pack-ustar "$TOY_BIN" "bin/toy.hello" "$TOY_ARCHIVE" "0755" > "$EVIDENCE_BASE/toy-archive.json"
 
 SCAM_PAYLOAD="$RUN_DIR/work/scam-fixture.txt"
 printf 'scam negative control fixture %s\n' "$RUN_ID" > "$SCAM_PAYLOAD"
@@ -389,9 +389,10 @@ if ! python3 "$HELPERS" run-runner "$DEVNET_RUNNER" "$SPEC_FILE" "$REPORT_FILE" 
   exit 1
 fi
 
-# Step 6: Execute the installed toy-hello binary from the consumer's namespaced install dir to prove installed bytes run.
+# Step 6: Execute the installed toy.hello binary from the consumer's namespaced install dir to prove installed bytes run.
+# Note (Slice 5a): replacing this unsandboxed execution with a sandboxed launch is tracked for Slice 5b.
 INSTALLED_DIR="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["install_dir"])' "$REPORT_FILE")"
-INSTALLED_OUT="$("$INSTALLED_DIR/toy-hello")"
+INSTALLED_OUT="$("$INSTALLED_DIR/bin/toy.hello")"
 if [[ "$INSTALLED_OUT" != "$TOY_OUT" ]]; then
   PROOF_EXIT=1
   echo "ERROR: installed toy-hello output mismatch: got '$INSTALLED_OUT', expected '$TOY_OUT'" >&2

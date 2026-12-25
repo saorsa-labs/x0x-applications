@@ -16,9 +16,19 @@ pub enum Reading {
     Ant(x0x_base.ant.AntStatus)
     Catalog(x0x_app_store.live.LiveCatalogResult)
     Action(x0x_app_store.actions.ActionStatus)
+    Launch { gen: u64, state: x0x_app_store.view.LaunchUiState }
     X0xBoot { gen: u64, state: x0x_app_store.startup.X0xBootstrapState }
     AntBoot { gen: u64, state: x0x_app_store.startup.AntBootstrapState }
     Recovery(x0x_app_store.startup.StartupRecoveryOutcome)
+}
+
+priv struct LaunchRequest {
+    gen: u64
+    app: x0x_app_store.catalog.AppListing
+    live_mode: bool
+    trust_complete: bool
+    current_apps: Vec<x0x_app_store.catalog.AppListing>
+    revoked_ids: Vec<str>
 }
 
 const PROBE_INTERVAL_MS: u64 = 2000
@@ -212,6 +222,69 @@ priv fn action_worker(
             }
             .Err(_) => {
                 let stop = try { std.tasks.sleep(std.time.millis(100))?; false } catch { std.tasks.Cancelled {} => true }
+                if stop { break }
+            }
+        }
+    }
+}
+
+/// Separate off-UI-thread launch worker (independent of the serial `action_worker`).
+/// Re-checks the strict launch gate, verifies archive + installed tree integrity, runs the
+/// live OS sandbox self-test probe, spawns the sandbox wrapper via `std.sys.spawn_io` with
+/// `own_group: true`, supports Stop abort via `launch_gen`, and writes local bounded JSONL
+/// launch records. Strictly disabled in `--picture`/`--help` passive modes.
+priv fn launch_worker(
+    mode: x0x_app_store.startup.StartupMode,
+    data_dir: str,
+    host_target: str,
+    os: std.os.Os,
+    requests: std.sync.Channel<LaunchRequest>,
+    feed: std.sync.Channel<Reading>,
+    launch_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    loop {
+        match requests.try_recv() {
+            .Ok(req) => {
+                if mode != .Normal { continue }
+                if load_gen(launch_gen) != req.gen { continue }
+                let app_id = req.app.id.clone()
+                let next_ui: x0x_app_store.view.LaunchUiState = match try x0x_app_store.launch.execute_sandboxed_launch(
+                    req.app,
+                    req.live_mode,
+                    req.trust_complete,
+                    req.current_apps,
+                    req.revoked_ids,
+                    data_dir,
+                    host_target,
+                    os,
+                    x0x_app_store.launch.default_launch_policy(),
+                    [],
+                    || -> bool { load_gen(launch_gen) != req.gen },
+                ) {
+                    .Ok(res) => x0x_app_store.view.LaunchUiState.Finished {
+                        app_id: app_id.clone()
+                        summary: move res.summary
+                        output: move res.output
+                        aborted: res.aborted
+                    }
+                    .Err(err) => {
+                        let reason = match err {
+                            .GateBlocked(msg) => msg
+                            .SandboxUnavailable(.MissingPrimitive { instructions, .. }) => instructions
+                            .SandboxUnavailable(.ProbeFailed { reason, instructions, .. }) => "$reason — $instructions"
+                            .SandboxUnavailable(.UnsupportedPlatform(msg)) => msg
+                            other => "Sandboxed launch refused: ${std.text.show(other)}"
+                        }
+                        x0x_app_store.view.LaunchUiState.Failed {
+                            app_id: app_id.clone()
+                            reason: move reason
+                        }
+                    }
+                }
+                if !send_guaranteed(feed, Reading.Launch { gen: req.gen, state: move next_ui }) { break }
+            }
+            .Err(_) => {
+                let stop = try { std.tasks.sleep(std.time.millis(50))?; false } catch { std.tasks.Cancelled {} => true }
                 if stop { break }
             }
         }
@@ -442,6 +515,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
         defer std.sync.Channel.release(move feed)
         let action_tx = std.sync.Channel.new<x0x_app_store.actions.ActionRequest>(8)
         defer std.sync.Channel.release(move action_tx)
+        let launch_tx = std.sync.Channel.new<LaunchRequest>(4)
+        defer std.sync.Channel.release(move launch_tx)
         let boot_tx = std.sync.Channel.new<x0x_app_store.startup.BootstrapCmd>(16)
         defer std.sync.Channel.release(move boot_tx)
         let shared_ep = std.sync.Shared.new_mutex<SharedEndpointState>(SharedEndpointState {})
@@ -450,6 +525,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
         defer std.sync.Shared.release_atomic(move x0x_gen)
         let ant_gen = std.sync.Shared.new_atomic<u64>(0u64)
         defer std.sync.Shared.release_atomic(move ant_gen)
+        let launch_gen = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move launch_gen)
 
         scope {
             let probe_task = fork {
@@ -460,6 +537,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
             }
             let action_task = fork {
                 action_worker(opts.mode, opts.dir, opts.ant_fallback, env_snapshot, os, arch, action_tx, feed, shared_ep)
+            }
+            let launch_task = fork {
+                launch_worker(opts.mode, opts.dir, host_target, os, launch_tx, feed, launch_gen)
             }
             let boot_task = fork {
                 bootstrap_worker(
@@ -528,6 +608,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                     }
                                     .Catalog(cat) => x0x_app_store.view.apply_catalog_update(mut s, cat)
                                     .Action(act) => { s.action_status = move act }
+                                    .Launch { gen, state } => {
+                                        if gen == s.launch_gen || (s.launch_ui is .Running { gen: rg, .. } && rg == gen) {
+                                            s.launch_ui = move state
+                                        }
+                                    }
                                     .X0xBoot { gen, state } => {
                                         let _ = x0x_app_store.startup.apply_x0x_boot_result(mut s.startup, gen, state)
                                     }
@@ -582,6 +667,56 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                         }
                                     }
                                 }
+                            }
+                        }
+                        .OpenLaunchCard => {
+                            if opts.mode == .Normal && !(s.launch_ui is .Running { .. }) {
+                                if !s.selection_cleared && s.selected < s.apps.len() {
+                                    let app = s.apps[s.selected].clone()
+                                    s.launch_ui = x0x_app_store.view.build_launch_confirm_card(
+                                        s,
+                                        app,
+                                        host_target,
+                                        os,
+                                        x0x_app_store.launch.default_launch_policy(),
+                                    )
+                                }
+                            }
+                        }
+                        .ConfirmLaunch => {
+                            if opts.mode == .Normal {
+                                if s.launch_ui is .ConfirmCard { app, backend_label, can_confirm: true, .. } {
+                                    s.launch_gen += 1
+                                    let run_gen = s.launch_gen
+                                    store_gen(launch_gen, run_gen)
+                                    let req = LaunchRequest {
+                                        gen: run_gen
+                                        app: app.clone()
+                                        live_mode: s.live_mode
+                                        trust_complete: s.trust_complete
+                                        current_apps: s.apps.clone()
+                                        revoked_ids: s.revoked_ids.clone()
+                                    }
+                                    if launch_tx.try_send(move req).is_ok() {
+                                        s.launch_ui = .Running {
+                                            gen: run_gen
+                                            app_id: app.id.clone()
+                                            backend_label: backend_label.clone()
+                                            status_line: "Verifying integrity, probing sandbox, and launching..."
+                                        }
+                                    } else {
+                                        s.launch_ui = .Failed {
+                                            app_id: app.id.clone()
+                                            reason: "Launch worker busy; please wait for the current launch to finish."
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .StopLaunchedApp => {
+                            if opts.mode == .Normal && (s.launch_ui is .Running { .. }) {
+                                s.launch_gen += 1
+                                store_gen(launch_gen, s.launch_gen)
                             }
                         }
                         .CheckUpdates => {
@@ -675,9 +810,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
             }
             store_gen(x0x_gen, s.startup.x0x_gen + 1)
             store_gen(ant_gen, s.startup.ant_gen + 1)
+            store_gen(launch_gen, s.launch_gen + 1)
             std.tasks.Task.cancel(move probe_task)
             std.tasks.Task.cancel(move catalog_task)
             std.tasks.Task.cancel(move action_task)
+            std.tasks.Task.cancel(move launch_task)
             std.tasks.Task.cancel(move boot_task)
         }
         0
