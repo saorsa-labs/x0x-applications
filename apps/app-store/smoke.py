@@ -212,6 +212,9 @@ def main():
             check_exit(picture, run)
         else:
             photograph(picture, run)
+        if (data / "app-store").exists():
+            with state_lock:
+                bad.append("passive --picture mode created app-store state directory")
 
     with state_lock:
         for required in REQUIRED_PATHS:

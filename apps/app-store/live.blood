@@ -6,6 +6,7 @@ namespace x0x_app_store.live
 
 pub const MAX_STORES_TO_SCAN: u64 = 32
 pub const MAX_PARSED_KEY_ROWS: u64 = 1_000_000
+pub const MAX_TIER1_TASKS: u64 = 512
 pub const MAX_MANIFESTS_PER_PUBLISHER: u64 = 16
 pub const MAX_MANIFESTS_PER_SCAN: u64 = 256
 pub const MAX_HEARTBEAT_BYTES: u64 = 512
@@ -63,6 +64,7 @@ pub struct LiveCatalogResult {
     pub live_mode: bool
     pub trust_complete: bool = true
     pub catalog_truncated: bool = false
+    pub transient_error: bool = false
 }
 
 priv struct VerifiedListingCandidate {
@@ -73,12 +75,16 @@ priv struct VerifiedListingCandidate {
     publisher: str
 }
 
-/// Cache of verified store entries keyed by `(topic, key, content_hash)` so unchanged
-/// keys are not re-fetched or re-verified on every poll cycle.
+/// Cache of verified store entries (and negative-cached rejected Tier-1 entries)
+/// keyed by `(topic, key, content_hash)` so unchanged keys are not re-fetched or
+/// re-verified on every poll cycle.
 pub struct CatalogCache {
     priv manifests: std.BTreeMap<str, VerifiedListingCandidate> = std.BTreeMap.new<str, VerifiedListingCandidate>()
     priv attestations: std.BTreeMap<str, x0x_base.wot.Attestation> = std.BTreeMap.new<str, x0x_base.wot.Attestation>()
     priv heartbeats: std.BTreeMap<str, (str, u64)> = std.BTreeMap.new<str, (str, u64)>()
+    /// Maps rejected `(topic, key, content_hash)` -> `true` if rejected for non-UTF-8
+    /// (which marks `trust_complete = false`), `false` for other parse/writer rejections.
+    priv rejected_tier1: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
 }
 
 pub fn CatalogCache.new() -> CatalogCache {
@@ -86,7 +92,7 @@ pub fn CatalogCache.new() -> CatalogCache {
 }
 
 pub fn CatalogCache.len(c: CatalogCache) -> u64 {
-    c.manifests.len() + c.attestations.len() + c.heartbeats.len()
+    c.manifests.len() + c.attestations.len() + c.heartbeats.len() + c.rejected_tier1.len()
 }
 
 priv fn cache_key_for(topic: str, key: str, content_hash: Option<str>) -> Option<str> {
@@ -104,6 +110,7 @@ priv fn trim_cache_if_needed(mut cache: CatalogCache) {
         cache.manifests = std.BTreeMap.new<str, VerifiedListingCandidate>()
         cache.attestations = std.BTreeMap.new<str, x0x_base.wot.Attestation>()
         cache.heartbeats = std.BTreeMap.new<str, (str, u64)>()
+        cache.rejected_tier1 = std.BTreeMap.new<str, bool>()
     }
 }
 
@@ -453,6 +460,7 @@ pub fn load_live_catalog_cached(
             live_mode: false
             trust_complete: false
             catalog_truncated: false
+            transient_error: true
         }
     }
 
@@ -580,12 +588,29 @@ pub fn load_live_catalog_cached(
         }
     }
 
-    // Tier 1 (trust): fetch heartbeats and attestations ONLY from trusted, non-revoked contacts.
+    // Tier 1 (trust): fetch heartbeats and attestations ONLY from trusted, non-revoked contacts,
+    // capped at MAX_TIER1_TASKS (failing closed with trust_complete = false on overflow),
+    // negative-caching rejected `(topic, key, content_hash)` entries, and setting
+    // `trust_complete = false` on non-UTF-8 Tier-1 replies.
+    if tier1_tasks.len() > MAX_TIER1_TASKS {
+        trust_complete = false
+    }
     let attestations: Vec<x0x_base.wot.Attestation> = []
     let reviewer_heartbeats = std.BTreeMap.new<str, u64>()
+    let t1_processed: u64 = 0
 
     for t1 in tier1_tasks {
+        if t1_processed >= MAX_TIER1_TASKS { break }
+        t1_processed += 1
         let ckey = cache_key_for(t1.topic, t1.key, t1.content_hash)
+        if ckey is .Some(ck) {
+            if cache.rejected_tier1.get_cloned(ck) is .Some(was_non_utf8) {
+                if was_non_utf8 {
+                    trust_complete = false
+                }
+                continue
+            }
+        }
         if t1.is_heartbeat {
             let parsed_hb: Option<(str, u64)> = match ckey.clone() {
                 .Some(ck) => match cache.heartbeats.get_cloned(ck) {
@@ -600,12 +625,19 @@ pub fn load_live_catalog_cached(
                         }
                         let json_text = match decode_utf8(entry.value_bytes.view_of()) {
                             .Some(s) => s
-                            .None => continue
+                            .None => {
+                                trust_complete = false
+                                trim_cache_if_needed(mut cache)
+                                cache.rejected_tier1.insert(ck, true)
+                                continue
+                            }
                         }
                         let got = try_parse_heartbeat(entry, json_text, t1.agent)
+                        trim_cache_if_needed(mut cache)
                         if got is .Some(pair) {
-                            trim_cache_if_needed(mut cache)
                             cache.heartbeats.insert(ck, pair.clone())
+                        } else {
+                            cache.rejected_tier1.insert(ck, false)
                         }
                         move got
                     }
@@ -620,7 +652,10 @@ pub fn load_live_catalog_cached(
                     }
                     let json_text = match decode_utf8(entry.value_bytes.view_of()) {
                         .Some(s) => s
-                        .None => continue
+                        .None => {
+                            trust_complete = false
+                            continue
+                        }
                     }
                     try_parse_heartbeat(entry, json_text, t1.agent)
                 }
@@ -650,12 +685,19 @@ pub fn load_live_catalog_cached(
                         }
                         let json_text = match decode_utf8(entry.value_bytes.view_of()) {
                             .Some(s) => s
-                            .None => continue
+                            .None => {
+                                trust_complete = false
+                                trim_cache_if_needed(mut cache)
+                                cache.rejected_tier1.insert(ck, true)
+                                continue
+                            }
                         }
                         let got = try_parse_attestation(entry, json_text, t1.agent, t1.ant_id, t1.sha256)
+                        trim_cache_if_needed(mut cache)
                         if got is .Some(att) {
-                            trim_cache_if_needed(mut cache)
                             cache.attestations.insert(ck, att.clone())
+                        } else {
+                            cache.rejected_tier1.insert(ck, false)
                         }
                         move got
                     }
@@ -670,7 +712,10 @@ pub fn load_live_catalog_cached(
                     }
                     let json_text = match decode_utf8(entry.value_bytes.view_of()) {
                         .Some(s) => s
-                        .None => continue
+                        .None => {
+                            trust_complete = false
+                            continue
+                        }
                     }
                     try_parse_attestation(entry, json_text, t1.agent, t1.ant_id, t1.sha256)
                 }

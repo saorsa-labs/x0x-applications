@@ -49,8 +49,14 @@ test "probe sends /health WITHOUT bearer token and /agent WITH bearer token" {
     provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
         assert probe("missing-dir") is .NotInstalled(_)
 
+        // Existing data dir WITHOUT an installed binary must classify as NotInstalled, not NotRunning.
         std.sys.Fs.make_dir_all("d")?
-        assert probe("d") is .NotRunning(_)
+        assert probe("d") is .NotInstalled(_)
+
+        // With an x0x binary present and no api.port, classify as NotRunning.
+        std.sys.Fs.make_dir_all("bin")?
+        std.sys.write_text("bin/x0x", "binary")?
+        assert probe_with_binary("d", "bin/x0x") is .NotRunning(_)
 
         std.sys.write_text("d/api.port", "192.168.1.5:12700\n")?
         std.sys.write_text("d/api-token", "tok\n")?
@@ -228,5 +234,167 @@ test "probe_with_endpoint returns verified endpoint only after /health and /agen
         assert sent.len() == 1
         assert sent[0].url == "http://127.0.0.1:12700/health"
         assert !sent[0].headers.contains("Authorization")
+    }
+}
+
+test "probe_with_endpoint classifies strictly by binary presence (user bin dir then PATH, host-independent)" {
+    // 1. Posix: data dir exists + binary missing => NotInstalled; user bin dir preferred over PATH; PATH fallback works.
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/tmp/x0x-data/app-store")?
+        assert probe_with_endpoint("/tmp/x0x-data", "/tmp/user-bin/x0x", "/tmp/path-bin", .Linux).status is .NotInstalled(_)
+
+        // Binary present only on PATH => NotRunning.
+        std.sys.Fs.make_dir_all("/tmp/path-bin")?
+        std.sys.write_text("/tmp/path-bin/x0x", "cli")?
+        assert locate_binary_in(.Linux, "x0x", "/tmp/user-bin", "/tmp/other:/tmp/path-bin") == .Some("/tmp/path-bin/x0x")
+        assert probe_with_endpoint("/tmp/x0x-data", "/tmp/user-bin/x0x", "/tmp/other:/tmp/path-bin", .Linux).status is .NotRunning(_)
+
+        // Binary present in user bin dir takes precedence over PATH.
+        std.sys.Fs.make_dir_all("/tmp/user-bin")?
+        std.sys.write_text("/tmp/user-bin/x0x", "user-cli")?
+        assert locate_binary_in(.Linux, "x0x", "/tmp/user-bin", "/tmp/path-bin") == .Some("/tmp/user-bin/x0x")
+        assert probe_with_endpoint("/tmp/x0x-data", "/tmp/user-bin/x0x", "", .Linux).status is .NotRunning(_)
+    }
+
+    // 2. Windows: .exe names and ';' PATH separator, explicit paths in MemFs (host-independent).
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("C:\\Users\\alice\\AppData\\Roaming\\x0x")?
+        assert probe_with_endpoint(
+            "C:\\Users\\alice\\AppData\\Roaming\\x0x",
+            "C:\\Users\\alice\\AppData\\Local\\x0x\\bin\\x0x.exe",
+            "C:\\Tools;C:\\Bin",
+            .Windows,
+        ).status is .NotInstalled(_)
+
+        std.sys.Fs.make_dir_all("C:\\Bin")?
+        std.sys.write_text("C:\\Bin\\x0x.exe", "pe-exe")?
+        assert locate_binary_in(.Windows, "x0x.exe", "C:\\Users\\alice\\AppData\\Local\\x0x\\bin", "C:\\Tools;C:\\Bin") == .Some("C:\\Bin\\x0x.exe")
+        assert probe_with_endpoint(
+            "C:\\Users\\alice\\AppData\\Roaming\\x0x",
+            "C:\\Users\\alice\\AppData\\Local\\x0x\\bin\\x0x.exe",
+            "C:\\Tools;C:\\Bin",
+            .Windows,
+        ).status is .NotRunning(_)
+    }
+
+    // 3. path_env_from_vars matches PATH case-insensitively (for Windows Path).
+    assert path_env_from_vars([("HOME", "/h"), ("Path", "C:\\A;C:\\B")]) == "C:\\A;C:\\B"
+    assert path_env_from_vars([("PATH", "/usr/bin:/bin")]) == "/usr/bin:/bin"
+}
+
+priv layer MockStartDaemonProcess(
+    dir_to_write: str,
+    token_to_write: str,
+    exit_code: u8,
+    write_files: bool,
+    move calls: std.sync.Shared<std.sync.Mutex<u64>>,
+): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        calls.with_mutex({ mut c => c += 1 })
+        if cmd.args.len() != 1 || cmd.args[0] != "start" {
+            return std.sys.Output { status: std.sys.Exit.Code { code: 9u8 }, stdout: "", stderr: "unexpected args" }
+        }
+        // Verify X0X_API_TOKEN is scrubbed from child env.
+        if cmd.env is .Some(evs) {
+            for kv in evs {
+                if kv.starts_with("X0X_API_TOKEN=") {
+                    return std.sys.Output { status: std.sys.Exit.Code { code: 8u8 }, stdout: "", stderr: "token not scrubbed" }
+                }
+            }
+        }
+        if write_files && exit_code == 0u8 {
+            let _ = try std.sys.Fs.make_dir_all(dir_to_write)
+            let _ = try std.sys.write_text(std.path.join(dir_to_write, "api.port"), "127.0.0.1:12700\n")
+            let _ = try std.sys.write_text(std.path.join(dir_to_write, "api-token"), "$token_to_write\n")
+        }
+        std.sys.Output {
+            status: std.sys.Exit.Code { code: exit_code }
+            stdout: "secret=$token_to_write"
+            stderr: "secret=$token_to_write"
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/test" }
+    fn pid() -> u32 { 1u32 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+test "start_daemon_with_poll starts stopped x0xd, refuses Trouble without spawning, and never leaks bearer token" {
+    let secret = "START-DAEMON-SECRET-TOKEN-994411"
+
+    // 1. Installed-but-stopped => runs `x0x start`, polls /health + /agent, returns Started without leaking token.
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/tmp/bin")?
+        std.sys.write_text("/tmp/bin/x0x", "bin")?
+        std.sys.Fs.make_dir_all("/tmp/data")?
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"healthy","version":"0.67.2"}"#)
+        http.ClientStubCtrl.on_get("/agent", 200, r#"{"agent_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","machine_id":"m1"}"#)
+
+        let calls = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move calls)
+        let pc = calls.share()
+        provide { MockStartDaemonProcess("/tmp/data", secret, 0u8, true, move pc) } {
+            let out = start_daemon_with_poll(
+                "/tmp/bin/x0x",
+                "/tmp/data",
+                "",
+                .Linux,
+                [("PATH", "/usr/bin"), ("X0X_API_TOKEN", secret.clone())],
+                5,
+                || -> bool { true },
+            )
+            assert out is .Started(_)
+            assert !out.summary().contains(secret)
+            assert calls.with_mutex({ mut c => c }) == 1u64
+        }
+    }
+
+    // 2. Non-zero exit from `x0x start` => Failed without leaking token even if stderr contained it.
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/tmp/bin")?
+        std.sys.write_text("/tmp/bin/x0x", "bin")?
+        std.sys.Fs.make_dir_all("/tmp/data")?
+        let calls = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move calls)
+        let pc = calls.share()
+        provide { MockStartDaemonProcess("/tmp/data", secret, 1u8, false, move pc) } {
+            let out = start_daemon_with_poll("/tmp/bin/x0x", "/tmp/data", "", .Linux, [], 3, || -> bool { true })
+            assert out is .Failed(_)
+            assert !out.summary().contains(secret)
+        }
+    }
+
+    // 3. Trouble state (non-x0xd listener on stale port) => NEVER spawns `x0x start`!
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/tmp/bin")?
+        std.sys.write_text("/tmp/bin/x0x", "bin")?
+        std.sys.Fs.make_dir_all("/tmp/data")?
+        std.sys.write_text("/tmp/data/api.port", "127.0.0.1:12700\n")?
+        std.sys.write_text("/tmp/data/api-token", "$secret\n")?
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"service":"impostor"}"#)
+        let calls = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move calls)
+        let pc = calls.share()
+        provide { MockStartDaemonProcess("/tmp/data", secret, 0u8, false, move pc) } {
+            let out = start_daemon_with_poll("/tmp/bin/x0x", "/tmp/data", "", .Linux, [], 3, || -> bool { true })
+            assert out is .Trouble(_)
+            assert !out.summary().contains(secret)
+            assert calls.with_mutex({ mut c => c }) == 0u64
+        }
+    }
+
+    // 4. Cancellation during poll stops promptly and returns Cancelled.
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/tmp/bin")?
+        std.sys.write_text("/tmp/bin/x0x", "bin")?
+        std.sys.Fs.make_dir_all("/tmp/data")?
+        let calls = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move calls)
+        let pc = calls.share()
+        provide { MockStartDaemonProcess("/tmp/data", secret, 0u8, false, move pc) } {
+            let out = start_daemon_with_poll("/tmp/bin/x0x", "/tmp/data", "", .Linux, [], 10, || -> bool { false })
+            assert out is .Cancelled
+        }
     }
 }
