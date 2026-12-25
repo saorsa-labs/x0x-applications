@@ -183,6 +183,7 @@ pub enum SelfUpgradeError {
     ArchiveInvalid(x0x_base.archive.ArchiveError)
     CodesignFailed(str)
     UpgradeFailed(x0x_base.upgrade.UpgradeError)
+    PostSwapSupervisionFailed(x0x_base.upgrade.UpgradeError)
     IoError(str)
 }
 
@@ -1376,7 +1377,7 @@ pub fn apply_staged_self_upgrade_and_supervise(
             "rb-${staged.manifest.seq}",
         )?
     } catch {
-        err => fail SelfUpgradeError.UpgradeFailed(err)
+        err => fail SelfUpgradeError.PostSwapSupervisionFailed(err)
     }
     cleanup_self_upgrade_downloads(data_dir)
     x0x_base.upgrade.cleanup_superseded_stage_dirs(staged.swap_unit.live_path)
@@ -1770,7 +1771,19 @@ pub fn consume_post_close_apply_error(data_dir: str) -> Option<str> needs { std.
     }
 }
 
-priv fn format_post_close_error_reason(err: SelfUpgradeError) -> str {
+@derive(Copy, Eq, Show)
+pub enum PostSwapLiveState {
+    NewBuildConfirmed
+    PreviousRestored
+    RecoveryNeeded
+}
+
+/// Formats an honest post-close failure reason that accurately distinguishes
+/// pre-swap aborts from post-swap supervision/rollback errors.
+pub fn format_post_close_error_reason(
+    err: SelfUpgradeError,
+    journal_status: Option<str> = .None,
+) -> str {
     match err {
         .PinUnsetPreAlpha(msg) => x0x_base.text.clean(msg, 180)
         .BlockedScamVeto { seq, scam_count } => "Self-upgrade seq $seq blocked before swap: $scam_count trusted reviewer(s) flagged Scam."
@@ -1781,11 +1794,27 @@ priv fn format_post_close_error_reason(err: SelfUpgradeError) -> str {
         .BlockedUnconfirmed(msg) => "Self-upgrade aborted before swap: ${x0x_base.text.clean(msg, 160)}"
         .NotWritable(msg) => "Self-upgrade aborted before swap (install folder not writable): ${x0x_base.text.clean(msg, 140)}"
         .LockBusy(msg) => "Self-upgrade aborted before swap: ${x0x_base.text.clean(msg, 140)}"
+        .PostSwapSupervisionFailed(uerr) => {
+            let detail = x0x_base.text.clean(std.text.show(uerr), 120)
+            match journal_status {
+                .Some("applied") => "Self-upgrade swapped and new build confirmed health, but post-swap supervision/detach failed: $detail"
+                .Some("rolled_back") => "Self-upgrade failed after swap (previous version restored, but post-swap supervision reported an error): $detail"
+                _ => "Self-upgrade failed after swap during watchdog supervision (live install may require startup recovery): $detail"
+            }
+        }
+        .UpgradeFailed(uerr) => {
+            let detail = x0x_base.text.clean(std.text.show(uerr), 140)
+            if journal_status == .Some("pending_health") {
+                "Self-upgrade failed during swap (live install may require startup recovery): $detail"
+            } else {
+                "Self-upgrade aborted before swap: $detail"
+            }
+        }
         other => "Self-upgrade aborted before swap: ${x0x_base.text.clean(std.text.show(other), 160)}"
     }
 }
 
-priv fn relaunch_v1_after_pre_swap_failure(
+priv fn relaunch_live_binary(
     swap_unit: x0x_base.upgrade.SwapUnit,
     relaunch_args: Vec<str>,
 ) -> Option<u32> needs { std.sys.Process } {
@@ -1804,13 +1833,98 @@ pub enum PostCloseApplyOutcome {
     PinUnsetNoop
     Applied(x0x_base.upgrade.WatchdogOutcome)
     PreSwapFailed { reason: str, relaunched_pid: Option<u32> }
+    PostSwapFailed { reason: str, live_state: PostSwapLiveState, relaunched_pid: Option<u32> }
+}
+
+priv fn manual_start_hint(
+    executable_path: str,
+    data_dir: str,
+    custom_data_dir: bool,
+) -> str {
+    let clean_exe = x0x_base.text.clean(executable_path, 200)
+    if clean_exe.is_empty() {
+        return "re-open x0x App Store from your applications folder."
+    }
+    if custom_data_dir {
+        let clean_dir = x0x_base.text.clean(data_dir, 200)
+        if !clean_dir.is_empty() {
+            return "\"$clean_exe\" \"$clean_dir\""
+        }
+    }
+    "\"$clean_exe\""
+}
+
+/// Formats an honest stderr line for post-close self-upgrade outcomes that need user
+/// visibility — including failed automatic relaunches after rollback, pre-swap failure,
+/// or post-swap supervision failure — with clear manual-start instructions.
+pub fn format_post_close_stderr_notice(
+    outcome: PostCloseApplyOutcome,
+    executable_path: str,
+    data_dir: str,
+    custom_data_dir: bool,
+) -> Option<str> {
+    let hint = manual_start_hint(executable_path, data_dir, custom_data_dir)
+    match outcome {
+        .PinUnsetNoop => .None
+        .Applied(.Confirmed { .. }) => .None
+        .Applied(.RolledBack { relaunched_pid: .Some(_), .. }) => .None
+        .Applied(.RolledBack { from_seq, to_seq, reason, relaunched_pid: .None }) => {
+            let clean_reason = x0x_base.text.clean(reason, 160)
+            .Some("app-store self-upgrade: rolled back seq $from_seq to seq $to_seq ($clean_reason), but could not relaunch the previous version automatically. Start it manually: $hint")
+        }
+        .PreSwapFailed { reason, relaunched_pid: .Some(_) } => {
+            .Some("app-store self-upgrade: ${x0x_base.text.clean(reason, 220)}")
+        }
+        .PreSwapFailed { reason, relaunched_pid: .None } => {
+            .Some("app-store self-upgrade: ${x0x_base.text.clean(reason, 200)} Could not relaunch the previous version automatically. Start it manually: $hint")
+        }
+        .PostSwapFailed { reason, live_state, relaunched_pid: .Some(_) } => {
+            let clean_reason = x0x_base.text.clean(reason, 200)
+            match live_state {
+                .NewBuildConfirmed => .Some("app-store self-upgrade: $clean_reason Relaunched the newly installed build.")
+                .PreviousRestored => .Some("app-store self-upgrade: $clean_reason Relaunched the restored previous version.")
+                .RecoveryNeeded => .Some("app-store self-upgrade: $clean_reason Relaunched the current live install so startup recovery can run.")
+            }
+        }
+        .PostSwapFailed { reason, live_state, relaunched_pid: .None } => {
+            let clean_reason = x0x_base.text.clean(reason, 200)
+            match live_state {
+                .NewBuildConfirmed => .Some("app-store self-upgrade: $clean_reason Could not relaunch the newly installed build automatically. Start it manually: $hint")
+                .PreviousRestored => .Some("app-store self-upgrade: $clean_reason Could not relaunch the restored previous version automatically. Start it manually: $hint")
+                .RecoveryNeeded => .Some("app-store self-upgrade: $clean_reason Could not relaunch automatically; live install may require startup recovery. Start it manually: $hint")
+            }
+        }
+    }
+}
+
+priv fn classify_post_swap_live_state(journal_status: Option<str>) -> PostSwapLiveState {
+    match journal_status {
+        .Some("applied") => .NewBuildConfirmed
+        .Some("rolled_back") => .PreviousRestored
+        _ => .RecoveryNeeded
+    }
+}
+
+/// Classifies a post-close error into `(is_post_swap, live_state, reason)` using both the
+/// error variant and the persisted journal status (when available).
+pub fn classify_post_close_error(
+    err: SelfUpgradeError,
+    journal_status: Option<str> = .None,
+) -> (bool, PostSwapLiveState, str) {
+    let is_post_swap = (err is .PostSwapSupervisionFailed(_))
+        || (err is .UpgradeFailed(_) && journal_status == .Some("pending_health"))
+    let live_state = classify_post_swap_live_state(journal_status.clone())
+    let reason = format_post_close_error_reason(err, journal_status)
+    (is_post_swap, live_state, move reason)
 }
 
 /// Runs the final post-close re-verification, swap, and 60s v1 watchdog.
-/// On ANY failure before a confirmed/supervised swap (including `ep_opt == .None`,
-/// last-second Scam veto/revocation, busy lock, missing stage dir, or pre-swap error),
-/// persists the cleaned reason for the next launch AND relaunches v1 detached with
-/// `relaunch_args_for_data_dir` so the user is never left with a closed app.
+/// - On pre-swap failure (including `ep_opt == .None`, last-second Scam veto/revocation,
+///   busy lock, missing stage dir, or pre-swap error), persists the cleaned pre-swap reason
+///   AND relaunches the untouched v1 binary detached with `relaunch_args_for_data_dir`.
+/// - On post-swap failure (e.g. watchdog/supervision/rollback error after swap), inspects the
+///   journal, persists an accurate post-swap reason, attempts to relaunch whatever is live
+///   at `live_path`, and returns `PostSwapFailed` with honest `PostSwapLiveState`.
 /// Performs ZERO disk, network, or process work while `ReleaseKeyPin.UnsetPreAlpha`.
 pub fn execute_post_close_self_upgrade(
     ep_opt: Option<x0x_base.daemon.Endpoint>,
@@ -1833,7 +1947,7 @@ pub fn execute_post_close_self_upgrade(
         .None => {
             let reason = "Self-upgrade aborted after window close: local x0xd became unavailable before swap."
             record_post_close_apply_error(data_dir, reason.clone())
-            let pid = relaunch_v1_after_pre_swap_failure(staged.swap_unit, relaunch_args)
+            let pid = relaunch_live_binary(staged.swap_unit, relaunch_args)
             return .PreSwapFailed { reason: move reason, relaunched_pid: pid }
         }
     }
@@ -1860,10 +1974,32 @@ pub fn execute_post_close_self_upgrade(
             .Applied(move outcome)
         }
         .Err(err) => {
-            let reason = format_post_close_error_reason(err)
+            let journal_status: Option<str> = match err {
+                .PostSwapSupervisionFailed(_) | .UpgradeFailed(_) => {
+                    let jpath = x0x_app_store.startup.self_upgrade_journal_path(data_dir.clone())
+                    if jpath.is_empty() {
+                        .None
+                    } else {
+                        match try x0x_base.upgrade.read_journal(jpath) {
+                            .Ok(.Some(j)) => .Some(j.status)
+                            _ => .None
+                        }
+                    }
+                }
+                _ => .None
+            }
+            let (is_post_swap, live_state, reason) = classify_post_close_error(err, journal_status)
             record_post_close_apply_error(data_dir, reason.clone())
-            let pid = relaunch_v1_after_pre_swap_failure(staged.swap_unit, relaunch_args)
-            .PreSwapFailed { reason: move reason, relaunched_pid: pid }
+            let pid = relaunch_live_binary(staged.swap_unit, relaunch_args)
+            if is_post_swap {
+                .PostSwapFailed {
+                    reason: move reason
+                    live_state
+                    relaunched_pid: pid
+                }
+            } else {
+                .PreSwapFailed { reason: move reason, relaunched_pid: pid }
+            }
         }
     }
 }
