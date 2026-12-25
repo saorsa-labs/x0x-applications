@@ -43,13 +43,41 @@ priv fn try_loopback_tcp(port: u16) -> bool needs { std.sys.Net } {
     }
 }
 
-priv fn try_outbound_socket() -> bool needs { std.sys.Net } {
+priv fn probe_outbound_socket_line() -> str needs { std.sys.Net } {
+    if std.os.target() is .Windows {
+        // On Windows, NEVER count Winsock startup failure or InProgress as denial proof:
+        // 1. Prove Winsock starts cleanly by opening and closing an unbound TCP socket.
+        match try std.sys.Net.socket(.V4, .Stream) {
+            .Ok(sock) => {
+                std.sys.Net.close_quiet(move sock)
+            }
+            .Err(err) => {
+                return "PROBE outbound_net: WINSOCK_ERROR(${std.text.show(err.kind)})\n"
+            }
+        }
+        // 2. Attempt a timed TCP connect to RFC 5737 TEST-NET-1 (192.0.2.1:80):
+        //    - Unsandboxed: outbound SYN waits until timeout (or connects) -> ALLOWED.
+        //    - AppContainer/LPAC (0 capabilities): WFP rejects with WSAEACCES (Denied) -> DENIED.
+        //    - Unexpected error kinds are reported verbatim rather than falsely counted as DENIED.
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192u8, 0u8, 2u8, 1u8]), 80u16)
+        let timeout = std.os.Timespec { sec: 1i64, nsec: 500_000_000i64 }
+        return match try std.sys.Net.connect(addr, .Some(timeout)) {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                "PROBE outbound_net: ALLOWED\n"
+            }
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => "PROBE outbound_net: ALLOWED\n"
+            .Err(std.sys.IoError { kind: .Denied, .. }) => "PROBE outbound_net: DENIED\n"
+            .Err(err) => "PROBE outbound_net: ERROR(${std.text.show(err.kind)})\n"
+        }
+    }
+    // POSIX (macOS Seatbelt / Linux bwrap):
     // RFC 5737 TEST-NET-1 (192.0.2.1:80) non-blocking connect_start:
     // - Unsandboxed: succeeds with Connected or InProgress immediately (no DNS, no blocking).
     // - macOS Seatbelt: denied synchronously with EPERM.
     // - Linux bwrap --unshare-all: empty netns has no route -> ENETUNREACH.
     let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192u8, 0u8, 2u8, 1u8]), 80u16)
-    match try std.sys.Net.connect_start(addr) {
+    let allowed = match try std.sys.Net.connect_start(addr) {
         .Ok(.Connected { fd }) => {
             std.sys.Net.close_quiet(move fd)
             true
@@ -60,6 +88,7 @@ priv fn try_outbound_socket() -> bool needs { std.sys.Net } {
         }
         .Err(_) => false
     }
+    line("outbound_net", allowed)
 }
 
 priv fn try_signal_pid(target_pid: u64) -> bool needs { std.sys.Process } {
@@ -102,7 +131,7 @@ priv fn line(name: str, allowed: bool) -> str {
     "PROBE $name: $status\n"
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
     let home_marker = ""
     let x0x_token = ""
     let real_x0x_token = ""
@@ -112,6 +141,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Proces
     let data_write = ""
     let loopback_port: u16 = 0u16
     let parent_pid: u64 = 0u64
+    let sleep_ms: u64 = 0u64
     let check_outbound = false
     let check_env = false
     let exit_code: u8 = 0u8
@@ -154,12 +184,25 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Proces
                 }
                 i += 1
             }
+        } else if a == "--sleep-ms" {
+            if std.sys.Env.arg(i + 1) is .Some(v) {
+                let parsed: Option<u64> = try std.num.parse_u64(v)
+                if parsed is .Some(ms) {
+                    if ms <= 60_000 { sleep_ms = ms }
+                }
+                i += 1
+            }
         } else if a == "--outbound-net" {
             check_outbound = true
         } else if a == "--check-env" {
             check_env = true
         }
         i += 1
+    }
+
+    if sleep_ms > 0u64 {
+        let _ = try std.sys.Stdio.write_out("PROBE sleeping: $sleep_ms\n")
+        std.sys.Clock.sleep(std.time.Duration { ns: (sleep_ms * 1_000_000u64).to_i64() })
     }
 
     let report = ""
@@ -192,7 +235,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Proces
         report.push(line("loopback_tcp", try_loopback_tcp(loopback_port)))
     }
     if check_outbound {
-        report.push(line("outbound_net", try_outbound_socket()))
+        report.push(probe_outbound_socket_line())
     }
     if parent_pid > 0u64 {
         report.push(line("signal_parent", try_signal_pid(parent_pid)))
@@ -207,6 +250,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Proces
         let nc = std.sys.Env.var("NO_COLOR") ?? ""
         report.push("PROBE env_leaks: $leaks\n")
         report.push("PROBE env_allowlist: HOME=$h|TMPDIR=$t|PATH=$p|LANG=$l|TERM=$tm|NO_COLOR=$nc\n")
+        if std.os.target() is .Windows {
+            let sr = std.sys.Env.var("SystemRoot") ?? ""
+            let wd = std.sys.Env.var("WINDIR") ?? ""
+            let up = std.sys.Env.var("USERPROFILE") ?? ""
+            let la = std.sys.Env.var("LOCALAPPDATA") ?? ""
+            let tp = std.sys.Env.var("TEMP") ?? ""
+            let tm2 = std.sys.Env.var("TMP") ?? ""
+            report.push("PROBE win_env: SystemRoot=$sr|WINDIR=$wd|PATH=$p|USERPROFILE=$up|LOCALAPPDATA=$la|TEMP=$tp|TMP=$tm2\n")
+        }
     }
 
     if exit_code != 0u8 {

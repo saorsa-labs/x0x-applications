@@ -1,0 +1,555 @@
+/// Windows AppContainer / LPAC sandbox core package (`packages/x0x_win_sandbox`).
+///
+/// Safety invariants:
+/// - Statically links `c/win_sandbox_win.c` on Windows (`userenv`, `advapi32`, `kernel32`)
+///   and a clean no-op unsupported stub (`c/win_sandbox_stub.c`) on macOS/Linux.
+/// - `x0x_base` stays 100% FFI-free; zero separate helper `.exe`.
+/// - LPAC first; falls back ONLY to zero-capability plain AppContainer if LPAC fails its
+///   live canary AND plain AppContainer passes both positive and negative canaries.
+///   NEVER runs unsandboxed.
+/// - Exposes a narrow supervision API (`probe`, `spawn`, `read`, `try_wait`, `wait`,
+///   `abort`, `close`) over an opaque ABA-safe handle and preserves full 32-bit Windows
+///   exit codes (`WinExitCode`, never truncated to `u8`).
+namespace x0x_win_sandbox
+
+pub const MODE_UNSUPPORTED: u32 = 0u32
+pub const MODE_LPAC: u32 = 1u32
+pub const MODE_APPCONTAINER: u32 = 2u32
+
+pub const STREAM_STDOUT: u32 = 1u32
+pub const STREAM_STDERR: u32 = 2u32
+
+pub const READ_WOULD_BLOCK: i32 = 0i32
+pub const READ_DATA: i32 = 1i32
+pub const READ_EOF: i32 = 2i32
+
+pub const WAIT_RUNNING: i32 = 0i32
+pub const WAIT_EXITED: i32 = 1i32
+
+pub const DEFAULT_ABORT_EXIT_CODE: u32 = 0xC000_013Au32
+
+pub extern service WinSandboxFfi {
+    fn is_supported() -> u32 = "x0x_win_sandbox_is_supported"
+    fn get_system_root(mut out: [u8], mut written: [u64]) -> i32 = "x0x_win_sandbox_get_system_root"
+    fn probe(probe_parent: [u8], mut diag: [u8], mut diag_len: [u64]) -> i32 = "x0x_win_sandbox_probe"
+    fn spawn(
+        mode: u32,
+        profile: [u8],
+        app_dir: [u8],
+        data_dir: [u8],
+        exe_rel: [u8],
+        args_packed: [u8],
+        mut out_handle: [u64],
+        mut diag: [u8],
+        mut diag_len: [u64],
+    ) -> i32 = "x0x_win_sandbox_spawn"
+    fn read(handle: u64, stream: u32, mut out: [u8], mut written: [u64]) -> i32 = "x0x_win_sandbox_read"
+    fn try_wait(handle: u64, mut exit_code: [u32]) -> i32 = "x0x_win_sandbox_try_wait"
+    fn wait(handle: u64, timeout_ms: u32, mut exit_code: [u32]) -> i32 = "x0x_win_sandbox_wait"
+    fn abort(handle: u64, exit_code: u32) -> i32 = "x0x_win_sandbox_abort"
+    fn pid(handle: u64) -> u32 = "x0x_win_sandbox_pid"
+    fn close(handle: u64) -> i32 = "x0x_win_sandbox_close"
+    fn delete_profile(profile: [u8]) -> i32 = "x0x_win_sandbox_delete_profile"
+}
+
+@derive(Copy, Eq, Show)
+pub enum WinSandboxMode {
+    Lpac
+    AppContainer
+}
+
+pub fn WinSandboxMode.to_backend(m: WinSandboxMode) -> x0x_base.sandbox.SandboxBackend {
+    match m {
+        .Lpac => .WindowsLpac
+        .AppContainer => .WindowsAppContainer
+    }
+}
+
+pub fn WinSandboxMode.id(m: WinSandboxMode) -> str {
+    x0x_base.sandbox.backend_id(m.to_backend())
+}
+
+pub fn WinSandboxMode.raw(m: WinSandboxMode) -> u32 {
+    match m {
+        .Lpac => MODE_LPAC
+        .AppContainer => MODE_APPCONTAINER
+    }
+}
+
+/// Full 32-bit Windows process exit status (`DWORD`), preserving all 32 bits so a crash or
+/// NTSTATUS code with a zero low byte (e.g. `0x00000100`, `0xC0000100`) is NEVER misrecorded
+/// as a clean `0` exit.
+@derive(Copy, Eq, Show)
+pub struct WinExitCode {
+    pub raw: u32
+}
+
+pub fn WinExitCode.is_success(c: WinExitCode) -> bool {
+    c.raw == 0u32
+}
+
+pub fn WinExitCode.is_ntstatus_error(c: WinExitCode) -> bool {
+    (c.raw & 0x8000_0000u32) != 0u32
+}
+
+pub fn WinExitCode.hex(c: WinExitCode) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "0x"
+    let shift: i32 = 28i32
+    while shift >= 0i32 {
+        let nib = ((c.raw >> shift.to_u32()) & 0xFu32).to_u64()
+        let ch: view str = digits[nib..(nib + 1)]
+        out.push(ch)
+        shift -= 4i32
+    }
+    move out
+}
+
+@derive(Eq, Show)
+pub struct ProbeOutcome {
+    pub mode: WinSandboxMode
+    pub backend: x0x_base.sandbox.SandboxBackend
+    pub diagnostic: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum StreamKind {
+    Stdout
+    Stderr
+}
+
+@derive(Eq, Show)
+pub enum ReadChunk {
+    Data(Vec<u8>)
+    WouldBlock
+    Eof
+}
+
+@derive(Copy, Eq, Show)
+pub enum WaitState {
+    Running
+    Exited(WinExitCode)
+}
+
+@derive(Eq, Show)
+pub enum WinSandboxError {
+    UnsupportedPlatform(str)
+    InvalidArg(str)
+    UnsafePath(str)
+    ReparsePointRefused(str)
+    ProfileFailed(str)
+    LoopbackExemptRefused(str)
+    AclFailed(str)
+    JobFailed(str)
+    SpawnFailed(str)
+    TokenVerifyFailed(str)
+    ProbeFailed(str)
+    InvalidHandle
+    TableFull
+    IoError(str)
+}
+
+/// Opaque handle to a sandboxed Windows AppContainer/LPAC child process.
+@derive(Eq, Show)
+pub struct WinSandboxChild {
+    priv handle: u64
+    pub mode: WinSandboxMode
+    pub pid: u32
+}
+
+pub fn WinSandboxChild.is_open(c: WinSandboxChild) -> bool {
+    c.handle != 0u64
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.into_vec()
+}
+
+priv fn bytes_to_clean_str(buf: Vec<u8>, n: u64) -> str {
+    let count = std.num.min(n, buf.len())
+    if count == 0u64 {
+        return ""
+    }
+    let slice: [u8] = buf[0..count]
+    match try std.bytes.to_str(slice) {
+        .Ok(s) => x0x_base.text.clean(s, 320)
+        .Err(_) => ""
+    }
+}
+
+priv fn map_ffi_error(code: i32, diag: str) -> WinSandboxError {
+    let msg = if diag.is_empty() { "Windows sandbox error ($code)" } else { diag.clone() }
+    if code == -1i32 { return .UnsupportedPlatform(move msg) }
+    if code == -2i32 { return .InvalidArg(move msg) }
+    if code == -3i32 { return .UnsafePath(move msg) }
+    if code == -4i32 { return .ReparsePointRefused(move msg) }
+    if code == -5i32 { return .ProfileFailed(move msg) }
+    if code == -6i32 { return .LoopbackExemptRefused(move msg) }
+    if code == -7i32 { return .AclFailed(move msg) }
+    if code == -8i32 { return .JobFailed(move msg) }
+    if code == -9i32 { return .SpawnFailed(move msg) }
+    if code == -10i32 { return .TokenVerifyFailed(move msg) }
+    if code == -11i32 { return .ProbeFailed(move msg) }
+    if code == -12i32 { return .InvalidHandle }
+    if code == -13i32 { return .TableFull }
+    .IoError(move msg)
+}
+
+priv fn push_le_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Length-prefixed binary encoding of argv strings for `x0x_win_sandbox_spawn`.
+/// Rejects > 256 args or embedded NUL bytes.
+pub fn pack_args(args: Vec<str>) -> Vec<u8> fails { WinSandboxError } {
+    if args.is_empty() {
+        return []
+    }
+    if args.len() > 256u64 {
+        fail WinSandboxError.InvalidArg("too many child arguments (max 256)")
+    }
+    let out: Vec<u8> = []
+    push_le_u32(mut out, args.len().to_u32())
+    for a in args {
+        if a.len() > 32_000u64 {
+            fail WinSandboxError.InvalidArg("child argument too long")
+        }
+        for i in 0..a.len() {
+            if a.byte(i) == 0u8 {
+                fail WinSandboxError.InvalidArg("child argument contains NUL byte")
+            }
+        }
+        push_le_u32(mut out, a.len().to_u32())
+        for i in 0..a.len() {
+            out.push(a.byte(i))
+        }
+    }
+    move out
+}
+
+/// Returns `true` when compiled and linked against the real Windows Win32 shim,
+/// `false` on macOS/Linux stubs.
+pub fn is_supported() -> bool needs { WinSandboxFfi } {
+    WinSandboxFfi.is_supported() != 0u32
+}
+
+/// Queries `GetSystemWindowsDirectoryW` (e.g. `C:\Windows`) on Windows; fails with
+/// `UnsupportedPlatform` on macOS/Linux.
+pub fn system_root() -> str needs { WinSandboxFfi } fails { WinSandboxError } {
+    let buf: Vec<u8> = std.bytes.Bytes.zeroed(512).into_vec()
+    let written: Vec<u64> = [0u64]
+    let rc = WinSandboxFfi.get_system_root(mut buf[0..512], mut written[0..1])
+    if rc != 0i32 {
+        fail map_ffi_error(rc, "failed to query Windows SystemRoot")
+    }
+    let n = written[0]
+    let s = bytes_to_clean_str(buf, n)
+    if s.is_empty() {
+        fail WinSandboxError.IoError("empty SystemRoot returned by Windows API")
+    }
+    move s
+}
+
+/// Runs the live Windows AppContainer/LPAC canary self-test (ephemeral `x0x.probe.*` profile,
+/// stock System32 `findstr.exe`, positive read inside probe data dir + negative outside canary
+/// denial; never edits System32 ACLs; always deletes ephemeral profile).
+/// Tries LPAC first; falls back ONLY to verified zero-capability plain AppContainer if LPAC fails
+/// AND plain AppContainer passes both canaries. Never runs unsandboxed.
+pub fn probe(probe_parent_dir: str) -> ProbeOutcome needs { WinSandboxFfi } fails { WinSandboxError } {
+    if !is_supported() {
+        fail WinSandboxError.UnsupportedPlatform(
+            x0x_base.sandbox.missing_primitive_instructions(.WindowsUnsupported)
+        )
+    }
+    try { x0x_base.sandbox.validate_windows_sandbox_path(probe_parent_dir, 150)? } catch {
+        x0x_base.sandbox.SandboxError.UnsafePath(msg) => fail WinSandboxError.UnsafePath(msg)
+        other => fail WinSandboxError.UnsafePath(std.text.show(other))
+    }
+    let parent_b = str_bytes(probe_parent_dir)
+    let diag_buf: Vec<u8> = std.bytes.Bytes.zeroed(512).into_vec()
+    let diag_written: Vec<u64> = [0u64]
+    let rc = WinSandboxFfi.probe(parent_b.view_of(), mut diag_buf[0..512], mut diag_written[0..1])
+    let diag = bytes_to_clean_str(diag_buf, diag_written[0])
+    if rc == 1i32 {
+        return ProbeOutcome {
+            mode: .Lpac
+            backend: .WindowsLpac
+            diagnostic: move diag
+        }
+    }
+    if rc == 2i32 {
+        return ProbeOutcome {
+            mode: .AppContainer
+            backend: .WindowsAppContainer
+            diagnostic: move diag
+        }
+    }
+    if rc == 0i32 {
+        fail WinSandboxError.UnsupportedPlatform(
+            if diag.is_empty() { "Windows sandbox unsupported" } else { diag }
+        )
+    }
+    fail map_ffi_error(rc, diag)
+}
+
+/// Spawns a CLI executable inside a zero-capability Windows AppContainer/LPAC sandbox with
+/// deterministic per-app profile, handle-based protected DACLs, loopback exemption refusal,
+/// suspended token verification, Job Object containment, explicit allowlist env, NUL stdin,
+/// and captured anonymous stdout/stderr pipes.
+pub fn spawn(
+    mode: WinSandboxMode,
+    profile_name: str,
+    app_dir: str,
+    data_dir: str,
+    exe_rel: str,
+    args: Vec<str> = [],
+) -> WinSandboxChild needs { WinSandboxFfi } fails { WinSandboxError } {
+    if !is_supported() {
+        fail WinSandboxError.UnsupportedPlatform(
+            x0x_base.sandbox.missing_primitive_instructions(.WindowsUnsupported)
+        )
+    }
+    try {
+        x0x_base.sandbox.validate_windows_sandbox_path(app_dir, x0x_base.sandbox.WINDOWS_MAX_ROOT_DIR_PATH)?
+        x0x_base.sandbox.validate_windows_sandbox_path(data_dir, x0x_base.sandbox.WINDOWS_MAX_ROOT_DIR_PATH)?
+        let _ = x0x_base.sandbox.windows_join_rel(app_dir, exe_rel)?
+    } catch {
+        x0x_base.sandbox.SandboxError.UnsafePath(msg) => fail WinSandboxError.UnsafePath(msg)
+        other => fail WinSandboxError.UnsafePath(std.text.show(other))
+    }
+
+    let packed = pack_args(args)?
+    let prof_b = str_bytes(profile_name)
+    let app_b = str_bytes(app_dir)
+    let data_b = str_bytes(data_dir)
+    let exe_b = str_bytes(exe_rel)
+
+    let out_h: Vec<u64> = [0u64]
+    let diag_buf: Vec<u8> = std.bytes.Bytes.zeroed(512).into_vec()
+    let diag_written: Vec<u64> = [0u64]
+
+    let rc = WinSandboxFfi.spawn(
+        mode.raw(),
+        prof_b.view_of(),
+        app_b.view_of(),
+        data_b.view_of(),
+        exe_b.view_of(),
+        packed.view_of(),
+        mut out_h[0..1],
+        mut diag_buf[0..512],
+        mut diag_written[0..1],
+    )
+    let diag = bytes_to_clean_str(diag_buf, diag_written[0])
+    if rc != 0i32 || out_h[0] == 0u64 {
+        fail map_ffi_error(if rc == 0i32 { -9i32 } else { rc }, diag)
+    }
+    let handle = out_h[0]
+    let child_pid = WinSandboxFfi.pid(handle)
+    WinSandboxChild {
+        handle
+        mode
+        pid: child_pid
+    }
+}
+
+/// Non-blocking read of up to `max_bytes` from the sandboxed child's stdout or stderr pipe.
+pub fn read(child: WinSandboxChild, stream: StreamKind, max_bytes: u64 = 4096u64) -> ReadChunk needs { WinSandboxFfi } fails { WinSandboxError } {
+    if child.handle == 0u64 {
+        fail WinSandboxError.InvalidHandle
+    }
+    let cap = if max_bytes == 0u64 { 1u64 } else if max_bytes > 65536u64 { 65536u64 } else { max_bytes }
+    let buf: Vec<u8> = std.bytes.Bytes.zeroed(cap).into_vec()
+    let written: Vec<u64> = [0u64]
+    let st_raw = match stream {
+        .Stdout => STREAM_STDOUT
+        .Stderr => STREAM_STDERR
+    }
+    let rc = WinSandboxFfi.read(child.handle, st_raw, mut buf[0..cap], mut written[0..1])
+    if rc == READ_WOULD_BLOCK {
+        return .WouldBlock
+    }
+    if rc == READ_EOF {
+        return .Eof
+    }
+    if rc == READ_DATA {
+        let n = std.num.min(written[0], cap)
+        let out: Vec<u8> = []
+        for i in 0..n {
+            out.push(buf[i])
+        }
+        return .Data(move out)
+    }
+    fail map_ffi_error(rc, "pipe read failed")
+}
+
+/// Non-blocking check for child exit, returning the full 32-bit `WinExitCode` once exited.
+pub fn try_wait(child: WinSandboxChild) -> WaitState needs { WinSandboxFfi } fails { WinSandboxError } {
+    if child.handle == 0u64 {
+        fail WinSandboxError.InvalidHandle
+    }
+    let code: Vec<u32> = [0u32]
+    let rc = WinSandboxFfi.try_wait(child.handle, mut code[0..1])
+    if rc == WAIT_RUNNING {
+        return .Running
+    }
+    if rc == WAIT_EXITED {
+        return .Exited(WinExitCode { raw: code[0] })
+    }
+    fail map_ffi_error(rc, "try_wait failed")
+}
+
+/// Waits up to `timeout_ms` milliseconds for child exit, returning the full 32-bit `WinExitCode`.
+pub fn wait(child: WinSandboxChild, timeout_ms: u32) -> WaitState needs { WinSandboxFfi } fails { WinSandboxError } {
+    if child.handle == 0u64 {
+        fail WinSandboxError.InvalidHandle
+    }
+    let code: Vec<u32> = [0u32]
+    let rc = WinSandboxFfi.wait(child.handle, timeout_ms, mut code[0..1])
+    if rc == WAIT_RUNNING {
+        return .Running
+    }
+    if rc == WAIT_EXITED {
+        return .Exited(WinExitCode { raw: code[0] })
+    }
+    fail map_ffi_error(rc, "wait failed")
+}
+
+/// Terminates the child's entire Job Object with the full 32-bit `exit_code`.
+pub fn abort(child: WinSandboxChild, exit_code: u32 = DEFAULT_ABORT_EXIT_CODE) needs { WinSandboxFfi } fails { WinSandboxError } {
+    if child.handle == 0u64 {
+        fail WinSandboxError.InvalidHandle
+    }
+    let rc = WinSandboxFfi.abort(child.handle, exit_code)
+    if rc != 0i32 {
+        fail map_ffi_error(rc, "job abort failed")
+    }
+}
+
+/// Closes the child handle, pipes, process handle, and Job Object (triggering `KILL_ON_JOB_CLOSE`).
+pub fn close(mut child: WinSandboxChild) needs { WinSandboxFfi } {
+    if child.handle != 0u64 {
+        let h = child.handle
+        child.handle = 0u64
+        let _ = WinSandboxFfi.close(h)
+    }
+}
+
+/// Deletes an AppContainer profile by name (succeeds cleanly if already absent).
+pub fn delete_profile(profile_name: str) needs { WinSandboxFfi } fails { WinSandboxError } {
+    if !is_supported() {
+        fail WinSandboxError.UnsupportedPlatform(
+            x0x_base.sandbox.missing_primitive_instructions(.WindowsUnsupported)
+        )
+    }
+    let b = str_bytes(profile_name)
+    let rc = WinSandboxFfi.delete_profile(b.view_of())
+    if rc != 0i32 {
+        fail map_ffi_error(rc, "failed to delete AppContainer profile")
+    }
+}
+
+/// Drains stdout & stderr and waits up to `timeout_ms` for a sandboxed child to complete.
+/// Aborts and closes the handle cleanly on timeout or completion.
+@derive(Eq, Show)
+pub struct RunResult {
+    pub exit_code: WinExitCode
+    pub timed_out: bool
+    pub stdout: str
+    pub stderr: str
+}
+
+pub fn run_and_collect(
+    mut child: WinSandboxChild,
+    timeout_ms: u64 = 15_000u64,
+    max_output_bytes: u64 = 262_144u64,
+) -> RunResult needs { WinSandboxFfi, std.sys.Clock } fails { WinSandboxError } {
+    let stdout_bytes = std.bytes.Bytes.new()
+    let stderr_bytes = std.bytes.Bytes.new()
+    let eof_out = false
+    let eof_err = false
+    let exited_code: Option<WinExitCode> = .None
+    let timed_out = false
+    let start_ns = std.sys.Clock.now()
+    let budget_ns = timeout_ms * 1_000_000u64
+
+    while true {
+        let progressed = false
+        if !eof_out {
+            match read(child.clone(), .Stdout, 4096u64)? {
+                .Data(chunk) => {
+                    progressed = true
+                    if stdout_bytes.len() < max_output_bytes {
+                        let room = max_output_bytes - stdout_bytes.len()
+                        let take = std.num.min(room, chunk.len())
+                        for i in 0..take { stdout_bytes.push_byte(chunk[i]) }
+                    }
+                }
+                .WouldBlock => {}
+                .Eof => { eof_out = true }
+            }
+        }
+        if !eof_err {
+            match read(child.clone(), .Stderr, 4096u64)? {
+                .Data(chunk) => {
+                    progressed = true
+                    if stderr_bytes.len() < max_output_bytes {
+                        let room = max_output_bytes - stderr_bytes.len()
+                        let take = std.num.min(room, chunk.len())
+                        for i in 0..take { stderr_bytes.push_byte(chunk[i]) }
+                    }
+                }
+                .WouldBlock => {}
+                .Eof => { eof_err = true }
+            }
+        }
+        if exited_code.is_none() {
+            match try_wait(child.clone())? {
+                .Running => {}
+                .Exited(ec) => {
+                    exited_code = .Some(ec)
+                    progressed = true
+                }
+            }
+        }
+        if exited_code.is_some() && eof_out && eof_err {
+            break
+        }
+        let elapsed = std.sys.Clock.now() - start_ns
+        if elapsed >= budget_ns {
+            timed_out = true
+            let _ = try abort(child.clone(), DEFAULT_ABORT_EXIT_CODE)
+            if exited_code.is_none() {
+                match try wait(child.clone(), 2000u32) {
+                    .Ok(.Exited(ec)) => { exited_code = .Some(ec) }
+                    _ => { exited_code = .Some(WinExitCode { raw: DEFAULT_ABORT_EXIT_CODE }) }
+                }
+            }
+            break
+        }
+        if !progressed {
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+        }
+    }
+    close(mut child)
+
+    let out_s = match try std.bytes.to_str(stdout_bytes.view_of()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    let err_s = match try std.bytes.to_str(stderr_bytes.view_of()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    let final_code = exited_code ?? WinExitCode { raw: 1u32 }
+    RunResult {
+        exit_code: final_code
+        timed_out
+        stdout: move out_s
+        stderr: move err_s
+    }
+}
