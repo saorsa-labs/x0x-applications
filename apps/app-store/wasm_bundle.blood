@@ -1,0 +1,569 @@
+/// Deterministic `wasm-web` bundle verifier and verified-file reader (Slice 11b).
+///
+/// Semantics of `ant_id` binding in Slice 11b:
+/// - `ant_id` MUST be a canonical 64-lowercase-hex string (32 bytes, no `"ant::"` prefix),
+///   from which the `*.localhost` origin label (`<52-char-base32>.localhost`) is deterministically
+///   derived via `wasm_policy.format_origin_host`.
+/// - When archive bytes (or an archive file path) and `expected_sha256` are supplied, the
+///   archive bytes MUST match `expected_sha256` (the digest the listing binds to `ant_id`) in
+///   constant time, and the directory tree MUST match the verified archive bit-for-bit via
+///   `x0x_base.archive.verify_tree_matches_archive_bytes`.
+/// - When verifying a directory alone (without archive bytes), the verifier still enforces
+///   canonical `ant_id`, strict `wasm-app.json` parsing via `wasm_policy.parse_wasm_app_json`,
+///   policy `entry` presence, safe ASCII archive paths, symlink/hardlink/special-file refusal,
+///   canonical root containment, and file-count/byte-size caps, and reports a deterministic
+///   tree digest (`tree_sha256`).
+namespace x0x_app_store.wasm_bundle
+
+pub const WASM_APP_JSON_NAME: str = "wasm-app.json"
+pub const DEFAULT_MAX_BUNDLE_FILES: u64 = 1024
+pub const DEFAULT_MAX_BUNDLE_FILE_BYTES: u64 = 33_554_432   // 32 MiB per file
+pub const DEFAULT_MAX_BUNDLE_TOTAL_BYTES: u64 = 67_108_864  // 64 MiB total bundle
+pub const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 67_108_864       // 64 MiB archive cap
+pub const MAX_BUNDLE_DEPTH: u64 = 32
+
+@derive(Copy, Eq, Show)
+pub struct WasmBundleLimits {
+    pub max_files: u64 = DEFAULT_MAX_BUNDLE_FILES
+    pub max_file_bytes: u64 = DEFAULT_MAX_BUNDLE_FILE_BYTES
+    pub max_total_bytes: u64 = DEFAULT_MAX_BUNDLE_TOTAL_BYTES
+}
+
+pub const DEFAULT_BUNDLE_LIMITS: WasmBundleLimits = WasmBundleLimits {}
+
+@derive(Eq, Show)
+pub struct VerifiedFileMeta {
+    pub rel_path: str
+    pub size: u64
+    pub sha256: str
+}
+
+@derive(Eq, Show)
+pub struct VerifiedBundle {
+    /// Canonical resolved root directory of the verified bundle.
+    pub bundle_root: str
+    /// Canonical 64-lowercase-hex `ant_id` bound to this origin.
+    pub ant_id: str
+    /// Derived `<52-char-base32>.localhost` hostname (never `127.0.0.1`).
+    pub origin_host: str
+    /// Strictly parsed policy from `<bundle_root>/wasm-app.json`.
+    pub policy: x0x_app_store.wasm_policy.WasmAppPolicy
+    /// Amended v1.1 CSP string built solely from `policy`.
+    pub csp: str
+    /// Immutable allowlist of regular files verified at load time.
+    pub files: std.BTreeMap<str, VerifiedFileMeta>
+    /// Total verified regular-file bytes across the bundle.
+    pub total_bytes: u64
+    /// Deterministic SHA-256 over sorted `(rel_path, size, file_sha256)` records.
+    pub tree_sha256: str
+    /// Verified listing archive SHA-256 when verified against archive bytes.
+    pub archive_sha256: Option<str>
+}
+
+@derive(Eq, Show)
+pub enum WasmBundleError {
+    InvalidAntId(str)
+    InvalidExpectedSha256(str)
+    InvalidBundleRoot(str)
+    SymlinkFound(str)
+    SpecialFileFound(str)
+    HardLinkFound(str)
+    UnsafePermissions(str)
+    UnsafePath { path: str, reason: str }
+    EscapedBundleRoot(str)
+    DepthExceeded(str)
+    TooManyFiles { count: u64, limit: u64 }
+    FileTooLarge { path: str, size: u64, limit: u64 }
+    TotalBytesExceeded { total: u64, limit: u64 }
+    MissingPolicyJson
+    PolicyUtf8Invalid
+    PolicyInvalid(x0x_app_store.wasm_policy.WasmPolicyError)
+    MissingEntryFile(str)
+    DigestMismatch { expected: str, actual: str }
+    InvalidArchive(str)
+    ArchiveTreeMismatch(x0x_base.archive.TreeVerifyError)
+    NotInVerifiedBundle(str)
+    PostLoadTampered { path: str, reason: str }
+    IoError(str)
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn is_64_lower_hex(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn strip_trailing_sep(path: str, os: std.os.Os) -> str {
+    let end = path.len()
+    while end > 1u64 {
+        let b = path.byte(end - 1u64)
+        let is_sep = match os {
+            .Windows => b == '\\' || b == '/'
+            _ => b == '/'
+        }
+        if !is_sep { break }
+        if os is .Windows && end == 3u64 && path.byte(1u64) == ':' {
+            break
+        }
+        end -= 1u64
+    }
+    let v: view str = path[0..end]
+    "$v"
+}
+
+pub fn path_is_strictly_inside(child: str, root: str, os: std.os.Os) -> bool {
+    let norm_root = strip_trailing_sep(root, os)
+    if child.len() <= norm_root.len() {
+        return false
+    }
+    match os {
+        .Windows => {
+            for i in 0..norm_root.len() {
+                if ascii_lower_byte(child.byte(i)) != ascii_lower_byte(norm_root.byte(i)) {
+                    return false
+                }
+            }
+            let sep = child.byte(norm_root.len())
+            sep == '\\' || sep == '/'
+        }
+        _ => {
+            if !child.starts_with(norm_root) {
+                return false
+            }
+            if norm_root == "/" {
+                return child.len() > 1u64
+            }
+            child.byte(norm_root.len()) == '/'
+        }
+    }
+}
+
+priv fn read_regular_file_nofollow(
+    full_path: str,
+    rel_label: str,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { WasmBundleError } {
+    let lst = try { std.sys.Fs.lstat(full_path)? } catch {
+        err => fail WasmBundleError.IoError("lstat failed for $rel_label: ${std.text.show(err.kind)}")
+    }
+    match lst.kind {
+        .Symlink => fail WasmBundleError.SymlinkFound(rel_label.clone())
+        .File => {}
+        _ => fail WasmBundleError.SpecialFileFound(rel_label.clone())
+    }
+    if lst.nlink > 1u64 {
+        fail WasmBundleError.HardLinkFound(rel_label.clone())
+    }
+    if (lst.mode & 0x0C00u16) != 0u16 {
+        fail WasmBundleError.UnsafePermissions(rel_label.clone())
+    }
+    if lst.len > max_bytes {
+        fail WasmBundleError.FileTooLarge { path: rel_label.clone(), size: lst.len, limit: max_bytes }
+    }
+
+    let fd = try { std.sys.Fs.open(full_path, std.sys.OpenHow.ReadNonBlockNoFollow)? } catch {
+        err => fail WasmBundleError.IoError("open nofollow failed for $rel_label: ${std.text.show(err.kind)}")
+    }
+    let fstat_res = try std.sys.Fs.stat_fd(fd)
+    let fst = match fstat_res {
+        .Ok(s) => s
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail WasmBundleError.IoError("stat_fd failed for $rel_label: ${std.text.show(err.kind)}")
+        }
+    }
+    if fst.kind != std.sys.FileKind.File {
+        std.sys.Fs.close_quiet(move fd)
+        fail WasmBundleError.SpecialFileFound(rel_label.clone())
+    }
+    if fst.nlink > 1u64 {
+        std.sys.Fs.close_quiet(move fd)
+        fail WasmBundleError.HardLinkFound(rel_label.clone())
+    }
+    if (fst.mode & 0x0C00u16) != 0u16 {
+        std.sys.Fs.close_quiet(move fd)
+        fail WasmBundleError.UnsafePermissions(rel_label.clone())
+    }
+    if fst.len > max_bytes {
+        std.sys.Fs.close_quiet(move fd)
+        fail WasmBundleError.FileTooLarge { path: rel_label.clone(), size: fst.len, limit: max_bytes }
+    }
+    let read_res = try std.sys.Fs.read_regular_bounded_fd(fd, max_bytes)
+    std.sys.Fs.close_quiet(move fd)
+    match read_res {
+        .Ok(buf) => buf.into_vec()
+        .Err(err) => fail WasmBundleError.IoError("read failed for $rel_label: ${std.text.show(err.kind)}")
+    }
+}
+
+priv struct WalkState {
+    files: std.BTreeMap<str, VerifiedFileMeta>
+    archive_entries: Vec<x0x_base.archive.ArchiveEntry>
+    file_count: u64
+    total_bytes: u64
+    policy_bytes: Option<Vec<u8>>
+}
+
+priv fn walk_bundle_dir(
+    abs_dir: str,
+    rel_prefix: str,
+    resolved_root: str,
+    os: std.os.Os,
+    limits: WasmBundleLimits,
+    depth: u64,
+    mut st: WalkState,
+) needs { std.sys.Fs } fails { WasmBundleError } {
+    if depth > MAX_BUNDLE_DEPTH {
+        fail WasmBundleError.DepthExceeded(rel_prefix.clone())
+    }
+    let listing = try { std.sys.Fs.list_lossless(abs_dir)? } catch {
+        err => fail WasmBundleError.IoError("failed to list bundle directory '$rel_prefix': ${std.text.show(err.kind)}")
+    }
+    if !listing.invalid.is_empty() {
+        fail WasmBundleError.UnsafePath {
+            path: rel_prefix.clone()
+            reason: "directory contains non-UTF-8 entry name"
+        }
+    }
+    let names: Vec<str> = []
+    for de in listing.entries {
+        if de.name.is_empty() || de.name == "." || de.name == ".." {
+            continue
+        }
+        names.push(de.name.clone())
+    }
+    names.sort()
+
+    for name in names {
+        let rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
+        try { x0x_base.archive.validate_path(rel)? } catch {
+            err => fail WasmBundleError.UnsafePath {
+                path: rel.clone()
+                reason: std.text.show(err)
+            }
+        }
+        let full = std.path.join(abs_dir, name)
+        let stat = try { std.sys.Fs.lstat(full)? } catch {
+            err => fail WasmBundleError.IoError("lstat failed for $rel: ${std.text.show(err.kind)}")
+        }
+        match stat.kind {
+            .Symlink => fail WasmBundleError.SymlinkFound(rel.clone())
+            .Other => fail WasmBundleError.SpecialFileFound(rel.clone())
+            .Dir => {
+                let resolved_dir = try { std.sys.Fs.resolve(full)? } catch {
+                    err => fail WasmBundleError.IoError("resolve failed for $rel: ${std.text.show(err.kind)}")
+                }
+                if !path_is_strictly_inside(resolved_dir, resolved_root, os) {
+                    fail WasmBundleError.EscapedBundleRoot(rel.clone())
+                }
+                st.archive_entries.push(x0x_base.archive.ArchiveEntry {
+                    path: rel.clone()
+                    kind: .Directory
+                    mode: x0x_base.archive.SAFE_DIR_MODE
+                    size: 0u64
+                })
+                walk_bundle_dir(full, rel, resolved_root, os, limits, depth + 1u64, mut st)?
+            }
+            .File => {
+                if st.file_count >= limits.max_files {
+                    fail WasmBundleError.TooManyFiles {
+                        count: st.file_count + 1u64
+                        limit: limits.max_files
+                    }
+                }
+                let resolved_file = try { std.sys.Fs.resolve(full)? } catch {
+                    err => fail WasmBundleError.IoError("resolve failed for $rel: ${std.text.show(err.kind)}")
+                }
+                if !path_is_strictly_inside(resolved_file, resolved_root, os) {
+                    fail WasmBundleError.EscapedBundleRoot(rel.clone())
+                }
+                let per_file_cap = if rel == WASM_APP_JSON_NAME {
+                    std.num.min(limits.max_file_bytes, x0x_app_store.wasm_policy.MAX_WASM_APP_JSON_BYTES)
+                } else {
+                    limits.max_file_bytes
+                }
+                let data = read_regular_file_nofollow(full, rel, per_file_cap)?
+                let file_len = data.len()
+                let next_total = try { std.u64.checked_add(st.total_bytes, file_len)? } catch {
+                    std.Overflow {} => fail WasmBundleError.TotalBytesExceeded {
+                        total: limits.max_total_bytes
+                        limit: limits.max_total_bytes
+                    }
+                }
+                if next_total > limits.max_total_bytes {
+                    fail WasmBundleError.TotalBytesExceeded {
+                        total: next_total
+                        limit: limits.max_total_bytes
+                    }
+                }
+                let sha = std.enc.hex_32(std.crypto.sha256(data.view_of()))
+                st.file_count += 1u64
+                st.total_bytes = next_total
+                st.archive_entries.push(x0x_base.archive.ArchiveEntry {
+                    path: rel.clone()
+                    kind: .RegularFile
+                    mode: x0x_base.archive.SAFE_FILE_MODE
+                    size: file_len
+                })
+                st.files.insert(rel.clone(), VerifiedFileMeta {
+                    rel_path: rel.clone()
+                    size: file_len
+                    sha256: move sha
+                })
+                if rel == WASM_APP_JSON_NAME {
+                    st.policy_bytes = .Some(move data)
+                }
+            }
+        }
+    }
+}
+
+priv fn compute_tree_sha256(files: std.BTreeMap<str, VerifiedFileMeta>) -> str {
+    let manifest_buf = std.bytes.Bytes.new()
+    manifest_buf.push_str("x0x-wasm-bundle-tree-v1\n")
+    for pair in files.entries_cloned() {
+        let (rel, meta) = pair
+        manifest_buf.push_str(rel)
+        manifest_buf.push_byte('\t')
+        manifest_buf.push_u64(meta.size)
+        manifest_buf.push_byte('\t')
+        manifest_buf.push_str(meta.sha256)
+        manifest_buf.push_byte('\n')
+    }
+    std.enc.hex_32(std.crypto.sha256(manifest_buf.view_of()))
+}
+
+/// Verifies a `wasm-web` bundle directory deterministically and fail-closed.
+///
+/// Enforces:
+/// - Canonical 64-lowercase-hex `ant_id` (derives `<52-char-base32>.localhost` origin host).
+/// - `bundle_dir` is a real directory (not a symlink or file).
+/// - Every file/directory passes `x0x_base.archive.validate_path` and archive collision/prefix checks.
+/// - Zero symlinks, zero special files, zero hardlinks (`nlink > 1`), zero setuid/setgid bits,
+///   and every resolved path stays strictly inside the resolved `bundle_root`.
+/// - File count, per-file byte size, and total byte size are bounded by `limits`.
+/// - `wasm-app.json` exists at bundle root, is valid UTF-8 <= 16,384 bytes, and parses ONLY
+///   through `wasm_policy.parse_wasm_app_json`.
+/// - Policy `entry` exists as a verified regular file inside the bundle.
+/// - CSP is built ONLY via `wasm_policy.build_csp` on the parsed policy.
+pub fn verify_bundle_dir(
+    bundle_dir: str,
+    ant_id: str,
+    os: std.os.Os,
+    limits: WasmBundleLimits = DEFAULT_BUNDLE_LIMITS,
+) -> VerifiedBundle needs { std.sys.Fs } fails { WasmBundleError } {
+    let origin_host = try { x0x_app_store.wasm_policy.format_origin_host(ant_id)? } catch {
+        err => fail WasmBundleError.InvalidAntId(std.text.show(err))
+    }
+    if bundle_dir.trim().is_empty() {
+        fail WasmBundleError.InvalidBundleRoot("bundle directory path must not be empty")
+    }
+    let root_st = try { std.sys.Fs.lstat(bundle_dir)? } catch {
+        err => fail WasmBundleError.InvalidBundleRoot("cannot lstat bundle directory: ${std.text.show(err.kind)}")
+    }
+    if root_st.kind == std.sys.FileKind.Symlink {
+        fail WasmBundleError.SymlinkFound(bundle_dir.clone())
+    }
+    if root_st.kind != std.sys.FileKind.Dir {
+        fail WasmBundleError.InvalidBundleRoot("bundle path is not a directory")
+    }
+    let resolved_root = try { std.sys.Fs.resolve(bundle_dir)? } catch {
+        err => fail WasmBundleError.InvalidBundleRoot("cannot resolve bundle directory: ${std.text.show(err.kind)}")
+    }
+    let resolved_root_st = try { std.sys.Fs.lstat(resolved_root)? } catch {
+        err => fail WasmBundleError.InvalidBundleRoot("cannot lstat resolved bundle directory: ${std.text.show(err.kind)}")
+    }
+    if resolved_root_st.kind != std.sys.FileKind.Dir {
+        fail WasmBundleError.InvalidBundleRoot("resolved bundle root is not a directory")
+    }
+
+    let st = WalkState {
+        files: std.BTreeMap.new<str, VerifiedFileMeta>()
+        archive_entries: []
+        file_count: 0u64
+        total_bytes: 0u64
+        policy_bytes: .None
+    }
+    walk_bundle_dir(resolved_root, "", resolved_root, os, limits, 0u64, mut st)?
+
+    // Cross-platform case-insensitive collision and prefix-conflict validation.
+    let arch_limits = x0x_base.archive.ArchiveLimits {
+        max_entries: limits.max_files + 1024u64
+        max_entry_bytes: limits.max_file_bytes
+        max_total_bytes: limits.max_total_bytes
+    }
+    try { let _ = x0x_base.archive.validate_archive_with_limits(st.archive_entries, arch_limits)?; } catch {
+        err => fail WasmBundleError.UnsafePath {
+            path: ""
+            reason: std.text.show(err)
+        }
+    }
+
+    let policy_raw = match st.policy_bytes {
+        .Some(b) => b
+        .None => fail WasmBundleError.MissingPolicyJson
+    }
+    let policy_text = try { std.text.from_utf8(policy_raw)? } catch {
+        _ => fail WasmBundleError.PolicyUtf8Invalid
+    }
+    let policy = try { x0x_app_store.wasm_policy.parse_wasm_app_json(policy_text)? } catch {
+        err => fail WasmBundleError.PolicyInvalid(err)
+    }
+
+    if st.files.get_cloned(policy.entry).is_none() {
+        fail WasmBundleError.MissingEntryFile(policy.entry.clone())
+    }
+
+    let csp = x0x_app_store.wasm_policy.build_csp(policy)
+    let tree_sha256 = compute_tree_sha256(st.files)
+
+    VerifiedBundle {
+        bundle_root: move resolved_root
+        ant_id: ant_id.clone()
+        origin_host: move origin_host
+        policy: move policy
+        csp: move csp
+        files: move st.files
+        total_bytes: st.total_bytes
+        tree_sha256: move tree_sha256
+        archive_sha256: .None
+    }
+}
+
+/// Verifies a `wasm-web` bundle directory against supplied archive bytes and the listing's
+/// `expected_sha256` (binding `(ant_id, sha256)` to the verified on-disk tree).
+pub fn verify_bundle_dir_with_archive_bytes(
+    bundle_dir: str,
+    ant_id: str,
+    archive_bytes: [u8],
+    expected_sha256: str,
+    os: std.os.Os,
+    limits: WasmBundleLimits = DEFAULT_BUNDLE_LIMITS,
+) -> VerifiedBundle needs { std.sys.Fs } fails { WasmBundleError } {
+    if !is_64_lower_hex(expected_sha256) {
+        fail WasmBundleError.InvalidExpectedSha256("expected_sha256 must be 64 lowercase hex characters")
+    }
+    if archive_bytes.len == 0u64 || archive_bytes.len > DEFAULT_MAX_ARCHIVE_BYTES {
+        fail WasmBundleError.InvalidArchive("archive bytes empty or exceed maximum archive size")
+    }
+    if !x0x_base.bootstrap.verify_sha256(archive_bytes, expected_sha256) {
+        let actual = std.enc.hex_32(std.crypto.sha256(archive_bytes))
+        fail WasmBundleError.DigestMismatch { expected: expected_sha256.clone(), actual: move actual }
+    }
+    let fmt = match x0x_base.archive.detect_format_bytes(archive_bytes) {
+        .Some(f) => f
+        .None => fail WasmBundleError.InvalidArchive("unrecognized archive format (expected .tar.gz or .zip)")
+    }
+    let arch_limits = x0x_base.archive.ArchiveLimits {
+        max_entries: limits.max_files + 1024u64
+        max_entry_bytes: limits.max_file_bytes
+        max_total_bytes: limits.max_total_bytes
+    }
+    try {
+        let _ = x0x_base.archive.verify_tree_matches_archive_bytes(fmt, archive_bytes, bundle_dir, arch_limits)?
+    } catch {
+        err => fail WasmBundleError.ArchiveTreeMismatch(err)
+    }
+    let verified = verify_bundle_dir(bundle_dir, ant_id, os, limits)?
+    verified.archive_sha256 = .Some(expected_sha256.clone())
+    move verified
+}
+
+/// Reads an archive file safely (non-symlink regular file, bounded) and verifies `bundle_dir`
+/// against it and `expected_sha256`.
+pub fn verify_bundle_dir_with_archive_file(
+    bundle_dir: str,
+    ant_id: str,
+    archive_path: str,
+    expected_sha256: str,
+    os: std.os.Os,
+    limits: WasmBundleLimits = DEFAULT_BUNDLE_LIMITS,
+) -> VerifiedBundle needs { std.sys.Fs } fails { WasmBundleError } {
+    if archive_path.trim().is_empty() {
+        fail WasmBundleError.InvalidArchive("archive path must not be empty")
+    }
+    let archive_bytes = read_regular_file_nofollow(archive_path, archive_path, DEFAULT_MAX_ARCHIVE_BYTES)?
+    verify_bundle_dir_with_archive_bytes(bundle_dir, ant_id, archive_bytes.view_of(), expected_sha256, os, limits)?
+}
+
+/// Re-verifies every component of `rel_path` under `bundle.bundle_root` and reads the file
+/// boundedly (no-follow open, regular file, `nlink <= 1`, exact verified size & SHA-256).
+///
+/// Files not present in `bundle.files` at load time fail with `NotInVerifiedBundle`.
+/// Files modified, replaced with symlinks, or moved outside `bundle_root` fail with `PostLoadTampered`.
+pub fn read_verified_file(
+    bundle: VerifiedBundle,
+    rel_path: str,
+    os: std.os.Os,
+) -> Vec<u8> needs { std.sys.Fs } fails { WasmBundleError } {
+    let meta = match bundle.files.get_cloned(rel_path) {
+        .Some(m) => m
+        .None => fail WasmBundleError.NotInVerifiedBundle(rel_path.clone())
+    }
+    // Re-check bundle root itself is still a real directory.
+    let root_st = try { std.sys.Fs.lstat(bundle.bundle_root)? } catch {
+        _ => fail WasmBundleError.PostLoadTampered { path: rel_path.clone(), reason: "bundle root unavailable" }
+    }
+    if root_st.kind != std.sys.FileKind.Dir {
+        fail WasmBundleError.PostLoadTampered { path: rel_path.clone(), reason: "bundle root is no longer a real directory" }
+    }
+
+    // Walk every relative path component with lstat to reject any intermediate symlink/junction.
+    let cur = bundle.bundle_root.clone()
+    let start: u64 = 0
+    for i in 0..=rel_path.len() {
+        let at_end = i == rel_path.len()
+        if at_end || rel_path.byte(i) == '/' {
+            let seg_v: view str = rel_path[start..i]
+            cur = std.path.join(cur, "$seg_v")
+            let cst = try { std.sys.Fs.lstat(cur)? } catch {
+                _ => fail WasmBundleError.PostLoadTampered { path: rel_path.clone(), reason: "path component missing after load" }
+            }
+            if at_end {
+                if cst.kind == std.sys.FileKind.Symlink {
+                    fail WasmBundleError.PostLoadTampered { path: rel_path.clone(), reason: "file replaced by symlink after load" }
+                }
+                if cst.kind != std.sys.FileKind.File {
+                    fail WasmBundleError.PostLoadTampered { path: rel_path.clone(), reason: "file is no longer a regular file" }
+                }
+                if cst.nlink > 1u64 {
+                    fail WasmBundleError.PostLoadTampered { path: rel_path.clone(), reason: "file became hardlinked after load" }
+                }
+            } else {
+                if cst.kind == std.sys.FileKind.Symlink {
+                    fail WasmBundleError.PostLoadTampered { path: rel_path.clone(), reason: "parent directory replaced by symlink after load" }
+                }
+                if cst.kind != std.sys.FileKind.Dir {
+                    fail WasmBundleError.PostLoadTampered { path: rel_path.clone(), reason: "parent component is no longer a directory" }
+                }
+            }
+            start = i + 1u64
+        }
+    }
+
+    let resolved_leaf = try { std.sys.Fs.resolve(cur)? } catch {
+        _ => fail WasmBundleError.PostLoadTampered { path: rel_path.clone(), reason: "cannot resolve file path" }
+    }
+    if !path_is_strictly_inside(resolved_leaf, bundle.bundle_root, os) {
+        fail WasmBundleError.PostLoadTampered { path: rel_path.clone(), reason: "file escaped bundle root" }
+    }
+
+    let data = try { read_regular_file_nofollow(cur, rel_path, meta.size)? } catch {
+        err => fail WasmBundleError.PostLoadTampered { path: rel_path.clone(), reason: std.text.show(err) }
+    }
+    if data.len() != meta.size {
+        fail WasmBundleError.PostLoadTampered { path: rel_path.clone(), reason: "file length changed after load" }
+    }
+    if !x0x_base.bootstrap.verify_sha256(data.view_of(), meta.sha256) {
+        fail WasmBundleError.PostLoadTampered { path: rel_path.clone(), reason: "file content changed after load" }
+    }
+    move data
+}

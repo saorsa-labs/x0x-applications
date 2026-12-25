@@ -1,0 +1,232 @@
+/// Cross-platform system-browser fallback command builder and `*.localhost` isolation
+/// probe decision logic (Slice 11b).
+///
+/// Scope boundary:
+/// - Builds direct-argv (`posix_spawn` / `CreateProcessW`) browser launch commands with ZERO
+///   shell interpolation (`open` on macOS, `xdg-open` on Linux, `rundll32.exe
+///   url.dll,FileProtocolHandler <url>` on Windows — never `cmd.exe` or `/bin/sh`).
+/// - Defines the GUI-free `*.localhost` isolation probe contract (`LocalhostIsolationObservation`)
+///   and maps it fail-closed into `wasm_policy.BrowserIsolationResult` and `wasm_policy.plan_launch`.
+/// - Live GUI browser probe execution is deferred to Slice 11d (UI & `studio1` E2E); tests here
+///   never launch a GUI browser.
+namespace x0x_app_store.wasm_browser
+
+/// Two distinct fixed synthetic 64-hex probe IDs used by the `*.localhost` isolation probe
+/// contract (never bound to real user app storage).
+pub const PROBE_ANT_ID_A: str = "0101010101010101010101010101010101010101010101010101010101010101"
+pub const PROBE_ANT_ID_B: str = "0202020202020202020202020202020202020202020202020202020202020202"
+
+@derive(Eq, Show)
+pub struct BrowserLaunchCommand {
+    pub os: x0x_app_store.wasm_policy.HostOs
+    pub program: str
+    pub args: Vec<str>
+    pub origin_url: str
+}
+
+@derive(Eq, Show)
+pub enum WasmBrowserError {
+    InvalidOriginUrl(str)
+    InvalidPolicyInput(x0x_app_store.wasm_policy.WasmPolicyError)
+    LaunchRefused {
+        reason: x0x_app_store.wasm_policy.RefuseReason
+        message: str
+    }
+    PlannedInAppInsteadOfBrowser
+}
+
+/// Structured result reported by a `*.localhost` browser isolation probe against two distinct
+/// loopback origins (`http://<b32-a>.localhost:<port>/` and `http://<b32-b>.localhost:<port>/`).
+///
+/// Every security property MUST be positively observed to return `BrowserIsolationResult.Pass`:
+/// - `probe_completed && !timed_out`: otherwise `Unknown` (fail closed).
+/// - `both_secure_context`: both origins report `window.isSecureContext === true`.
+/// - `distinct_origins_reported`: each origin reports its exact `<52-char-b32>.localhost:<port>`
+///   `window.origin` and the two differ.
+/// - `storage_isolated`: data written to `localStorage`/cookie/IndexedDB on origin A is NOT
+///   visible from origin B (and vice versa).
+/// - `cross_origin_read_blocked`: cross-origin DOM/fetch read between origin A and origin B is
+///   blocked by Same-Origin Policy.
+@derive(Copy, Eq, Show)
+pub struct LocalhostIsolationObservation {
+    pub probe_completed: bool
+    pub timed_out: bool
+    pub both_secure_context: bool
+    pub distinct_origins_reported: bool
+    pub storage_isolated: bool
+    pub cross_origin_read_blocked: bool
+}
+
+priv fn is_base32_lower_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '2' && b <= '7')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Strictly validates that `origin_url` has the exact canonical form
+/// `http://<52-char-lowercase-base32>.localhost:<1..65535>/`.
+///
+/// Rejects `127.0.0.1`, `[::1]`, bare `localhost`, `https://`, uppercase chars, missing or
+/// zero/leading-zero ports, paths, query strings, fragments, whitespace, and every shell
+/// metacharacter.
+pub fn validate_canonical_origin_url(origin_url: str) -> u16 fails { WasmBrowserError } {
+    // Prefix: "http://" (7 bytes)
+    if !origin_url.starts_with("http://") {
+        fail WasmBrowserError.InvalidOriginUrl("origin URL must start with 'http://'")
+    }
+    if !origin_url.ends_with("/") {
+        fail WasmBrowserError.InvalidOriginUrl("origin URL must end with '/'")
+    }
+    // Minimum length: 7 ("http://") + 52 (base32) + 11 (".localhost:") + 1 (port digit) + 1 ("/") = 72
+    // Maximum length: 7 + 52 + 11 + 5 + 1 = 76
+    if origin_url.len() < 72u64 || origin_url.len() > 76u64 {
+        fail WasmBrowserError.InvalidOriginUrl("origin URL length outside canonical bounds")
+    }
+    for i in 7u64..59u64 {
+        if !is_base32_lower_byte(origin_url.byte(i)) {
+            fail WasmBrowserError.InvalidOriginUrl("origin host label must be 52 lowercase RFC 4648 base32 characters [a-z2-7]")
+        }
+    }
+    let suffix_v: view str = origin_url[59..70]
+    if suffix_v != ".localhost:" {
+        fail WasmBrowserError.InvalidOriginUrl("origin host must be '<52-char-base32>.localhost:<port>/'")
+    }
+    let port_start: u64 = 70u64
+    let port_end: u64 = origin_url.len() - 1u64
+    if port_end <= port_start || origin_url.byte(port_start) == '0' {
+        fail WasmBrowserError.InvalidOriginUrl("origin port must be 1..=65535 without leading zeros")
+    }
+    let port_acc: u64 = 0u64
+    for i in port_start..port_end {
+        let b = origin_url.byte(i)
+        if !is_ascii_digit(b) {
+            fail WasmBrowserError.InvalidOriginUrl("origin port contains non-digit characters")
+        }
+        port_acc = port_acc * 10u64 + (b - '0').to_u64()
+    }
+    if port_acc == 0u64 || port_acc > 65_535u64 {
+        fail WasmBrowserError.InvalidOriginUrl("origin port out of range 1..=65535")
+    }
+    port_acc.to_u16()
+}
+
+/// Builds a direct-argv system-browser launch command for an already-formatted origin URL.
+/// Never invokes a shell (`sh`, `bash`, `cmd.exe`, or PowerShell) on any OS.
+pub fn build_browser_launch_command_for_origin_url(
+    os: x0x_app_store.wasm_policy.HostOs,
+    origin_url: str,
+) -> BrowserLaunchCommand fails { WasmBrowserError } {
+    let _ = validate_canonical_origin_url(origin_url)?
+    match os {
+        .MacOs => BrowserLaunchCommand {
+            os
+            program: "/usr/bin/open"
+            args: [origin_url.clone()]
+            origin_url: origin_url.clone()
+        }
+        .Linux => BrowserLaunchCommand {
+            os
+            program: "xdg-open"
+            args: [origin_url.clone()]
+            origin_url: origin_url.clone()
+        }
+        .Windows => BrowserLaunchCommand {
+            os
+            program: "rundll32.exe"
+            args: ["url.dll,FileProtocolHandler", origin_url.clone()]
+            origin_url: origin_url.clone()
+        }
+    }
+}
+
+/// Derives the canonical `*.localhost` origin URL from `(ant_id, port)` via
+/// `wasm_policy.format_origin_url` and builds a no-shell-interpolation system-browser command.
+pub fn build_browser_launch_command(
+    os: x0x_app_store.wasm_policy.HostOs,
+    ant_id: str,
+    port: u16,
+) -> BrowserLaunchCommand fails { WasmBrowserError } {
+    let url = try { x0x_app_store.wasm_policy.format_origin_url(ant_id, port)? } catch {
+        err => fail WasmBrowserError.InvalidPolicyInput(err)
+    }
+    build_browser_launch_command_for_origin_url(os, url)?
+}
+
+/// Converts a validated `BrowserLaunchCommand` into a `std.sys.Command` suitable for direct
+/// `Process.spawn` / `spawn_io` execution (zero shell interpolation; `raw_win_args` is `.None`).
+pub fn to_sys_command(cmd: BrowserLaunchCommand) -> std.sys.Command {
+    std.sys.Command {
+        program: cmd.program.clone()
+        args: cmd.args.clone()
+        cwd: ""
+        env: .None
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 0u64
+        raw_win_args: .None
+    }
+}
+
+/// Returns the pair of distinct synthetic `*.localhost` probe URLs for a bound loopback port.
+pub fn make_isolation_probe_urls(port: u16) -> (str, str) fails { WasmBrowserError } {
+    let a = try { x0x_app_store.wasm_policy.format_origin_url(PROBE_ANT_ID_A, port)? } catch {
+        err => fail WasmBrowserError.InvalidPolicyInput(err)
+    }
+    let b = try { x0x_app_store.wasm_policy.format_origin_url(PROBE_ANT_ID_B, port)? } catch {
+        err => fail WasmBrowserError.InvalidPolicyInput(err)
+    }
+    (move a, move b)
+}
+
+/// Maps a `LocalhostIsolationObservation` fail-closed into `wasm_policy.BrowserIsolationResult`:
+/// - Incomplete or timed-out probe -> `Unknown` (refused by planner, prompts Chrome or Firefox).
+/// - Completed probe failing any isolation/secure-context/SOP check -> `Fail` (refused, prompts Chrome or Firefox).
+/// - Completed probe passing every check -> `Pass`.
+pub fn evaluate_isolation_probe(
+    obs: LocalhostIsolationObservation,
+) -> x0x_app_store.wasm_policy.BrowserIsolationResult {
+    if obs.timed_out || !obs.probe_completed {
+        return .Unknown
+    }
+    if !obs.both_secure_context
+        || !obs.distinct_origins_reported
+        || !obs.storage_isolated
+        || !obs.cross_origin_read_blocked
+    {
+        return .Fail
+    }
+    .Pass
+}
+
+/// Evaluates an optional isolation probe observation (missing observation -> `Unknown`)
+/// and feeds it directly into `wasm_policy.plan_launch`.
+pub fn plan_with_isolation_observation(
+    base_input: x0x_app_store.wasm_policy.LaunchPlanInput,
+    obs: Option<LocalhostIsolationObservation>,
+) -> x0x_app_store.wasm_policy.LaunchPlan {
+    let iso: x0x_app_store.wasm_policy.BrowserIsolationResult = match obs {
+        .Some(o) => evaluate_isolation_probe(o)
+        .None => .Unknown
+    }
+    let next = base_input.clone()
+    next.browser_isolation = iso
+    x0x_app_store.wasm_policy.plan_launch(next)
+}
+
+/// Runs the launch planner with the isolation probe observation and builds a system-browser
+/// launch command ONLY when the planner returns `LaunchPlan.SystemBrowser`.
+/// Refuses cleanly (preserving the Chrome or Firefox guidance) on `Fail`/`Unknown`/other refusals.
+pub fn prepare_browser_fallback_launch(
+    base_input: x0x_app_store.wasm_policy.LaunchPlanInput,
+    obs: Option<LocalhostIsolationObservation>,
+    ant_id: str,
+    port: u16,
+) -> BrowserLaunchCommand fails { WasmBrowserError } {
+    match plan_with_isolation_observation(base_input.clone(), obs) {
+        .SystemBrowser => build_browser_launch_command(base_input.os, ant_id, port)?
+        .InAppWebView { .. } => fail WasmBrowserError.PlannedInAppInsteadOfBrowser
+        .Refuse { reason, message } => fail WasmBrowserError.LaunchRefused { reason, message }
+    }
+}
