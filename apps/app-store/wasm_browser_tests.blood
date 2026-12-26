@@ -30,6 +30,25 @@ priv fn br_wire_str(bytes: Vec<u8>) -> str {
     try { std.bytes.to_str(bytes.view_of())? } catch { _ => "" }
 }
 
+priv fn br_win_probe_budget_from_elapsed_ns(
+    elapsed_ns: u64,
+    hard_end_ns: u64,
+    max_probe_ms: u64,
+    min_probe_ms: u64,
+) -> Result<u64, str> {
+    let rem_ms: u64 = if elapsed_ns < hard_end_ns {
+        (hard_end_ns - elapsed_ns) / 1_000_000u64
+    } else {
+        0u64
+    }
+    if rem_ms < min_probe_ms {
+        let elapsed_ms = elapsed_ns / 1_000_000u64
+        let hard_ms = hard_end_ns / 1_000_000u64
+        return .Err("insufficient remaining Windows browser isolation probe budget before ${hard_ms} ms ceiling (elapsed=${elapsed_ms} ms, rem=${rem_ms} ms < min=${min_probe_ms} ms)")
+    }
+    .Ok(if rem_ms > max_probe_ms { max_probe_ms } else { rem_ms })
+}
+
 test "browser launch command builder binds directly to exact probed binary with zero shell interpolation or OS URL opener fallback" {
     let mac = build_browser_launch_command(.MacOs, TEST_MAC_CHROME, BR_ANT_ID, 41234u16)?
     assert mac.program == TEST_MAC_CHROME
@@ -615,6 +634,7 @@ test "live *.localhost isolation probe executes against discovered headless brow
     }
 
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let t_start = std.sys.Clock.now()
         let env_vars = std.sys.Env.vars()
         let path_env = env_lookup_br(std_os_from_host_os(cur_os), env_vars.clone(), "PATH") ?? ""
         match find_probe_browser_with_path(cur_os, path_env) {
@@ -622,7 +642,42 @@ test "live *.localhost isolation probe executes against discovered headless brow
                 // Real headless Chromium-family browser present: run a single bounded live probe
                 // (strictly <= 20 s < Blood's 30 s per-test cap) via the exact production discovery
                 // + binding pipeline and verify every isolation property and exact-binary binding.
-                let (probe, obs) = probe_browser_isolation_with_env_and_obs(cur_os, env_vars, 20_000u64)
+                // On Windows, coordinate with live WebView2 tests via the shared 3-slot fail-closed
+                // concurrency lease and cap the probe timeout to a 25 s hard ceiling.
+                let win_slot: Option<x0x_app_store.wasm_dev_cache.SlotLease> = if cur_os == .Windows {
+                    let now_before_slot = std.sys.Clock.now()
+                    let slot_deadline = t_start + 14_000_000_000u64
+                    let slot_wait_ns = if slot_deadline > now_before_slot {
+                        slot_deadline - now_before_slot
+                    } else {
+                        0u64
+                    }
+                    match x0x_app_store.wasm_dev_cache.acquire_win_webview2_slot(slot_wait_ns) {
+                        .Some(lease) => .Some(lease)
+                        .None => {
+                            std.test.fail_msg("live *.localhost isolation probe timed out waiting for Windows browser/WebView2 concurrency slot (slot_wait_ceiling=14000ms)")
+                            return
+                        }
+                    }
+                } else {
+                    .None
+                }
+                defer { x0x_app_store.wasm_dev_cache.release_win_webview2_slot(win_slot.clone()) }
+                let probe_timeout_ms: u64 = if cur_os == .Windows {
+                    let now_after_slot = std.sys.Clock.now()
+                    let elapsed_ns = if now_after_slot > t_start { now_after_slot - t_start } else { 0u64 }
+                    match br_win_probe_budget_from_elapsed_ns(elapsed_ns, 25_000_000_000u64, 20_000u64, 8_000u64) {
+                        .Ok(ms) => ms
+                        .Err(msg) => {
+                            std.test.fail_msg(msg)
+                            return
+                        }
+                    }
+                } else {
+                    20_000u64
+                }
+                let (probe, obs) = probe_browser_isolation_with_env_and_obs(cur_os, env_vars, probe_timeout_ms)
+                x0x_app_store.wasm_dev_cache.release_win_webview2_slot(win_slot.clone())
                 if !obs.probe_completed
                     || obs.timed_out
                     || !obs.both_secure_context
@@ -683,6 +738,95 @@ test "live *.localhost isolation probe executes against discovered headless brow
                 assert cmd.args == [BR_ORIGIN_URL]
                 assert cmd.origin_url == BR_ORIGIN_URL
                 assert to_sys_command(cmd).raw_win_args.is_none()
+            }
+        }
+    }
+}
+
+test "br_win_probe_budget_from_elapsed_ns enforces 25 s hard ceiling across uncontended, slot-wait, boundary, and over-ceiling cases" {
+    let hard_end_ns: u64 = 25_000_000_000u64
+    let max_probe_ms: u64 = 20_000u64
+    let min_probe_ms: u64 = 8_000u64
+
+    // Uncontended (0 s elapsed) -> full 20_000 ms
+    match br_win_probe_budget_from_elapsed_ns(0u64, hard_end_ns, max_probe_ms, min_probe_ms) {
+        .Ok(ms) => {
+            assert ms == 20_000u64
+            assert 0u64 + ms * 1_000_000u64 <= hard_end_ns
+        }
+        .Err(msg) => std.test.fail_msg("expected Ok at 0 s, got Err: $msg")
+    }
+
+    // After 5 s slot wait -> rem 20_000 ms, capped to full 20_000 ms
+    let t5: u64 = 5_000_000_000u64
+    match br_win_probe_budget_from_elapsed_ns(t5, hard_end_ns, max_probe_ms, min_probe_ms) {
+        .Ok(ms) => {
+            assert ms == 20_000u64
+            assert t5 + ms * 1_000_000u64 <= hard_end_ns
+        }
+        .Err(msg) => std.test.fail_msg("expected Ok at 5 s, got Err: $msg")
+    }
+
+    // After 14 s slot wait -> rem 11_000 ms
+    let t14: u64 = 14_000_000_000u64
+    match br_win_probe_budget_from_elapsed_ns(t14, hard_end_ns, max_probe_ms, min_probe_ms) {
+        .Ok(ms) => {
+            assert ms == 11_000u64
+            assert t14 + ms * 1_000_000u64 <= hard_end_ns
+        }
+        .Err(msg) => std.test.fail_msg("expected Ok at 14 s, got Err: $msg")
+    }
+
+    // Exact boundary (17 s elapsed) -> rem 8_000 ms == min_probe_ms
+    let t17: u64 = 17_000_000_000u64
+    match br_win_probe_budget_from_elapsed_ns(t17, hard_end_ns, max_probe_ms, min_probe_ms) {
+        .Ok(ms) => {
+            assert ms == 8_000u64
+            assert t17 + ms * 1_000_000u64 <= hard_end_ns
+        }
+        .Err(msg) => std.test.fail_msg("expected Ok at exact 17 s boundary, got Err: $msg")
+    }
+
+    // Over-ceiling cases (> 17 s elapsed -> rem < 8_000 ms) must fail closed with .Err
+    let over_cases: Vec<u64> = [
+        17_000_000_001u64,
+        17_100_000_000u64,
+        21_000_000_000u64,
+        25_000_000_000u64,
+        30_000_000_000u64,
+    ]
+    for over_ns in over_cases {
+        match br_win_probe_budget_from_elapsed_ns(over_ns, hard_end_ns, max_probe_ms, min_probe_ms) {
+            .Ok(ms) => std.test.fail_msg("expected Err at elapsed_ns=$over_ns, got Ok(ms=$ms)")
+            .Err(msg) => assert msg.contains("insufficient remaining Windows browser isolation probe budget")
+        }
+    }
+
+    // Invariant sweep: whenever .Ok(ms) is returned, elapsed_ns + ms * 1_000_000 <= 25_000_000_000
+    let sweep: Vec<u64> = [
+        0u64,
+        123_456_789u64,
+        1_500_000_000u64,
+        4_999_999_999u64,
+        5_000_000_000u64,
+        5_000_000_001u64,
+        9_876_543_210u64,
+        14_000_000_000u64,
+        16_999_999_999u64,
+        17_000_000_000u64,
+        17_000_000_001u64,
+        17_100_000_000u64,
+        25_000_000_000u64,
+    ]
+    for elapsed_ns in sweep {
+        match br_win_probe_budget_from_elapsed_ns(elapsed_ns, hard_end_ns, max_probe_ms, min_probe_ms) {
+            .Ok(ms) => {
+                assert ms >= min_probe_ms
+                assert ms <= max_probe_ms
+                assert elapsed_ns + ms * 1_000_000u64 <= hard_end_ns
+            }
+            .Err(_) => {
+                assert elapsed_ns > 17_000_000_000u64
             }
         }
     }

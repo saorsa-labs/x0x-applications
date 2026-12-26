@@ -94,9 +94,11 @@
 #define X0X_MAX_RESET_DEPTH     48u
 #define X0X_MIN_WEBVIEW2_MAJOR  134u
 
-#define WM_X0X_STOP     (WM_APP + 1)
-#define TIMER_DEADLINE  1u
-#define TIMER_SELFTEST  2u
+#define WM_X0X_STOP             (WM_APP + 1)
+#define TIMER_DEADLINE          1u
+#define TIMER_SELFTEST          2u
+#define TIMER_NAV_RETRY         3u
+#define INITIAL_NAV_MAX_RETRIES 2
 
 /* Process-lifetime kill-on-close Win32 Job Object. Intentionally never closed
  * before process exit so `CloseHandle` does not prematurely self-terminate
@@ -1507,6 +1509,12 @@ struct X0xHostContext {
     int initial_load_succeeded;
     int load_failed;
     char load_err[192];
+    UINT64 target_nav_id;
+    int has_target_nav_id;
+    UINT64 about_blank_nav_id;
+    int has_about_blank_nav_id;
+    int initial_nav_retry_count;
+    int nav_retry_pending;
 
     /* Policy counters */
     int ext_nav_blocked_count;
@@ -1565,6 +1573,7 @@ static void stop_host_loop(X0xHostContext *ctx)
     if (ctx->hwnd != NULL) {
         KillTimer(ctx->hwnd, TIMER_DEADLINE);
         KillTimer(ctx->hwnd, TIMER_SELFTEST);
+        KillTimer(ctx->hwnd, TIMER_NAV_RETRY);
         ShowWindow(ctx->hwnd, SW_HIDE);
     }
     PostQuitMessage(0);
@@ -2329,6 +2338,25 @@ static HRESULT STDMETHODCALLTYPE nav_start_invoke(
                 schedule_next_eval(ctx, 10u);
             }
         }
+    } else if (self->is_main_frame != 0u && ok_uri) {
+        UINT64 nav_id = 0u;
+        HRESULT hr_id = ICoreWebView2NavigationStartingEventArgs_get_NavigationId(args, &nav_id);
+        if (SUCCEEDED(hr_id)) {
+            if (x0x_wasm_host_check_navigation(
+                    (const uint8_t *)ctx->label, strlen(ctx->label),
+                    ctx->port,
+                    (const uint8_t *)uri_utf8, strlen(uri_utf8),
+                    1u,
+                    0u,
+                    0u,
+                    0u) == X0X_WASM_NAV_ALLOW) {
+                ctx->target_nav_id = nav_id;
+                ctx->has_target_nav_id = 1;
+            } else if (ctx->allow_about_blank != 0) {
+                ctx->about_blank_nav_id = nav_id;
+                ctx->has_about_blank_nav_id = 1;
+            }
+        }
     }
     return S_OK;
 }
@@ -2391,29 +2419,121 @@ static HRESULT STDMETHODCALLTYPE nav_comp_invoke(
 
     BOOL is_success = FALSE;
     COREWEBVIEW2_WEB_ERROR_STATUS err_status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
-    (void)ICoreWebView2NavigationCompletedEventArgs_get_IsSuccess(args, &is_success);
-    (void)ICoreWebView2NavigationCompletedEventArgs_get_WebErrorStatus(args, &err_status);
+    HRESULT hr_ok = ICoreWebView2NavigationCompletedEventArgs_get_IsSuccess(args, &is_success);
+    HRESULT hr_err = ICoreWebView2NavigationCompletedEventArgs_get_WebErrorStatus(args, &err_status);
+    UINT64 comp_nav_id = 0u;
+    HRESULT hr_id = ICoreWebView2NavigationCompletedEventArgs_get_NavigationId(args, &comp_nav_id);
 
-    if (!is_success) {
-        if (ctx->self_test) {
-            if (ctx->stage >= ST_POPUP_AND_EXT_NAV) {
+    int http_status = 0;
+    int have_http_status = 0;
+    ICoreWebView2NavigationCompletedEventArgs2 *args2 = NULL;
+    if (SUCCEEDED(ICoreWebView2NavigationCompletedEventArgs_QueryInterface(
+            args, &IID_ICoreWebView2NavigationCompletedEventArgs2, (void **)&args2))
+        && args2 != NULL) {
+        int raw_http_status = 0;
+        if (SUCCEEDED(ICoreWebView2NavigationCompletedEventArgs2_get_HttpStatusCode(args2, &raw_http_status))) {
+            http_status = raw_http_status;
+            have_http_status = 1;
+        }
+        ICoreWebView2NavigationCompletedEventArgs2_Release(args2);
+    }
+
+    if (FAILED(hr_ok) || !is_success) {
+        /* During initial load, ignore:
+         * 1. Any late/stale failure while a retry timer is pending (before Navigate is re-issued).
+         * 2. Aborted initial about:blank navigation (matched by about_blank_nav_id, or an
+         *    OPERATION_CANCELED before NavigationStarting(origin_w) ran with zero policy denials).
+         * 3. Any non-target navigation whose NavigationId differs from target_nav_id. */
+        if (!ctx->load_finished && !ctx->initial_load_succeeded) {
+            if (ctx->nav_retry_pending) {
                 return S_OK;
             }
-            if (!ctx->load_finished) {
-                ctx->load_failed = 1;
-                snprintf(ctx->load_err, sizeof(ctx->load_err), "nav:web_error:%d", (int)err_status);
-                finalize_self_test(ctx);
+            if (ctx->has_about_blank_nav_id
+                && SUCCEEDED(hr_id)
+                && comp_nav_id == ctx->about_blank_nav_id) {
+                return S_OK;
             }
+            if (!ctx->has_target_nav_id
+                && ctx->nav_denied_count == 0
+                && SUCCEEDED(hr_ok)
+                && SUCCEEDED(hr_err)
+                && err_status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) {
+                return S_OK;
+            }
+            if (ctx->has_target_nav_id
+                && SUCCEEDED(hr_id)
+                && comp_nav_id != ctx->target_nav_id) {
+                return S_OK;
+            }
+        }
+
+        if (ctx->self_test) {
+            if (ctx->stage >= ST_POPUP_AND_EXT_NAV || ctx->load_finished) {
+                return S_OK;
+            }
+        } else if (ctx->initial_load_succeeded
+                   && SUCCEEDED(hr_ok)
+                   && SUCCEEDED(hr_err)
+                   && err_status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) {
+            /* Normal mode: after initial load succeeds, ignore OPERATION_CANCELED raised
+             * when our own NavigationStarting policy blocks an off-origin navigation. */
             return S_OK;
         }
-        /* Normal mode: after initial load succeeds, ignore OPERATION_CANCELED raised
-         * when our own NavigationStarting policy blocks an off-origin navigation. */
-        if (ctx->initial_load_succeeded
-            && err_status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) {
-            return S_OK;
+
+        /* Strict bounded transient retry ONLY for COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN (0)
+         * on initial load (never after policy veto, never for 400/403/404/421/5xx). */
+        if (!ctx->load_finished
+            && !ctx->initial_load_succeeded
+            && (!ctx->self_test || ctx->stage == ST_WAIT_LOAD)
+            && SUCCEEDED(hr_ok) && !is_success && SUCCEEDED(hr_err)
+            && err_status == COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN
+            && have_http_status
+            && (http_status == 0 || http_status == 408)
+            && ctx->nav_denied_count == 0
+            && ctx->display_script_installed == 1
+            && !ctx->renderer_crashed
+            && !ctx->stopping
+            && !ctx->nav_retry_pending
+            && ctx->webview != NULL
+            && ctx->hwnd != NULL
+            && ctx->initial_nav_retry_count < INITIAL_NAV_MAX_RETRIES) {
+            UINT backoff_ms = (ctx->initial_nav_retry_count == 0) ? 150u : 350u;
+            if (ctx->timeout_ms == 0u
+                || ((GetTickCount64() - ctx->start_tick) + (ULONGLONG)backoff_ms + 1500ull
+                    < (ULONGLONG)ctx->timeout_ms)) {
+                ctx->initial_nav_retry_count++;
+                ctx->nav_retry_pending = 1;
+                ctx->has_target_nav_id = 0;
+                ctx->target_nav_id = 0u;
+                if (SetTimer(ctx->hwnd, TIMER_NAV_RETRY, backoff_ms, NULL) != 0) {
+                    return S_OK;
+                }
+                ctx->nav_retry_pending = 0;
+            }
         }
+
         ctx->load_failed = 1;
-        snprintf(ctx->load_err, sizeof(ctx->load_err), "nav:web_error:%d", (int)err_status);
+        if (FAILED(hr_ok) || FAILED(hr_err)) {
+            snprintf(
+                ctx->load_err, sizeof(ctx->load_err),
+                "nav:com_err:ok=0x%08lx:err=0x%08lx",
+                (unsigned long)hr_ok, (unsigned long)hr_err);
+        } else if (http_status > 0) {
+            snprintf(
+                ctx->load_err, sizeof(ctx->load_err),
+                "nav:web_error:%d:http=%d",
+                (int)err_status, http_status);
+        } else {
+            snprintf(
+                ctx->load_err, sizeof(ctx->load_err),
+                "nav:web_error:%d",
+                (int)err_status);
+        }
+
+        if (ctx->self_test) {
+            finalize_self_test(ctx);
+            return S_OK;
+        }
         snprintf(ctx->report, sizeof(ctx->report), "%s", ctx->load_err);
         ctx->return_code = X0X_WASM_ERR_LOAD_FAILED;
         stop_host_loop(ctx);
@@ -2436,6 +2556,12 @@ static HRESULT STDMETHODCALLTYPE nav_comp_invoke(
         return S_OK;
     }
 
+    if (ctx->nav_retry_pending) {
+        if (ctx->hwnd != NULL) {
+            KillTimer(ctx->hwnd, TIMER_NAV_RETRY);
+        }
+        ctx->nav_retry_pending = 0;
+    }
     ctx->load_finished = 1;
     ctx->allow_about_blank = 0;
     if (!ctx->self_test && !ctx->initial_load_succeeded) {
@@ -4303,6 +4429,32 @@ static LRESULT CALLBACK host_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 run_current_stage_eval(ctx);
                 return 0;
             }
+            if (wParam == TIMER_NAV_RETRY) {
+                KillTimer(hwnd, TIMER_NAV_RETRY);
+                ctx->nav_retry_pending = 0;
+                if (!ctx->stopping
+                    && !ctx->load_finished
+                    && !ctx->initial_load_succeeded
+                    && !ctx->renderer_crashed
+                    && ctx->webview != NULL) {
+                    HRESULT nav_hr = ICoreWebView2_Navigate(ctx->webview, ctx->origin_w);
+                    if (FAILED(nav_hr)) {
+                        ctx->load_failed = 1;
+                        snprintf(
+                            ctx->load_err, sizeof(ctx->load_err),
+                            "nav_retry_failed:0x%08lx",
+                            (unsigned long)nav_hr);
+                        if (ctx->self_test) {
+                            finalize_self_test(ctx);
+                        } else {
+                            snprintf(ctx->report, sizeof(ctx->report), "%s", ctx->load_err);
+                            ctx->return_code = X0X_WASM_ERR_LOAD_FAILED;
+                            stop_host_loop(ctx);
+                        }
+                    }
+                }
+                return 0;
+            }
         }
         return 0;
     }
@@ -4322,6 +4474,7 @@ static LRESULT CALLBACK host_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         } else if (ctx == NULL) {
             KillTimer(hwnd, TIMER_DEADLINE);
             KillTimer(hwnd, TIMER_SELFTEST);
+            KillTimer(hwnd, TIMER_NAV_RETRY);
             ShowWindow(hwnd, SW_HIDE);
             PostQuitMessage(0);
         }
@@ -4633,6 +4786,7 @@ cleanup:
     if (ctx.hwnd != NULL) {
         KillTimer(ctx.hwnd, TIMER_DEADLINE);
         KillTimer(ctx.hwnd, TIMER_SELFTEST);
+        KillTimer(ctx.hwnd, TIMER_NAV_RETRY);
         ShowWindow(ctx.hwnd, SW_HIDE);
     }
 
