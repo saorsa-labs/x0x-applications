@@ -765,11 +765,12 @@ if ! python3 "$HELPERS" verify-report "$REPORT_FILE"; then
   echo "ERROR: runner-report.json core verification failed" >&2
   exit 1
 fi
-if ! python3 - "$REPORT_FILE" <<'PY'
+if ! python3 - "$REPORT_FILE" "$(uname -s)" <<'PY'
 import json, sys
 
 with open(sys.argv[1], "r", encoding="utf-8") as rf:
     rep = json.load(rf)
+host_os = sys.argv[2]
 
 required = (
     "wasm_web_published_and_discovered_ok",
@@ -789,12 +790,33 @@ if failed:
         file=sys.stderr,
     )
     sys.exit(1)
+
+host_status = rep.get("wasm_web_host_status", "")
+renderer_crash_ok = rep.get("wasm_web_renderer_crash_ok")
+if host_os == "Darwin" and host_status != "wkwebview-verified":
+    print(
+        "runner-report.json failed Slice 11d macOS proof honesty check: "
+        f"expected wasm_web_host_status=='wkwebview-verified' on Darwin, got {host_status!r} "
+        f"(skipped hosts never count as PASS; error={rep.get('error')!r})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+if host_status == "wkwebview-verified" and renderer_crash_ok is not True:
+    print(
+        "runner-report.json failed Slice 11d renderer-crash proof honesty check: "
+        "wasm_web_host_status=='wkwebview-verified' requires wasm_web_renderer_crash_ok==true "
+        f"(got {renderer_crash_ok!r}; error={rep.get('error')!r})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
 print(
     "PASS: Slice 11d wasm-web E2E verified "
     f"(ant_id_v1={rep.get('wasm_web_ant_id_v1', '')[:12]}..., "
     f"ant_id_v2={rep.get('wasm_web_ant_id_v2', '')[:12]}..., "
     f"persisted_port={rep.get('wasm_web_persisted_port', 0)}, "
-    f"host_status={rep.get('wasm_web_host_status', '')})"
+    f"host_status={host_status}, "
+    f"renderer_crash_ok={renderer_crash_ok})"
 )
 PY
 then
@@ -884,6 +906,8 @@ cat > "$EVIDENCE_BASE/summary.json" <<JSON
   "wasm_web_disclosure_and_gate_ok": true,
   "wasm_web_serve_helper_origin_and_headers_ok": true,
   "wasm_web_host_selftest_and_v2_isolation_ok": true,
+  "wasm_web_host_status": "wkwebview-verified",
+  "wasm_web_renderer_crash_ok": true,
   "wasm_web_crash_reload_and_reset_ok": true,
   "wasm_web_zero_leak_teardown_ok": true,
   "ui_picture_captured": $UI_PICTURE_CAPTURED,

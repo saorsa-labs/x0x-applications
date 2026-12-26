@@ -82,6 +82,12 @@ struct x0x_block_descriptor_1 {
     unsigned long size;
 };
 
+struct x0x_block_descriptor_cd {
+    struct x0x_block_descriptor_1 base;
+    void (*copy_helper)(void *dst, const void *src);
+    void (*dispose_helper)(void *src);
+};
+
 struct x0x_block_header {
     void *isa;
     int flags;
@@ -90,8 +96,9 @@ struct x0x_block_header {
     struct x0x_block_descriptor_1 *descriptor;
 };
 
-/* Apple Block flag for static global blocks (_Block_copy/_Block_release no-op) */
-#define X0X_BLOCK_IS_GLOBAL (1 << 28)
+/* Apple Block flags */
+#define X0X_BLOCK_HAS_COPY_DISPOSE (1 << 25)
+#define X0X_BLOCK_IS_GLOBAL        (1 << 28)
 
 typedef void (*x0x_block_void_fn)(void *block);
 typedef void (*x0x_block_bool_fn)(void *block, signed char val);
@@ -220,6 +227,11 @@ static inline signed char msg_bool_sel(id obj, SEL s, SEL arg)
 static inline signed char msg_bool_long(id obj, SEL s, long v)
 {
     return ((signed char (*)(id, SEL, long))objc_msgSend)(obj, s, v);
+}
+
+static inline int msg_int(id obj, SEL s)
+{
+    return ((int (*)(id, SEL))objc_msgSend)(obj, s);
 }
 
 static inline long msg_long(id obj, SEL s)
@@ -1459,6 +1471,16 @@ static void nav_did_finish(id self, SEL _cmd, id webView, id navigation)
         ctx->initial_load_succeeded = 1;
         fprintf(stdout, "WASM_HOST_LOADED uuid=%s origin=%s\n", ctx->uuid_str, ctx->origin);
         fflush(stdout);
+        if (webView) {
+            SEL sel_wpid = sel_registerName("_webProcessIdentifier");
+            if (msg_bool_sel(webView, sel_registerName("respondsToSelector:"), sel_wpid)) {
+                int wpid = msg_int(webView, sel_wpid);
+                if (wpid > 0 && wpid != (int)getpid()) {
+                    fprintf(stdout, "WASM_HOST_WEB_PID pid=%d\n", wpid);
+                    fflush(stdout);
+                }
+            }
+        }
     }
     if (ctx->self_test && ctx->stage == ST_WAIT_LOAD) {
         ctx->stage = ST_POLL_WASM;
@@ -3045,55 +3067,120 @@ cleanup:
 static pthread_mutex_t g_reset_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_reset_cb_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_reset_cb_cond = PTHREAD_COND_INITIALIZER;
-static int g_reset_active = 0;
-static int g_reset_done = 0;
-static int g_reset_has_error = 0;
-static long g_reset_err_code = 0L;
-static char g_reset_err_domain[96];
-static char g_reset_err_desc[192];
+static uint64_t g_reset_next_gen = 0u;
+static uint64_t g_reset_active_gen = 0u;
+
+typedef struct {
+    uint64_t generation;
+    uint8_t uuid_bytes[16];
+    int refcount;
+    int cancelled;
+    int done;
+    int dispatch_failed;
+    int has_error;
+    long err_code;
+    char err_domain[96];
+    char err_desc[192];
+    void *stack_block_isa;
+} X0xResetRequest;
+
+typedef struct {
+    struct x0x_block_header hdr;
+    X0xResetRequest *req;
+} X0xResetCompletionBlock;
+
+static void reset_req_retain(X0xResetRequest *req)
+{
+    if (!req) {
+        return;
+    }
+    pthread_mutex_lock(&g_reset_cb_mu);
+    req->refcount++;
+    pthread_mutex_unlock(&g_reset_cb_mu);
+}
+
+static void reset_req_release(X0xResetRequest *req)
+{
+    if (!req) {
+        return;
+    }
+    int should_free = 0;
+    pthread_mutex_lock(&g_reset_cb_mu);
+    req->refcount--;
+    if (req->refcount <= 0) {
+        should_free = 1;
+    }
+    pthread_mutex_unlock(&g_reset_cb_mu);
+    if (should_free) {
+        free(req);
+    }
+}
+
+static void reset_block_copy_helper(void *dst, const void *src)
+{
+    const X0xResetCompletionBlock *src_blk = (const X0xResetCompletionBlock *)src;
+    X0xResetCompletionBlock *dst_blk = (X0xResetCompletionBlock *)dst;
+    dst_blk->req = src_blk->req;
+    if (dst_blk->req != NULL) {
+        reset_req_retain(dst_blk->req);
+    }
+}
+
+static void reset_block_dispose_helper(void *src)
+{
+    X0xResetCompletionBlock *blk = (X0xResetCompletionBlock *)src;
+    if (blk->req != NULL) {
+        reset_req_release(blk->req);
+        blk->req = NULL;
+    }
+}
+
+static struct x0x_block_descriptor_cd g_reset_block_desc = {
+    { 0UL, sizeof(X0xResetCompletionBlock) },
+    reset_block_copy_helper,
+    reset_block_dispose_helper
+};
 
 static void reset_store_completion(void *block, id error)
 {
-    (void)block;
+    X0xResetCompletionBlock *blk = (X0xResetCompletionBlock *)block;
+    X0xResetRequest *req = blk ? blk->req : NULL;
+    if (!req) {
+        return;
+    }
     pthread_mutex_lock(&g_reset_cb_mu);
-    if (g_reset_active && !g_reset_done) {
+    if (!req->cancelled && !req->done && req->generation == g_reset_active_gen) {
         if (error != NULL) {
-            g_reset_has_error = 1;
-            g_reset_err_code = msg_long(error, sel_registerName("code"));
+            req->has_error = 1;
+            req->err_code = msg_long(error, sel_registerName("code"));
             id dom_ns = msg_id(error, sel_registerName("domain"));
             const char *dom = nsstring_utf8(dom_ns);
             id desc_ns = msg_id(error, sel_registerName("localizedDescription"));
             const char *desc = nsstring_utf8(desc_ns);
-            snprintf(g_reset_err_domain, sizeof(g_reset_err_domain), "%s", dom ? dom : "unknown");
-            snprintf(g_reset_err_desc, sizeof(g_reset_err_desc), "%s", desc ? desc : "none");
+            snprintf(req->err_domain, sizeof(req->err_domain), "%s", dom ? dom : "unknown");
+            snprintf(req->err_desc, sizeof(req->err_desc), "%s", desc ? desc : "none");
         }
-        g_reset_done = 1;
+        req->done = 1;
         pthread_cond_broadcast(&g_reset_cb_cond);
     }
     pthread_mutex_unlock(&g_reset_cb_mu);
 }
 
-static struct x0x_block_descriptor_1 g_reset_block_desc = {
-    0UL,
-    sizeof(struct x0x_block_header)
-};
-
-static struct x0x_block_header g_reset_block = {
-    NULL, /* initialized from dlsym(_NSConcreteGlobalBlock) at runtime */
-    X0X_BLOCK_IS_GLOBAL,
-    0,
-    (void (*)(void *, ...))reset_store_completion,
-    &g_reset_block_desc
-};
-
-typedef struct {
-    uint8_t uuid_bytes[16];
-    int dispatch_failed;
-} X0xResetDispatchReq;
-
 static void reset_store_invoke_on_main(void *arg)
 {
-    X0xResetDispatchReq *req = (X0xResetDispatchReq *)arg;
+    X0xResetRequest *req = (X0xResetRequest *)arg;
+    if (!req) {
+        return;
+    }
+
+    pthread_mutex_lock(&g_reset_cb_mu);
+    int skip = (req->cancelled || req->generation != g_reset_active_gen) ? 1 : 0;
+    pthread_mutex_unlock(&g_reset_cb_mu);
+    if (skip) {
+        reset_req_release(req);
+        return;
+    }
+
     void *pool = objc_autoreleasePoolPush();
 
     Class cls_uuid = objc_getClass("NSUUID");
@@ -3118,21 +3205,43 @@ static void reset_store_invoke_on_main(void *arg)
             msg_void(nsuuid, sel_registerName("release"));
         }
         pthread_mutex_lock(&g_reset_cb_mu);
-        req->dispatch_failed = 1;
-        g_reset_done = 1;
-        pthread_cond_broadcast(&g_reset_cb_cond);
+        if (!req->cancelled && req->generation == g_reset_active_gen) {
+            req->dispatch_failed = 1;
+            req->done = 1;
+            pthread_cond_broadcast(&g_reset_cb_cond);
+        }
         pthread_mutex_unlock(&g_reset_cb_mu);
         objc_autoreleasePoolPop(pool);
+        reset_req_release(req);
         return;
     }
+
+    pthread_mutex_lock(&g_reset_cb_mu);
+    skip = (req->cancelled || req->generation != g_reset_active_gen) ? 1 : 0;
+    pthread_mutex_unlock(&g_reset_cb_mu);
+    if (skip) {
+        msg_void(nsuuid, sel_registerName("release"));
+        objc_autoreleasePoolPop(pool);
+        reset_req_release(req);
+        return;
+    }
+
+    X0xResetCompletionBlock stack_blk;
+    stack_blk.hdr.isa = req->stack_block_isa;
+    stack_blk.hdr.flags = X0X_BLOCK_HAS_COPY_DISPOSE;
+    stack_blk.hdr.reserved = 0;
+    stack_blk.hdr.invoke = (void (*)(void *, ...))reset_store_completion;
+    stack_blk.hdr.descriptor = &g_reset_block_desc.base;
+    stack_blk.req = req;
 
     msg_void_id_ptr(
         (id)cls_ds,
         sel_registerName("removeDataStoreForIdentifier:completionHandler:"),
         nsuuid,
-        &g_reset_block);
+        &stack_blk);
     msg_void(nsuuid, sel_registerName("release"));
     objc_autoreleasePoolPop(pool);
+    reset_req_release(req);
 }
 
 static uint64_t monotonic_ms(void)
@@ -3187,27 +3296,32 @@ int32_t x0x_wasm_host_reset_store(
         return X0X_WASM_ERR_UNSUPPORTED;
     }
 
-    void *global_block_isa = dlsym(RTLD_DEFAULT, "_NSConcreteGlobalBlock");
-    if (!global_block_isa) {
-        write_buf("failed to resolve _NSConcreteGlobalBlock", diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+    void *stack_block_isa = dlsym(RTLD_DEFAULT, "_NSConcreteStackBlock");
+    if (!stack_block_isa) {
+        write_buf("failed to resolve _NSConcreteStackBlock", diag_ptr, diag_len, diag_written_ptr, diag_written_len);
         return X0X_WASM_ERR_INTERNAL;
     }
 
     pthread_mutex_lock(&g_reset_mu);
-    g_reset_block.isa = global_block_isa;
+
+    X0xResetRequest *req = (X0xResetRequest *)calloc(1u, sizeof(X0xResetRequest));
+    if (!req) {
+        pthread_mutex_unlock(&g_reset_mu);
+        write_buf("out of memory allocating reset store request", diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        return X0X_WASM_ERR_INTERNAL;
+    }
+    memcpy(req->uuid_bytes, uuid_bytes, sizeof(uuid_bytes));
+    req->stack_block_isa = stack_block_isa;
 
     pthread_mutex_lock(&g_reset_cb_mu);
-    g_reset_active = 1;
-    g_reset_done = 0;
-    g_reset_has_error = 0;
-    g_reset_err_code = 0L;
-    g_reset_err_domain[0] = '\0';
-    g_reset_err_desc[0] = '\0';
+    uint64_t gen = ++g_reset_next_gen;
+    if (gen == 0u) {
+        gen = ++g_reset_next_gen;
+    }
+    req->generation = gen;
+    req->refcount = 2; /* 1 for caller, 1 for reset_store_invoke_on_main */
+    g_reset_active_gen = gen;
     pthread_mutex_unlock(&g_reset_cb_mu);
-
-    X0xResetDispatchReq req;
-    memcpy(req.uuid_bytes, uuid_bytes, sizeof(uuid_bytes));
-    req.dispatch_failed = 0;
 
     int completed = 0;
     int dispatch_failed = 0;
@@ -3220,7 +3334,7 @@ int32_t x0x_wasm_host_reset_store(
 
     if (pthread_main_np() != 0) {
         void *pool = objc_autoreleasePoolPush();
-        reset_store_invoke_on_main(&req);
+        reset_store_invoke_on_main(req);
 
         Class cls_rl = objc_getClass("NSRunLoop");
         Class cls_date = objc_getClass("NSDate");
@@ -3237,7 +3351,7 @@ int32_t x0x_wasm_host_reset_store(
         uint64_t deadline_ms = monotonic_ms() + 5000u;
         for (;;) {
             pthread_mutex_lock(&g_reset_cb_mu);
-            completed = g_reset_done;
+            completed = req->done;
             pthread_mutex_unlock(&g_reset_cb_mu);
             if (completed) {
                 break;
@@ -3259,30 +3373,44 @@ int32_t x0x_wasm_host_reset_store(
         }
         objc_autoreleasePoolPop(pool);
     } else {
-        dispatch_async_f(dispatch_get_main_queue(), &req, reset_store_invoke_on_main);
-        struct timespec abstime;
-        clock_gettime(CLOCK_REALTIME, &abstime);
-        abstime.tv_sec += 5;
+        dispatch_async_f(dispatch_get_main_queue(), req, reset_store_invoke_on_main);
 
+        uint64_t deadline_ms = monotonic_ms() + 5000u;
         pthread_mutex_lock(&g_reset_cb_mu);
-        while (!g_reset_done) {
-            if (pthread_cond_timedwait(&g_reset_cb_cond, &g_reset_cb_mu, &abstime) == ETIMEDOUT) {
+        while (!req->done) {
+            uint64_t now_ms = monotonic_ms();
+            if (now_ms >= deadline_ms) {
+                break;
+            }
+            uint64_t rem_ms = deadline_ms - now_ms;
+            struct timespec rel;
+            rel.tv_sec = (time_t)(rem_ms / 1000u);
+            rel.tv_nsec = (long)((rem_ms % 1000u) * 1000000u);
+            int wait_rc = pthread_cond_timedwait_relative_np(&g_reset_cb_cond, &g_reset_cb_mu, &rel);
+            if (wait_rc == ETIMEDOUT || wait_rc != 0) {
                 break;
             }
         }
-        completed = g_reset_done;
         pthread_mutex_unlock(&g_reset_cb_mu);
     }
 
     pthread_mutex_lock(&g_reset_cb_mu);
-    g_reset_active = 0;
-    completed = g_reset_done;
-    dispatch_failed = req.dispatch_failed;
-    has_error = g_reset_has_error;
-    err_code = g_reset_err_code;
-    snprintf(err_domain, sizeof(err_domain), "%s", g_reset_err_domain);
-    snprintf(err_desc, sizeof(err_desc), "%s", g_reset_err_desc);
+    completed = req->done;
+    if (!completed) {
+        req->cancelled = 1;
+    }
+    if (g_reset_active_gen == gen) {
+        g_reset_active_gen = 0u;
+    }
+    dispatch_failed = req->dispatch_failed;
+    has_error = req->has_error;
+    err_code = req->err_code;
+    snprintf(err_domain, sizeof(err_domain), "%s", req->err_domain);
+    snprintf(err_desc, sizeof(err_desc), "%s", req->err_desc);
     pthread_mutex_unlock(&g_reset_cb_mu);
+
+    reset_req_release(req);
+    req = NULL;
 
     pthread_mutex_unlock(&g_reset_mu);
 

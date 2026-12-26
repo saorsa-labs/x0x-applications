@@ -180,6 +180,7 @@ pub struct RunnerReport {
     pub wasm_web_disclosure_and_gate_ok: bool = false
     pub wasm_web_serve_helper_origin_and_headers_ok: bool = false
     pub wasm_web_host_selftest_and_v2_isolation_ok: bool = false
+    pub wasm_web_renderer_crash_ok: bool = false
     pub wasm_web_crash_reload_and_reset_ok: bool = false
     pub wasm_web_zero_leak_teardown_ok: bool = false
     pub wasm_web_ant_id_v1: str = ""
@@ -436,6 +437,7 @@ priv fn compute_online_ok(rep: RunnerReport) -> bool {
         && rep.wasm_web_disclosure_and_gate_ok
         && rep.wasm_web_serve_helper_origin_and_headers_ok
         && rep.wasm_web_host_selftest_and_v2_isolation_ok
+        && (rep.wasm_web_host_status != "wkwebview-verified" || rep.wasm_web_renderer_crash_ok)
         && rep.wasm_web_crash_reload_and_reset_ok
         && rep.wasm_web_zero_leak_teardown_ok
 }
@@ -3325,15 +3327,104 @@ priv fn run_wasm_web_e2e_proof(
     }
     if crash_res.bound_port == 0u16
         || !crash_res.can_reload
-        || !((crash_res.outcome is .HostCrashed { .. }) || (crash_res.outcome is .RendererCrashed(_)))
+        || !(crash_res.outcome is .HostCrashed { .. })
+        || crash_res.record.exit_kind != "signal"
+        || crash_res.record.exit_value != 9i32
         || x0x_app_store.wasm_launch.load_persisted_port(spec.con_data_dir, v2_listing.ant_id.clone()) != .Some(crash_res.bound_port)
     {
-        rep.error = .Some("Slice 11d execute_wasm_launch crash run produced unexpected result: ${std.text.show(crash_res)}")
+        rep.error = .Some("Slice 11d execute_wasm_launch host-kill run produced unexpected result: ${std.text.show(crash_res)}")
         return false
     }
     let persisted_port = crash_res.bound_port
     if wasm_verify_port_rebindable(persisted_port) is .Err(why) {
         rep.error = .Some("Slice 11d server leaked port after host crash: $why")
+        return false
+    }
+
+    // Live WebContent renderer-crash proof on v2 using the exact same persisted port:
+    // wait for WASM_HOST_WEB_PID pid=<web_pid> (distinct from host_pid), SIGKILL <web_pid>
+    // (NEVER touching any x0xd PID), and assert exit code 8 -> RendererCrashed + server teardown.
+    let rc_host_pid = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move rc_host_pid)
+    let rc_web_pid = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move rc_web_pid)
+    let rc_killed_web_pid = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move rc_killed_web_pid)
+    let rc_done = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move rc_done)
+
+    let rc_res_opt: Result<x0x_app_store.wasm_launch.WasmSessionResult, x0x_app_store.wasm_launch.WasmLaunchError> = scope {
+        let rc_killer = fork {
+            let hpid_ref = rc_host_pid.share()
+            defer std.sync.Shared.release_atomic(move hpid_ref)
+            let wpid_ref = rc_web_pid.share()
+            defer std.sync.Shared.release_atomic(move wpid_ref)
+            let killed_ref = rc_killed_web_pid.share()
+            defer std.sync.Shared.release_atomic(move killed_ref)
+            let done_ref = rc_done.share()
+            defer std.sync.Shared.release_atomic(move done_ref)
+
+            let waited: u64 = 0u64
+            while waited < 8_000u64 {
+                if done_ref.with({ a => a.load(.Acquire) }) { break }
+                let hpid = hpid_ref.with({ a => a.load(.Acquire) })
+                let wpid = wpid_ref.with({ a => a.load(.Acquire) })
+                if wpid > 0u64 && hpid > 0u64 && wpid != hpid {
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    let _ = try std.sys.Process.kill(wpid, 9i32)
+                    killed_ref.with({ a => a.store(wpid, .Release) })
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(25))
+                waited += 25u64
+            }
+        }
+        let r_rc = try x0x_app_store.wasm_launch.execute_wasm_launch_with_renderer_cb(
+            v2_listing.clone(),
+            true,
+            true,
+            v2_cat.apps.clone(),
+            v2_cat.revoked_ids.clone(),
+            spec.con_data_dir,
+            spec.target.clone(),
+            os,
+            runner_policy.clone(),
+            good_ack,
+            launch_opts.clone(),
+            spec.app_store_bin.clone(),
+            spec.app_store_bin.clone(),
+            || -> bool { false },
+            |_origin: str, pid: u64| -> () {
+                rc_host_pid.with({ a => a.store(pid, .Release) })
+            },
+            { web_pid => rc_web_pid.with({ a => a.store(web_pid, .Release) }) },
+        )
+        rc_done.with({ a => a.store(true, .Release) })
+        std.tasks.Task.join(move rc_killer)
+        move r_rc
+    }
+    let observed_rc_host_pid = rc_host_pid.with({ a => a.load(.Acquire) })
+    let killed_rc_web_pid = rc_killed_web_pid.with({ a => a.load(.Acquire) })
+    if killed_rc_web_pid == 0u64 || killed_rc_web_pid == observed_rc_host_pid {
+        rep.error = .Some("Slice 11d live WebContent renderer-crash proof did not receive/kill a distinct WASM_HOST_WEB_PID (host_pid=$observed_rc_host_pid, killed_web_pid=$killed_rc_web_pid)")
+        return false
+    }
+    let rc_res = match rc_res_opt {
+        .Ok(r) => r
+        .Err(err) => { rep.error = .Some("Slice 11d execute_wasm_launch_with_renderer_cb failed: ${std.text.show(err)}"); return false }
+    }
+    if rc_res.bound_port != persisted_port
+        || !rc_res.can_reload
+        || rc_res.record.exit_kind != "code"
+        || rc_res.record.exit_value != x0x_app_store.wasm_host.HOST_EXIT_RENDERER_CRASHED.to_i32()
+        || !(rc_res.outcome is .RendererCrashed(_))
+        || x0x_app_store.wasm_launch.load_persisted_port(spec.con_data_dir, v2_listing.ant_id.clone()) != .Some(persisted_port)
+    {
+        rep.error = .Some("Slice 11d live WebContent renderer-crash run produced unexpected result: ${std.text.show(rc_res)}")
+        return false
+    }
+    if wasm_verify_port_rebindable(persisted_port) is .Err(why) {
+        rep.error = .Some("Slice 11d server leaked persisted port after WebContent renderer crash: $why")
         return false
     }
 
@@ -3401,6 +3492,8 @@ priv fn run_wasm_web_e2e_proof(
         rep.error = .Some("Slice 11d server leaked persisted port after Stop: $why")
         return false
     }
+    rep.wasm_web_renderer_crash_ok = true
+    wasm_devnet_log_line("PASS: wasm-web live WebContent renderer-crash (exit 8 -> RendererCrashed), server teardown & persisted-port reload verified")
 
     // Clean up both test WKWebsiteDataStores via wasm_launch.reset_app_storage.
     let reset_v1 = x0x_app_store.wasm_launch.reset_app_storage(v1_listing, spec.con_data_dir, os)

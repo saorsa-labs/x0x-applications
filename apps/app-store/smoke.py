@@ -434,6 +434,21 @@ def check_macos_bundle_entitlements(app_bundle, errs):
             errs.append(f"macOS .app bundle missing hardened-runtime entitlement {key}=true")
 
 
+def selftest_display_err_ok(out, field_name):
+    """Matches wasm_host_mac.c verdict: field must be Unavailable, or
+    UnavailableHeadless ONLY when secure_context=1, display_native_deny=1,
+    and camera_err=Unavailable."""
+    if re.search(rf"\b{field_name}=Unavailable\b", out):
+        return True
+    if re.search(rf"\b{field_name}=UnavailableHeadless\b", out):
+        return (
+            bool(re.search(r"\bsecure_context=1\b", out))
+            and bool(re.search(r"\bdisplay_native_deny=1\b", out))
+            and bool(re.search(r"\bcamera_err=Unavailable\b", out))
+        )
+    return False
+
+
 def check_wasm_helpers(program):
     """Proves packaged --wasm-serve-helper (including --archive/--expected-sha256),
     --wasm-host-helper (real macOS WKWebView self-test + two-ant_id isolation +
@@ -541,13 +556,13 @@ def check_wasm_helpers(program):
                                 errs.append(
                                     f"wasm-host-helper A1 missing {required!r}: stdout={out_a1!r} stderr={err_a1!r}"
                                 )
-                        if not re.search(r"\bdisplay_err=(Unavailable|UnavailableHeadless)\b", out_a1):
+                        if not selftest_display_err_ok(out_a1, "display_err"):
                             errs.append(
-                                f"wasm-host-helper A1 missing native display_err=Unavailable|UnavailableHeadless: stdout={out_a1!r}"
+                                f"wasm-host-helper A1 missing native display_err=Unavailable (or UnavailableHeadless with camera_err=Unavailable): stdout={out_a1!r}"
                             )
-                        if not re.search(r"\bdisplay_iframe_err=(Unavailable|UnavailableHeadless)\b", out_a1):
+                        if not selftest_display_err_ok(out_a1, "display_iframe_err"):
                             errs.append(
-                                f"wasm-host-helper A1 missing native display_iframe_err=Unavailable|UnavailableHeadless: stdout={out_a1!r}"
+                                f"wasm-host-helper A1 missing native display_iframe_err=Unavailable (or UnavailableHeadless with camera_err=Unavailable): stdout={out_a1!r}"
                             )
                         if not re.search(r"\bdisplay_delegate_denied_count=[0-9]+\b", out_a1):
                             errs.append(
@@ -578,8 +593,8 @@ def check_wasm_helpers(program):
                         or "secure_context=1" not in out_a2
                         or "display_native_deny=1" not in out_a2
                         or f"storage_prev=store:{WASM_SMOKE_UUID}" not in out_a2
-                        or not re.search(r"\bdisplay_err=(Unavailable|UnavailableHeadless)\b", out_a2)
-                        or not re.search(r"\bdisplay_iframe_err=(Unavailable|UnavailableHeadless)\b", out_a2)
+                        or not selftest_display_err_ok(out_a2, "display_err")
+                        or not selftest_display_err_ok(out_a2, "display_iframe_err")
                         or not re.search(r"\bproxy_hits=[1-9][0-9]*\b", out_a2)
                     ):
                         errs.append(
@@ -656,8 +671,8 @@ def check_wasm_helpers(program):
                         or WASM_SMOKE_UUID in out_b
                         or "secure_context=1" not in out_b
                         or "display_native_deny=1" not in out_b
-                        or not re.search(r"\bdisplay_err=(Unavailable|UnavailableHeadless)\b", out_b)
-                        or not re.search(r"\bdisplay_iframe_err=(Unavailable|UnavailableHeadless)\b", out_b)
+                        or not selftest_display_err_ok(out_b, "display_err")
+                        or not selftest_display_err_ok(out_b, "display_iframe_err")
                         or not re.search(r"\bproxy_hits=[1-9][0-9]*\b", out_b)
                     ):
                         errs.append(

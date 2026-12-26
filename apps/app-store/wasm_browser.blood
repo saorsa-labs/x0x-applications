@@ -1,20 +1,34 @@
-/// Cross-platform system-browser fallback command builder and `*.localhost` isolation
-/// probe decision logic (Slice 11b).
+/// Cross-platform system-browser fallback command builder and live `*.localhost` isolation
+/// probe (Slices 11b & 11d).
 ///
 /// Scope boundary:
 /// - Builds direct-argv (`posix_spawn` / `CreateProcessW`) browser launch commands with ZERO
 ///   shell interpolation (`open` on macOS, `xdg-open` on Linux, `rundll32.exe
 ///   url.dll,FileProtocolHandler <url>` on Windows — never `cmd.exe` or `/bin/sh`).
-/// - Defines the GUI-free `*.localhost` isolation probe contract (`LocalhostIsolationObservation`)
-///   and maps it fail-closed into `wasm_policy.BrowserIsolationResult` and `wasm_policy.plan_launch`.
-/// - Live GUI browser probe execution is deferred to Slice 11d (UI & `studio1` E2E); tests here
-///   never launch a GUI browser.
+/// - Executes a real, bounded, headless `*.localhost` isolation probe against two distinct
+///   synthetic `*.localhost` origins (`PROBE_ANT_ID_A` and `PROBE_ANT_ID_B`) via a discovered
+///   headless Chromium-family browser (zero GUI window, zero shell, stripped env, fresh temp
+///   `--user-data-dir` always deleted, child process group always killed and reaped).
+/// - Fails closed (`Unknown` when no probeable browser is found, on timeout, or on incomplete
+///   observation; `Fail` when any security property fails) into `wasm_policy.BrowserIsolationResult`
+///   and `wasm_policy.plan_launch`. Never passes `--disable-web-security` and never invents `.Pass`.
 namespace x0x_app_store.wasm_browser
 
 /// Two distinct fixed synthetic 64-hex probe IDs used by the `*.localhost` isolation probe
 /// contract (never bound to real user app storage).
 pub const PROBE_ANT_ID_A: str = "0101010101010101010101010101010101010101010101010101010101010101"
 pub const PROBE_ANT_ID_B: str = "0202020202020202020202020202020202020202020202020202020202020202"
+
+/// Default bounded timeout for the live headless `*.localhost` isolation probe.
+pub const DEFAULT_ISOLATION_PROBE_TIMEOUT_MS: u64 = 12_000u64
+
+const PROBE_MAX_HEAD_BYTES: u64 = 8_192u64
+const PROBE_CLIENT_READ_TIMEOUT_NS: u64 = 250_000_000u64   // 250 ms per loopback client
+const PROBE_CLIENT_WRITE_TIMEOUT_NS: u64 = 500_000_000u64  // 500 ms per loopback response
+const PROBE_POLL_SLICE_NS: u64 = 50_000_000u64             // 50 ms poll slice
+const PROBE_TOKEN_V4: std.sys.Token = std.sys.Token { raw: 1u64 }
+const PROBE_TOKEN_V6: std.sys.Token = std.sys.Token { raw: 2u64 }
+const PROBE_TOKEN_CLIENT: std.sys.Token = std.sys.Token { raw: 3u64 }
 
 @derive(Eq, Show)
 pub struct BrowserLaunchCommand {
@@ -231,4 +245,932 @@ pub fn prepare_browser_fallback_launch(
         .InAppWebView { .. } => fail WasmBrowserError.PlannedInAppInsteadOfBrowser
         .Refuse { reason, message } => fail WasmBrowserError.LaunchRefused { reason, message }
     }
+}
+
+// ============================================================================
+// Live headless `*.localhost` isolation probe (Slice 11d)
+// ============================================================================
+
+priv fn std_os_from_host_os(os: x0x_app_store.wasm_policy.HostOs) -> std.os.Os {
+    match os {
+        .MacOs => .MacOs
+        .Windows => .Windows
+        .Linux => .Linux
+    }
+}
+
+priv fn ascii_lower_byte_br(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ascii_to_lower_br(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        buf.push_byte(ascii_lower_byte_br(s.byte(i)))
+    }
+    try { buf.to_str()? } catch { _ => s.clone() }
+}
+
+priv fn ascii_upper_eq_br(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let ua = if ca >= 'a' && ca <= 'z' { ca - 32u8 } else { ca }
+        let ub = if cb >= 'a' && cb <= 'z' { cb - 32u8 } else { cb }
+        if ua != ub { return false }
+    }
+    true
+}
+
+priv fn trim_ows_br(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end && (s.byte(start) == ' ' || s.byte(start) == '\t') {
+        start += 1u64
+    }
+    while end > start && (s.byte(end - 1u64) == ' ' || s.byte(end - 1u64) == '\t') {
+        end -= 1u64
+    }
+    let v: view str = s[start..end]
+    "$v"
+}
+
+priv fn hex_nibble_br(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+priv fn encode_lower_hex_br(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2u64)
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        out.push_byte(hex_nibble_br((b >> 4u8) & 0x0Fu8))
+        out.push_byte(hex_nibble_br(b & 0x0Fu8))
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+priv fn incomplete_isolation_observation(timed_out: bool) -> LocalhostIsolationObservation {
+    LocalhostIsolationObservation {
+        probe_completed: false
+        timed_out
+        both_secure_context: false
+        distinct_origins_reported: false
+        storage_isolated: false
+        cross_origin_read_blocked: false
+    }
+}
+
+priv fn is_regular_file_stat(path: str) -> bool needs { std.sys.Fs } {
+    if path.trim().is_empty() { return false }
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind == std.sys.FileKind.File
+        .Err(_) => false
+    }
+}
+
+/// Returns the ordered list of headless-capable Chromium-family browser binary candidates
+/// checked on `os` (direct executable paths only, zero shell lookup).
+pub fn probe_browser_candidates(os: x0x_app_store.wasm_policy.HostOs) -> Vec<str> {
+    match os {
+        .MacOs => [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+        ]
+        .Linux => [
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/brave-browser",
+            "/usr/bin/microsoft-edge",
+            "/snap/bin/chromium",
+        ]
+        .Windows => [
+            "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+            "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+            "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+            "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+        ]
+    }
+}
+
+/// Discovers a real probeable headless Chromium-family browser binary on `os`, checking
+/// canonical install locations first and (on Linux) searching `path_env` if provided.
+pub fn find_probe_browser_with_path(
+    os: x0x_app_store.wasm_policy.HostOs,
+    path_env: str,
+) -> Option<str> needs { std.sys.Fs } {
+    for cand in probe_browser_candidates(os) {
+        if is_regular_file_stat(cand.clone()) {
+            return .Some(cand.clone())
+        }
+    }
+    if os == .Linux && !path_env.is_empty() {
+        let linux_names: Vec<str> = [
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "brave-browser",
+            "microsoft-edge",
+        ]
+        for name in linux_names {
+            if x0x_base.daemon.locate_binary_in(.Linux, name, "", path_env) is .Some(found) {
+                return .Some(move found)
+            }
+        }
+    }
+    .None
+}
+
+/// Discovers a real probeable headless Chromium-family browser binary on `os`.
+pub fn find_probe_browser(os: x0x_app_store.wasm_policy.HostOs) -> Option<str> needs { std.sys.Fs } {
+    find_probe_browser_with_path(os, "")
+}
+
+priv fn parse_flag_01(val: str) -> Option<bool> {
+    if val == "1" {
+        .Some(true)
+    } else if val == "0" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Strictly parses the `/report?t=<token>&sec=0|1&dist=0|1&iso=0|1&sop=0|1` query string
+/// emitted by the live isolation probe. Rejects missing, duplicate, mismatched-token, or
+/// malformed parameters (fail-closed -> `.None`).
+pub fn parse_isolation_probe_report_query(
+    query: str,
+    expected_token: str,
+) -> Option<LocalhostIsolationObservation> {
+    if expected_token.is_empty() || query.is_empty() {
+        return .None
+    }
+    let seen_t = false
+    let tok_ok = false
+    let sec_opt: Option<bool> = .None
+    let dist_opt: Option<bool> = .None
+    let iso_opt: Option<bool> = .None
+    let sop_opt: Option<bool> = .None
+
+    let start: u64 = 0u64
+    for i in 0u64..=query.len() {
+        let at_end = i == query.len()
+        if at_end || query.byte(i) == '&' {
+            if i == start {
+                return .None
+            }
+            let part_v: view str = query[start..i]
+            let part = "$part_v"
+            let eq_idx = match try part.find("=") {
+                .Ok(idx) => idx
+                .Err(_) => return .None
+            }
+            let k_v: view str = part[0..eq_idx]
+            let v_v: view str = part[(eq_idx + 1u64)..part.len()]
+            let k = "$k_v"
+            let v = "$v_v"
+            if k == "t" {
+                if seen_t { return .None }
+                seen_t = true
+                tok_ok = v == expected_token
+            } else if k == "sec" {
+                if sec_opt.is_some() { return .None }
+                sec_opt = parse_flag_01(v)
+                if sec_opt.is_none() { return .None }
+            } else if k == "dist" {
+                if dist_opt.is_some() { return .None }
+                dist_opt = parse_flag_01(v)
+                if dist_opt.is_none() { return .None }
+            } else if k == "iso" {
+                if iso_opt.is_some() { return .None }
+                iso_opt = parse_flag_01(v)
+                if iso_opt.is_none() { return .None }
+            } else if k == "sop" {
+                if sop_opt.is_some() { return .None }
+                sop_opt = parse_flag_01(v)
+                if sop_opt.is_none() { return .None }
+            } else {
+                return .None
+            }
+            start = i + 1u64
+        }
+    }
+
+    if !seen_t || !tok_ok {
+        return .None
+    }
+    match (sec_opt, dist_opt, iso_opt, sop_opt) {
+        (.Some(sec), .Some(dist), .Some(iso), .Some(sop)) => .Some(LocalhostIsolationObservation {
+            probe_completed: true
+            timed_out: false
+            both_secure_context: sec
+            distinct_origins_reported: dist
+            storage_isolated: iso
+            cross_origin_read_blocked: sop
+        })
+        _ => .None
+    }
+}
+
+priv fn query_matches_exact_token(query: str, expected_token: str) -> bool {
+    !expected_token.is_empty() && query == "t=$expected_token"
+}
+
+priv fn build_probe_a_html(origin_a: str, origin_b: str, token: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(1536u64)
+    b.push_str("<!doctype html><html><head><title>x0x-probe-a</title></head><body><script>\n")
+    b.push_str("(function(){\n")
+    b.push_str("  var oa = '$origin_a', ob = '$origin_b', tok = '$token';\n")
+    b.push_str("  var wroteA = false;\n")
+    b.push_str("  try { localStorage.setItem('x0x_iso_a', 'A_' + tok); wroteA = (localStorage.getItem('x0x_iso_a') === 'A_' + tok); } catch(e) {}\n")
+    b.push_str("  var fetchP = fetch(ob + '/secret?t=' + tok, { mode: 'cors' }).then(function(){ return false; }, function(){ return true; });\n")
+    b.push_str("  var fr = document.createElement('iframe');\n")
+    b.push_str("  window.addEventListener('message', function(ev) {\n")
+    b.push_str("    if (ev.origin !== ob || !ev.data || ev.data.t !== tok) return;\n")
+    b.push_str("    fetchP.then(function(fetchBlocked) {\n")
+    b.push_str("      var domBlockedInA = false;\n")
+    b.push_str("      try { void fr.contentWindow.document.title; } catch(e) { domBlockedInA = true; }\n")
+    b.push_str("      var sawBInA = true, stillHasA = false;\n")
+    b.push_str("      try { sawBInA = (localStorage.getItem('x0x_iso_b') !== null); stillHasA = (localStorage.getItem('x0x_iso_a') === 'A_' + tok); } catch(e) {}\n")
+    b.push_str("      var d = ev.data;\n")
+    b.push_str("      var sec = (window.isSecureContext === true) && (d.secB === true);\n")
+    b.push_str("      var dist = (window.origin === oa) && (d.origB === ob) && (ev.origin === ob) && (window.origin !== d.origB);\n")
+    b.push_str("      var iso = wroteA && stillHasA && (d.wroteB === true) && (d.sawAInB === false) && (sawBInA === false);\n")
+    b.push_str("      var sop = fetchBlocked && domBlockedInA && (d.domBlockedInB === true);\n")
+    b.push_str("      fetch('/report?t=' + tok + '&sec=' + (sec?1:0) + '&dist=' + (dist?1:0) + '&iso=' + (iso?1:0) + '&sop=' + (sop?1:0));\n")
+    b.push_str("    });\n")
+    b.push_str("  });\n")
+    b.push_str("  fr.src = ob + '/probe-b?t=' + tok;\n")
+    b.push_str("  document.body.appendChild(fr);\n")
+    b.push_str("})();\n")
+    b.push_str("</script></body></html>\n")
+    try { b.to_str()? } catch { _ => "" }
+}
+
+priv fn build_probe_b_html(origin_a: str, token: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(768u64)
+    b.push_str("<!doctype html><html><head><title>x0x-probe-b</title></head><body><script>\n")
+    b.push_str("(function(){\n")
+    b.push_str("  var oa = '$origin_a', tok = '$token';\n")
+    b.push_str("  var sawAInB = true, wroteB = false;\n")
+    b.push_str("  try { sawAInB = (localStorage.getItem('x0x_iso_a') !== null); localStorage.setItem('x0x_iso_b', 'B_' + tok); wroteB = (localStorage.getItem('x0x_iso_b') === 'B_' + tok); } catch(e) {}\n")
+    b.push_str("  var domBlockedInB = false;\n")
+    b.push_str("  try { void window.parent.document.title; } catch(e) { domBlockedInB = true; }\n")
+    b.push_str("  window.parent.postMessage({ t: tok, secB: window.isSecureContext === true, origB: window.origin, sawAInB: sawAInB, wroteB: wroteB, domBlockedInB: domBlockedInB }, oa);\n")
+    b.push_str("})();\n")
+    b.push_str("</script></body></html>\n")
+    try { b.to_str()? } catch { _ => "" }
+}
+
+priv fn env_lookup_br(os: std.os.Os, env_vars: Vec<(str, str)>, key: str) -> Option<str> {
+    for pair in env_vars {
+        let (ek, ev) = pair
+        let matched = if os == .Windows { ascii_upper_eq_br(ek, key) } else { ek == key }
+        if matched && !ev.trim().is_empty() {
+            return .Some(ev.clone())
+        }
+    }
+    .None
+}
+
+priv fn build_probe_browser_env(os: std.os.Os, env_vars: Vec<(str, str)>) -> Option<Vec<str>> {
+    if env_vars.is_empty() {
+        return .None
+    }
+    let allowlist: Vec<str> = [
+        "PATH",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "USER",
+        "LOGNAME",
+        "HOME",
+    ]
+    if os == .Windows {
+        allowlist.push("USERPROFILE")
+        allowlist.push("SYSTEMROOT")
+        allowlist.push("WINDIR")
+        allowlist.push("LOCALAPPDATA")
+        allowlist.push("APPDATA")
+    } else if os == .Linux {
+        allowlist.push("XDG_RUNTIME_DIR")
+        allowlist.push("DISPLAY")
+        allowlist.push("WAYLAND_DISPLAY")
+        allowlist.push("DBUS_SESSION_BUS_ADDRESS")
+    }
+    let out: Vec<str> = []
+    for key in allowlist {
+        if env_lookup_br(os, env_vars.clone(), key.clone()) is .Some(val) {
+            out.push("$key=$val")
+        }
+    }
+    .Some(move out)
+}
+
+priv fn pick_probe_temp_root(os: std.os.Os, env_vars: Vec<(str, str)>) -> str {
+    if env_lookup_br(os, env_vars.clone(), "TMPDIR") is .Some(d) { return d }
+    if env_lookup_br(os, env_vars.clone(), "TEMP") is .Some(d) { return d }
+    if env_lookup_br(os, env_vars, "TMP") is .Some(d) { return d }
+    if os == .Windows { "C:\\Windows\\Temp" } else { "/tmp" }
+}
+
+priv fn allocate_probe_profile_dir(
+    os: std.os.Os,
+    env_vars: Vec<(str, str)>,
+    token: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let root = pick_probe_temp_root(os, env_vars)
+    let (pid_i, seed) = std.sys.Fs.temp_seed("x0x-iso")
+    let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+    let tok_len = std.num.min(token.len(), 12u64)
+    let tok_v: view str = token[0..tok_len]
+    let dir = std.path.join(root, "x0x-iso-probe-$pid_u-$seed-$tok_v")
+    match try std.sys.Fs.make_dir_all(dir.clone()) {
+        .Ok(()) => .Some(move dir)
+        .Err(_) => .None
+    }
+}
+
+priv fn bind_probe_loopback() -> Option<(std.os.Fd, Option<std.os.Fd>, u16)> needs { std.sys.Net } {
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true
+        reuse_port: false
+        backlog: 128
+    }
+    let v4_fd = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts) {
+        .Ok(fd) => fd
+        .Err(_) => return .None
+    }
+    let port = match try std.sys.Net.local_port(v4_fd) {
+        .Ok(p) => p
+        .Err(_) => {
+            std.sys.Net.close_quiet(move v4_fd)
+            return .None
+        }
+    }
+    if port == 0u16 {
+        std.sys.Net.close_quiet(move v4_fd)
+        return .None
+    }
+    if (try std.sys.Net.set_nonblocking(v4_fd, true)).is_err() {
+        std.sys.Net.close_quiet(move v4_fd)
+        return .None
+    }
+    let v6_fd: Option<std.os.Fd> = match try std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(port), opts) {
+        .Ok(fd6) => {
+            if (try std.sys.Net.set_nonblocking(fd6, true)).is_ok() {
+                .Some(move fd6)
+            } else {
+                std.sys.Net.close_quiet(move fd6)
+                .None
+            }
+        }
+        .Err(_) => .None
+    }
+    .Some((move v4_fd, move v6_fd, port))
+}
+
+priv fn close_probe_listeners(move v4_fd: std.os.Fd, move v6_fd: Option<std.os.Fd>) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move v4_fd)
+    match move v6_fd {
+        .Some(v6) => std.sys.Net.close_quiet(move v6)
+        .None => {}
+    }
+}
+
+priv fn find_header_end_br(data: [u8]) -> Option<u64> {
+    if data.len < 4u64 { return .None }
+    let i: u64 = 0u64
+    while i + 3u64 < data.len {
+        if data[i] == '\r' && data[i + 1u64] == '\n' && data[i + 2u64] == '\r' && data[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_crlf_br(data: [u8], from: u64) -> Option<u64> {
+    if from + 1u64 >= data.len { return .None }
+    let i = from
+    while i + 1u64 < data.len {
+        if data[i] == '\r' && data[i + 1u64] == '\n' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn slice_ascii_br(data: [u8], start: u64, end: u64) -> Option<str> {
+    for i in start..end {
+        if data[i] >= 0x80u8 || data[i] == 0u8 { return .None }
+    }
+    let sl: [u8] = data[start..end]
+    try std.bytes.to_str(sl)
+}
+
+priv fn send_all_probe_response(
+    fd: std.os.Fd,
+    data: Vec<u8>,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if data.is_empty() { return }
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data.view_of())
+    let sent: u64 = 0u64
+    let now0 = std.sys.Clock.now()
+    let write_deadline = std.num.min(deadline_ns, now0 + PROBE_CLIENT_WRITE_TIMEOUT_NS)
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p
+        .Err(_) => return
+    }
+    let reg_ok = (try std.sys.Poll.register_fd(mut poller, fd.borrow(), PROBE_TOKEN_CLIENT, std.sys.Interest.of(.Writable))).is_ok()
+    let events: Vec<std.sys.PollEvent> = []
+    while sent < tx.len() {
+        match try std.sys.Net.send_from(fd, tx, sent) {
+            .Ok(0u64) => break
+            .Ok(n) => { sent += n }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now = std.sys.Clock.now()
+                if now >= write_deadline || !reg_ok { break }
+                let rem = std.num.min(write_deadline - now, 25_000_000u64)
+                let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(rem))
+            }
+            .Err(_) => break
+        }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+priv fn format_probe_http_response(
+    status: u16,
+    reason: str,
+    content_type: str,
+    extra_headers: str,
+    body: str,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64 + body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason)
+    if !content_type.is_empty() {
+        out.push_str("\r\nContent-Type: ")
+        out.push_str(content_type)
+    }
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nCache-Control: no-store")
+    if !extra_headers.is_empty() {
+        out.push_str("\r\n")
+        out.push_str(extra_headers)
+    }
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    if !body.is_empty() {
+        out.push_str(body)
+    }
+    out.into_vec()
+}
+
+priv fn handle_probe_request(
+    raw_head: [u8],
+    host_a: str,
+    host_b: str,
+    origin_a: str,
+    origin_b: str,
+    token: str,
+) -> (Vec<u8>, Option<LocalhostIsolationObservation>) {
+    let req_end = match find_crlf_br(raw_head, 0u64) {
+        .Some(pos) => pos
+        .None => return (format_probe_http_response(400u16, "Bad Request", "text/plain", "", ""), .None)
+    }
+    let req_line = match slice_ascii_br(raw_head, 0u64, req_end) {
+        .Some(s) => s
+        .None => return (format_probe_http_response(400u16, "Bad Request", "text/plain", "", ""), .None)
+    }
+    let sp1: Option<u64> = .None
+    let sp2: Option<u64> = .None
+    for i in 0..req_line.len() {
+        if req_line.byte(i) == ' ' {
+            if sp1.is_none() {
+                sp1 = .Some(i)
+            } else if sp2.is_none() {
+                sp2 = .Some(i)
+            } else {
+                return (format_probe_http_response(400u16, "Bad Request", "text/plain", "", ""), .None)
+            }
+        }
+    }
+    let (s1, s2) = match (sp1, sp2) {
+        (.Some(a), .Some(b)) => (a, b)
+        _ => return (format_probe_http_response(400u16, "Bad Request", "text/plain", "", ""), .None)
+    }
+    let method_v: view str = req_line[0..s1]
+    let target_v: view str = req_line[(s1 + 1u64)..s2]
+    let method = "$method_v"
+    let target = "$target_v"
+
+    if method != "GET" {
+        return (format_probe_http_response(405u16, "Method Not Allowed", "text/plain", "", ""), .None)
+    }
+
+    let host_count: u64 = 0u64
+    let host_val = ""
+    let pos = req_end + 2u64
+    while pos < raw_head.len {
+        let line_end = match find_crlf_br(raw_head, pos) {
+            .Some(p) => p
+            .None => break
+        }
+        if line_end == pos { break }
+        let colon_opt: Option<u64> = .None
+        for i in pos..line_end {
+            if raw_head[i] == ':' {
+                colon_opt = .Some(i)
+                break
+            }
+        }
+        if colon_opt is .Some(colon) {
+            if slice_ascii_br(raw_head, pos, colon) is .Some(name_raw) {
+                if ascii_to_lower_br(name_raw) == "host" {
+                    if slice_ascii_br(raw_head, colon + 1u64, line_end) is .Some(val_raw) {
+                        host_count += 1u64
+                        host_val = ascii_to_lower_br(trim_ows_br(val_raw))
+                    }
+                }
+            }
+        }
+        pos = line_end + 2u64
+    }
+
+    if host_count != 1u64 || (host_val != host_a && host_val != host_b) {
+        return (format_probe_http_response(421u16, "Misdirected Request", "text/plain", "", ""), .None)
+    }
+
+    // Split target into path and query (ignoring any fragment).
+    let frag_end = match try target.find("#") {
+        .Ok(idx) => idx
+        .Err(_) => target.len()
+    }
+    let no_frag_v: view str = target[0..frag_end]
+    let no_frag = "$no_frag_v"
+    let (path, query): (str, str) = match try no_frag.find("?") {
+        .Ok(qidx) => {
+            let p_v: view str = no_frag[0..qidx]
+            let q_v: view str = no_frag[(qidx + 1u64)..no_frag.len()]
+            ("$p_v", "$q_v")
+        }
+        .Err(_) => (move no_frag, "")
+    }
+
+    if host_val == host_a && path == "/probe-a" && query_matches_exact_token(query.clone(), token.clone()) {
+        let html = build_probe_a_html(origin_a, origin_b, token)
+        return (format_probe_http_response(200u16, "OK", "text/html; charset=utf-8", "", html), .None)
+    }
+    if host_val == host_b && path == "/probe-b" && query_matches_exact_token(query.clone(), token.clone()) {
+        let html = build_probe_b_html(origin_a, token)
+        return (format_probe_http_response(200u16, "OK", "text/html; charset=utf-8", "", html), .None)
+    }
+    if host_val == host_b && path == "/secret" && query_matches_exact_token(query.clone(), token.clone()) {
+        // Deliberately NO Access-Control-Allow-Origin header; CORP same-origin enforces SOP block.
+        return (
+            format_probe_http_response(
+                200u16,
+                "OK",
+                "text/plain; charset=utf-8",
+                "Cross-Origin-Resource-Policy: same-origin",
+                "x0x-secret-origin-b",
+            ),
+            .None,
+        )
+    }
+    if host_val == host_a && path == "/report" {
+        if parse_isolation_probe_report_query(query, token) is .Some(obs) {
+            return (format_probe_http_response(204u16, "No Content", "", "", ""), .Some(obs))
+        }
+        return (format_probe_http_response(400u16, "Bad Request", "text/plain", "", ""), .None)
+    }
+
+    (format_probe_http_response(404u16, "Not Found", "text/plain", "", ""), .None)
+}
+
+priv fn handle_probe_client(
+    move cfd: std.os.Fd,
+    host_a: str,
+    host_b: str,
+    origin_a: str,
+    origin_b: str,
+    token: str,
+    overall_deadline_ns: u64,
+) -> Option<LocalhostIsolationObservation> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(cfd, true)
+    let req_buf = std.bytes.Bytes.with_capacity(512u64)
+    let now0 = std.sys.Clock.now()
+    let read_deadline = std.num.min(overall_deadline_ns, now0 + PROBE_CLIENT_READ_TIMEOUT_NS)
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p
+        .Err(_) => {
+            std.sys.Net.close_quiet(move cfd)
+            return .None
+        }
+    }
+    let reg_ok = (try std.sys.Poll.register_fd(mut poller, cfd.borrow(), PROBE_TOKEN_CLIENT, std.sys.Interest.of(.Readable))).is_ok()
+    let events: Vec<std.sys.PollEvent> = []
+    let head_end: Option<u64> = .None
+
+    loop {
+        if std.sys.Clock.now() >= read_deadline { break }
+        let cap_left = (PROBE_MAX_HEAD_BYTES + 1u64) - req_buf.len()
+        match try std.sys.Net.recv_upto(cfd, mut req_buf, cap_left) {
+            .Ok(0u64) => break
+            .Ok(_) => {
+                if find_header_end_br(req_buf.view_of()) is .Some(end_pos) {
+                    if end_pos <= PROBE_MAX_HEAD_BYTES {
+                        head_end = .Some(end_pos)
+                    }
+                    break
+                }
+                if req_buf.len() > PROBE_MAX_HEAD_BYTES { break }
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now = std.sys.Clock.now()
+                if now >= read_deadline || !reg_ok { break }
+                let rem = std.num.min(read_deadline - now, 20_000_000u64)
+                let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(rem))
+            }
+            .Err(_) => break
+        }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+
+    let obs_out: Option<LocalhostIsolationObservation> = .None
+    if head_end is .Some(end_pos) {
+        let head_slice: [u8] = req_buf.view_of()[0..end_pos]
+        let (wire, obs) = handle_probe_request(head_slice, host_a, host_b, origin_a, origin_b, token)
+        send_all_probe_response(cfd, wire, overall_deadline_ns)
+        let _ = try std.sys.Net.shutdown_write(cfd)
+        obs_out = obs
+    }
+    std.sys.Net.close_quiet(move cfd)
+    obs_out
+}
+
+priv fn drain_probe_accepts(
+    listener: std.os.Fd,
+    host_a: str,
+    host_b: str,
+    origin_a: str,
+    origin_b: str,
+    token: str,
+    overall_deadline_ns: u64,
+) -> Option<LocalhostIsolationObservation> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        if std.sys.Clock.now() >= overall_deadline_ns {
+            return .None
+        }
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(cfd) => {
+                if handle_probe_client(move cfd, host_a.clone(), host_b.clone(), origin_a.clone(), origin_b.clone(), token.clone(), overall_deadline_ns) is .Some(obs) {
+                    return .Some(obs)
+                }
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => return .None
+            .Err(_) => return .None
+        }
+    }
+}
+
+/// Runs the live `*.localhost` isolation probe against an explicit optional browser binary
+/// with an optional captured environment snapshot (never leaking `X0X_*` or secrets).
+///
+/// - If `browser_bin` is `.None` or does not exist as a regular file, fails closed immediately
+///   (`probe_completed: false, timed_out: false` -> `BrowserIsolationResult.Unknown`).
+/// - Always kills/reaps the headless browser process group and deletes the temporary profile dir.
+pub fn run_localhost_isolation_probe_with_env(
+    browser_bin: Option<str>,
+    env_vars: Vec<(str, str)>,
+    timeout_ms: u64,
+) -> LocalhostIsolationObservation needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let bin = match browser_bin {
+        .Some(b) => b.clone()
+        .None => return incomplete_isolation_observation(false)
+    }
+    if !is_regular_file_stat(bin.clone()) {
+        return incomplete_isolation_observation(false)
+    }
+    if timeout_ms == 0u64 {
+        return incomplete_isolation_observation(true)
+    }
+
+    let rand_raw = match try std.sys.Random.bytes(16u64) {
+        .Ok(r) => r
+        .Err(_) => return incomplete_isolation_observation(false)
+    }
+    let token = encode_lower_hex_br(rand_raw.view_of())
+    if token.len() != 32u64 {
+        return incomplete_isolation_observation(false)
+    }
+
+    let bound_opt = bind_probe_loopback()
+    let (v4_fd, v6_fd, port) = match move bound_opt {
+        .Some((a, b, p)) => (move a, move b, p)
+        .None => return incomplete_isolation_observation(false)
+    }
+
+    let (origin_a_slash, origin_b_slash) = match try make_isolation_probe_urls(port) {
+        .Ok(pair) => pair
+        .Err(_) => {
+            close_probe_listeners(move v4_fd, move v6_fd)
+            return incomplete_isolation_observation(false)
+        }
+    }
+    // Strip trailing '/' -> canonical `window.origin` strings.
+    let oa_v: view str = origin_a_slash[0..(origin_a_slash.len() - 1u64)]
+    let ob_v: view str = origin_b_slash[0..(origin_b_slash.len() - 1u64)]
+    let origin_a = "$oa_v"
+    let origin_b = "$ob_v"
+    // Strip leading "http://" -> canonical `Host` header strings (`<b32>.localhost:<port>`).
+    let ha_v: view str = origin_a[7u64..origin_a.len()]
+    let hb_v: view str = origin_b[7u64..origin_b.len()]
+    let host_a = "$ha_v"
+    let host_b = "$hb_v"
+
+    let cur_os = std.os.target()
+    let profile_dir = match allocate_probe_profile_dir(cur_os, env_vars.clone(), token.clone()) {
+        .Some(d) => d
+        .None => {
+            close_probe_listeners(move v4_fd, move v6_fd)
+            return incomplete_isolation_observation(false)
+        }
+    }
+
+    let probe_url = "${origin_a_slash}probe-a?t=$token"
+    let browser_args: Vec<str> = [
+        "--headless=new",
+        "--user-data-dir=$profile_dir",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-gpu",
+        "--disable-extensions",
+        "--disable-sync",
+        "--disable-background-networking",
+        "--disable-default-apps",
+        "--mute-audio",
+        "--no-pings",
+        "--disable-component-update",
+        move probe_url,
+    ]
+    let child_env = build_probe_browser_env(cur_os, env_vars)
+    let cmd = std.sys.Command {
+        program: move bin
+        args: move browser_args
+        cwd: ""
+        env: move child_env
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 0u64
+        raw_win_args: .None
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+    let browser_child = match try std.sys.spawn_io(cmd, spawn_opts) {
+        .Ok(c) => c
+        .Err(_) => {
+            close_probe_listeners(move v4_fd, move v6_fd)
+            let _ = try std.sys.Fs.remove_tree(profile_dir)
+            return incomplete_isolation_observation(false)
+        }
+    }
+
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p
+        .Err(_) => {
+            (move browser_child).abort()
+            close_probe_listeners(move v4_fd, move v6_fd)
+            let _ = try std.sys.Fs.remove_tree(profile_dir)
+            return incomplete_isolation_observation(false)
+        }
+    }
+    let _ = try std.sys.Poll.register_fd(mut poller, v4_fd.borrow(), PROBE_TOKEN_V4, std.sys.Interest.of(.Readable))
+    if v6_fd is .Some(v6_ref) {
+        let _ = try std.sys.Poll.register_fd(mut poller, v6_ref.borrow(), PROBE_TOKEN_V6, std.sys.Interest.of(.Readable))
+    }
+
+    let deadline_ns = std.sys.Clock.now() + (timeout_ms * 1_000_000u64)
+    let events: Vec<std.sys.PollEvent> = []
+    let result_obs: Option<LocalhostIsolationObservation> = .None
+    let timed_out = false
+    let browser_exited = false
+
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            timed_out = true
+            break
+        }
+        let rem_ns = std.num.min(deadline_ns - now, PROBE_POLL_SLICE_NS)
+        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns))
+
+        for ev in events {
+            if ev.token == PROBE_TOKEN_V4 {
+                if drain_probe_accepts(v4_fd, host_a.clone(), host_b.clone(), origin_a.clone(), origin_b.clone(), token.clone(), deadline_ns) is .Some(obs) {
+                    result_obs = .Some(obs)
+                    break
+                }
+            } else if ev.token == PROBE_TOKEN_V6 {
+                if v6_fd is .Some(v6_ref) {
+                    if drain_probe_accepts(v6_ref, host_a.clone(), host_b.clone(), origin_a.clone(), origin_b.clone(), token.clone(), deadline_ns) is .Some(obs) {
+                        result_obs = .Some(obs)
+                        break
+                    }
+                }
+            }
+        }
+        if result_obs.is_some() { break }
+
+        // If the headless browser exited early before reporting, drain any queued sockets once and exit.
+        if (try browser_child.try_wait()) is .Ok(.Some(_)) {
+            browser_exited = true
+            if drain_probe_accepts(v4_fd, host_a.clone(), host_b.clone(), origin_a.clone(), origin_b.clone(), token.clone(), deadline_ns) is .Some(obs) {
+                result_obs = .Some(obs)
+            } else if v6_fd is .Some(v6_ref) {
+                if drain_probe_accepts(v6_ref, host_a.clone(), host_b.clone(), origin_a.clone(), origin_b.clone(), token.clone(), deadline_ns) is .Some(obs) {
+                    result_obs = .Some(obs)
+                }
+            }
+            break
+        }
+    }
+
+    let _ = try std.sys.Poll.close(mut poller)
+    close_probe_listeners(move v4_fd, move v6_fd)
+    if browser_exited {
+        let _ = try (move browser_child).close_exit()
+    } else {
+        (move browser_child).abort()
+    }
+    let _ = try std.sys.Fs.remove_tree(profile_dir)
+
+    match result_obs {
+        .Some(obs) => obs
+        .None => incomplete_isolation_observation(timed_out)
+    }
+}
+
+/// Testable entrypoint running the live `*.localhost` isolation probe with an explicit
+/// optional browser binary path.
+pub fn run_localhost_isolation_probe_with_browser(
+    browser_bin: Option<str>,
+    timeout_ms: u64,
+) -> LocalhostIsolationObservation needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    run_localhost_isolation_probe_with_env(browser_bin.clone(), [], timeout_ms)
+}
+
+/// Discovers a probeable headless browser on `os` and runs the live `*.localhost` isolation
+/// probe with a bounded `timeout_ms`.
+pub fn run_localhost_isolation_probe(
+    os: x0x_app_store.wasm_policy.HostOs,
+    timeout_ms: u64,
+) -> LocalhostIsolationObservation needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let browser = find_probe_browser(os)
+    run_localhost_isolation_probe_with_browser(browser, timeout_ms)
+}
+
+/// Worker-safe entrypoint taking an already-captured environment snapshot (used inside `fork`
+/// tasks so `PATH`/`TMPDIR`/`DISPLAY` are available without `std.sys.Env`, and secrets are
+/// never forwarded to the browser child).
+pub fn probe_browser_isolation_with_env(
+    os: x0x_app_store.wasm_policy.HostOs,
+    env_vars: Vec<(str, str)>,
+) -> x0x_app_store.wasm_policy.BrowserIsolationResult needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let path_env = env_lookup_br(std_os_from_host_os(os), env_vars.clone(), "PATH") ?? ""
+    let browser = find_probe_browser_with_path(os, path_env)
+    let obs = run_localhost_isolation_probe_with_env(browser, env_vars, DEFAULT_ISOLATION_PROBE_TIMEOUT_MS)
+    evaluate_isolation_probe(obs)
+}
+
+/// Runs the live `*.localhost` browser isolation probe for `os` and maps the observation
+/// fail-closed into `wasm_policy.BrowserIsolationResult`.
+pub fn probe_browser_isolation(
+    os: x0x_app_store.wasm_policy.HostOs,
+) -> x0x_app_store.wasm_policy.BrowserIsolationResult needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    evaluate_isolation_probe(run_localhost_isolation_probe(os, DEFAULT_ISOLATION_PROBE_TIMEOUT_MS))
 }

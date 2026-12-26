@@ -28,6 +28,7 @@ const POLL_SLICE_NS: u64 = 40_000_000u64 // 40 ms
 const SERVER_GRACEFUL_SHUTDOWN_MS: u64 = 1_500
 const HOST_GRACEFUL_SHUTDOWN_MS: u64 = 1_000
 const MAX_DIAG_STDERR_BYTES: u64 = 4_096
+const MAX_HOST_STDOUT_LINE_BYTES: u64 = 4_096
 
 @derive(Copy, Eq, Show)
 pub enum WasmHostMode {
@@ -933,9 +934,70 @@ priv fn drain_stderr_bounded(
     }
 }
 
-priv fn drain_stdout_discard(mut child: std.sys.IoChild, wait_ns: u64) {
+priv fn scan_host_stdout_chunk(
+    chunk: [u8],
+    host_pid: u64,
+    mut line_buf: std.bytes.Bytes,
+    mut line_overflow: bool,
+    mut last_web_pid: u64,
+) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in 0..chunk.len {
+        let b = chunk[i]
+        if b == '\n' {
+            if !line_overflow {
+                let bytes = line_buf.view_of()
+                let end = bytes.len
+                if end > 0u64 && bytes[end - 1u64] == '\r' {
+                    end -= 1u64
+                }
+                if end > 0u64 {
+                    let line_slice: [u8] = bytes[0..end]
+                    if (try std.bytes.to_str(line_slice)) is .Ok(line) {
+                        if x0x_app_store.wasm_host.parse_host_web_pid_line(line) is .Some(web_pid) {
+                            if web_pid > 0u64 && web_pid != host_pid && web_pid != last_web_pid {
+                                last_web_pid = web_pid
+                                found.push(web_pid)
+                            }
+                        }
+                    }
+                }
+            }
+            line_buf.clear()
+            line_overflow = false
+        } else if !line_overflow {
+            if line_buf.len() < MAX_HOST_STDOUT_LINE_BYTES {
+                line_buf.push_byte(b)
+            } else {
+                line_overflow = true
+                line_buf.clear()
+            }
+        }
+    }
+    move found
+}
+
+priv fn drain_host_stdout_scan_web_pid(
+    mut child: std.sys.IoChild,
+    wait_ns: u64,
+    host_pid: u64,
+    mut line_buf: std.bytes.Bytes,
+    mut line_overflow: bool,
+    mut last_web_pid: u64,
+) -> Vec<u64> {
     let tmp = std.bytes.Bytes.new()
-    let _ = try child.read_stdout_within(mut tmp, wait_ns)
+    let n = try { child.read_stdout_within(mut tmp, wait_ns)? } catch { _ => 0u64 }
+    if n > 0u64 {
+        scan_host_stdout_chunk(
+            tmp.view_of(),
+            host_pid,
+            mut line_buf,
+            mut line_overflow,
+            mut last_web_pid,
+        )
+    } else {
+        []
+    }
 }
 
 priv fn can_reload_for_outcome(outcome: WasmSessionOutcome) -> bool {
@@ -998,9 +1060,9 @@ priv fn verify_wasm_acknowledgement(
     }
 }
 
-/// Executes a `wasm-web` launch with explicit `WasmHostFacts` (used by `execute_wasm_launch`
-/// after probing the host, and by cross-platform tests to exercise deterministic host-plan paths).
-pub fn execute_wasm_launch_with_host_facts_and_env(
+/// Executes a `wasm-web` launch with explicit `WasmHostFacts`, stripped env snapshot,
+/// and an optional live WebContent renderer PID callback (`on_renderer_pid`).
+pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
     app: x0x_app_store.catalog.AppListing,
     live_mode: bool,
     trust_complete: bool,
@@ -1018,6 +1080,7 @@ pub fn execute_wasm_launch_with_host_facts_and_env(
     stripped_env: Vec<(str, str)>,
     should_abort: () -> bool,
     on_running: (str, u64) -> (),
+    on_renderer_pid: u64 -> (),
 ) -> WasmSessionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WasmLaunchError } {
     let prepared = match check_wasm_launch_gate(
         app,
@@ -1200,6 +1263,9 @@ pub fn execute_wasm_launch_with_host_facts_and_env(
             let host_pid = host_child.pid().to_u64()
             on_running(origin_url.clone(), host_pid)
 
+            let host_stdout_line = std.bytes.Bytes.with_capacity(256u64)
+            let host_stdout_overflow = false
+            let last_web_pid: u64 = 0u64
             let host_stderr = std.bytes.Bytes.new()
             let stopped_by_user = false
             let exit_opt: Option<std.sys.Exit> = .None
@@ -1209,7 +1275,16 @@ pub fn execute_wasm_launch_with_host_facts_and_env(
                     stopped_by_user = true
                     break
                 }
-                drain_stdout_discard(mut host_child, 2_000_000u64)
+                for web_pid in drain_host_stdout_scan_web_pid(
+                    mut host_child,
+                    2_000_000u64,
+                    host_pid,
+                    mut host_stdout_line,
+                    mut host_stdout_overflow,
+                    mut last_web_pid,
+                ) {
+                    on_renderer_pid(web_pid)
+                }
                 drain_stderr_bounded(mut host_child, mut host_stderr, 2_000_000u64)
                 if should_abort() {
                     stopped_by_user = true
@@ -1218,6 +1293,16 @@ pub fn execute_wasm_launch_with_host_facts_and_env(
                 match try host_child.wait_within(POLL_SLICE_NS) {
                     .Ok(.Some(ex)) => {
                         exit_opt = .Some(ex)
+                        for web_pid in drain_host_stdout_scan_web_pid(
+                            mut host_child,
+                            20_000_000u64,
+                            host_pid,
+                            mut host_stdout_line,
+                            mut host_stdout_overflow,
+                            mut last_web_pid,
+                        ) {
+                            on_renderer_pid(web_pid)
+                        }
                         drain_stderr_bounded(mut host_child, mut host_stderr, 20_000_000u64)
                         break
                     }
@@ -1268,6 +1353,7 @@ pub fn execute_wasm_launch_with_host_facts_and_env(
                     if code == x0x_app_store.wasm_host.HOST_EXIT_RENDERER_CRASHED
                         || err_txt.contains("renderer crashed")
                         || err_txt.contains("X0X_WASM_ERR_RENDERER_CRASHED")
+                        || err_txt.contains("WASM_HOST_RENDERER_TERMINATED")
                     {
                         let msg = "WebView renderer process terminated unexpectedly. App Store remained safe; click Reload to restart."
                         (
@@ -1443,6 +1529,92 @@ pub fn execute_wasm_launch_with_host_facts_and_env(
     }
 }
 
+/// Executes a `wasm-web` launch with explicit `WasmHostFacts` and stripped env snapshot.
+pub fn execute_wasm_launch_with_host_facts_and_env(
+    app: x0x_app_store.catalog.AppListing,
+    live_mode: bool,
+    trust_complete: bool,
+    current_apps: Vec<x0x_app_store.catalog.AppListing>,
+    revoked_ids: Vec<str>,
+    data_dir: str,
+    host_target: str,
+    os: std.os.Os,
+    policy: x0x_app_store.launch.LaunchPolicy,
+    ack: x0x_app_store.launch.LaunchAcknowledgement,
+    options: WasmLaunchOptions,
+    host_facts: WasmHostFacts,
+    serve_helper_bin: str,
+    host_helper_bin: str,
+    stripped_env: Vec<(str, str)>,
+    should_abort: () -> bool,
+    on_running: (str, u64) -> (),
+) -> WasmSessionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WasmLaunchError } {
+    execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
+        app,
+        live_mode,
+        trust_complete,
+        current_apps,
+        revoked_ids,
+        data_dir,
+        host_target,
+        os,
+        policy,
+        ack,
+        options,
+        host_facts,
+        serve_helper_bin,
+        host_helper_bin,
+        stripped_env,
+        should_abort,
+        on_running,
+        { _ => {} },
+    )?
+}
+
+/// Executes a `wasm-web` launch with explicit `WasmHostFacts`, current process env,
+/// and a live WebContent renderer PID callback (`on_renderer_pid`).
+pub fn execute_wasm_launch_with_host_facts_and_renderer_cb(
+    app: x0x_app_store.catalog.AppListing,
+    live_mode: bool,
+    trust_complete: bool,
+    current_apps: Vec<x0x_app_store.catalog.AppListing>,
+    revoked_ids: Vec<str>,
+    data_dir: str,
+    host_target: str,
+    os: std.os.Os,
+    policy: x0x_app_store.launch.LaunchPolicy,
+    ack: x0x_app_store.launch.LaunchAcknowledgement,
+    options: WasmLaunchOptions,
+    host_facts: WasmHostFacts,
+    serve_helper_bin: str,
+    host_helper_bin: str,
+    should_abort: () -> bool,
+    on_running: (str, u64) -> (),
+    on_renderer_pid: u64 -> (),
+) -> WasmSessionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { WasmLaunchError } {
+    let env_vars = build_stripped_helper_env(os)
+    execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
+        app,
+        live_mode,
+        trust_complete,
+        current_apps,
+        revoked_ids,
+        data_dir,
+        host_target,
+        os,
+        policy,
+        ack,
+        options,
+        host_facts,
+        serve_helper_bin,
+        host_helper_bin,
+        env_vars,
+        should_abort,
+        on_running,
+        on_renderer_pid,
+    )?
+}
+
 /// Executes a `wasm-web` launch with explicit `WasmHostFacts` using the current process env.
 pub fn execute_wasm_launch_with_host_facts(
     app: x0x_app_store.catalog.AppListing,
@@ -1462,8 +1634,7 @@ pub fn execute_wasm_launch_with_host_facts(
     should_abort: () -> bool,
     on_running: (str, u64) -> (),
 ) -> WasmSessionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { WasmLaunchError } {
-    let env_vars = build_stripped_helper_env(os)
-    execute_wasm_launch_with_host_facts_and_env(
+    execute_wasm_launch_with_host_facts_and_renderer_cb(
         app,
         live_mode,
         trust_complete,
@@ -1478,9 +1649,9 @@ pub fn execute_wasm_launch_with_host_facts(
         host_facts,
         serve_helper_bin,
         host_helper_bin,
-        env_vars,
         should_abort,
         on_running,
+        { _ => {} },
     )?
 }
 
@@ -1526,6 +1697,48 @@ pub fn execute_wasm_launch_with_env(
     )?
 }
 
+/// Parent launch orchestrator entrypoint for v1.1 `wasm-web` apps with a live WebContent
+/// renderer PID callback (`on_renderer_pid`).
+pub fn execute_wasm_launch_with_renderer_cb(
+    app: x0x_app_store.catalog.AppListing,
+    live_mode: bool,
+    trust_complete: bool,
+    current_apps: Vec<x0x_app_store.catalog.AppListing>,
+    revoked_ids: Vec<str>,
+    data_dir: str,
+    host_target: str,
+    os: std.os.Os,
+    policy: x0x_app_store.launch.LaunchPolicy,
+    ack: x0x_app_store.launch.LaunchAcknowledgement,
+    options: WasmLaunchOptions,
+    serve_helper_bin: str,
+    host_helper_bin: str,
+    should_abort: () -> bool,
+    on_running: (str, u64) -> (),
+    on_renderer_pid: u64 -> (),
+) -> WasmSessionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, x0x_wasm_host.WasmHostFfi } fails { WasmLaunchError } {
+    let host_facts = probe_host_facts(os)
+    execute_wasm_launch_with_host_facts_and_renderer_cb(
+        app,
+        live_mode,
+        trust_complete,
+        current_apps,
+        revoked_ids,
+        data_dir,
+        host_target,
+        os,
+        policy,
+        ack,
+        options,
+        host_facts,
+        serve_helper_bin,
+        host_helper_bin,
+        should_abort,
+        on_running,
+        on_renderer_pid,
+    )?
+}
+
 /// Parent launch orchestrator entrypoint for v1.1 `wasm-web` apps.
 pub fn execute_wasm_launch(
     app: x0x_app_store.catalog.AppListing,
@@ -1544,8 +1757,7 @@ pub fn execute_wasm_launch(
     should_abort: () -> bool,
     on_running: (str, u64) -> (),
 ) -> WasmSessionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, x0x_wasm_host.WasmHostFfi } fails { WasmLaunchError } {
-    let env_vars = build_stripped_helper_env(os)
-    execute_wasm_launch_with_env(
+    execute_wasm_launch_with_renderer_cb(
         app,
         live_mode,
         trust_complete,
@@ -1559,8 +1771,8 @@ pub fn execute_wasm_launch(
         options,
         serve_helper_bin,
         host_helper_bin,
-        env_vars,
         should_abort,
         on_running,
+        { _ => {} },
     )?
 }
