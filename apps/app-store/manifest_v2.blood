@@ -276,10 +276,10 @@ priv fn str_after(s: str, start: u64) -> str {
 }
 
 /// Extracts host portion from an `https://` URL, rejecting userinfo (`@`), explicit non-443 port,
-/// fragment (`#`), and control/whitespace bytes.
+/// fragment (`#`), backslash (`\`), and control/whitespace bytes. Stops authority at earliest of `/` or `?`.
 priv fn https_host(url: str, allow_query: bool) -> Option<str> {
     if !url.starts_with("https://") { return .None }
-    if url.contains("#") || url.contains("@") { return .None }
+    if url.contains("#") || url.contains("@") || url.contains("\\") { return .None }
     if !allow_query && url.contains("?") { return .None }
     for i in 0..url.len() {
         let b = url.byte(i)
@@ -287,7 +287,14 @@ priv fn https_host(url: str, allow_query: bool) -> Option<str> {
     }
     let rest = str_after(url, 8)
     let slash: Option<u64> = try { .Some(rest.find("/")?) } catch { _ => .None }
-    let auth = match slash {
+    let query: Option<u64> = try { .Some(rest.find("?")?) } catch { _ => .None }
+    let end: Option<u64> = match (slash, query) {
+        (.Some(a), .Some(b)) => .Some(if a < b { a } else { b })
+        (.Some(a), .None) => .Some(a)
+        (.None, .Some(b)) => .Some(b)
+        (.None, .None) => .None
+    }
+    let auth = match end {
         .Some(idx) => {
             let hb = std.text.Builder.new()
             for i in 0..idx { hb.push_byte(rest.byte(i)) }
@@ -296,31 +303,65 @@ priv fn https_host(url: str, allow_query: bool) -> Option<str> {
         .None => rest
     }
     if auth.is_empty() || auth.contains(":") { return .None }
-    .Some(auth.lower())
+    let lower = auth.lower()
+    // Strip trailing dot(s) so `localhost.` / `0.0.0.0.` cannot bypass forbidden-host checks.
+    let trimmed_len = lower.len()
+    while trimmed_len > 0 && lower.byte(trimmed_len - 1) == 46u8 {
+        trimmed_len -= 1
+    }
+    if trimmed_len == 0 { return .None }
+    let clean = std.text.Builder.new()
+    for i in 0..trimmed_len { clean.push_byte(lower.byte(i)) }
+    .Some(clean.finish())
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+priv fn parse_octet(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 3 || !is_all_digits(s) { return .None }
+    // Reject leading-zero octal ambiguity (`0177`, `010`, `00`).
+    if s.len() > 1 && s.byte(0) == 48u8 { return .None }
+    let val: u64 = 0
+    for i in 0..s.len() {
+        val = val * 10 + (s.byte(i) - 48u8).to_u64()
+    }
+    if val > 255 { return .None }
+    .Some(val)
 }
 
 priv fn is_forbidden_host(host: str) -> bool {
     if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
         return true
     }
-    if host == "127.0.0.1" || host == "0.0.0.0" || host == "169.254.169.254" || host.starts_with("[") {
+    if host.starts_with("[") || host.starts_with("0x") || is_all_digits(host) {
         return true
     }
-    if host.starts_with("10.") || host.starts_with("192.168.") || host.starts_with("127.") || host.starts_with("169.254.") {
-        return true
+    let parts = host.split(".")
+    // Reject numeric-only non-canonical IPv4 forms (`0.0.0.0`, `0177.0.0.1`, `172.16.1`, `127.1`).
+    let all_numeric = parts.len() > 0 && parts.len() <= 4
+    for p in parts.clone() {
+        if p.is_empty() { return true }
+        let looks_num = is_all_digits(p) || p.starts_with("0x")
+        if !looks_num { all_numeric = false }
     }
-    if host.starts_with("172.") {
-        let parts = host.split(".")
-        if parts.len() == 4 {
-            let p1 = parts[1]
-            if p1.len() == 2 {
-                let b0 = p1.byte(0)
-                let b1 = p1.byte(1)
-                if b0 == 49 && b1 >= 54 && b1 <= 57 { return true }  // 172.16-19
-                if b0 == 50 && b1 >= 48 && b1 <= 57 { return true }  // 172.20-29
-                if b0 == 51 && (b1 == 48 || b1 == 49) { return true } // 172.30-31
-            }
-        }
+    if all_numeric {
+        if parts.len() != 4 { return true }
+        let a = match parse_octet(parts[0]) { .Some(v) => v, .None => return true }
+        let b = match parse_octet(parts[1]) { .Some(v) => v, .None => return true }
+        let _c = match parse_octet(parts[2]) { .Some(v) => v, .None => return true }
+        let _d = match parse_octet(parts[3]) { .Some(v) => v, .None => return true }
+        if a == 0 || a == 10 || a == 127 { return true }
+        if a == 100 && b >= 64 && b <= 127 { return true }  // CGNAT 100.64.0.0/10
+        if a == 169 && b == 254 { return true }             // link-local / metadata
+        if a == 172 && b >= 16 && b <= 31 { return true }   // RFC1918
+        if a == 192 && b == 168 { return true }             // RFC1918
     }
     false
 }
@@ -333,6 +374,15 @@ pub fn validate_https_download_url(url: str) -> bool {
     }
 }
 
+priv fn is_safe_path_seg(seg: str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." { return false }
+    let low = seg.lower()
+    if seg.contains("\\") || low.contains("%2e") || low.contains("%2f") || low.contains("%5c") {
+        return false
+    }
+    true
+}
+
 /// Validates a pinned GitHub Release asset URL (`https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>`).
 pub fn validate_github_release_url(url: str) -> bool {
     if !validate_https_download_url(url) { return false }
@@ -342,12 +392,13 @@ pub fn validate_github_release_url(url: str) -> bool {
     let parts = rest.split("/")
     // <owner>/<repo>/releases/download/<tag>/<asset>
     parts.len() == 6
-        && !parts[0].is_empty()
-        && !parts[1].is_empty()
+        && is_safe_path_seg(parts[0])
+        && is_safe_path_seg(parts[1])
         && parts[2] == "releases"
         && parts[3] == "download"
-        && !parts[4].is_empty()
-        && !parts[5].is_empty()
+        && is_safe_path_seg(parts[4])
+        && parts[4].lower() != "latest"
+        && is_safe_path_seg(parts[5])
 }
 
 /// Validates a target matches `(os, arch)` and refuses `wasm-wasi`.
@@ -379,12 +430,16 @@ pub fn validate_artifact_spec(a: ArtifactSpec) -> bool {
     }
 }
 
+priv fn app_id_ok(id: str) -> bool {
+    try { x0x_app_store.manifest.validate_app_id(id)?; true } catch { _ => false }
+}
+
 /// Validates `AppManifestV2` invariants without modifying frozen v1 `AppManifest`.
 pub fn validate_manifest_v2(m: AppManifestV2) -> bool {
     if m.schema != 2u64 || m.seq == 0u64 || m.byte_size == 0u64 || m.expiry == 0u64 {
         return false
     }
-    if m.app_id.trim().is_empty() || m.version.trim().is_empty() {
+    if !app_id_ok(m.app_id) || m.version.trim().is_empty() {
         return false
     }
     if !is_hex64(m.dev_agent_id) || !is_hex64(m.sha256) {
@@ -442,7 +497,7 @@ pub fn detect_image_mime(bytes: Vec<u8>) -> Option<str> {
 /// Validates `ListingMetaV2` (closed 24-category slug, length caps, <= 4 safe screenshots).
 pub fn validate_listing_meta_v2(meta: ListingMetaV2) -> bool {
     if meta.schema != 2u64 || meta.seq == 0u64 || meta.expiry == 0u64 { return false }
-    if meta.app_id.trim().is_empty() || !is_hex64(meta.dev_agent_id) { return false }
+    if !app_id_ok(meta.app_id) || !is_hex64(meta.dev_agent_id) { return false }
     if meta.display_name.trim().is_empty() || meta.display_name.len() > MAX_DISPLAY_NAME_LEN { return false }
     if meta.summary.len() > MAX_SUMMARY_LEN || meta.description.len() > MAX_DESCRIPTION_LEN { return false }
     if parse_category_slug(meta.category) == .None { return false }
