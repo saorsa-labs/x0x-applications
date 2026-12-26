@@ -119,6 +119,10 @@ windows() {
   rm -rf "$dir"
   mkdir -p "$dir"
   cp "$DIST/$APP_BIN.exe" "$dir/"
+  if [[ "$APP" == "app-store" && -n "${X0X_WEBVIEW2_LOADER_DLL:-}" && -f "$X0X_WEBVIEW2_LOADER_DLL" ]]; then
+    cp "$X0X_WEBVIEW2_LOADER_DLL" "$dir/WebView2Loader.dll"
+    cp "$ROOT/packages/x0x_wasm_host/c/vendor/LICENSE-WebView2.txt" "$dir/LICENSE-WebView2.txt"
+  fi
   docs "$dir"
   (cd "$DIST" && rm -f "$NAME.zip" && 7z a -bso0 "$NAME.zip" "$NAME")
   echo "packaged dist/$NAME.zip"

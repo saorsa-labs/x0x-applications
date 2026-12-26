@@ -22,6 +22,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import zipfile
 import zlib
 
 import window_picture
@@ -449,11 +450,154 @@ def selftest_display_err_ok(out, field_name):
     return False
 
 
+def inspect_pe_imports(exe_path):
+    """Pure-Python PE32/PE32+ import and delay-load import DLL name parser.
+    Returns (dll_names, error_or_None) without invoking any external tool."""
+    try:
+        data = pathlib.Path(exe_path).read_bytes()
+    except OSError as exc:
+        return [], f"failed to read PE binary {exe_path}: {exc}"
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        return [], f"{exe_path} does not start with MZ header"
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\x00\x00":
+        return [], f"{exe_path} missing valid PE signature"
+    coff_off = pe_off + 4
+    num_sections = struct.unpack_from("<H", data, coff_off + 2)[0]
+    size_opt_hdr = struct.unpack_from("<H", data, coff_off + 16)[0]
+    opt_off = coff_off + 20
+    if opt_off + size_opt_hdr > len(data) or size_opt_hdr < 96:
+        return [], f"{exe_path} has truncated PE optional header"
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    if magic == 0x20B:  # PE32+
+        if size_opt_hdr < 112:
+            return [], f"{exe_path} PE32+ optional header too small"
+        image_base = struct.unpack_from("<Q", data, opt_off + 24)[0]
+        num_rva = struct.unpack_from("<I", data, opt_off + 108)[0]
+        dd_off = opt_off + 112
+    elif magic == 0x10B:  # PE32
+        image_base = struct.unpack_from("<I", data, opt_off + 28)[0]
+        num_rva = struct.unpack_from("<I", data, opt_off + 92)[0]
+        dd_off = opt_off + 96
+    else:
+        return [], f"{exe_path} unknown PE optional header magic 0x{magic:x}"
+
+    sec_off = opt_off + size_opt_hdr
+    if sec_off + num_sections * 40 > len(data):
+        return [], f"{exe_path} truncated PE section table"
+    sections = []
+    for i in range(num_sections):
+        s_off = sec_off + i * 40
+        vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", data, s_off + 8)
+        sections.append((vaddr, max(vsize, rsize), rptr, rsize))
+
+    def rva_to_off(rva):
+        for vaddr, span, rptr, rsize in sections:
+            if vaddr <= rva < vaddr + span:
+                delta = rva - vaddr
+                if delta < rsize and rptr + delta < len(data):
+                    return rptr + delta
+        return None
+
+    def read_cstr(rva):
+        off = rva_to_off(rva)
+        if off is None:
+            return None
+        end = data.find(b"\x00", off, min(len(data), off + 512))
+        if end < 0:
+            return None
+        return data[off:end].decode("ascii", errors="replace")
+
+    dlls = []
+
+    # IMAGE_DIRECTORY_ENTRY_IMPORT (index 1)
+    if num_rva > 1 and dd_off + 16 <= opt_off + size_opt_hdr:
+        imp_rva, imp_size = struct.unpack_from("<II", data, dd_off + 8)
+        if imp_rva and imp_size:
+            off = rva_to_off(imp_rva)
+            if off is None:
+                return [], f"{exe_path} invalid PE import directory RVA 0x{imp_rva:x}"
+            while off + 20 <= len(data):
+                ilt, ts, fwd, name_rva, iat = struct.unpack_from("<IIIII", data, off)
+                if ilt == 0 and ts == 0 and fwd == 0 and name_rva == 0 and iat == 0:
+                    break
+                name = read_cstr(name_rva)
+                if name:
+                    dlls.append(name)
+                off += 20
+
+    # IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT (index 13)
+    if num_rva > 13 and dd_off + 14 * 8 <= opt_off + size_opt_hdr:
+        dimp_rva, dimp_size = struct.unpack_from("<II", data, dd_off + 13 * 8)
+        if dimp_rva and dimp_size:
+            off = rva_to_off(dimp_rva)
+            if off is not None:
+                while off + 32 <= len(data):
+                    fields = struct.unpack_from("<IIIIIIII", data, off)
+                    if all(v == 0 for v in fields):
+                        break
+                    attrs, name_val = fields[0], fields[1]
+                    name_rva = name_val if (attrs & 1) else (name_val - image_base)
+                    if 0 < name_rva < 0xFFFFFFFF:
+                        name = read_cstr(name_rva)
+                        if name:
+                            dlls.append(name)
+                    off += 32
+
+    return dlls, None
+
+
+def check_windows_package(program, errs):
+    """On Windows, verifies WebView2Loader.dll and LICENSE-WebView2.txt are shipped
+    in the packaged app-store dir and zip, and proves zero link-time WebView2
+    dependency via PE import table inspection."""
+    exe = pathlib.Path(program).resolve()
+    pkg_dir = exe.parent
+    for required_name in ("WebView2Loader.dll", "LICENSE-WebView2.txt"):
+        p = pkg_dir / required_name
+        if not p.is_file() or p.stat().st_size == 0:
+            errs.append(f"Windows package dir {pkg_dir} missing non-empty {required_name}")
+
+    pkg_zip = pkg_dir.parent / f"{pkg_dir.name}.zip"
+    if not pkg_zip.is_file():
+        errs.append(f"Windows package zip missing at {pkg_zip}")
+    else:
+        try:
+            with zipfile.ZipFile(pkg_zip, "r") as zf:
+                members = {
+                    pathlib.PurePosixPath(info.filename.replace("\\", "/")).name.lower(): info.file_size
+                    for info in zf.infolist()
+                    if not info.is_dir()
+                }
+            for required_name in ("WebView2Loader.dll", "LICENSE-WebView2.txt"):
+                if members.get(required_name.lower(), 0) <= 0:
+                    errs.append(f"Windows package zip {pkg_zip} missing non-empty {required_name}")
+        except (OSError, zipfile.BadZipFile) as exc:
+            errs.append(f"failed to inspect Windows package zip {pkg_zip}: {exc}")
+
+    dlls, parse_err = inspect_pe_imports(exe)
+    if parse_err is not None:
+        errs.append(f"Windows PE import inspection failed: {parse_err}")
+    elif not dlls:
+        errs.append(f"Windows PE import inspection found zero imported DLLs in {exe}")
+    else:
+        wv2_imports = [d for d in dlls if "webview2" in d.lower()]
+        if wv2_imports:
+            errs.append(
+                f"Windows binary {exe} has forbidden link-time WebView2 import(s): {wv2_imports!r}"
+            )
+        else:
+            print(
+                f"smoke windows PE imports ({len(dlls)} DLLs): zero link-time WebView2 dependency verified",
+                flush=True,
+            )
+
+
 def check_wasm_helpers(program):
     """Proves packaged --wasm-serve-helper (including --archive/--expected-sha256),
     --wasm-host-helper (real macOS WKWebView self-test + two-ant_id isolation +
-    stdin EOF/QUIT; non-macOS clean unsupported refusal), and unwritable-HOME
-    early-dispatch guards."""
+    stdin EOF/QUIT; Windows package/PE-import check + --probe; Linux clean
+    unsupported refusal), and unwritable-HOME early-dispatch guards."""
     repo_root = pathlib.Path(__file__).resolve().parents[2]
     toy_dir = repo_root / "fixtures" / "wasm-web-toy"
     if not toy_dir.is_dir():
@@ -462,6 +606,8 @@ def check_wasm_helpers(program):
     errs = []
     if sys.platform == "darwin":
         check_macos_bundle_plist(program, errs)
+    elif sys.platform == "win32":
+        check_windows_package(program, errs)
     with tempfile.TemporaryDirectory() as tmp:
         fake_home = pathlib.Path(tmp, "fake-home")
         fake_home.mkdir()
@@ -617,8 +763,65 @@ def check_wasm_helpers(program):
                     h_err = stop_helper_cleanly(hproc, "wasm-host-helper(QUIT)", errs, send_quit=True)
                     if WASM_SMOKE_SECRET in h_err or WASM_SMOKE_SECRET in hready:
                         errs.append("wasm-host-helper(QUIT) leaked decoy secret")
+                elif sys.platform == "win32":
+                    # Windows: exercise packaged --wasm-host-helper --probe (runtime-probed WebView2)
+                    res_probe = subprocess.run(
+                        [program, "--wasm-host-helper", "--probe"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=10.0,
+                        cwd=tmp,
+                        env=env,
+                    )
+                    out_probe = res_probe.stdout.strip()
+                    err_probe = res_probe.stderr.strip()
+                    print(
+                        f"smoke wasm-host win probe (rc={res_probe.returncode}): {out_probe or err_probe}",
+                        flush=True,
+                    )
+                    if res_probe.returncode != 0:
+                        errs.append(
+                            f"Windows wasm-host-helper --probe failed (rc={res_probe.returncode}): "
+                            f"stdout={out_probe!r} stderr={err_probe!r}"
+                        )
+                    elif out_probe.startswith("WASM_HOST_PROBE status=supported"):
+                        if not re.search(
+                            r"^WASM_HOST_PROBE status=supported major=[1-9][0-9]* minor=[0-9]+ patch=[0-9]+(\s+reason=.*)?$",
+                            out_probe,
+                        ):
+                            errs.append(
+                                f"Windows wasm-host-helper --probe supported line missing major/minor/patch: {out_probe!r}"
+                            )
+                    elif out_probe.startswith("WASM_HOST_PROBE status=unsupported"):
+                        print(
+                            "smoke wasm-host win: SKIPPED live WebView2 self-test (runtime absent)",
+                            flush=True,
+                        )
+                        res_unsup = subprocess.run(
+                            [program, "--wasm-host-helper", "--origin", origin_a, "--self-test"],
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            timeout=10.0,
+                            cwd=tmp,
+                            env=env,
+                        )
+                        if res_unsup.returncode == 0 or "unsupported" not in res_unsup.stderr.lower():
+                            errs.append(
+                                f"Windows runtime-absent wasm-host-helper did not fail closed unsupported: "
+                                f"rc={res_unsup.returncode} stderr={res_unsup.stderr.strip()!r}"
+                            )
+                        if WASM_SMOKE_SECRET in res_unsup.stdout or WASM_SMOKE_SECRET in res_unsup.stderr:
+                            errs.append("Windows runtime-absent wasm-host-helper leaked decoy secret")
+                    else:
+                        errs.append(
+                            f"Windows wasm-host-helper --probe unexpected output: {out_probe!r}"
+                        )
+                    if WASM_SMOKE_SECRET in out_probe or WASM_SMOKE_SECRET in err_probe:
+                        errs.append("Windows wasm-host-helper --probe leaked decoy secret")
                 else:
-                    # Non-macOS: fail closed with non-zero exit and clear unsupported message
+                    # Linux: fail closed with non-zero exit and clear unsupported message
                     res_unsup = subprocess.run(
                         [program, "--wasm-host-helper", "--origin", origin_a, "--self-test"],
                         stdin=subprocess.DEVNULL,
@@ -630,11 +833,11 @@ def check_wasm_helpers(program):
                     )
                     if res_unsup.returncode == 0 or "unsupported" not in res_unsup.stderr.lower():
                         errs.append(
-                            f"non-macOS wasm-host-helper did not fail closed unsupported: "
+                            f"Linux wasm-host-helper did not fail closed unsupported: "
                             f"rc={res_unsup.returncode} stderr={res_unsup.stderr.strip()!r}"
                         )
                     if WASM_SMOKE_SECRET in res_unsup.stdout or WASM_SMOKE_SECRET in res_unsup.stderr:
-                        errs.append("non-macOS wasm-host-helper leaked decoy secret")
+                        errs.append("Linux wasm-host-helper leaked decoy secret")
         finally:
             stderr_txt = stop_helper_cleanly(proc, "wasm-serve-helper(A)", errs)
             if WASM_SMOKE_SECRET in stderr_txt:
@@ -753,7 +956,12 @@ def main():
         seen_count = len(seen)
     if failures:
         sys.exit("smoke failed:\n  " + "\n  ".join(failures))
-    host_note = "macOS WKWebView verified" if sys.platform == "darwin" else "non-macOS unsupported refusal verified"
+    if sys.platform == "darwin":
+        host_note = "macOS WKWebView verified"
+    elif sys.platform == "win32":
+        host_note = "Windows WebView2 package/PE/probe verified"
+    else:
+        host_note = "Linux unsupported refusal verified"
     print(
         f"smoke passed: {seen_count} paths read, bare /health verified, all GET, "
         f"--wasm-serve-helper + --wasm-host-helper ({host_note}) + unwritable-HOME guard verified; "

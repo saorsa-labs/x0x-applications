@@ -196,7 +196,9 @@ pub fn sources_fingerprint(repo_root: str, is_host: bool) -> str needs { std.sys
             "packages/x0x_wasm_host/c/wasm_host_abi.h",
             "packages/x0x_wasm_host/c/wasm_host_policy.c",
             "packages/x0x_wasm_host/c/wasm_host_mac.c",
+            "packages/x0x_wasm_host/c/wasm_host_win.c",
             "packages/x0x_wasm_host/c/wasm_host_stub.c",
+            "packages/x0x_wasm_host/c/vendor/WebView2.h",
             "apps/app-store/wasm_host.blood",
             "apps/app-store/wasm_host_entry.blood",
             "apps/app-store/wasm_policy.blood",
@@ -330,6 +332,62 @@ pub fn release_lock_if_owned(lock_path: str, my_pid: u64) needs { std.sys.Fs } {
     }
 }
 
+/// On Windows, when `X0X_WEBVIEW2_LOADER_DLL` is set and points to an existing file, stages
+/// `WebView2Loader.dll` beside the cached `wasm-host.exe` so dev/test launches find the official
+/// loader via exe-dir lookup. No-op when unset or absent.
+priv fn stage_windows_webview2_loader(cache_dir: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+    let src = match std.sys.Env.var("X0X_WEBVIEW2_LOADER_DLL") {
+        .Some(v) => v.trim()
+        .None => return .Ok(())
+    }
+    if src.is_empty() || !(std.sys.Fs.exists(src) ?? false) {
+        return .Ok(())
+    }
+    let src_bytes = match try std.sys.Fs.read(src) {
+        .Ok(b) => b
+        .Err(e) => return .Err("failed to read X0X_WEBVIEW2_LOADER_DLL ($src): ${std.text.show(e.kind)}")
+    }
+    if src_bytes.is_empty() {
+        return .Err("X0X_WEBVIEW2_LOADER_DLL is empty: $src")
+    }
+    let dst = std.path.join(cache_dir, "WebView2Loader.dll")
+    if (try std.sys.Fs.read(dst)) is .Ok(existing) {
+        if existing == src_bytes {
+            return .Ok(())
+        }
+    }
+    let (pid_i, seed) = std.sys.Fs.temp_seed("wv2-dll")
+    let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+    let tmp = std.path.join(cache_dir, "WebView2Loader-$pid_u-$seed.dll.tmp")
+    defer { let _ = try std.sys.Fs.remove(tmp.clone()) }
+    if (try std.sys.Fs.write(tmp.clone(), src_bytes.clone())) is .Err(e) {
+        return .Err("failed to write staged WebView2Loader.dll ($tmp): ${std.text.show(e.kind)}")
+    }
+    if (try std.sys.Fs.rename(tmp.clone(), dst.clone())) is .Err(e) {
+        if (try std.sys.Fs.read(dst)) is .Ok(existing2) {
+            if existing2 == src_bytes {
+                return .Ok(())
+            }
+        }
+        return .Err("failed to move WebView2Loader.dll into $dst: ${std.text.show(e.kind)}")
+    }
+    .Ok(())
+}
+
+priv fn finalize_ready_entry(
+    cache_dir: str,
+    move cached_path: str,
+    is_host: bool,
+    os: std.os.Os,
+) -> CacheOutcome needs { std.sys.Fs, std.sys.Env } {
+    if is_host && os == .Windows {
+        if stage_windows_webview2_loader(cache_dir) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    .Ready(move cached_path)
+}
+
 /// Fast-path cache lookup for timed real-process tests: never invokes `blood build` inside a
 /// timed test. Fails fast with a clear message instructing to run `scripts/prebuild-wasm-helpers.sh`.
 pub fn require_cached_dev_entry(
@@ -345,9 +403,9 @@ pub fn require_cached_dev_entry(
         .Ready(r) => r
         .Err(e) => return .Err(e)
     }
-    let (_cache_dir, cached_path) = cached_binary_path(repo_root, cache_root, bin_name, is_host, os)
+    let (cache_dir, cached_path) = cached_binary_path(repo_root, cache_root, bin_name, is_host, os)
     if cached_bin_ready(cached_path) {
-        return .Ready(move cached_path)
+        return finalize_ready_entry(cache_dir, move cached_path, is_host, os)
     }
     .Err("helper cache not warmed for $bin_name ($cached_path); run scripts/prebuild-wasm-helpers.sh before blood test")
 }
@@ -379,7 +437,7 @@ pub fn build_dev_entry_with_budget(
     }
 
     if cached_bin_ready(cached_path) {
-        return .Ready(move cached_path)
+        return finalize_ready_entry(cache_dir, move cached_path, is_host, os)
     }
     if total_budget_ns == 0u64 {
         return .Err("helper cache not warmed for $bin_name ($cached_path); run scripts/prebuild-wasm-helpers.sh before blood test")
@@ -414,7 +472,7 @@ pub fn build_dev_entry_with_budget(
     }
 
     if cached_bin_ready(cached_path) {
-        return .Ready(move cached_path)
+        return finalize_ready_entry(cache_dir, move cached_path, is_host, os)
     }
     // Fail closed: NEVER fall through to an unlocked build when lock acquisition timed out.
     if lock_opt is .None {
@@ -428,7 +486,7 @@ pub fn build_dev_entry_with_budget(
 
     for attempt in 0u64..2u64 {
         if cached_bin_ready(cached_path) {
-            return .Ready(move cached_path)
+            return finalize_ready_entry(cache_dir, move cached_path, is_host, os)
         }
         let now = std.sys.Clock.now()
         if now >= shared_deadline {
@@ -453,7 +511,7 @@ pub fn build_dev_entry_with_budget(
         if ok_exit {
             let _ = try std.sys.Fs.rename(stage_path.clone(), cached_path.clone())
             if cached_bin_ready(cached_path) {
-                return .Ready(move cached_path)
+                return finalize_ready_entry(cache_dir, move cached_path, is_host, os)
             }
             return .Err("built $entry_sym but failed to publish cached binary at $cached_path (rename failed; refusing to return transient stage path)")
         }
