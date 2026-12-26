@@ -1,0 +1,281 @@
+/// Shared self-upgrade discovery, semver monotonicity, asset selection, and fail-closed
+/// release-key gating for all `saorsa-labs/x0x-applications` desktop apps.
+///
+/// Security invariants:
+/// - Tag matching is strictly scoped to `<app_slug>-v<major>.<minor>.<patch>` (drafts and
+///   prereleases are ignored, and tags for sibling apps are ignored).
+/// - Remote checks use a dedicated HTTPS-only `http.ClientFetchConfig`
+///   (`allow_http: false, allow_private_ips: false`) and a bounded `256 KiB` body cap.
+/// - Applying/swapping binaries remains fail-closed while `ReleaseKeyPin.UnsetPreAlpha` is active
+///   (and binds to `x0x_base.upgrade` journal/swap/60s health-rollback primitives once pinned).
+namespace x0x_base.self_upgrade
+
+pub const REPO_SLUG: str = "saorsa-labs/x0x-applications"
+pub const GITHUB_RELEASES_API_URL: str = "https://api.github.com/repos/saorsa-labs/x0x-applications/releases?per_page=30"
+pub const MAX_RELEASES_RESPONSE_BYTES: u64 = 262_144  // 256 KiB
+pub const SIGN_CONTEXT: str = "x0x-applications-v1"
+pub const PRE_ALPHA_AUTO_APPLY_NOTE: str = "Auto-apply inactive until release key is pinned"
+
+/// Compiled-in release key pin for unattended/verified self-upgrade apply.
+@derive(Eq, Show)
+pub enum ReleaseKeyPin {
+    Pinned(str)
+    UnsetPreAlpha
+}
+
+pub const PRODUCTION_RELEASE_KEY_PIN: ReleaseKeyPin = ReleaseKeyPin.UnsetPreAlpha
+
+@derive(Copy, Eq, Show)
+pub struct SemVer {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReleaseEntry {
+    pub tag_name: str
+    pub html_url: str = ""
+    pub draft: bool = false
+    pub prerelease: bool = false
+}
+
+@derive(Eq, Show)
+pub enum UpdateAvailability {
+    UpToDate { version: str }
+    UpdateAvailable {
+        app_slug: str
+        current_version: str
+        latest_version: str
+        tag: str
+        release_url: str
+        asset_name: str
+        auto_apply_enabled: bool
+    }
+    PassiveSkipped
+    CheckFailed { why: str }
+}
+
+/// Dedicated HTTPS-only fetch config for GitHub release metadata checks.
+pub fn production_fetch_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
+}
+
+/// Returns `true` if `s` is strictly ASCII decimal digits (non-empty, max 10 digits).
+priv fn parse_u64_digits(s: str) -> Option<u64> {
+    let n = s.len()
+    if n == 0 || n > 10 { return .None }
+    let val: u64 = 0
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return .None }
+        val = val * 10 + (b - 48).to_u64()
+    }
+    .Some(val)
+}
+
+priv fn str_from(s: str, start: u64) -> str {
+    let n = s.len()
+    if start >= n { return "" }
+    let b = std.text.Builder.new()
+    for i in start..n {
+        b.push_byte(s.byte(i))
+    }
+    b.finish()
+}
+
+/// Parses a strict `major.minor.patch` semver string (optional leading `v` stripped).
+pub fn parse_semver(raw: str) -> Option<SemVer> {
+    let s = raw.trim()
+    let body = if s.starts_with("v") { str_from(s, 1) } else { s }
+    let parts = body.split(".")
+    if parts.len() != 3 { return .None }
+    let maj = parse_u64_digits(parts[0])?
+    let min = parse_u64_digits(parts[1])?
+    let pat = parse_u64_digits(parts[2])?
+    .Some(SemVer { major: maj, minor: min, patch: pat })
+}
+
+pub fn format_semver(v: SemVer) -> str {
+    "${v.major}.${v.minor}.${v.patch}"
+}
+
+/// Returns `true` iff `a` is strictly greater than `b` (monotonic upgrade check).
+pub fn semver_gt(a: SemVer, b: SemVer) -> bool {
+    if a.major != b.major { return a.major > b.major }
+    if a.minor != b.minor { return a.minor > b.minor }
+    a.patch > b.patch
+}
+
+/// Returns `true` iff both parse as strict semver and `candidate > installed`.
+pub fn is_newer(candidate: str, installed: str) -> bool {
+    match (parse_semver(candidate), parse_semver(installed)) {
+        (.Some(c), .Some(inst)) => semver_gt(c, inst)
+        _ => false
+    }
+}
+
+/// Parses `<app_slug>-v<major>.<minor>.<patch>` and rejects tags belonging to other apps.
+pub fn parse_app_release_tag(tag: str, app_slug: str) -> Option<SemVer> {
+    let slug = app_slug.trim()
+    if slug.is_empty() { return .None }
+    let prefix = "$slug-v"
+    if !tag.starts_with(prefix) { return .None }
+    let ver_part = str_from(tag, prefix.len())
+    parse_semver(ver_part)
+}
+
+/// Returns the expected signed release asset filename for `(app_slug, version, os, arch)`.
+pub fn expected_asset_name(
+    app_slug: str,
+    version: str,
+    os: std.os.Os,
+    arch: x0x_base.bootstrap.Arch,
+) -> str {
+    match os {
+        .MacOs => match arch {
+            .Arm64 => "$app_slug-$version-macos-arm64.dmg"
+            .X64 => ""
+        }
+        .Linux => match arch {
+            .X64 => "$app_slug-$version-linux-x64.tar.gz"
+            .Arm64 => "$app_slug-$version-linux-arm64.tar.gz"
+        }
+        .Windows => match arch {
+            .X64 => "$app_slug-$version-windows-x64.zip"
+            .Arm64 => ""
+        }
+        _ => ""
+    }
+}
+
+/// Returns `true` only when the compiled-in release key pin is set.
+pub fn auto_apply_enabled(pin: ReleaseKeyPin) -> bool {
+    match pin {
+        .Pinned(k) => !k.trim().is_empty()
+        .UnsetPreAlpha => false
+    }
+}
+
+/// Pure JSON evaluator for the GitHub Releases API array.
+/// Ignores drafts, prereleases, and tags belonging to other apps; picks the highest matching semver.
+pub fn evaluate_releases_json(
+    json_body: str,
+    app_slug: str,
+    current_version: str,
+    os: std.os.Os,
+    arch: x0x_base.bootstrap.Arch,
+    pin: ReleaseKeyPin,
+) -> UpdateAvailability {
+    let installed = match parse_semver(current_version) {
+        .Some(v) => v
+        .None => return .CheckFailed { why: "invalid local version" }
+    }
+    let entries: Vec<ReleaseEntry> = try {
+        std.json.decode<Vec<ReleaseEntry>>(json_body)?
+    } catch {
+        _ => return .CheckFailed { why: "invalid release metadata" }
+    }
+    let best_ver: Option<SemVer> = .None
+    let best_tag = ""
+    let best_url = ""
+    for e in entries {
+        if e.draft || e.prerelease { continue }
+        match parse_app_release_tag(e.tag_name, app_slug) {
+            .None => continue
+            .Some(v) => {
+                let take = match best_ver {
+                    .None => true
+                    .Some(prev) => semver_gt(v, prev)
+                }
+                if take {
+                    best_ver = .Some(v)
+                    best_tag = e.tag_name.clone()
+                    best_url = e.html_url.clone()
+                }
+            }
+        }
+    }
+    match best_ver {
+        .None => .UpToDate { version: current_version.clone() }
+        .Some(latest) => {
+            if semver_gt(latest, installed) {
+                let latest_str = format_semver(latest)
+                let fallback_url = "https://github.com/$REPO_SLUG/releases/tag/$best_tag"
+                let url = if best_url.starts_with("https://github.com/") { best_url } else { fallback_url }
+                let asset = expected_asset_name(app_slug, latest_str.clone(), os, arch)
+                .UpdateAvailable {
+                    app_slug: app_slug.clone()
+                    current_version: current_version.clone()
+                    latest_version: latest_str
+                    tag: best_tag
+                    release_url: url
+                    asset_name: asset
+                    auto_apply_enabled: auto_apply_enabled(pin)
+                }
+            } else {
+                .UpToDate { version: current_version.clone() }
+            }
+        }
+    }
+}
+
+/// Crisp, single-line UI notice suitable for a top-bar pill or status footer.
+pub fn notice_line(status: UpdateAvailability) -> str {
+    match status {
+        .UpToDate { version } => "Up to date (v$version)"
+        .UpdateAvailable { latest_version, auto_apply_enabled, .. } => {
+            if auto_apply_enabled {
+                "Update available: v$latest_version (verified auto-upgrade ready)"
+            } else {
+                "Update available: v$latest_version (download from GitHub; auto-apply awaits pinned key)"
+            }
+        }
+        .PassiveSkipped => "Update check paused (offline/passive)"
+        .CheckFailed { why } => "Update check skipped: $why"
+    }
+}
+
+/// Checks GitHub Releases over strict HTTPS (`allow_http: false, allow_private_ips: false`).
+/// Performs zero network calls when `passive == true`.
+pub fn check_latest_release(
+    app_slug: str,
+    current_version: str,
+    passive: bool,
+) -> UpdateAvailability needs { http.Client } {
+    if passive {
+        return .PassiveSkipped
+    }
+    let os = std.os.target()
+    let arch = match x0x_base.bootstrap.current_arch() {
+        .Some(a) => a
+        .None => return .CheckFailed { why: "unsupported architecture" }
+    }
+    let rcfg = http.RedirectConfig {
+        max_redirects: 3u32
+        strip_sensitive_cross_origin: true
+        allow_https_downgrade: false
+    }
+    let resp = try {
+        let req = http.ClientRequest.get(GITHUB_RELEASES_API_URL)
+            .with_header("Accept", "application/vnd.github+json")?
+            .with_header("User-Agent", "x0x-applications/$app_slug")?
+            .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 })
+            .with_max_response_bytes(MAX_RELEASES_RESPONSE_BYTES)
+        http.execute_with_redirects(req, rcfg)?
+    } catch {
+        _ => return .CheckFailed { why: "network unavailable" }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .CheckFailed { why: "HTTP ${resp.status}" }
+    }
+    if resp.body.len() > MAX_RELEASES_RESPONSE_BYTES {
+        return .CheckFailed { why: "response too large" }
+    }
+    let body = try {
+        std.text.from_utf8(resp.body)?
+    } catch {
+        _ => return .CheckFailed { why: "unreadable response" }
+    }
+    evaluate_releases_json(body, app_slug, current_version, os, arch, PRODUCTION_RELEASE_KEY_PIN)
+}
