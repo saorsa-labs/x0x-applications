@@ -56,3 +56,9 @@ Linux/Windows and zero link-time WebKit/AppKit/Network dependency).
 - Names from the network are untrusted. Pass them through `sky.clean` (or `x0x_base.text.clean`)
   before drawing them.
 - Secrets are used only by jobs in the `release` environment in `release.yml`.
+- **Colour scheme (standing rule, 26 Dec 2026):** All apps use the Saorsa Labs / MootStone
+  **Loch & Sandstone** Scottish pastel palette (`packages/x0x_base/palette.blood`, light mode
+  lead: `--bg #F7F4EE`, `--bg-alt #ECE7DE`, `--surface #FCFBF8`, `--ink #213034`,
+  `--muted #415358`, `--accent #256265`, `--btn-bg #245B5E` / `--btn-ink #F9F7F3`,
+  `--heather #8C4E51`, `--line #D5CFC4`; paired dark tokens in `palette.dark()`). Avoid generic
+  dark navy or neon accents.
