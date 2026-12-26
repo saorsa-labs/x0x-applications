@@ -88,10 +88,37 @@
 #define X0X_MAX_PLAIN_DIR_CHARS 247u
 #define X0X_MAX_PATH_WCHARS     2048u
 #define X0X_MAX_RESET_DEPTH     48u
+#define X0X_MIN_WEBVIEW2_MAJOR  134u
 
 #define WM_X0X_STOP     (WM_APP + 1)
 #define TIMER_DEADLINE  1u
 #define TIMER_SELFTEST  2u
+
+/* Process-lifetime kill-on-close Win32 Job Object. Intentionally never closed
+ * before process exit so `CloseHandle` does not prematurely self-terminate
+ * `wasm-host.exe`; the Windows kernel closes it automatically on normal return
+ * from `main()` (after stdout/stderr flush) or immediately on crash/kill. */
+static HANDLE g_process_job = NULL;
+
+static void ensure_process_job_object(void)
+{
+    if (g_process_job != NULL) {
+        return;
+    }
+    HANDLE hJob = CreateJobObjectW(NULL, NULL);
+    if (hJob == NULL) {
+        return;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+    memset(&jeli, 0, sizeof(jeli));
+    jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))
+        || !AssignProcessToJobObject(hJob, GetCurrentProcess())) {
+        CloseHandle(hJob);
+        return;
+    }
+    g_process_job = hJob;
+}
 
 /* Local GUID definitions (zero -luuid linker dependency) */
 static const GUID X0X_IID_IUnknown = {
@@ -449,13 +476,23 @@ static bool load_webview2_loader(X0xWebView2Loader *loader, char *err_buf, size_
     }
 
     FARPROC p_ver = GetProcAddress(hMod, "GetAvailableCoreWebView2BrowserVersionString");
-    FARPROC p_env = GetProcAddress(hMod, "CreateCoreWebView2EnvironmentWithOptions");
-    if (p_ver == NULL || p_env == NULL) {
+    if (p_ver == NULL) {
         DWORD e = GetLastError();
         FreeLibrary(hMod);
         snprintf(
             err_buf, err_cap,
-            "unsupported: WebView2Loader.dll missing required exports (winerr=%lu)",
+            "unsupported: WebView2Loader.dll missing GetAvailableCoreWebView2BrowserVersionString (winerr=%lu)",
+            (unsigned long)e);
+        return false;
+    }
+
+    FARPROC p_env = GetProcAddress(hMod, "CreateCoreWebView2EnvironmentWithOptions");
+    if (p_env == NULL) {
+        DWORD e = GetLastError();
+        FreeLibrary(hMod);
+        snprintf(
+            err_buf, err_cap,
+            "unsupported: WebView2Loader.dll missing CreateCoreWebView2EnvironmentWithOptions (winerr=%lu)",
             (unsigned long)e);
         return false;
     }
@@ -463,6 +500,25 @@ static bool load_webview2_loader(X0xWebView2Loader *loader, char *err_buf, size_
     loader->dll = hMod;
     memcpy(&loader->get_version, &p_ver, sizeof(loader->get_version));
     memcpy(&loader->create_env, &p_env, sizeof(loader->create_env));
+    return true;
+}
+
+static bool parse_u32_digits(const char **pp, uint32_t *out)
+{
+    const char *p = *pp;
+    if (p == NULL || *p < '0' || *p > '9') {
+        return false;
+    }
+    uint64_t acc = 0ull;
+    while (*p >= '0' && *p <= '9') {
+        acc = acc * 10ull + (uint64_t)(*p - '0');
+        if (acc > 0xFFFFFFFFull) {
+            return false;
+        }
+        p++;
+    }
+    *pp = p;
+    *out = (uint32_t)acc;
     return true;
 }
 
@@ -479,30 +535,97 @@ static bool parse_webview2_version(
         return false;
     }
     const char *p = ver;
-    char *end = NULL;
-    unsigned long maj = strtoul(p, &end, 10);
-    if (end == p || maj > 0xFFFFFFFFul) {
+    uint32_t maj = 0u;
+    uint32_t min = 0u;
+    uint32_t pat = 0u;
+    if (!parse_u32_digits(&p, &maj) || *p != '.') {
         return false;
     }
-    unsigned long min = 0ul;
-    unsigned long pat = 0ul;
-    if (*end == '.') {
-        p = end + 1;
-        min = strtoul(p, &end, 10);
-        if (end == p || min > 0xFFFFFFFFul) {
+    p++;
+    if (!parse_u32_digits(&p, &min) || *p != '.') {
+        return false;
+    }
+    p++;
+    if (!parse_u32_digits(&p, &pat)) {
+        return false;
+    }
+    if (*p == '.') {
+        uint32_t build = 0u;
+        p++;
+        if (!parse_u32_digits(&p, &build)) {
             return false;
         }
-        if (*end == '.') {
-            p = end + 1;
-            pat = strtoul(p, &end, 10);
-            if (end == p || pat > 0xFFFFFFFFul) {
-                return false;
-            }
+    }
+    if (*p == ' ') {
+        p++;
+        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z'))) {
+            return false;
+        }
+        while ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')) {
+            p++;
         }
     }
-    *out_maj = (uint32_t)maj;
-    *out_min = (uint32_t)min;
-    *out_pat = (uint32_t)pat;
+    if (*p != '\0') {
+        return false;
+    }
+    *out_maj = maj;
+    *out_min = min;
+    *out_pat = pat;
+    return true;
+}
+
+static bool query_webview2_version(
+    const X0xWebView2Loader *loader,
+    uint32_t *out_maj,
+    uint32_t *out_min,
+    uint32_t *out_pat,
+    char *diag_buf,
+    size_t diag_cap)
+{
+    if (out_maj != NULL) *out_maj = 0u;
+    if (out_min != NULL) *out_min = 0u;
+    if (out_pat != NULL) *out_pat = 0u;
+
+    LPWSTR ver_w = NULL;
+    HRESULT hr = loader->get_version(NULL, &ver_w);
+    if (FAILED(hr) || ver_w == NULL || ver_w[0] == L'\0') {
+        if (ver_w != NULL) {
+            CoTaskMemFree(ver_w);
+        }
+        snprintf(
+            diag_buf, diag_cap,
+            "unsupported: WebView2 runtime not installed or unavailable (hr=0x%08lX)",
+            (unsigned long)hr);
+        return false;
+    }
+
+    char ver_utf8[128];
+    bool conv_ok = wide_to_utf8_buf(ver_w, ver_utf8, sizeof(ver_utf8));
+    CoTaskMemFree(ver_w);
+    if (!conv_ok || ver_utf8[0] == '\0') {
+        snprintf(diag_buf, diag_cap, "unsupported: failed to decode WebView2 version string");
+        return false;
+    }
+
+    uint32_t maj = 0u, min = 0u, pat = 0u;
+    if (!parse_webview2_version(ver_utf8, &maj, &min, &pat) || maj == 0u) {
+        snprintf(diag_buf, diag_cap, "unsupported: unparseable WebView2 runtime version '%s'", ver_utf8);
+        return false;
+    }
+
+    if (out_maj != NULL) *out_maj = maj;
+    if (out_min != NULL) *out_min = min;
+    if (out_pat != NULL) *out_pat = pat;
+
+    if (maj < X0X_MIN_WEBVIEW2_MAJOR) {
+        snprintf(
+            diag_buf, diag_cap,
+            "unsupported: WebView2 runtime %s is below minimum required major version %u",
+            ver_utf8, (unsigned)X0X_MIN_WEBVIEW2_MAJOR);
+        return false;
+    }
+
+    snprintf(diag_buf, diag_cap, "supported: WebView2 runtime %s ready", ver_utf8);
     return true;
 }
 
@@ -528,45 +651,16 @@ int32_t x0x_wasm_host_probe(
         return X0X_WASM_PROBE_UNSUPPORTED;
     }
 
-    LPWSTR ver_w = NULL;
-    HRESULT hr = loader.get_version(NULL, &ver_w);
-    unload_webview2_loader(&loader);
-
-    if (FAILED(hr) || ver_w == NULL || ver_w[0] == L'\0') {
-        if (ver_w != NULL) {
-            CoTaskMemFree(ver_w);
-        }
-        snprintf(
-            msg, sizeof(msg),
-            "unsupported: WebView2 runtime not installed or unavailable (hr=0x%08lX)",
-            (unsigned long)hr);
-        write_buf(msg, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
-        return X0X_WASM_PROBE_UNSUPPORTED;
-    }
-
-    char ver_utf8[128];
-    bool conv_ok = wide_to_utf8_buf(ver_w, ver_utf8, sizeof(ver_utf8));
-    CoTaskMemFree(ver_w);
-    if (!conv_ok || ver_utf8[0] == '\0') {
-        snprintf(msg, sizeof(msg), "unsupported: failed to decode WebView2 version string");
-        write_buf(msg, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
-        return X0X_WASM_PROBE_UNSUPPORTED;
-    }
-
     uint32_t maj = 0u, min = 0u, pat = 0u;
-    if (!parse_webview2_version(ver_utf8, &maj, &min, &pat) || maj == 0u) {
-        snprintf(msg, sizeof(msg), "unsupported: unparseable WebView2 runtime version '%s'", ver_utf8);
-        write_buf(msg, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
-        return X0X_WASM_PROBE_UNSUPPORTED;
-    }
+    bool ok = query_webview2_version(&loader, &maj, &min, &pat, msg, sizeof(msg));
+    unload_webview2_loader(&loader);
 
     if (out_major_ptr != NULL && out_major_len >= 1u) out_major_ptr[0] = maj;
     if (out_minor_ptr != NULL && out_minor_len >= 1u) out_minor_ptr[0] = min;
     if (out_patch_ptr != NULL && out_patch_len >= 1u) out_patch_ptr[0] = pat;
 
-    snprintf(msg, sizeof(msg), "supported: WebView2 runtime %s ready", ver_utf8);
     write_buf(msg, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
-    return X0X_WASM_PROBE_SUPPORTED;
+    return ok ? X0X_WASM_PROBE_SUPPORTED : X0X_WASM_PROBE_UNSUPPORTED;
 }
 
 uint32_t x0x_wasm_host_is_supported(void)
@@ -711,16 +805,66 @@ static int check_path_no_reparse_w(const WCHAR *dos_path, bool *out_exists, bool
     }
     BY_HANDLE_FILE_INFORMATION bhfi;
     BOOL ok = GetFileInformationByHandle(h, &bhfi);
+    DWORD err = ok ? ERROR_SUCCESS : GetLastError();
     CloseHandle(h);
     if (!ok) {
+        SetLastError(err);
         return -1;
     }
     if ((bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+        SetLastError(ERROR_ACCESS_DENIED);
         return -2;
     }
     *out_exists = true;
     *out_is_dir = (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u;
     return 0;
+}
+
+static bool normalize_store_dir_w(const WCHAR *in_path, WCHAR *out_path, size_t out_cap)
+{
+    if (in_path == NULL || in_path[0] == L'\0' || out_path == NULL || out_cap < 4u) {
+        return false;
+    }
+    const WCHAR *src = in_path;
+    if (wcsncmp(src, L"\\\\?\\", 4u) == 0 && src[4] != L'\0') {
+        src += 4;
+    }
+
+    WCHAR full_buf[X0X_MAX_PATH_WCHARS];
+    DWORD full_len = GetFullPathNameW(
+        src, (DWORD)(sizeof(full_buf) / sizeof(full_buf[0])), full_buf, NULL);
+    if (full_len == 0u || full_len >= (DWORD)(sizeof(full_buf) / sizeof(full_buf[0]))) {
+        return false;
+    }
+    full_buf[full_len] = L'\0';
+
+    const WCHAR *resolved = full_buf;
+    WCHAR long_buf[X0X_MAX_PATH_WCHARS];
+    DWORD long_len = GetLongPathNameW(
+        full_buf, long_buf, (DWORD)(sizeof(long_buf) / sizeof(long_buf[0])));
+    if (long_len > 0u && long_len < (DWORD)(sizeof(long_buf) / sizeof(long_buf[0]))) {
+        long_buf[long_len] = L'\0';
+        resolved = long_buf;
+    }
+
+    if (wcsncmp(resolved, L"\\\\?\\", 4u) == 0 && resolved[4] != L'\0') {
+        resolved += 4;
+    }
+
+    size_t len = wcslen(resolved);
+    if (len == 0u || len >= out_cap) {
+        return false;
+    }
+    memcpy(out_path, resolved, (len + 1u) * sizeof(WCHAR));
+    for (size_t i = 0u; i < len; ++i) {
+        if (out_path[i] == L'/') {
+            out_path[i] = L'\\';
+        }
+    }
+    while (len > 3u && out_path[len - 1u] == L'\\') {
+        out_path[--len] = L'\0';
+    }
+    return len >= 3u;
 }
 
 static bool resolve_local_appdata_base_w(WCHAR *out_base, size_t out_cap)
@@ -831,12 +975,14 @@ static bool ensure_store_dirs(const X0xStorePaths *paths, char *err_buf, size_t 
 static int delete_tree_no_reparse_w(const WCHAR *dir_path, uint32_t depth, DWORD *out_winerr)
 {
     if (depth > X0X_MAX_RESET_DEPTH) {
+        if (out_winerr != NULL) *out_winerr = ERROR_ACCESS_DENIED;
         return -1;
     }
 
     bool exists = false, is_dir = false;
     int chk = check_path_no_reparse_w(dir_path, &exists, &is_dir);
     if (chk == -2) {
+        if (out_winerr != NULL) *out_winerr = ERROR_ACCESS_DENIED;
         return -2;
     }
     if (chk != 0) {
@@ -847,6 +993,7 @@ static int delete_tree_no_reparse_w(const WCHAR *dir_path, uint32_t depth, DWORD
         return 0;
     }
     if (!is_dir) {
+        if (out_winerr != NULL) *out_winerr = ERROR_ACCESS_DENIED;
         return -1;
     }
 
@@ -898,11 +1045,14 @@ static int delete_tree_no_reparse_w(const WCHAR *dir_path, uint32_t depth, DWORD
                         bool c_exists = false, c_is_dir = false;
                         int c_chk = check_path_no_reparse_w(child, &c_exists, &c_is_dir);
                         if (c_chk == -2) {
+                            if (out_winerr != NULL) *out_winerr = ERROR_ACCESS_DENIED;
                             result = -2;
                             break;
                         }
                         if (c_chk != 0 || c_is_dir) {
-                            if (out_winerr != NULL) *out_winerr = GetLastError();
+                            if (out_winerr != NULL) {
+                                *out_winerr = c_is_dir ? ERROR_ACCESS_DENIED : GetLastError();
+                            }
                             result = -1;
                             break;
                         }
@@ -1232,9 +1382,16 @@ static void slot_release(X0xHostSlot *s)
     }
 }
 
+typedef struct {
+    LONG ref_count;
+    LONG stopping;
+    HWND hwnd;
+} X0xStdinWatcherState;
+
 struct X0xHostContext {
     char origin[128];
     WCHAR origin_w[128];
+    WCHAR expected_store_dir[840];
     char label[64];
     char expected_host[80];
     uint16_t port;
@@ -1251,6 +1408,7 @@ struct X0xHostContext {
     int allow_about_blank;
 
     HWND hwnd;
+    X0xStdinWatcherState *stdin_state;
     X0xHostSlot *slot;
     ICoreWebView2Environment *env;
     ICoreWebView2Controller *controller;
@@ -1295,6 +1453,7 @@ struct X0xHostContext {
     int media_delegate_via_webview;
     int media_delegate_via_hook;
     int in_native_perm_hook;
+    int perm_saves_in_profile_ok;
     int display_delegate_denied_count;
     int display_native_deny;
     int display_script_installed;
@@ -1323,7 +1482,7 @@ struct X0xHostContext {
     int popup_blocked;
     char final_host[128];
 
-    char report[1024];
+    char report[2048];
 };
 
 static void stop_host_loop(X0xHostContext *ctx)
@@ -1332,20 +1491,22 @@ static void stop_host_loop(X0xHostContext *ctx)
         return;
     }
     ctx->stopping = 1;
+    if (ctx->stdin_state != NULL) {
+        InterlockedExchange(&ctx->stdin_state->stopping, 1);
+    }
     if (ctx->hwnd != NULL) {
         KillTimer(ctx->hwnd, TIMER_DEADLINE);
         KillTimer(ctx->hwnd, TIMER_SELFTEST);
-        DestroyWindow(ctx->hwnd);
-        ctx->hwnd = NULL;
-    } else {
-        PostQuitMessage(0);
+        ShowWindow(ctx->hwnd, SW_HIDE);
     }
+    PostQuitMessage(0);
 }
 
 /* Forward declarations for self-test & synthetic permission probe */
 static void schedule_next_eval(X0xHostContext *ctx, UINT delay_ms);
 static void run_current_stage_eval(X0xHostContext *ctx);
 static void run_native_permission_probe(X0xHostContext *ctx);
+static void run_perm_saves_in_profile_self_test(X0xHostContext *ctx);
 
 static void finalize_self_test(X0xHostContext *ctx)
 {
@@ -1354,12 +1515,15 @@ static void finalize_self_test(X0xHostContext *ctx)
     }
     ctx->stage = ST_DONE;
 
+    run_perm_saves_in_profile_self_test(ctx);
+
     char expected_host_port[96];
     snprintf(expected_host_port, sizeof(expected_host_port), "%s.localhost:%u", ctx->label, (unsigned)ctx->port);
 
     int host_match = eq_str_ci(ctx->observed_host, expected_host_port);
     int final_host_match = eq_str_ci(ctx->final_host, expected_host_port);
     int ext_blocked = (ctx->ext_nav_blocked_count >= 1 && final_host_match) ? 1 : 0;
+    int download_native_deny = ctx->has_tok_download ? 1 : 0;
     int cam_delegate_denied = (ctx->media_delegate_denied_count > 0
                                && ctx->media_delegate_granted_count == 0
                                && (ctx->media_delegate_via_webview || ctx->media_delegate_via_hook)) ? 1 : 0;
@@ -1380,7 +1544,9 @@ static void finalize_self_test(X0xHostContext *ctx)
                   && ctx->storage_rw
                   && ext_blocked
                   && ctx->popup_blocked
+                  && download_native_deny
                   && cam_ok
+                  && ctx->perm_saves_in_profile_ok != 0
                   && ctx->display_native_deny
                   && ctx->display_script_installed
                   && ctx->display_denied
@@ -1408,12 +1574,13 @@ static void finalize_self_test(X0xHostContext *ctx)
         "WASM_HOST_SELFTEST ok=%d probe=supported webview2=%u.%u.%u store_uuid=%s store_id_match=%d "
         "host=%s host_match=%d secure_context=%d cross_origin_isolated=%d wasm_ready=%d "
         "bridge_absent=%d storage_rw=%d storage_prev=%s ext_nav_blocked=%d popup_blocked=%d "
-        "download_blocked=%d camera_denied=%d camera_delegate_denied=%d camera_delegate_via=%s camera_err=%s "
+        "download_native_deny=%d download_blocked=%d camera_denied=%d camera_delegate_denied=%d "
+        "camera_delegate_via=%s camera_err=%s perm_saves_in_profile_ok=%d "
         "display_native_deny=%d display_delegate_denied_count=%d display_denied=%d display_err=%s "
         "display_denied_iframe=%d display_iframe_err=%s "
         "vis=%s timed_out=%d load_failed=%d load_err=%s status=%s",
         all_ok,
-        ctx->wv2_major, ctx->wv2_minor, ctx->wv2_patch,
+        (unsigned)ctx->wv2_major, (unsigned)ctx->wv2_minor, (unsigned)ctx->wv2_patch,
         ctx->uuid_str,
         ctx->store_id_match,
         clean_host,
@@ -1426,11 +1593,13 @@ static void finalize_self_test(X0xHostContext *ctx)
         clean_prev,
         ext_blocked,
         ctx->popup_blocked,
+        download_native_deny,
         ctx->download_blocked_count,
         ctx->camera_denied,
         cam_delegate_denied,
         delegate_via,
         clean_cam_err,
+        ctx->perm_saves_in_profile_ok,
         ctx->display_native_deny,
         ctx->display_delegate_denied_count,
         ctx->display_denied,
@@ -1648,7 +1817,7 @@ static HRESULT STDMETHODCALLTYPE exec_script_invoke(
 
     if (ctx->stage == ST_VERIFY_FINAL_HOST) {
         if (res_str != NULL) {
-            snprintf(ctx->final_host, sizeof(ctx->final_host), "%s", res_str);
+            snprintf(ctx->final_host, sizeof(ctx->final_host), "%.127s", res_str);
         }
         run_native_permission_probe(ctx);
         finalize_self_test(ctx);
@@ -2188,10 +2357,10 @@ static HRESULT STDMETHODCALLTYPE perm_invoke(
     COREWEBVIEW2_PERMISSION_STATE state = COREWEBVIEW2_PERMISSION_STATE_DENY;
     COREWEBVIEW2_PERMISSION_KIND kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
     (void)ICoreWebView2PermissionRequestedEventArgs_get_PermissionKind(args, &kind);
+    bool is_media_kind = (kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA
+                          || kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE);
 
-    if (ctx != NULL
-        && (kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA
-            || kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE)) {
+    if (ctx != NULL && is_media_kind) {
         LPWSTR uri_w = NULL;
         char uri_utf8[8192];
         bool ok_uri = SUCCEEDED(ICoreWebView2PermissionRequestedEventArgs_get_Uri(args, &uri_w))
@@ -2223,6 +2392,26 @@ static HRESULT STDMETHODCALLTYPE perm_invoke(
 
         if (verdict == X0X_WASM_PERM_GRANT) {
             state = COREWEBVIEW2_PERMISSION_STATE_ALLOW;
+        }
+    }
+
+    /* Never persist permission decisions in the WebView2 profile; fail closed
+     * from ALLOW to DENY if Args3 / put_SavesInProfile(FALSE) is unavailable. */
+    ICoreWebView2PermissionRequestedEventArgs3 *args3 = NULL;
+    HRESULT qi_hr = ICoreWebView2PermissionRequestedEventArgs_QueryInterface(
+        args, &IID_ICoreWebView2PermissionRequestedEventArgs3, (void **)&args3);
+    HRESULT sip_hr = E_NOINTERFACE;
+    if (SUCCEEDED(qi_hr) && args3 != NULL) {
+        sip_hr = ICoreWebView2PermissionRequestedEventArgs3_put_SavesInProfile(args3, FALSE);
+        ICoreWebView2PermissionRequestedEventArgs3_Release(args3);
+    }
+    if (state == COREWEBVIEW2_PERMISSION_STATE_ALLOW
+        && (FAILED(qi_hr) || args3 == NULL || FAILED(sip_hr))) {
+        state = COREWEBVIEW2_PERMISSION_STATE_DENY;
+    }
+
+    if (ctx != NULL && is_media_kind) {
+        if (state == COREWEBVIEW2_PERMISSION_STATE_ALLOW) {
             ctx->media_delegate_granted_count++;
         } else {
             ctx->media_delegate_denied_count++;
@@ -2232,7 +2421,7 @@ static HRESULT STDMETHODCALLTYPE perm_invoke(
         }
     }
 
-    ICoreWebView2PermissionRequestedEventArgs_put_State(args, state);
+    (void)ICoreWebView2PermissionRequestedEventArgs_put_State(args, state);
     return S_OK;
 }
 
@@ -2387,6 +2576,347 @@ static void run_native_permission_probe(X0xHostContext *ctx)
         && ctx->media_delegate_denied_count > 0) {
         ctx->media_delegate_via_hook = 1;
     }
+}
+
+/* Synthetic `ICoreWebView2PermissionRequestedEventArgs` + `Args3` object used
+ * exclusively by `run_perm_saves_in_profile_self_test` on a scratch context to
+ * verify `put_SavesInProfile(FALSE)` and fail-closed override on headless CI. */
+typedef struct {
+    ICoreWebView2PermissionRequestedEventArgs iface;
+    ICoreWebView2PermissionRequestedEventArgs3 iface3;
+    LONG ref_count;
+    LPCWSTR uri_w;
+    COREWEBVIEW2_PERMISSION_KIND kind;
+    COREWEBVIEW2_PERMISSION_STATE state;
+    bool state_set;
+    BOOL handled;
+    BOOL saves_in_profile;
+    int saves_in_profile_set;
+} X0xSyntheticPermArgs3;
+
+static X0xSyntheticPermArgs3 *synth_perm3_from_v3(ICoreWebView2PermissionRequestedEventArgs3 *This)
+{
+    return (X0xSyntheticPermArgs3 *)(void *)((char *)This - offsetof(X0xSyntheticPermArgs3, iface3));
+}
+
+static HRESULT synth_perm3_qi_common(X0xSyntheticPermArgs3 *self, REFIID riid, void **ppv)
+{
+    if (ppv == NULL) return E_POINTER;
+    if (guid_eq(riid, &X0X_IID_IUnknown)
+        || guid_eq(riid, &IID_ICoreWebView2PermissionRequestedEventArgs)) {
+        *ppv = &self->iface;
+        InterlockedIncrement(&self->ref_count);
+        return S_OK;
+    }
+    if (guid_eq(riid, &IID_ICoreWebView2PermissionRequestedEventArgs3)) {
+        *ppv = &self->iface3;
+        InterlockedIncrement(&self->ref_count);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+
+static HRESULT synth_perm3_get_uri_common(X0xSyntheticPermArgs3 *self, LPWSTR *uri)
+{
+    if (uri == NULL) return E_POINTER;
+    size_t n = wcslen(self->uri_w) + 1u;
+    LPWSTR copy = (LPWSTR)CoTaskMemAlloc(n * sizeof(WCHAR));
+    if (copy == NULL) return E_OUTOFMEMORY;
+    memcpy(copy, self->uri_w, n * sizeof(WCHAR));
+    *uri = copy;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE synth_perm3_base_qi(
+    ICoreWebView2PermissionRequestedEventArgs *This, REFIID riid, void **ppv)
+{
+    return synth_perm3_qi_common((X0xSyntheticPermArgs3 *)This, riid, ppv);
+}
+
+static ULONG STDMETHODCALLTYPE synth_perm3_base_addref(
+    ICoreWebView2PermissionRequestedEventArgs *This)
+{
+    X0xSyntheticPermArgs3 *self = (X0xSyntheticPermArgs3 *)This;
+    return (ULONG)InterlockedIncrement(&self->ref_count);
+}
+
+static ULONG STDMETHODCALLTYPE synth_perm3_base_release(
+    ICoreWebView2PermissionRequestedEventArgs *This)
+{
+    X0xSyntheticPermArgs3 *self = (X0xSyntheticPermArgs3 *)This;
+    return (ULONG)InterlockedDecrement(&self->ref_count);
+}
+
+static HRESULT STDMETHODCALLTYPE synth_perm3_base_get_uri(
+    ICoreWebView2PermissionRequestedEventArgs *This, LPWSTR *uri)
+{
+    return synth_perm3_get_uri_common((X0xSyntheticPermArgs3 *)This, uri);
+}
+
+static HRESULT STDMETHODCALLTYPE synth_perm3_base_get_kind(
+    ICoreWebView2PermissionRequestedEventArgs *This, COREWEBVIEW2_PERMISSION_KIND *kind)
+{
+    X0xSyntheticPermArgs3 *self = (X0xSyntheticPermArgs3 *)This;
+    if (kind == NULL) return E_POINTER;
+    *kind = self->kind;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE synth_perm3_base_get_user_init(
+    ICoreWebView2PermissionRequestedEventArgs *This, BOOL *isUserInitiated)
+{
+    (void)This;
+    if (isUserInitiated == NULL) return E_POINTER;
+    *isUserInitiated = FALSE;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE synth_perm3_base_get_state(
+    ICoreWebView2PermissionRequestedEventArgs *This, COREWEBVIEW2_PERMISSION_STATE *state)
+{
+    X0xSyntheticPermArgs3 *self = (X0xSyntheticPermArgs3 *)This;
+    if (state == NULL) return E_POINTER;
+    *state = self->state;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE synth_perm3_base_put_state(
+    ICoreWebView2PermissionRequestedEventArgs *This, COREWEBVIEW2_PERMISSION_STATE state)
+{
+    X0xSyntheticPermArgs3 *self = (X0xSyntheticPermArgs3 *)This;
+    self->state = state;
+    self->state_set = true;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE synth_perm3_base_get_deferral(
+    ICoreWebView2PermissionRequestedEventArgs *This, ICoreWebView2Deferral **deferral)
+{
+    (void)This;
+    if (deferral != NULL) *deferral = NULL;
+    return E_NOTIMPL;
+}
+
+static CONST_VTBL ICoreWebView2PermissionRequestedEventArgsVtbl g_synth_perm_args3_base_vtbl = {
+    synth_perm3_base_qi,
+    synth_perm3_base_addref,
+    synth_perm3_base_release,
+    synth_perm3_base_get_uri,
+    synth_perm3_base_get_kind,
+    synth_perm3_base_get_user_init,
+    synth_perm3_base_get_state,
+    synth_perm3_base_put_state,
+    synth_perm3_base_get_deferral
+};
+
+static HRESULT STDMETHODCALLTYPE synth_perm3_v3_qi(
+    ICoreWebView2PermissionRequestedEventArgs3 *This, REFIID riid, void **ppv)
+{
+    return synth_perm3_qi_common(synth_perm3_from_v3(This), riid, ppv);
+}
+
+static ULONG STDMETHODCALLTYPE synth_perm3_v3_addref(
+    ICoreWebView2PermissionRequestedEventArgs3 *This)
+{
+    X0xSyntheticPermArgs3 *self = synth_perm3_from_v3(This);
+    return (ULONG)InterlockedIncrement(&self->ref_count);
+}
+
+static ULONG STDMETHODCALLTYPE synth_perm3_v3_release(
+    ICoreWebView2PermissionRequestedEventArgs3 *This)
+{
+    X0xSyntheticPermArgs3 *self = synth_perm3_from_v3(This);
+    return (ULONG)InterlockedDecrement(&self->ref_count);
+}
+
+static HRESULT STDMETHODCALLTYPE synth_perm3_v3_get_uri(
+    ICoreWebView2PermissionRequestedEventArgs3 *This, LPWSTR *uri)
+{
+    return synth_perm3_get_uri_common(synth_perm3_from_v3(This), uri);
+}
+
+static HRESULT STDMETHODCALLTYPE synth_perm3_v3_get_kind(
+    ICoreWebView2PermissionRequestedEventArgs3 *This, COREWEBVIEW2_PERMISSION_KIND *kind)
+{
+    X0xSyntheticPermArgs3 *self = synth_perm3_from_v3(This);
+    if (kind == NULL) return E_POINTER;
+    *kind = self->kind;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE synth_perm3_v3_get_user_init(
+    ICoreWebView2PermissionRequestedEventArgs3 *This, BOOL *isUserInitiated)
+{
+    (void)This;
+    if (isUserInitiated == NULL) return E_POINTER;
+    *isUserInitiated = FALSE;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE synth_perm3_v3_get_state(
+    ICoreWebView2PermissionRequestedEventArgs3 *This, COREWEBVIEW2_PERMISSION_STATE *state)
+{
+    X0xSyntheticPermArgs3 *self = synth_perm3_from_v3(This);
+    if (state == NULL) return E_POINTER;
+    *state = self->state;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE synth_perm3_v3_put_state(
+    ICoreWebView2PermissionRequestedEventArgs3 *This, COREWEBVIEW2_PERMISSION_STATE state)
+{
+    X0xSyntheticPermArgs3 *self = synth_perm3_from_v3(This);
+    self->state = state;
+    self->state_set = true;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE synth_perm3_v3_get_deferral(
+    ICoreWebView2PermissionRequestedEventArgs3 *This, ICoreWebView2Deferral **deferral)
+{
+    (void)This;
+    if (deferral != NULL) *deferral = NULL;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE synth_perm3_v3_get_handled(
+    ICoreWebView2PermissionRequestedEventArgs3 *This, BOOL *value)
+{
+    X0xSyntheticPermArgs3 *self = synth_perm3_from_v3(This);
+    if (value == NULL) return E_POINTER;
+    *value = self->handled;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE synth_perm3_v3_put_handled(
+    ICoreWebView2PermissionRequestedEventArgs3 *This, BOOL value)
+{
+    X0xSyntheticPermArgs3 *self = synth_perm3_from_v3(This);
+    self->handled = value;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE synth_perm3_v3_get_saves_in_profile(
+    ICoreWebView2PermissionRequestedEventArgs3 *This, BOOL *value)
+{
+    X0xSyntheticPermArgs3 *self = synth_perm3_from_v3(This);
+    if (value == NULL) return E_POINTER;
+    *value = self->saves_in_profile;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE synth_perm3_v3_put_saves_in_profile(
+    ICoreWebView2PermissionRequestedEventArgs3 *This, BOOL value)
+{
+    X0xSyntheticPermArgs3 *self = synth_perm3_from_v3(This);
+    self->saves_in_profile = value;
+    self->saves_in_profile_set = 1;
+    return S_OK;
+}
+
+static CONST_VTBL ICoreWebView2PermissionRequestedEventArgs3Vtbl g_synth_perm_args3_v3_vtbl = {
+    synth_perm3_v3_qi,
+    synth_perm3_v3_addref,
+    synth_perm3_v3_release,
+    synth_perm3_v3_get_uri,
+    synth_perm3_v3_get_kind,
+    synth_perm3_v3_get_user_init,
+    synth_perm3_v3_get_state,
+    synth_perm3_v3_put_state,
+    synth_perm3_v3_get_deferral,
+    synth_perm3_v3_get_handled,
+    synth_perm3_v3_put_handled,
+    synth_perm3_v3_get_saves_in_profile,
+    synth_perm3_v3_put_saves_in_profile
+};
+
+static void run_perm_saves_in_profile_self_test(X0xHostContext *ctx)
+{
+    if (ctx == NULL || !ctx->self_test) {
+        return;
+    }
+    ctx->perm_saves_in_profile_ok = 0;
+
+    X0xHostContext *scratch = (X0xHostContext *)calloc(1u, sizeof(X0xHostContext));
+    if (scratch == NULL) {
+        return;
+    }
+    memcpy(scratch->label, ctx->label, sizeof(scratch->label));
+    scratch->port = ctx->port;
+    memcpy(scratch->origin_w, ctx->origin_w, sizeof(scratch->origin_w));
+    scratch->in_native_perm_hook = 1;
+
+    X0xHostSlot scratch_slot;
+    scratch_slot.ref_count = 1;
+    scratch_slot.ctx = scratch;
+
+    X0xPermissionHandler handler;
+    memset(&handler, 0, sizeof(handler));
+    handler.iface.lpVtbl = &g_perm_vtbl;
+    handler.ref_count = 1;
+    handler.slot = &scratch_slot;
+
+    /* (a) Args3 + allow_camera = 1 -> ALLOW and put_SavesInProfile(FALSE) called */
+    scratch->allow_camera = 1;
+    scratch->allow_microphone = 0;
+    X0xSyntheticPermArgs3 args3_allow;
+    memset(&args3_allow, 0, sizeof(args3_allow));
+    args3_allow.iface.lpVtbl = &g_synth_perm_args3_base_vtbl;
+    args3_allow.iface3.lpVtbl = &g_synth_perm_args3_v3_vtbl;
+    args3_allow.ref_count = 1;
+    args3_allow.uri_w = scratch->origin_w;
+    args3_allow.kind = COREWEBVIEW2_PERMISSION_KIND_CAMERA;
+    args3_allow.state = COREWEBVIEW2_PERMISSION_STATE_DEFAULT;
+    args3_allow.saves_in_profile = TRUE;
+    args3_allow.saves_in_profile_set = 0;
+    (void)perm_invoke(&handler.iface, NULL, &args3_allow.iface);
+    bool ok_a = args3_allow.state_set
+             && args3_allow.state == COREWEBVIEW2_PERMISSION_STATE_ALLOW
+             && args3_allow.saves_in_profile_set == 1
+             && args3_allow.saves_in_profile == FALSE
+             && args3_allow.ref_count == 1
+             && scratch->media_delegate_granted_count == 1
+             && scratch->media_delegate_denied_count == 0;
+
+    /* (b) Args-only (E_NOINTERFACE for Args3) + allow_camera = 1 -> fail-closed DENY */
+    scratch->allow_camera = 1;
+    scratch->media_delegate_granted_count = 0;
+    scratch->media_delegate_denied_count = 0;
+    X0xSyntheticPermArgs args1_allow;
+    memset(&args1_allow, 0, sizeof(args1_allow));
+    args1_allow.iface.lpVtbl = &g_synth_perm_args_vtbl;
+    args1_allow.ref_count = 1;
+    args1_allow.uri_w = scratch->origin_w;
+    args1_allow.kind = COREWEBVIEW2_PERMISSION_KIND_CAMERA;
+    args1_allow.state = COREWEBVIEW2_PERMISSION_STATE_DEFAULT;
+    (void)perm_invoke(&handler.iface, NULL, &args1_allow.iface);
+    bool ok_b = args1_allow.state_set
+             && args1_allow.state == COREWEBVIEW2_PERMISSION_STATE_DENY
+             && args1_allow.ref_count == 1
+             && scratch->media_delegate_granted_count == 0
+             && scratch->media_delegate_denied_count == 1;
+
+    /* (c) Args-only (E_NOINTERFACE for Args3) + allow_camera = 0 -> clean DENY */
+    scratch->allow_camera = 0;
+    scratch->media_delegate_granted_count = 0;
+    scratch->media_delegate_denied_count = 0;
+    X0xSyntheticPermArgs args1_deny;
+    memset(&args1_deny, 0, sizeof(args1_deny));
+    args1_deny.iface.lpVtbl = &g_synth_perm_args_vtbl;
+    args1_deny.ref_count = 1;
+    args1_deny.uri_w = scratch->origin_w;
+    args1_deny.kind = COREWEBVIEW2_PERMISSION_KIND_CAMERA;
+    args1_deny.state = COREWEBVIEW2_PERMISSION_STATE_DEFAULT;
+    (void)perm_invoke(&handler.iface, NULL, &args1_deny.iface);
+    bool ok_c = args1_deny.state_set
+             && args1_deny.state == COREWEBVIEW2_PERMISSION_STATE_DENY
+             && args1_deny.ref_count == 1
+             && scratch->media_delegate_granted_count == 0
+             && scratch->media_delegate_denied_count == 1;
+
+    free(scratch);
+    ctx->perm_saves_in_profile_ok = (ok_a && ok_b && ok_c) ? 1 : 0;
 }
 
 /* 6. ProcessFailedEventHandler */
@@ -2658,7 +3188,7 @@ static HRESULT STDMETHODCALLTYPE add_script_invoke(
     }
 
     ctx->display_script_installed = 1;
-    ctx->display_native_deny = 1;
+    ctx->display_native_deny = ctx->has_tok_screen_cap ? 1 : 0;
 
     HRESULT nav_hr = ICoreWebView2_Navigate(ctx->webview, ctx->origin_w);
     if (FAILED(nav_hr)) {
@@ -2789,33 +3319,69 @@ static HRESULT STDMETHODCALLTYPE ctrl_comp_invoke(
         }
         return S_OK;
     }
-    (void)ICoreWebView2Settings_put_IsScriptEnabled(settings, TRUE);
-    (void)ICoreWebView2Settings_put_AreDevToolsEnabled(settings, FALSE);
-    (void)ICoreWebView2Settings_put_IsStatusBarEnabled(settings, FALSE);
-    (void)ICoreWebView2Settings_put_IsWebMessageEnabled(settings, FALSE);
-    (void)ICoreWebView2Settings_put_AreDefaultScriptDialogsEnabled(settings, FALSE);
-    (void)ICoreWebView2Settings_put_AreDefaultContextMenusEnabled(settings, FALSE);
-    (void)ICoreWebView2Settings_put_AreHostObjectsAllowed(settings, FALSE);
-    (void)ICoreWebView2Settings_put_IsBuiltInErrorPageEnabled(settings, FALSE);
+    const char *failed_setting = NULL;
+    hr = ICoreWebView2Settings_put_IsScriptEnabled(settings, TRUE);
+    if (FAILED(hr)) { failed_setting = "IsScriptEnabled"; }
+    if (failed_setting == NULL) {
+        hr = ICoreWebView2Settings_put_AreDevToolsEnabled(settings, FALSE);
+        if (FAILED(hr)) { failed_setting = "AreDevToolsEnabled"; }
+    }
+    if (failed_setting == NULL) {
+        hr = ICoreWebView2Settings_put_IsStatusBarEnabled(settings, FALSE);
+        if (FAILED(hr)) { failed_setting = "IsStatusBarEnabled"; }
+    }
+    if (failed_setting == NULL) {
+        hr = ICoreWebView2Settings_put_IsWebMessageEnabled(settings, FALSE);
+        if (FAILED(hr)) { failed_setting = "IsWebMessageEnabled"; }
+    }
+    if (failed_setting == NULL) {
+        hr = ICoreWebView2Settings_put_AreDefaultScriptDialogsEnabled(settings, FALSE);
+        if (FAILED(hr)) { failed_setting = "AreDefaultScriptDialogsEnabled"; }
+    }
+    if (failed_setting == NULL) {
+        hr = ICoreWebView2Settings_put_AreDefaultContextMenusEnabled(settings, FALSE);
+        if (FAILED(hr)) { failed_setting = "AreDefaultContextMenusEnabled"; }
+    }
+    if (failed_setting == NULL) {
+        hr = ICoreWebView2Settings_put_AreHostObjectsAllowed(settings, FALSE);
+        if (FAILED(hr)) { failed_setting = "AreHostObjectsAllowed"; }
+    }
+    if (failed_setting == NULL) {
+        hr = ICoreWebView2Settings_put_IsBuiltInErrorPageEnabled(settings, FALSE);
+        if (FAILED(hr)) { failed_setting = "IsBuiltInErrorPageEnabled"; }
+    }
     ICoreWebView2Settings_Release(settings);
+    if (failed_setting != NULL) {
+        snprintf(
+            ctx->load_err, sizeof(ctx->load_err),
+            "put_%s_failed:hr=0x%08lX",
+            failed_setting, (unsigned long)hr);
+        if (ctx->self_test) {
+            ctx->load_failed = 1;
+            finalize_self_test(ctx);
+        } else {
+            snprintf(ctx->report, sizeof(ctx->report), "%s", ctx->load_err);
+            ctx->return_code = X0X_WASM_ERR_INTERNAL;
+            stop_host_loop(ctx);
+        }
+        return S_OK;
+    }
 
-    /* Wire NavigationStarting (main frame) */
+    /* Wire core event handlers */
     X0xNavStartingHandler *h_nav = (X0xNavStartingHandler *)calloc(1u, sizeof(X0xNavStartingHandler));
     X0xNavStartingHandler *h_fnav = (X0xNavStartingHandler *)calloc(1u, sizeof(X0xNavStartingHandler));
     X0xNavCompletedHandler *h_comp = (X0xNavCompletedHandler *)calloc(1u, sizeof(X0xNavCompletedHandler));
     X0xNewWindowHandler *h_nwin = (X0xNewWindowHandler *)calloc(1u, sizeof(X0xNewWindowHandler));
     X0xPermissionHandler *h_perm = (X0xPermissionHandler *)calloc(1u, sizeof(X0xPermissionHandler));
     X0xProcessFailedHandler *h_pf = (X0xProcessFailedHandler *)calloc(1u, sizeof(X0xProcessFailedHandler));
-    X0xAddScriptHandler *h_add = (X0xAddScriptHandler *)calloc(1u, sizeof(X0xAddScriptHandler));
 
-    if (!h_nav || !h_fnav || !h_comp || !h_nwin || !h_perm || !h_pf || !h_add) {
+    if (!h_nav || !h_fnav || !h_comp || !h_nwin || !h_perm || !h_pf) {
         free(h_nav);
         free(h_fnav);
         free(h_comp);
         free(h_nwin);
         free(h_perm);
         free(h_pf);
-        free(h_add);
         snprintf(ctx->load_err, sizeof(ctx->load_err), "oom_allocating_handlers");
         if (ctx->self_test) {
             ctx->load_failed = 1;
@@ -2860,11 +3426,6 @@ static HRESULT STDMETHODCALLTYPE ctrl_comp_invoke(
     h_pf->slot = ctx->slot;
     slot_retain(ctx->slot);
 
-    h_add->iface.lpVtbl = &g_add_script_vtbl;
-    h_add->ref_count = 1;
-    h_add->slot = ctx->slot;
-    slot_retain(ctx->slot);
-
     bool wired_ok = true;
     if (SUCCEEDED(ICoreWebView2_add_NavigationStarting(wv, &h_nav->iface, &ctx->tok_nav_start))) {
         ctx->has_tok_nav_start = true;
@@ -2905,7 +3466,6 @@ static HRESULT STDMETHODCALLTYPE ctrl_comp_invoke(
     ICoreWebView2ProcessFailedEventHandler_Release(&h_pf->iface);
 
     if (!wired_ok) {
-        ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler_Release(&h_add->iface);
         snprintf(ctx->load_err, sizeof(ctx->load_err), "failed_wiring_core_event_handlers");
         if (ctx->self_test) {
             ctx->load_failed = 1;
@@ -2918,7 +3478,7 @@ static HRESULT STDMETHODCALLTYPE ctrl_comp_invoke(
         return S_OK;
     }
 
-    /* Wire DownloadStarting via ICoreWebView2_4 if supported by runtime */
+    /* Wire DownloadStarting via ICoreWebView2_4 (mandatory; fail closed) */
     ICoreWebView2_4 *wv4 = NULL;
     if (SUCCEEDED(ICoreWebView2_QueryInterface(wv, &IID_ICoreWebView2_4, (void **)&wv4)) && wv4 != NULL) {
         ctx->webview4 = wv4;
@@ -2935,8 +3495,20 @@ static HRESULT STDMETHODCALLTYPE ctrl_comp_invoke(
             ICoreWebView2DownloadStartingEventHandler_Release(&h_dl->iface);
         }
     }
+    if (!ctx->has_tok_download) {
+        snprintf(ctx->load_err, sizeof(ctx->load_err), "failed_wiring_download_starting_handler");
+        if (ctx->self_test) {
+            ctx->load_failed = 1;
+            finalize_self_test(ctx);
+        } else {
+            snprintf(ctx->report, sizeof(ctx->report), "%s", ctx->load_err);
+            ctx->return_code = X0X_WASM_ERR_INTERNAL;
+            stop_host_loop(ctx);
+        }
+        return S_OK;
+    }
 
-    /* Wire ScreenCaptureStarting via ICoreWebView2_27 if supported by runtime */
+    /* Wire ScreenCaptureStarting via ICoreWebView2_27 (mandatory; fail closed) */
     ICoreWebView2_27 *wv27 = NULL;
     if (SUCCEEDED(ICoreWebView2_QueryInterface(wv, &IID_ICoreWebView2_27, (void **)&wv27)) && wv27 != NULL) {
         ctx->webview27 = wv27;
@@ -2953,8 +3525,37 @@ static HRESULT STDMETHODCALLTYPE ctrl_comp_invoke(
             ICoreWebView2ScreenCaptureStartingEventHandler_Release(&h_sc->iface);
         }
     }
+    if (!ctx->has_tok_screen_cap) {
+        snprintf(ctx->load_err, sizeof(ctx->load_err), "failed_wiring_screen_capture_starting_handler");
+        if (ctx->self_test) {
+            ctx->load_failed = 1;
+            finalize_self_test(ctx);
+        } else {
+            snprintf(ctx->report, sizeof(ctx->report), "%s", ctx->load_err);
+            ctx->return_code = X0X_WASM_ERR_INTERNAL;
+            stop_host_loop(ctx);
+        }
+        return S_OK;
+    }
 
     /* Install document-start defence-in-depth getDisplayMedia lockdown BEFORE navigating */
+    X0xAddScriptHandler *h_add = (X0xAddScriptHandler *)calloc(1u, sizeof(X0xAddScriptHandler));
+    if (h_add == NULL) {
+        snprintf(ctx->load_err, sizeof(ctx->load_err), "oom_allocating_add_script_handler");
+        if (ctx->self_test) {
+            ctx->load_failed = 1;
+            finalize_self_test(ctx);
+        } else {
+            snprintf(ctx->report, sizeof(ctx->report), "%s", ctx->load_err);
+            ctx->return_code = X0X_WASM_ERR_INTERNAL;
+            stop_host_loop(ctx);
+        }
+        return S_OK;
+    }
+    h_add->iface.lpVtbl = &g_add_script_vtbl;
+    h_add->ref_count = 1;
+    h_add->slot = ctx->slot;
+    slot_retain(ctx->slot);
     static const WCHAR kDenyDisplayMediaJsW[] =
         L"(function(){"
         L"var P=Promise,DE=DOMException,dp=Object.defineProperty;"
@@ -3060,6 +3661,72 @@ static HRESULT STDMETHODCALLTYPE env_comp_invoke(
     ICoreWebView2Environment_AddRef(env);
     ctx->env = env;
 
+    /* Verify WebView2 bound strictly to the expected per-ant_id userDataFolder. */
+    ICoreWebView2Environment7 *env7 = NULL;
+    HRESULT env7_hr = ICoreWebView2Environment_QueryInterface(
+        env, &IID_ICoreWebView2Environment7, (void **)&env7);
+    if (FAILED(env7_hr) || env7 == NULL) {
+        snprintf(
+            ctx->load_err, sizeof(ctx->load_err),
+            "env7_qi_failed:hr=0x%08lX", (unsigned long)env7_hr);
+        if (ctx->self_test) {
+            ctx->load_failed = 1;
+            finalize_self_test(ctx);
+        } else {
+            snprintf(ctx->report, sizeof(ctx->report), "%s", ctx->load_err);
+            ctx->return_code = X0X_WASM_ERR_STORE_FAILED;
+            stop_host_loop(ctx);
+        }
+        return S_OK;
+    }
+
+    LPWSTR actual_dir = NULL;
+    HRESULT udf_hr = ICoreWebView2Environment7_get_UserDataFolder(env7, &actual_dir);
+    ICoreWebView2Environment7_Release(env7);
+    if (FAILED(udf_hr) || actual_dir == NULL || actual_dir[0] == L'\0') {
+        if (actual_dir != NULL) {
+            CoTaskMemFree(actual_dir);
+        }
+        snprintf(
+            ctx->load_err, sizeof(ctx->load_err),
+            "get_UserDataFolder_failed:hr=0x%08lX", (unsigned long)udf_hr);
+        if (ctx->self_test) {
+            ctx->load_failed = 1;
+            finalize_self_test(ctx);
+        } else {
+            snprintf(ctx->report, sizeof(ctx->report), "%s", ctx->load_err);
+            ctx->return_code = X0X_WASM_ERR_STORE_FAILED;
+            stop_host_loop(ctx);
+        }
+        return S_OK;
+    }
+
+    WCHAR norm_expected[X0X_MAX_PATH_WCHARS];
+    WCHAR norm_actual[X0X_MAX_PATH_WCHARS];
+    bool dir_ok = normalize_store_dir_w(
+                      ctx->expected_store_dir,
+                      norm_expected,
+                      sizeof(norm_expected) / sizeof(norm_expected[0]))
+               && normalize_store_dir_w(
+                      actual_dir,
+                      norm_actual,
+                      sizeof(norm_actual) / sizeof(norm_actual[0]))
+               && CompareStringOrdinal(norm_expected, -1, norm_actual, -1, TRUE) == CSTR_EQUAL;
+    CoTaskMemFree(actual_dir);
+    if (!dir_ok) {
+        snprintf(ctx->load_err, sizeof(ctx->load_err), "user_data_folder_mismatch");
+        if (ctx->self_test) {
+            ctx->load_failed = 1;
+            finalize_self_test(ctx);
+        } else {
+            snprintf(ctx->report, sizeof(ctx->report), "%s", ctx->load_err);
+            ctx->return_code = X0X_WASM_ERR_STORE_FAILED;
+            stop_host_loop(ctx);
+        }
+        return S_OK;
+    }
+    ctx->store_id_match = 1;
+
     X0xCtrlCompletedHandler *h_ctrl = (X0xCtrlCompletedHandler *)calloc(1u, sizeof(X0xCtrlCompletedHandler));
     if (h_ctrl == NULL) {
         snprintf(ctx->load_err, sizeof(ctx->load_err), "oom_controller_handler");
@@ -3105,12 +3772,6 @@ static CONST_VTBL ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandlerVtbl
 /* Stdin EOF / QUIT parent-death watcher thread (normal mode)                */
 /* ========================================================================= */
 
-typedef struct {
-    LONG ref_count;
-    LONG stopping;
-    HWND hwnd;
-} X0xStdinWatcherState;
-
 static void stdin_state_release(X0xStdinWatcherState *st)
 {
     if (st != NULL && InterlockedDecrement(&st->ref_count) == 0) {
@@ -3145,7 +3806,7 @@ static DWORD WINAPI stdin_watcher_thread(LPVOID param)
         }
         if (!ok || bytes_read == 0u) {
             /* Stdin EOF or broken pipe (parent died or closed control pipe) */
-            if (st->hwnd != NULL) {
+            if (InterlockedCompareExchange(&st->stopping, 0, 0) == 0 && st->hwnd != NULL) {
                 PostMessageW(st->hwnd, WM_X0X_STOP, 0, 0);
             }
             break;
@@ -3155,7 +3816,7 @@ static DWORD WINAPI stdin_watcher_thread(LPVOID param)
             if (c == '\n' || c == '\r') {
                 line[line_len] = '\0';
                 if (strcmp(line, "QUIT") == 0 || strcmp(line, "SHUTDOWN") == 0) {
-                    if (st->hwnd != NULL) {
+                    if (InterlockedCompareExchange(&st->stopping, 0, 0) == 0 && st->hwnd != NULL) {
                         PostMessageW(st->hwnd, WM_X0X_STOP, 0, 0);
                     }
                     stdin_state_release(st);
@@ -3233,7 +3894,13 @@ static LRESULT CALLBACK host_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             ctx->return_code = X0X_WASM_OK;
             stop_host_loop(ctx);
         } else {
-            DestroyWindow(hwnd);
+            if (ctx != NULL && ctx->stdin_state != NULL) {
+                InterlockedExchange(&ctx->stdin_state->stopping, 1);
+            }
+            KillTimer(hwnd, TIMER_DEADLINE);
+            KillTimer(hwnd, TIMER_SELFTEST);
+            ShowWindow(hwnd, SW_HIDE);
+            PostQuitMessage(0);
         }
         return 0;
     }
@@ -3241,8 +3908,12 @@ static LRESULT CALLBACK host_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     if (msg == WM_DESTROY) {
         if (ctx != NULL) {
             ctx->hwnd = NULL;
+            if (!ctx->stopping) {
+                PostQuitMessage(0);
+            }
+        } else {
+            PostQuitMessage(0);
         }
-        PostQuitMessage(0);
         return 0;
     }
 
@@ -3263,6 +3934,8 @@ int32_t x0x_wasm_host_run(
     uint8_t *report_ptr, size_t report_len,
     uint64_t *report_written_ptr, size_t report_written_len)
 {
+    ULONGLONG start_tick = GetTickCount64();
+
     if (report_written_ptr != NULL && report_written_len >= 1u) {
         report_written_ptr[0] = 0u;
     }
@@ -3284,15 +3957,18 @@ int32_t x0x_wasm_host_run(
         return X0X_WASM_ERR_INVALID_ARG;
     }
 
-    /* Probe runtime first (fail closed if WebView2Loader.dll or runtime absent). */
+    /* Load WebView2Loader.dll once from <exe_dir>, probe runtime version >= 134,
+     * and reuse the loaded DLL handle for CreateCoreWebView2EnvironmentWithOptions. */
+    X0xWebView2Loader loader;
+    char loader_diag[320];
+    if (!load_webview2_loader(&loader, loader_diag, sizeof(loader_diag))) {
+        write_buf(loader_diag, report_ptr, report_len, report_written_ptr, report_written_len);
+        return X0X_WASM_ERR_UNSUPPORTED;
+    }
     uint32_t maj = 0u, min = 0u, pat = 0u;
-    uint8_t probe_diag[320];
-    uint64_t probe_diag_len = 0u;
-    if (x0x_wasm_host_probe(
-            &maj, 1u, &min, 1u, &pat, 1u,
-            probe_diag, sizeof(probe_diag) - 1u, &probe_diag_len, 1u) != X0X_WASM_PROBE_SUPPORTED) {
-        probe_diag[probe_diag_len < sizeof(probe_diag) ? probe_diag_len : sizeof(probe_diag) - 1u] = '\0';
-        write_buf((const char *)probe_diag, report_ptr, report_len, report_written_ptr, report_written_len);
+    if (!query_webview2_version(&loader, &maj, &min, &pat, loader_diag, sizeof(loader_diag))) {
+        unload_webview2_loader(&loader);
+        write_buf(loader_diag, report_ptr, report_len, report_written_ptr, report_written_len);
         return X0X_WASM_ERR_UNSUPPORTED;
     }
 
@@ -3305,55 +3981,42 @@ int32_t x0x_wasm_host_run(
             uuid_bytes, sizeof(uuid_bytes),
             uuid_str_buf, sizeof(uuid_str_buf),
             &uuid_str_len, 1u) != X0X_WASM_OK || uuid_str_len != 36u) {
+        unload_webview2_loader(&loader);
         write_buf("failed to derive deterministic store UUID from ant_id", report_ptr, report_len, report_written_ptr, report_written_len);
         return X0X_WASM_ERR_INVALID_ARG;
     }
     uuid_str_buf[36] = '\0';
 
-    /* Prepare and verify reparse-free per-ant_id userDataFolder. */
-    X0xStorePaths store_paths;
-    if (!build_store_paths((const char *)uuid_str_buf, &store_paths)) {
-        write_buf("failed to resolve LOCALAPPDATA path for WebView2 userDataFolder", report_ptr, report_len, report_written_ptr, report_written_len);
-        return X0X_WASM_ERR_STORE_FAILED;
-    }
-    char store_err[256];
-    if (!ensure_store_dirs(&store_paths, store_err, sizeof(store_err))) {
-        write_buf(store_err, report_ptr, report_len, report_written_ptr, report_written_len);
-        return X0X_WASM_ERR_STORE_FAILED;
-    }
-
-    /* Load WebView2Loader.dll strictly from <exe_dir>. */
-    X0xWebView2Loader loader;
-    char loader_err[320];
-    if (!load_webview2_loader(&loader, loader_err, sizeof(loader_err))) {
-        write_buf(loader_err, report_ptr, report_len, report_written_ptr, report_written_len);
-        return X0X_WASM_ERR_UNSUPPORTED;
-    }
-
-    /* Assign current process to a kill-on-close Job Object so child msedgewebview2.exe
-     * processes never outlive this helper (ignore ERROR_ACCESS_DENIED on non-nested jobs). */
-    HANDLE hJob = CreateJobObjectW(NULL, NULL);
-    if (hJob != NULL) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
-        memset(&jeli, 0, sizeof(jeli));
-        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))
-            || !AssignProcessToJobObject(hJob, GetCurrentProcess())) {
-            CloseHandle(hJob);
-            hJob = NULL;
-        }
-    }
-
+    /* Initialize host context and validate UTF-16 origin BEFORE job assignment. */
     X0xHostContext ctx;
     memset(&ctx, 0, sizeof(ctx));
     memcpy(ctx.origin, origin_ptr, origin_len);
     ctx.origin[origin_len] = '\0';
     if (!utf8_to_wide_buf(ctx.origin, ctx.origin_w, sizeof(ctx.origin_w) / sizeof(ctx.origin_w[0]))) {
         unload_webview2_loader(&loader);
-        if (hJob != NULL) CloseHandle(hJob);
         write_buf("failed to convert origin URL to UTF-16", report_ptr, report_len, report_written_ptr, report_written_len);
         return X0X_WASM_ERR_INVALID_ARG;
     }
+
+    /* Prepare and verify reparse-free per-ant_id userDataFolder. */
+    X0xStorePaths store_paths;
+    if (!build_store_paths((const char *)uuid_str_buf, &store_paths)) {
+        unload_webview2_loader(&loader);
+        write_buf("failed to resolve LOCALAPPDATA path for WebView2 userDataFolder", report_ptr, report_len, report_written_ptr, report_written_len);
+        return X0X_WASM_ERR_STORE_FAILED;
+    }
+    char store_err[256];
+    if (!ensure_store_dirs(&store_paths, store_err, sizeof(store_err))) {
+        unload_webview2_loader(&loader);
+        write_buf(store_err, report_ptr, report_len, report_written_ptr, report_written_len);
+        return X0X_WASM_ERR_STORE_FAILED;
+    }
+
+    /* Assign current process to a process-lifetime kill-on-close Job Object so child
+     * msedgewebview2.exe processes never outlive this helper (never closed early). */
+    ensure_process_job_object();
+
+    memcpy(ctx.expected_store_dir, store_paths.dir_store, sizeof(ctx.expected_store_dir));
     memcpy(ctx.label, label_ptr, label_len);
     ctx.label[label_len] = '\0';
     snprintf(ctx.expected_host, sizeof(ctx.expected_host), "%s.localhost", ctx.label);
@@ -3369,7 +4032,7 @@ int32_t x0x_wasm_host_run(
     ctx.allow_camera = (flags & X0X_WASM_FLAG_ALLOW_CAMERA) ? 1 : 0;
     ctx.allow_microphone = (flags & X0X_WASM_FLAG_ALLOW_MICROPHONE) ? 1 : 0;
     ctx.allow_about_blank = 1;
-    ctx.store_id_match = 1;
+    ctx.store_id_match = 0;
     ctx.timeout_ms = timeout_ms;
     if (ctx.self_test) {
         if (ctx.timeout_ms == 0u) {
@@ -3481,9 +4144,14 @@ int32_t x0x_wasm_host_run(
         stdin_state->ref_count = 2; /* 1 for main thread, 1 for watcher thread */
         stdin_state->stopping = 0;
         stdin_state->hwnd = hwnd;
+        ctx.stdin_state = stdin_state;
+
+        fprintf(stdout, "WASM_HOST_READY uuid=%s origin=%s\n", ctx.uuid_str, ctx.origin);
+        fflush(stdout);
 
         hStdinThread = CreateThread(NULL, 0u, stdin_watcher_thread, stdin_state, 0u, NULL);
         if (hStdinThread == NULL) {
+            ctx.stdin_state = NULL;
             stdin_state_release(stdin_state);
             stdin_state_release(stdin_state);
             stdin_state = NULL;
@@ -3491,13 +4159,18 @@ int32_t x0x_wasm_host_run(
             fail_msg = "failed to start stdin lifecycle watcher thread";
             goto cleanup;
         }
-        if (ctx.timeout_ms > 0u) {
-            SetTimer(hwnd, TIMER_DEADLINE, ctx.timeout_ms, NULL);
+    }
+
+    if (ctx.timeout_ms > 0u) {
+        ULONGLONG elapsed_ms = GetTickCount64() - start_tick;
+        UINT remaining_ms = 1000u;
+        if (elapsed_ms < (ULONGLONG)ctx.timeout_ms) {
+            ULONGLONG rem = (ULONGLONG)ctx.timeout_ms - elapsed_ms;
+            if (rem > 1000ull) {
+                remaining_ms = (rem > (ULONGLONG)UINT_MAX) ? UINT_MAX : (UINT)rem;
+            }
         }
-        fprintf(stdout, "WASM_HOST_READY uuid=%s origin=%s\n", ctx.uuid_str, ctx.origin);
-        fflush(stdout);
-    } else {
-        SetTimer(hwnd, TIMER_DEADLINE, ctx.timeout_ms, NULL);
+        SetTimer(hwnd, TIMER_DEADLINE, remaining_ms, NULL);
     }
 
     /* Run Win32 STA message loop until window closes, stdin EOF/QUIT, or self-test ends. */
@@ -3512,18 +4185,23 @@ cleanup:
         InterlockedExchange(&stdin_state->stopping, 1);
     }
     if (hStdinThread != NULL) {
-        (void)CancelSynchronousIo(hStdinThread);
-        (void)WaitForSingleObject(hStdinThread, 1500u);
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            (void)CancelSynchronousIo(hStdinThread);
+            if (WaitForSingleObject(hStdinThread, 50u) != WAIT_TIMEOUT) {
+                break;
+            }
+        }
         CloseHandle(hStdinThread);
         hStdinThread = NULL;
     }
     if (stdin_state != NULL) {
+        ctx.stdin_state = NULL;
         stdin_state_release(stdin_state);
         stdin_state = NULL;
     }
 
     /* Detach event handlers, close controller, and release COM objects cleanly before
-     * terminating child processes so Chromium flushes isolated localStorage to disk. */
+     * destroying the window so Chromium flushes isolated localStorage to disk. */
     if (ctx.slot != NULL) {
         ctx.slot->ctx = NULL;
     }
@@ -3553,7 +4231,7 @@ cleanup:
     }
     HANDLE hBrowserProc = NULL;
     if (ctx.browser_pid != 0u && ctx.browser_pid != (UINT32)GetCurrentProcessId()) {
-        hBrowserProc = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)ctx.browser_pid);
+        hBrowserProc = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, (DWORD)ctx.browser_pid);
     }
     if (ctx.controller != NULL) {
         (void)ICoreWebView2Controller_Close(ctx.controller);
@@ -3573,10 +4251,13 @@ cleanup:
         ctx.slot = NULL;
     }
 
-    /* Give Chromium's browser process a brief window to flush storage and exit cleanly
-     * before releasing the kill-on-close Job Object. */
+    /* Give Chromium's browser process a brief window to flush storage and exit cleanly;
+     * if it lingers past 500 ms, terminate it so userDataFolder locks release promptly. */
     if (hBrowserProc != NULL) {
-        (void)WaitForSingleObject(hBrowserProc, 500u);
+        if (WaitForSingleObject(hBrowserProc, 500u) == WAIT_TIMEOUT) {
+            (void)TerminateProcess(hBrowserProc, 0u);
+            (void)WaitForSingleObject(hBrowserProc, 200u);
+        }
         CloseHandle(hBrowserProc);
     }
 
@@ -3584,9 +4265,6 @@ cleanup:
         CoUninitialize();
     }
     unload_webview2_loader(&loader);
-    if (hJob != NULL) {
-        CloseHandle(hJob);
-    }
 
     if (fail_msg != NULL) {
         write_buf(fail_msg, report_ptr, report_len, report_written_ptr, report_written_len);
