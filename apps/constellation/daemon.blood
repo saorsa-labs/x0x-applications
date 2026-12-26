@@ -21,7 +21,38 @@ pub struct Agent {
 }
 
 @derive(std.Json)
-pub struct Contact { pub agent_id: str, pub trust_level: str, pub label: Option<str> }
+pub struct Contact {
+    pub agent_id: str
+    pub trust_level: str
+    pub label: Option<str> = .None
+    pub dm_allowed: bool = false
+    pub dm_standing: str = "none"
+}
+
+/// Response from `POST`/`DELETE /contacts/:agent_id/dm-allow`.
+@derive(std.Json, Eq, Show)
+pub struct DmAllowResp {
+    pub ok: bool = false
+    pub agent_id: str = ""
+    pub dm_allowed: bool = false
+    pub dm_standing: str = "none"
+    pub removed: bool = false
+}
+
+/// Request body for `POST /direct/requests/:id/accept`.
+@derive(std.Json, Eq, Show)
+pub struct AcceptDirectReq {
+    pub allow_dm: bool = false
+}
+
+/// Error payload returned by `x0xd` on HTTP 413 payload-limit responses.
+@derive(std.Json, Eq, Show)
+pub struct PayloadLimitErr {
+    pub error: str = ""
+    pub detail: str = ""
+    pub max_payload_bytes: u64 = 0
+    pub limit_source: str = ""
+}
 
 @derive(std.Json)
 pub struct Link { pub agent_id: Option<str> }
@@ -190,6 +221,55 @@ pub struct Snapshot {
     pub health: Option<Health> = .None
 }
 
+/// Whether `s` is exactly 64 lowercase hex characters.
+pub fn is_hex64(s: str) -> bool {
+    s.len() == 64 && std.enc.is_lower_hex(s)
+}
+
+priv fn valid_port(port: view str) -> bool {
+    if port.is_empty() || port.len() > 5 { return false }
+    for i in 0..port.len() {
+        let b = port.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    let n = std.num.parse_u64(port) ?? 0
+    n >= 1 && n <= 65535
+}
+
+/// Accepts only local `http://` loopback URLs (`127.0.0.1`, `localhost`, `[::1]`),
+/// rejecting `@`, `?`, `#`, control characters, and whitespace before the path.
+pub fn is_loopback_url(base: str) -> bool {
+    let prefix = "http://"
+    if !base.starts_with(prefix) { return false }
+    let rest: view str = base[prefix.len()..base.len()]
+    if rest.is_empty() { return false }
+    let end: u64 = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' {
+            end = i
+            break
+        }
+        if b == '@' || b == '?' || b == '#' || b <= 32u8 || b >= 127u8 {
+            return false
+        }
+    }
+    if end == 0 { return false }
+    let auth: view str = rest[0..end]
+    if end < rest.len() {
+        let path_part: view str = rest[end..rest.len()]
+        for i in 0..path_part.len() {
+            let b = path_part.byte(i)
+            if b <= 32u8 || b >= 127u8 { return false }
+        }
+    }
+    if auth == "127.0.0.1" || auth == "localhost" || auth == "[::1]" { return true }
+    if auth.starts_with("127.0.0.1:") { return valid_port(auth[10..auth.len()]) }
+    if auth.starts_with("localhost:") { return valid_port(auth[10..auth.len()]) }
+    if auth.starts_with("[::1]:") { return valid_port(auth[6..auth.len()]) }
+    false
+}
+
 /// Accepts only a loopback `host:port`, so the token never leaves this machine.
 pub fn loopback_base(addr: str) -> str fails { Trouble } {
     let a = addr.trim()
@@ -213,6 +293,7 @@ pub fn locate(dir: str) -> Endpoint needs { std.sys.Fs } fails { Trouble } {
 }
 
 priv fn get<T: std.Json>(e: Endpoint, path: str) -> T needs { http.Client } fails { Trouble } {
+    if !is_loopback_url(e.base) { fail Trouble { why: "x0xd address is not loopback" } }
     let signed = try { http.ClientRequest.get("${e.base}$path").with_bearer(e.token)? } catch {
         _ => fail Trouble { why: "the api-token file is malformed" }
     }
@@ -282,7 +363,11 @@ pub fn my_card(e: Endpoint) -> str needs { http.Client } fails { Trouble } {
     get<CardReply>(e, "/agent/card")?.link
 }
 
+@derive(std.Json)
+struct EmptyBody {}
+
 priv fn post_json<B: std.Json>(e: Endpoint, path: str, body: B) -> str needs { http.Client } fails { Trouble } {
+    if !is_loopback_url(e.base) { fail Trouble { why: "x0xd address is not loopback" } }
     let signed = try {
         http.ClientRequest.post("${e.base}$path")
             .with_bearer(e.token)?
@@ -295,7 +380,52 @@ priv fn post_json<B: std.Json>(e: Endpoint, path: str, body: B) -> str needs { h
         resp.text()?
     } catch {
         http.ClientError.Request { .. } => fail Trouble { why: "x0xd is not answering" }
+        http.ClientError.Response { status, body, .. } => {
+            if status == 413u16 {
+                if (try std.text.from_utf8_slice(body)) is .Ok(txt) {
+                    if (try std.json.decode<PayloadLimitErr>(txt)) is .Ok(lim) {
+                        if !lim.detail.is_empty() { fail Trouble { why: lim.detail } }
+                        if lim.max_payload_bytes > 0 { fail Trouble { why: "payload exceeds ${lim.max_payload_bytes} bytes" } }
+                    }
+                }
+            }
+            fail Trouble { why: "x0xd refused $path ($status)" }
+        }
+    }
+}
+
+priv fn delete_json(e: Endpoint, path: str) -> str needs { http.Client } fails { Trouble } {
+    if !is_loopback_url(e.base) { fail Trouble { why: "x0xd address is not loopback" } }
+    let signed = try {
+        http.ClientRequest.delete("${e.base}$path")
+            .with_bearer(e.token)?
+    } catch { _ => fail Trouble { why: "the api-token file is malformed" } }
+    let limits = http.ClientTimeout { connect_ms: 2000, headers_ms: 6000, total_ms: 8000, idle_ms: 6000 }
+    let req = (move signed).with_timeout(limits)
+    try {
+        let resp = http.Client.execute(req)?.filter_status_ok()?
+        resp.text()?
+    } catch {
+        http.ClientError.Request { .. } => fail Trouble { why: "x0xd is not answering" }
         http.ClientError.Response { status, .. } => fail Trouble { why: "x0xd refused $path ($status)" }
+    }
+}
+
+/// Grants direct-message standing for `agent_id` (`POST /contacts/:agent_id/dm-allow`).
+pub fn allow_dm(e: Endpoint, agent_id: str) -> DmAllowResp needs { http.Client } fails { Trouble } {
+    if !is_hex64(agent_id) { fail Trouble { why: "invalid agent id" } }
+    let raw = post_json(e, "/contacts/$agent_id/dm-allow", EmptyBody {})?
+    try { std.json.decode<DmAllowResp>(raw)? } catch {
+        std.json.Bad { .. } => fail Trouble { why: "x0xd returned a malformed dm-allow reply" }
+    }
+}
+
+/// Revokes direct-message standing for `agent_id` (`DELETE /contacts/:agent_id/dm-allow`).
+pub fn revoke_dm(e: Endpoint, agent_id: str) -> DmAllowResp needs { http.Client } fails { Trouble } {
+    if !is_hex64(agent_id) { fail Trouble { why: "invalid agent id" } }
+    let raw = delete_json(e, "/contacts/$agent_id/dm-allow")?
+    try { std.json.decode<DmAllowResp>(raw)? } catch {
+        std.json.Bad { .. } => fail Trouble { why: "x0xd returned a malformed dm-allow reply" }
     }
 }
 
