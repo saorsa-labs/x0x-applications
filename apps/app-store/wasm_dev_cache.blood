@@ -238,14 +238,18 @@ pub fn cached_binary_path(
     (move cache_dir, move cached_path)
 }
 
-pub fn lock_is_stale(lock_path: str, my_pid: u64, now_secs: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+pub fn lock_is_stale_after(
+    lock_path: str,
+    my_pid: u64,
+    now_secs: u64,
+    stale_secs: u64,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
     let st = match try std.sys.Fs.lstat(lock_path) {
         .Ok(s) => s
         .Err(_) => return false
     }
     let mtime_sec: u64 = if st.modified.ns > 0i64 { (st.modified.ns / 1_000_000_000i64).to_u64() } else { 0u64 }
-    // Stale threshold (150 s) exceeds the 120 s prebuild budget while dead-PID recovery is immediate.
-    if mtime_sec > 0u64 && now_secs >= mtime_sec + 150u64 {
+    if mtime_sec > 0u64 && now_secs >= mtime_sec + stale_secs {
         return true
     }
     if st.len == 0u64 && mtime_sec > 0u64 && now_secs >= mtime_sec + 2u64 {
@@ -267,13 +271,122 @@ pub fn lock_is_stale(lock_path: str, my_pid: u64, now_secs: u64) -> bool needs {
         if parts.len() >= 2u64 {
             let created_opt: Option<u64> = try std.num.parse_u64(parts[1])
             if created_opt is .Some(created_sec) {
-                if created_sec > 0u64 && now_secs >= created_sec + 150u64 {
+                if created_sec > 0u64 && now_secs >= created_sec + stale_secs {
                     return true
                 }
             }
         }
     }
     false
+}
+
+pub fn lock_is_stale(lock_path: str, my_pid: u64, now_secs: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    // Stale threshold (150 s) exceeds the 120 s prebuild budget while dead-PID recovery is immediate.
+    lock_is_stale_after(lock_path, my_pid, now_secs, 150u64)
+}
+
+pub const WIN_WEBVIEW2_SLOT_COUNT: u64 = 2u64
+pub const WIN_WEBVIEW2_SLOT_STALE_SECS: u64 = 35u64
+
+@derive(Eq, Show)
+pub struct SlotLease {
+    pub path: str
+    pub token: str
+}
+
+priv fn make_slot_token() -> str needs { std.sys.Fs } {
+    let (pid_i, seed) = std.sys.Fs.temp_seed("wv2-slot")
+    let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+    "$pid_u-$seed"
+}
+
+priv fn try_claim_slot(slot_path: str, my_pid: u64, token: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(slot_path), std.sys.OpenHow.CreateNew, 0o600u32) {
+        .Ok(fd) => {
+            let now_s = now_unix_secs()
+            let payload = str_bytes("$my_pid $now_s $token\n")
+            let _ = try std.sys.Fs.write_all(fd, payload.view_of())
+            let _ = try std.sys.Fs.close(move fd)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+/// Acquires one of `slot_count` cooperative lock files (`wv2-live-slot-<idx>.lock`) in `dir`,
+/// polling round-robin every 50 ms until `max_wait_ns` expires. Dead-PID slots are recovered
+/// immediately; live slots older than `stale_secs` are recovered atomically via rename-to-tombstone
+/// so two racing cleaners can never unlink each other's newly created lock.
+/// Returns `.Some(SlotLease)` when acquired or `.None` on bounded timeout (never deadlocks).
+pub fn acquire_slot_in_dir(
+    dir: str,
+    slot_count: u64,
+    max_wait_ns: u64,
+    stale_secs: u64,
+) -> Option<SlotLease> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if slot_count == 0u64 {
+        return .None
+    }
+    let _ = try std.sys.Fs.make_dir_all(dir.clone())
+    let my_pid = current_pid()
+    let deadline_ns = std.sys.Clock.now() + max_wait_ns
+    let start_idx: u64 = 0u64
+    loop {
+        for offset in 0u64..slot_count {
+            let idx = (start_idx + offset) % slot_count
+            let slot_path = std.path.join(dir, "wv2-live-slot-$idx.lock")
+            let token = make_slot_token()
+            if try_claim_slot(slot_path, my_pid, token) {
+                return .Some(SlotLease { path: move slot_path, token: move token })
+            }
+            let now_s = now_unix_secs()
+            if lock_is_stale_after(slot_path, my_pid, now_s, stale_secs) {
+                let tomb_token = make_slot_token()
+                let tomb_path = "$slot_path.stale.$tomb_token"
+                if (try std.sys.Fs.rename(slot_path.clone(), tomb_path.clone())).is_ok() {
+                    let _ = try std.sys.Fs.remove(tomb_path)
+                    let claim_token = make_slot_token()
+                    if try_claim_slot(slot_path, my_pid, claim_token) {
+                        return .Some(SlotLease { path: move slot_path, token: move claim_token })
+                    }
+                }
+            }
+        }
+        start_idx = (start_idx + 1u64) % slot_count
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            break
+        }
+        let step = std.num.min(deadline_ns - now, 50_000_000u64)
+        std.sys.Clock.sleep(std.time.Duration { ns: step.to_i64() })
+    }
+    .None
+}
+
+/// Limits concurrent live Windows WebView2 tests to 2 slots (`wv2-live-slot-0.lock`,
+/// `wv2-live-slot-1.lock`) under `cache_root_path(.Windows)` to prevent 4-way Chromium
+/// startup stampedes on GitHub-hosted Windows runners.
+pub fn acquire_win_webview2_slot(max_wait_ns: u64) -> Option<SlotLease> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let root = cache_root_path(.Windows)
+    let _ = try std.sys.Fs.make_dir_all(root.clone())
+    acquire_slot_in_dir(root, WIN_WEBVIEW2_SLOT_COUNT, max_wait_ns, WIN_WEBVIEW2_SLOT_STALE_SECS)
+}
+
+/// Releases a slot lease previously returned by `acquire_win_webview2_slot` or
+/// `acquire_slot_in_dir` ONLY if the lock file still contains the caller's lease token.
+pub fn release_win_webview2_slot(lease: Option<SlotLease>) needs { std.sys.Fs } {
+    if lease is .Some(l) {
+        if l.token.is_empty() {
+            return
+        }
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(l.path)
+        if txt_opt is .Some(txt) {
+            let parts = txt.trim().split(" ")
+            if parts.len() >= 3u64 && parts[2] == l.token {
+                let _ = try std.sys.Fs.remove(l.path)
+            }
+        }
+    }
 }
 
 /// Acquires `lock_path` before `deadline_ns` (monotonic `Clock.now()`), polling `watch_cached`

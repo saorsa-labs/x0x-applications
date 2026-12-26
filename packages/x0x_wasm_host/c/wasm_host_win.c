@@ -1396,6 +1396,44 @@ static void slot_release(X0xHostSlot *s)
 
 typedef struct {
     LONG ref_count;
+    HANDLE event;
+} X0xBrowserExitSignal;
+
+static X0xBrowserExitSignal *browser_exit_signal_create(void)
+{
+    X0xBrowserExitSignal *sig = (X0xBrowserExitSignal *)calloc(1u, sizeof(X0xBrowserExitSignal));
+    if (sig == NULL) {
+        return NULL;
+    }
+    sig->event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (sig->event == NULL) {
+        free(sig);
+        return NULL;
+    }
+    sig->ref_count = 1;
+    return sig;
+}
+
+static void browser_exit_signal_retain(X0xBrowserExitSignal *sig)
+{
+    if (sig != NULL) {
+        InterlockedIncrement(&sig->ref_count);
+    }
+}
+
+static void browser_exit_signal_release(X0xBrowserExitSignal *sig)
+{
+    if (sig != NULL && InterlockedDecrement(&sig->ref_count) == 0) {
+        if (sig->event != NULL) {
+            CloseHandle(sig->event);
+            sig->event = NULL;
+        }
+        free(sig);
+    }
+}
+
+typedef struct {
+    LONG ref_count;
     LONG stopping;
     HWND hwnd;
 } X0xStdinWatcherState;
@@ -1423,13 +1461,16 @@ struct X0xHostContext {
     X0xStdinWatcherState *stdin_state;
     X0xHostSlot *slot;
     ICoreWebView2Environment *env;
+    ICoreWebView2Environment5 *env5;
     ICoreWebView2Controller *controller;
     ICoreWebView2 *webview;
     ICoreWebView2_4 *webview4;
     ICoreWebView2_27 *webview27;
     UINT32 browser_pid;
     HANDLE browser_proc;
+    X0xBrowserExitSignal *browser_exit_signal;
 
+    EventRegistrationToken tok_browser_exited;
     EventRegistrationToken tok_nav_start;
     EventRegistrationToken tok_frame_nav_start;
     EventRegistrationToken tok_nav_complete;
@@ -1438,6 +1479,7 @@ struct X0xHostContext {
     EventRegistrationToken tok_proc_failed;
     EventRegistrationToken tok_download;
     EventRegistrationToken tok_screen_cap;
+    bool has_tok_browser_exited;
     bool has_tok_nav_start;
     bool has_tok_frame_nav_start;
     bool has_tok_nav_complete;
@@ -1520,6 +1562,47 @@ static void stop_host_loop(X0xHostContext *ctx)
         ShowWindow(ctx->hwnd, SW_HIDE);
     }
     PostQuitMessage(0);
+    if (ctx->hwnd != NULL) {
+        (void)PostMessageW(ctx->hwnd, WM_NULL, 0u, 0);
+    }
+}
+
+static bool pump_sta_wait_handle(HANDLE wait_handle, DWORD max_ms)
+{
+    if (wait_handle == NULL) {
+        return true;
+    }
+    ULONGLONG deadline = GetTickCount64() + (ULONGLONG)max_ms;
+    for (;;) {
+        MSG m;
+        while (PeekMessageW(&m, NULL, 0u, 0u, PM_REMOVE)) {
+            if (m.message != WM_QUIT) {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            if (WaitForSingleObject(wait_handle, 0u) == WAIT_OBJECT_0) {
+                return true;
+            }
+            if (GetTickCount64() >= deadline) {
+                return false;
+            }
+        }
+        if (WaitForSingleObject(wait_handle, 0u) == WAIT_OBJECT_0) {
+            return true;
+        }
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline) {
+            return false;
+        }
+        DWORD rem = (DWORD)(deadline - now);
+        DWORD w = MsgWaitForMultipleObjects(1u, &wait_handle, FALSE, rem, QS_ALLINPUT);
+        if (w == WAIT_OBJECT_0) {
+            return true;
+        }
+        if (w == WAIT_TIMEOUT || w == WAIT_FAILED) {
+            return false;
+        }
+    }
 }
 
 /* Forward declarations for self-test & synthetic permission probe */
@@ -1789,7 +1872,8 @@ static HRESULT STDMETHODCALLTYPE exec_script_invoke(
             ctx->storage_rw = (f_rw[0] == '1') ? 1 : 0;
         }
 
-        int zero_msgs = (strcmp(f_msg_cnt, "0") == 0) ? 1 : 0;
+        int zero_msgs = (strcmp(f_msg_cnt, "0") == 0
+                         || (strcmp(f_msg_cnt, "threw") == 0 && ctx->settings_bridge_disabled)) ? 1 : 0;
         ctx->web_message_blocked_native = (FAILED(ctx->bridge_pm_hr)
                                            || (ctx->settings_bridge_disabled && zero_msgs)) ? 1 : 0;
 
@@ -1987,7 +2071,7 @@ static void run_current_stage_eval(X0xHostContext *ctx)
             "});"
             "window.__x0xBridgeListenerAdded=true;"
             "}"
-            "}catch(_le){window.__x0xBridgeMsgCount=-1;}"
+            "}catch(_le){window.__x0xBridgeMsgCount='threw';}"
             "}"
             "try{"
             "var ho=wv.hostObjects;"
@@ -2022,7 +2106,7 @@ static void run_current_stage_eval(X0xHostContext *ctx)
         snprintf(
             js, sizeof(js),
             "(function(){"
-            "var mc=String(typeof window.__x0xBridgeMsgCount==='number'?window.__x0xBridgeMsgCount:-1);"
+            "var mc=(window.__x0xBridgeMsgCount==='threw')?'threw':String(typeof window.__x0xBridgeMsgCount==='number'?window.__x0xBridgeMsgCount:-1);"
             "try{"
             "var prev=localStorage.getItem('__x0x_store_probe');"
             "if(prev===null)prev='none';"
@@ -2225,6 +2309,9 @@ static HRESULT STDMETHODCALLTYPE nav_start_invoke(
         ctx->nav_denied_count++;
         if (ok_uri && strncmp(uri_utf8, "https://extnav-probe.example.invalid/", 37) == 0) {
             ctx->ext_nav_blocked_count++;
+            if (ctx->self_test && ctx->stage == ST_WAIT_EXT_NAV && !ctx->eval_in_flight) {
+                schedule_next_eval(ctx, 10u);
+            }
         }
     }
     return S_OK;
@@ -3818,6 +3905,67 @@ static CONST_VTBL ICoreWebView2CreateCoreWebView2ControllerCompletedHandlerVtbl 
     ctrl_comp_invoke
 };
 
+/* 9b. BrowserProcessExitedEventHandler (ICoreWebView2Environment5) */
+typedef struct {
+    ICoreWebView2BrowserProcessExitedEventHandler iface;
+    LONG ref_count;
+    X0xBrowserExitSignal *signal;
+} X0xBrowserProcessExitedHandler;
+
+static HRESULT STDMETHODCALLTYPE browser_exited_qi(
+    ICoreWebView2BrowserProcessExitedEventHandler *This, REFIID riid, void **ppv)
+{
+    if (ppv == NULL) return E_POINTER;
+    if (guid_eq(riid, &X0X_IID_IUnknown)
+        || guid_eq(riid, &IID_ICoreWebView2BrowserProcessExitedEventHandler)) {
+        *ppv = This;
+        ICoreWebView2BrowserProcessExitedEventHandler_AddRef(This);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE browser_exited_addref(
+    ICoreWebView2BrowserProcessExitedEventHandler *This)
+{
+    X0xBrowserProcessExitedHandler *self = (X0xBrowserProcessExitedHandler *)This;
+    return (ULONG)InterlockedIncrement(&self->ref_count);
+}
+
+static ULONG STDMETHODCALLTYPE browser_exited_release(
+    ICoreWebView2BrowserProcessExitedEventHandler *This)
+{
+    X0xBrowserProcessExitedHandler *self = (X0xBrowserProcessExitedHandler *)This;
+    ULONG r = (ULONG)InterlockedDecrement(&self->ref_count);
+    if (r == 0u) {
+        browser_exit_signal_release(self->signal);
+        free(self);
+    }
+    return r;
+}
+
+static HRESULT STDMETHODCALLTYPE browser_exited_invoke(
+    ICoreWebView2BrowserProcessExitedEventHandler *This,
+    ICoreWebView2Environment *sender,
+    ICoreWebView2BrowserProcessExitedEventArgs *args)
+{
+    (void)sender;
+    (void)args;
+    X0xBrowserProcessExitedHandler *self = (X0xBrowserProcessExitedHandler *)This;
+    if (self->signal != NULL && self->signal->event != NULL) {
+        (void)SetEvent(self->signal->event);
+    }
+    return S_OK;
+}
+
+static CONST_VTBL ICoreWebView2BrowserProcessExitedEventHandlerVtbl g_browser_exited_vtbl = {
+    browser_exited_qi,
+    browser_exited_addref,
+    browser_exited_release,
+    browser_exited_invoke
+};
+
 /* 10. CreateCoreWebView2EnvironmentCompletedHandler */
 typedef struct {
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler iface;
@@ -3949,6 +4097,38 @@ static HRESULT STDMETHODCALLTYPE env_comp_invoke(
         return S_OK;
     }
     ctx->store_id_match = 1;
+
+    /* Register BrowserProcessExited on ICoreWebView2Environment5 so cleanup can
+     * pump the STA loop and wait for Chromium to flush storage and exit cleanly. */
+    ICoreWebView2Environment5 *env5 = NULL;
+    if (SUCCEEDED(ICoreWebView2Environment_QueryInterface(
+            env, &IID_ICoreWebView2Environment5, (void **)&env5))
+        && env5 != NULL) {
+        X0xBrowserExitSignal *sig = browser_exit_signal_create();
+        X0xBrowserProcessExitedHandler *h_bpe = (sig != NULL)
+            ? (X0xBrowserProcessExitedHandler *)calloc(1u, sizeof(X0xBrowserProcessExitedHandler))
+            : NULL;
+        if (h_bpe != NULL) {
+            h_bpe->iface.lpVtbl = &g_browser_exited_vtbl;
+            h_bpe->ref_count = 1;
+            h_bpe->signal = sig;
+            browser_exit_signal_retain(sig);
+            HRESULT bpe_hr = ICoreWebView2Environment5_add_BrowserProcessExited(
+                env5, &h_bpe->iface, &ctx->tok_browser_exited);
+            ICoreWebView2BrowserProcessExitedEventHandler_Release(&h_bpe->iface);
+            if (SUCCEEDED(bpe_hr)) {
+                ctx->env5 = env5;
+                ctx->browser_exit_signal = sig;
+                ctx->has_tok_browser_exited = true;
+            } else {
+                browser_exit_signal_release(sig);
+                ICoreWebView2Environment5_Release(env5);
+            }
+        } else {
+            browser_exit_signal_release(sig);
+            ICoreWebView2Environment5_Release(env5);
+        }
+    }
 
     X0xCtrlCompletedHandler *h_ctrl = (X0xCtrlCompletedHandler *)calloc(1u, sizeof(X0xCtrlCompletedHandler));
     if (h_ctrl == NULL) {
@@ -4116,10 +4296,7 @@ static LRESULT CALLBACK host_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         if (ctx != NULL && !ctx->stopping) {
             ctx->return_code = X0X_WASM_OK;
             stop_host_loop(ctx);
-        } else {
-            if (ctx != NULL && ctx->stdin_state != NULL) {
-                InterlockedExchange(&ctx->stdin_state->stopping, 1);
-            }
+        } else if (ctx == NULL) {
             KillTimer(hwnd, TIMER_DEADLINE);
             KillTimer(hwnd, TIMER_SELFTEST);
             ShowWindow(hwnd, SW_HIDE);
@@ -4281,15 +4458,16 @@ int32_t x0x_wasm_host_run(
     int fail_code = X0X_WASM_OK;
     const char *fail_msg = NULL;
     bool com_inited = false;
+    bool env_create_called = false;
     HANDLE hStdinThread = NULL;
     X0xStdinWatcherState *stdin_state = NULL;
 
     HRESULT com_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     if (SUCCEEDED(com_hr)) {
         com_inited = true;
-    } else if (com_hr != RPC_E_CHANGED_MODE) {
+    } else {
         fail_code = X0X_WASM_ERR_INTERNAL;
-        fail_msg = "CoInitializeEx(COINIT_APARTMENTTHREADED) failed";
+        fail_msg = "CoInitializeEx(COINIT_APARTMENTTHREADED) failed (WebView2 requires STA)";
         goto cleanup;
     }
 
@@ -4324,12 +4502,15 @@ int32_t x0x_wasm_host_run(
         style = WS_POPUP;
     }
 
+    int win_x = (style == WS_POPUP) ? 0 : CW_USEDEFAULT;
+    int win_y = (style == WS_POPUP) ? 0 : CW_USEDEFAULT;
+
     HWND hwnd = CreateWindowExW(
         ex_style,
         kWndClass,
         L"x0x Wasm App",
         style,
-        CW_USEDEFAULT, CW_USEDEFAULT,
+        win_x, win_y,
         800, 600,
         NULL, NULL, hInst, &ctx);
     if (hwnd == NULL) {
@@ -4359,6 +4540,7 @@ int32_t x0x_wasm_host_run(
     h_env->slot = ctx.slot;
     slot_retain(ctx.slot);
 
+    env_create_called = true;
     HRESULT env_hr = loader.create_env(NULL, store_paths.dir_store, NULL, &h_env->iface);
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Release(&h_env->iface);
     if (FAILED(env_hr)) {
@@ -4402,10 +4584,10 @@ int32_t x0x_wasm_host_run(
 
     if (ctx.timeout_ms > 0u) {
         ULONGLONG elapsed_ms = GetTickCount64() - start_tick;
-        UINT remaining_ms = 1000u;
+        UINT remaining_ms = 10u;
         if (elapsed_ms < (ULONGLONG)ctx.timeout_ms) {
             ULONGLONG rem = (ULONGLONG)ctx.timeout_ms - elapsed_ms;
-            if (rem > 1000ull) {
+            if (rem > 10ull) {
                 remaining_ms = (rem > (ULONGLONG)UINT_MAX) ? UINT_MAX : (UINT)rem;
             }
         }
@@ -4414,12 +4596,22 @@ int32_t x0x_wasm_host_run(
 
     /* Run Win32 STA message loop until window closes, stdin EOF/QUIT, or self-test ends. */
     MSG msg;
-    while (GetMessageW(&msg, NULL, 0u, 0u) > 0) {
+    while (!ctx.stopping && GetMessageW(&msg, NULL, 0u, 0u) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+        if (ctx.stopping) {
+            break;
+        }
     }
 
 cleanup:
+    ctx.stopping = 1;
+    if (ctx.hwnd != NULL) {
+        KillTimer(ctx.hwnd, TIMER_DEADLINE);
+        KillTimer(ctx.hwnd, TIMER_SELFTEST);
+        ShowWindow(ctx.hwnd, SW_HIDE);
+    }
+
     if (stdin_state != NULL) {
         InterlockedExchange(&stdin_state->stopping, 1);
     }
@@ -4439,11 +4631,18 @@ cleanup:
         stdin_state = NULL;
     }
 
-    /* Detach event handlers, close controller, and release COM objects cleanly before
-     * destroying the window so Chromium flushes isolated localStorage to disk. */
+    bool had_browser = (ctx.controller != NULL || ctx.browser_proc != NULL);
+
+    /* Sever slot->ctx before detaching handlers or pumping the STA wait loop so
+     * no late/queued COM callback can mutate ctx or log veto failures during
+     * teardown. X0xBrowserProcessExitedHandler uses its own retained signal. */
     if (ctx.slot != NULL) {
         ctx.slot->ctx = NULL;
     }
+
+    /* Detach WebView event handlers and close the controller while keeping
+     * env/env5/hwnd alive so WebView2 delivers BrowserProcessExited on the STA
+     * thread once Chromium finishes flushing isolated storage to disk. */
     if (ctx.webview27 != NULL) {
         if (ctx.has_tok_screen_cap) {
             (void)ICoreWebView2_27_remove_ScreenCaptureStarting(ctx.webview27, ctx.tok_screen_cap);
@@ -4473,6 +4672,54 @@ cleanup:
         ICoreWebView2Controller_Release(ctx.controller);
         ctx.controller = NULL;
     }
+
+    /* Pump the STA loop while waiting for BrowserProcessExited (or browser_proc
+     * fallback) so Chromium flushes isolated localStorage cleanly before exit. */
+    if (had_browser) {
+        DWORD graceful_wait_ms = 350u;
+        if (!ctx.timed_out && !ctx.load_failed && !ctx.renderer_crashed) {
+            graceful_wait_ms = 3500u;
+            if (ctx.timeout_ms > 0u) {
+                ULONGLONG elapsed_ms = GetTickCount64() - start_tick;
+                ULONGLONG cap_end_ms = (ULONGLONG)ctx.timeout_ms + 750ull;
+                if (elapsed_ms >= cap_end_ms) {
+                    graceful_wait_ms = 350u;
+                } else {
+                    ULONGLONG budget_ms = cap_end_ms - elapsed_ms;
+                    if (budget_ms < 350ull) {
+                        graceful_wait_ms = 350u;
+                    } else if (budget_ms < 3500ull) {
+                        graceful_wait_ms = (DWORD)budget_ms;
+                    } else {
+                        graceful_wait_ms = 3500u;
+                    }
+                }
+            }
+        }
+        HANDLE wait_h = (ctx.has_tok_browser_exited
+                         && ctx.browser_exit_signal != NULL
+                         && ctx.browser_exit_signal->event != NULL)
+            ? ctx.browser_exit_signal->event
+            : ctx.browser_proc;
+        bool exited_cleanly = pump_sta_wait_handle(wait_h, graceful_wait_ms);
+        if (exited_cleanly && ctx.browser_proc != NULL && wait_h != ctx.browser_proc) {
+            (void)pump_sta_wait_handle(ctx.browser_proc, 150u);
+        }
+        if (ctx.browser_proc != NULL) {
+            if (WaitForSingleObject(ctx.browser_proc, 0u) == WAIT_TIMEOUT) {
+                (void)TerminateProcess(ctx.browser_proc, 0u);
+                (void)WaitForSingleObject(ctx.browser_proc, 200u);
+            }
+        }
+    }
+
+    if (ctx.env5 != NULL) {
+        if (ctx.has_tok_browser_exited) {
+            (void)ICoreWebView2Environment5_remove_BrowserProcessExited(ctx.env5, ctx.tok_browser_exited);
+        }
+        ICoreWebView2Environment5_Release(ctx.env5);
+        ctx.env5 = NULL;
+    }
     if (ctx.env != NULL) {
         ICoreWebView2Environment_Release(ctx.env);
         ctx.env = NULL;
@@ -4485,22 +4732,24 @@ cleanup:
         slot_release(ctx.slot);
         ctx.slot = NULL;
     }
-
-    /* Give Chromium's browser process a brief window to flush storage and exit cleanly;
-     * if it lingers past 500 ms, terminate it so userDataFolder locks release promptly. */
     if (ctx.browser_proc != NULL) {
-        if (WaitForSingleObject(ctx.browser_proc, 500u) == WAIT_TIMEOUT) {
-            (void)TerminateProcess(ctx.browser_proc, 0u);
-            (void)WaitForSingleObject(ctx.browser_proc, 200u);
-        }
         CloseHandle(ctx.browser_proc);
         ctx.browser_proc = NULL;
+    }
+    if (ctx.browser_exit_signal != NULL) {
+        browser_exit_signal_release(ctx.browser_exit_signal);
+        ctx.browser_exit_signal = NULL;
     }
 
     if (com_inited) {
         CoUninitialize();
     }
-    unload_webview2_loader(&loader);
+    /* Pin WebView2Loader.dll once async CreateCoreWebView2EnvironmentWithOptions
+     * has been invoked to avoid loader-lock stalls or UAF during early EOF or
+     * timeout teardown; the helper process exits immediately afterward. */
+    if (!env_create_called) {
+        unload_webview2_loader(&loader);
+    }
 
     if (fail_msg != NULL) {
         write_buf(fail_msg, report_ptr, report_len, report_written_ptr, report_written_len);

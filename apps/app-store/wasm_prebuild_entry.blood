@@ -7,7 +7,139 @@
 /// never drift.
 namespace x0x_app_store.wasm_prebuild_entry
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+priv const WARMUP_BASE32_LABEL: str = "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba"
+
+priv fn warm_windows_webview2_runtime(
+    host_bin: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Net } {
+    // 1. Probe WebView2 availability first; only warm if exit 0 and runtime is supported.
+    let probe_out = match try std.sys.Process.run_status(std.sys.Command {
+        program: host_bin.clone()
+        args: [x0x_app_store.wasm_host.HOST_HELPER_FLAG, "--probe"]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 5_000_000_000u64
+    }) {
+        .Ok(o) => o
+        .Err(_) => return
+    }
+    let want_ok = std.sys.Exit.Code { code: 0u8 }
+    if probe_out.status != want_ok {
+        return
+    }
+    let probe_supported = match x0x_app_store.wasm_host.parse_host_probe_line(probe_out.stdout.trim()) {
+        .Some(p) => p.supported
+        .None => false
+    }
+    if !probe_supported {
+        return
+    }
+
+    // 2. Create a unique throwaway directory inside the Windows cache root and remove it on exit.
+    let cache_root = x0x_app_store.wasm_dev_cache.cache_root_path(.Windows)
+    let (pid_i, seed) = std.sys.Fs.temp_seed("wv2-warm")
+    let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+    let warm_dir = std.path.join(cache_root, "wv2-warmup-$pid_u-$seed")
+    if (try std.sys.Fs.make_dir_all(warm_dir.clone())).is_err() {
+        return
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(warm_dir.clone()) }
+
+    let fake_home = std.path.join(warm_dir, "fake-home")
+    let fake_local = std.path.join(warm_dir, "fake-localappdata")
+    if (try std.sys.Fs.make_dir_all(fake_home.clone())).is_err() {
+        return
+    }
+    if (try std.sys.Fs.make_dir_all(fake_local.clone())).is_err() {
+        return
+    }
+
+    // 3. Build a clean child environment inheriting Windows system vars and isolating user dirs.
+    let child_env: Vec<str> = [
+        "LOCALAPPDATA=$fake_local",
+        "HOME=$fake_home",
+        "USERPROFILE=$fake_home",
+        "APPDATA=$fake_home",
+    ]
+    for key in [
+        "SYSTEMROOT",
+        "WINDIR",
+        "PATH",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "PATHEXT",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "COMMONPROGRAMFILES",
+        "X0X_WEBVIEW2_LOADER_DLL",
+    ] {
+        if std.sys.Env.var(key) is .Some(val) {
+            child_env.push("$key=$val")
+        }
+    }
+
+    // 4. Reserve and immediately release an ephemeral loopback port so navigation hits ECONNREFUSED.
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1 }
+    let probe_fd = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts) {
+        .Ok(fd) => fd
+        .Err(_) => return
+    }
+    let unused_port = match try std.sys.Net.local_port(probe_fd) {
+        .Ok(p) => {
+            std.sys.Net.close_quiet(move probe_fd)
+            p
+        }
+        .Err(_) => {
+            std.sys.Net.close_quiet(move probe_fd)
+            return
+        }
+    }
+    if unused_port == 0u16 {
+        return
+    }
+    let origin = "http://$WARMUP_BASE32_LABEL.localhost:$unused_port/"
+
+    // 5. Cold-load msedgewebview2.exe / msedge.dll outside Blood's 30 s per-test cap.
+    // Keep stdin piped and open so `--headless` mode does not exit early on immediate stdin EOF
+    // before WebView2 finishes loading and hits ECONNREFUSED (exit 5).
+    let host = match try std.sys.spawn_io(std.sys.Command {
+        program: host_bin.clone()
+        args: [
+            x0x_app_store.wasm_host.HOST_HELPER_FLAG,
+            "--origin", origin,
+            "--headless",
+            "--timeout-ms", "12000",
+        ]
+        cwd: warm_dir.clone()
+        env: .Some(move child_env)
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0u64
+    }, std.sys.SpawnOptions.piped()) {
+        .Ok(c) => c
+        .Err(err) => {
+            let _ = try std.sys.Stdio.write_out("warmed Windows WebView2 runtime (status=spawn-err:${std.text.show(err.kind)})\n")
+            return
+        }
+    }
+
+    let status_str = match try host.wait_within(18_000_000_000u64) {
+        .Ok(.Some(st)) => {
+            let _ = try host.close_exit()
+            std.text.show(st)
+        }
+        _ => {
+            host.abort()
+            "timeout"
+        }
+    }
+    let _ = try std.sys.Stdio.write_out("warmed Windows WebView2 runtime (status=$status_str)\n")
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Net } {
     let os = std.os.target()
     let budget_ns: u64 = 120_000_000_000u64
 
@@ -25,18 +157,25 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Cl
         }
     }
 
-    match x0x_app_store.wasm_dev_cache.build_dev_entry_with_budget(
+    let host_bin = match x0x_app_store.wasm_dev_cache.build_dev_entry_with_budget(
         x0x_app_store.wasm_dev_cache.HOST_ENTRY_SYM,
         x0x_app_store.wasm_dev_cache.HOST_BIN_NAME,
         true,
         os,
         budget_ns,
     ) {
-        .Ready(path) => { let _ = try std.sys.Stdio.write_out("prebuilt wasm-host: $path\n") }
+        .Ready(path) => {
+            let _ = try std.sys.Stdio.write_out("prebuilt wasm-host: $path\n")
+            path
+        }
         .Err(msg) => {
             std.sys.Stdio.eprintln("prebuild wasm-host failed: $msg")
             return 1u8
         }
+    }
+
+    if os == .Windows {
+        warm_windows_webview2_runtime(host_bin)
     }
 
     0u8
