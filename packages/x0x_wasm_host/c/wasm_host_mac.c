@@ -3477,3 +3477,23 @@ int32_t x0x_wasm_host_reset_store(
     write_buf(msg, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
     return X0X_WASM_OK;
 }
+
+int32_t x0x_wasm_host_wait_no_orphans(
+    const uint8_t *udf_dir_ptr, size_t udf_dir_len,
+    const uint8_t *store_uuid_ptr, size_t store_uuid_len,
+    uint64_t expected_web_pid,
+    uint32_t timeout_ms,
+    uint8_t *diag_ptr, size_t diag_len,
+    uint64_t *diag_written_ptr, size_t diag_written_len)
+{
+    (void)udf_dir_ptr;
+    (void)udf_dir_len;
+    (void)store_uuid_ptr;
+    (void)store_uuid_len;
+    (void)expected_web_pid;
+    (void)timeout_ms;
+    write_buf(
+        "unsupported",
+        diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+    return X0X_WASM_ERR_UNSUPPORTED;
+}

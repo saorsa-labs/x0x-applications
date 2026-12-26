@@ -533,7 +533,14 @@ priv fn wh_temp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Env } fails { s
     }
     let (pid_i, seed) = std.sys.Fs.temp_seed(tag)
     let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
-    let dir = std.path.join(base, "x0x-$tag-$pid_u-$seed")
+    // Keep the temp dir leaf short (12 chars: "w-<10-hex>", 40 bits entropy) so Windows WebView2
+    // UserDataFolder paths stay well below Win32's 247-char CreateDirectoryW / 259-char MAX_PATH
+    // limits for ...\EBWebView\Default\Local Storage\leveldb\MANIFEST-000001.
+    let key_buf = std.bytes.Bytes.with_capacity(64u64)
+    key_buf.push_str("$tag:$pid_u:$seed")
+    let digest_hex = std.enc.hex_32(std.crypto.sha256(key_buf.view_of()))
+    let hex10: view str = digest_hex[0u64..10u64]
+    let dir = std.path.join(base, "w-$hex10")
     std.sys.Fs.make_dir_all(dir.clone())?
     move dir
 }
@@ -805,21 +812,19 @@ priv fn wh_wait_stdout_line_with_rest(mut child: std.sys.IoChild, max_wait_ms: u
         if now >= deadline { break }
         let step = std.num.min(deadline - now, 100_000_000u64)
         let read_res = try child.read_stdout_within(mut acc, step)
-        let elapsed_read = std.sys.Clock.now() - now
         if wh_split_first_line(acc.view_of()) is .Some(found) {
             return found
         }
-        if read_res is .Ok(0u64) {
-            if (try child.try_wait()) is .Ok(.Some(_)) {
-                let _ = try child.read_stdout_within(mut acc, 10_000_000u64)
-                if wh_split_first_line(acc.view_of()) is .Some(found) {
-                    return found
+        // `std.sys.IoChild.read_stdout_within` returns `.Ok(0u64)` at EOF and `.Err(TimedOut)` on
+        // poll-slice expiry; break immediately on EOF or any non-timeout I/O error.
+        match read_res {
+            .Ok(0u64) => break
+            .Err(err) => {
+                if err.kind != .TimedOut {
+                    break
                 }
-                break
             }
-            if step >= 20_000_000u64 && elapsed_read * 2u64 < step {
-                break
-            }
+            _ => {}
         }
     }
     let leftover = std.bytes.to_str(acc.view_of()) ?? ""
@@ -1014,6 +1019,86 @@ test "acquire_slot_in_dir enforces 2-slot concurrency, owned release, bounded ti
     }
 }
 
+test "acquire_slot_in_dir recovers stale slots cleanly, leaves live slots untouched, and clears stale .recover.lock" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = wh_temp_dir("wasm-wv2-slot-rec")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp.clone()) }
+
+        let my_pid = x0x_app_store.wasm_dev_cache.current_pid()
+        let now_s = wh_now_unix_secs()
+        let old_s: u64 = if now_s > 600u64 { now_s - 600u64 } else { 1u64 }
+
+        // 1. A stale slot (dead PID / old timestamp) is cleanly recovered and leaves zero
+        //    `.recover.lock` or `.stale.` files behind.
+        let sub1 = std.path.join(tmp, "stale")
+        std.sys.Fs.make_dir_all(sub1.clone())?
+        let slot1 = std.path.join(sub1, "wv2-live-slot-0.lock")
+        std.sys.Fs.write(slot1.clone(), wh_str_bytes("99999999 $old_s dead-slot-tok\n"))?
+
+        let rec1 = x0x_app_store.wasm_dev_cache.acquire_slot_in_dir(sub1.clone(), 1u64, 1_500_000_000u64, 35u64)
+        defer { x0x_app_store.wasm_dev_cache.release_win_webview2_slot(rec1.clone()) }
+        let l1 = match rec1 {
+            .Some(l) => l
+            .None => {
+                std.test.fail_msg("expected stale dead-PID / old-timestamp slot to be recovered")
+                return
+            }
+        }
+        assert l1.path == slot1
+        assert !l1.token.is_empty() && l1.token != "dead-slot-tok"
+        let slot1_txt = std.sys.Fs.read_text(slot1.clone())?
+        assert slot1_txt.starts_with("$my_pid ") && slot1_txt.contains(l1.token)
+        for e in std.sys.Fs.list(sub1)? {
+            assert !e.name.contains(".recover.lock")
+            assert !e.name.contains(".stale.")
+        }
+
+        // 2. A live slot (current PID, fresh timestamp) is NOT tombstoned or overwritten even
+        //    when `acquire_slot_in_dir` polls it repeatedly.
+        let sub2 = std.path.join(tmp, "live")
+        std.sys.Fs.make_dir_all(sub2.clone())?
+        let slot2 = std.path.join(sub2, "wv2-live-slot-0.lock")
+        let live_body = "$my_pid $now_s live-sentinel-tok\n"
+        std.sys.Fs.write(slot2.clone(), wh_str_bytes(live_body.clone()))?
+
+        let poll_res = x0x_app_store.wasm_dev_cache.acquire_slot_in_dir(sub2.clone(), 1u64, 160_000_000u64, 35u64)
+        assert poll_res.is_none()
+        let slot2_after = std.sys.Fs.read_text(slot2.clone())?
+        assert slot2_after == live_body
+        for e in std.sys.Fs.list(sub2)? {
+            assert !e.name.contains(".recover.lock")
+            assert !e.name.contains(".stale.")
+        }
+
+        // 3. A stale leftover `.recover.lock` (dead PID, old timestamp) does not permanently
+        //    wedge recovery of a stale slot.
+        let sub3 = std.path.join(tmp, "wedged")
+        std.sys.Fs.make_dir_all(sub3.clone())?
+        let slot3 = std.path.join(sub3, "wv2-live-slot-0.lock")
+        let recover3 = "$slot3.recover.lock"
+        std.sys.Fs.write(slot3.clone(), wh_str_bytes("99999999 $old_s wedged-slot-tok\n"))?
+        std.sys.Fs.write(recover3.clone(), wh_str_bytes("99999999 $old_s stale-recover-tok\n"))?
+
+        let rec3 = x0x_app_store.wasm_dev_cache.acquire_slot_in_dir(sub3.clone(), 1u64, 1_500_000_000u64, 35u64)
+        defer { x0x_app_store.wasm_dev_cache.release_win_webview2_slot(rec3.clone()) }
+        let l3 = match rec3 {
+            .Some(l) => l
+            .None => {
+                std.test.fail_msg("stale leftover .recover.lock wedged stale slot recovery")
+                return
+            }
+        }
+        assert l3.path == slot3
+        assert !l3.token.is_empty() && l3.token != "wedged-slot-tok"
+        let slot3_txt = std.sys.Fs.read_text(slot3.clone())?
+        assert slot3_txt.starts_with("$my_pid ") && slot3_txt.contains(l3.token)
+        for e in std.sys.Fs.list(sub3)? {
+            assert !e.name.contains(".recover.lock")
+            assert !e.name.contains(".stale.")
+        }
+    }
+}
+
 test "wasm_dev_cache fails closed on live-lock timeout without unlocked build and fails fast when cold" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
         let os = std.os.target()
@@ -1078,8 +1163,8 @@ test "real built --wasm-host-helper refuses invalid args and fails closed unsupp
         let host_bin = wh_require_cached_entry(x0x_app_store.wasm_dev_cache.HOST_BIN_NAME, true, os)
         assert !host_bin.is_empty()
 
-        let fake_home = std.path.join(tmp, "fake-home")
-        let fake_local = std.path.join(tmp, "fake-localappdata")
+        let fake_home = std.path.join(tmp, "h")
+        let fake_local = std.path.join(tmp, "la")
         std.sys.Fs.make_dir_all(fake_home.clone())?
         std.sys.Fs.make_dir_all(fake_local.clone())?
         let secret_val = "X0X_DECOY_HOST_SECRET_7c6b5a49"
@@ -1147,10 +1232,21 @@ test "real native WebView self-test proves origin, isolation, gates, and persist
         assert !host_bin.is_empty()
         assert !serve_bin.is_empty()
 
-        let fake_home = std.path.join(tmp, "fake-home")
-        let fake_local = std.path.join(tmp, "fake-localappdata")
+        let fake_home = std.path.join(tmp, "h")
+        let fake_local = std.path.join(tmp, "la")
         std.sys.Fs.make_dir_all(fake_home.clone())?
         std.sys.Fs.make_dir_all(fake_local.clone())?
+        if os == .Windows {
+            let win_udf = std.path.join(
+                std.path.join(std.path.join(fake_local.clone(), "x0x-app-store"), "wasm-webview2"),
+                WH_UUID_A,
+            )
+            let win_udf_len = win_udf.len()
+            if win_udf_len > 185u64 {
+                std.test.fail_msg("selftest-a Windows WebView2 UserDataFolder path too long ($win_udf_len > 185 chars): '$win_udf' — must preserve MAX_PATH headroom for \\EBWebView\\Default\\Local Storage\\leveldb\\MANIFEST-000001 (+56 chars + 3 chars RUNNER~1->runneradmin = 244 <= 259, leveldb dir <= 228 <= 247)")
+            }
+            assert win_udf_len <= 185u64
+        }
         let secret_val = "X0X_DECOY_HOST_SECRET_a1a2"
         let child_env = wh_isolated_env_with_localappdata(fake_home, fake_local, secret_val, os)
 
@@ -1356,8 +1452,8 @@ test "real native WebView host enforces distinct isolated store for second ant_i
         assert !host_bin.is_empty()
         assert !serve_bin.is_empty()
 
-        let fake_home = std.path.join(tmp, "fake-home")
-        let fake_local = std.path.join(tmp, "fake-localappdata")
+        let fake_home = std.path.join(tmp, "h")
+        let fake_local = std.path.join(tmp, "la")
         std.sys.Fs.make_dir_all(fake_home.clone())?
         std.sys.Fs.make_dir_all(fake_local.clone())?
         let secret_val = "X0X_DECOY_HOST_SECRET_b1b2"
@@ -1537,10 +1633,19 @@ test "real Windows WebView2 host does not persist camera grant across restarts o
         assert !host_bin.is_empty()
         assert !serve_bin.is_empty()
 
-        let fake_home = std.path.join(tmp, "fake-home")
-        let fake_local = std.path.join(tmp, "fake-localappdata")
+        let fake_home = std.path.join(tmp, "h")
+        let fake_local = std.path.join(tmp, "la")
         std.sys.Fs.make_dir_all(fake_home.clone())?
         std.sys.Fs.make_dir_all(fake_local.clone())?
+        let win_udf = std.path.join(
+            std.path.join(std.path.join(fake_local.clone(), "x0x-app-store"), "wasm-webview2"),
+            WH_UUID_PERM_REVOKE,
+        )
+        let win_udf_len = win_udf.len()
+        if win_udf_len > 185u64 {
+            std.test.fail_msg("perm-revoke Windows WebView2 UserDataFolder path too long ($win_udf_len > 185 chars): '$win_udf' — must preserve MAX_PATH headroom for \\EBWebView\\Default\\Local Storage\\leveldb\\MANIFEST-000001 (+56 chars + 3 chars RUNNER~1->runneradmin = 244 <= 259, leveldb dir <= 228 <= 247)")
+        }
+        assert win_udf_len <= 185u64
         let secret_val = "X0X_DECOY_HOST_SECRET_perm_revoke"
         let child_env = wh_isolated_env_with_localappdata(fake_home, fake_local, secret_val, os)
 
@@ -1728,8 +1833,8 @@ test "real native WebView host emits readiness and exits cleanly on stdin EOF an
         assert !host_bin.is_empty()
         assert !serve_bin.is_empty()
 
-        let fake_home = std.path.join(tmp, "fake-home")
-        let fake_local = std.path.join(tmp, "fake-localappdata")
+        let fake_home = std.path.join(tmp, "h")
+        let fake_local = std.path.join(tmp, "la")
         std.sys.Fs.make_dir_all(fake_home.clone())?
         std.sys.Fs.make_dir_all(fake_local.clone())?
         let secret_val = "X0X_DECOY_HOST_SECRET_life"
@@ -1966,8 +2071,8 @@ test "real native WebView host normal mode fails closed with HOST_EXIT_LOAD_FAIL
         let host_bin = wh_require_cached_entry(x0x_app_store.wasm_dev_cache.HOST_BIN_NAME, true, os)
         assert !host_bin.is_empty()
 
-        let fake_home = std.path.join(tmp, "fake-home")
-        let fake_local = std.path.join(tmp, "fake-localappdata")
+        let fake_home = std.path.join(tmp, "h")
+        let fake_local = std.path.join(tmp, "la")
         std.sys.Fs.make_dir_all(fake_home.clone())?
         std.sys.Fs.make_dir_all(fake_local.clone())?
         let secret_val = "X0X_DECOY_HOST_SECRET_loadfail"
@@ -2113,8 +2218,8 @@ test "wasm-host-helper --probe and --reset-store sub-modes run tokenless and fai
         let host_bin = wh_require_cached_entry(x0x_app_store.wasm_dev_cache.HOST_BIN_NAME, true, os)
         assert !host_bin.is_empty()
 
-        let fake_home = std.path.join(tmp, "fake-home")
-        let fake_local = std.path.join(tmp, "fake-localappdata")
+        let fake_home = std.path.join(tmp, "h")
+        let fake_local = std.path.join(tmp, "la")
         std.sys.Fs.make_dir_all(fake_home.clone())?
         std.sys.Fs.make_dir_all(fake_local.clone())?
         let child_env = wh_stripped_isolated_env(fake_home, fake_local, os)
