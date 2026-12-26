@@ -13,7 +13,7 @@
 > There are **no automatic app downloads, no automatic app installs, no auto-launched apps, no
 > automatic uploads, and no active payments** in this pre-alpha build.
 
-> **v1.1 design:** the locked plan for running pinned WebAssembly (`wasm-web`) apps in a window the App Store opens itself is in [docs/WASM-IN-APP-SPEC.md](docs/WASM-IN-APP-SPEC.md). It is a specification only; `wasm-web` stays refused for install in this build.
+> **v1.1 WebAssembly (`wasm-web`):** Slices 11a–11d are implemented per [docs/WASM-IN-APP-SPEC.md](docs/WASM-IN-APP-SPEC.md) (`wasm-web` install with auto-apply off, archive-bound `--wasm-serve-helper`, `--wasm-host-helper`, parent launch orchestrator `wasm_launch.blood`, UI disclosures/controls, Reset App Storage, `app-store`-only hardened-runtime media entitlements, and `studio1` devnet E2E proof). Every pre-alpha safety hold remains active: `FIRST_PARTY_DEV_AGENTS_COUNT = 0`, `ReleaseKeyPin.UnsetPreAlpha`, `AppManifest` v1 frozen at 11 fields, `wasm-wasi` and `connectivity: "x0x"` refused, zero real funds/mainnet spend, Windows WebView2 deferred to Slice 11e, and `LinkListing` deferred to Slice 11f.
 
 ## What is live
 
@@ -375,26 +375,36 @@
   - Surfaces local-only crash warnings as a badge on the app listing card, a warning line in the
     listing detail panel, and a warning on the pre-launch Sandbox & Permission Summary (Confirm)
     card. Strictly warning-only: no auto-rollback, no launch blocking, never transmitted anywhere.
-- **Reproducible local devnet E2E harness (`fixtures/toy-hello/`, `fixtures/toy-calc/`, `fixtures/toy-notes/`, `fixtures/hostile-probe/`, `fixtures/upgrade-probe/`, `apps/app-store/devnet_runner.blood`, `scripts/devnet-proof.sh`):**
+- **In-App WebAssembly (`wasm-web`) install, launch orchestration, UI & storage controls (Slices 11a–11d; `apps/app-store/wasm_policy.blood`, `wasm_bundle.blood`, `wasm_browser.blood`, `wasm_server.blood`, `wasm_host.blood`, `wasm_launch.blood`, `packages/x0x_wasm_host/`, `actions.blood`, `view.blood`, `main.blood`):**
+  - `AppManifest` v1 stays frozen at 11 fields; `target: "wasm-web"` is installable on all supported hosts with `allows_auto_apply() == false` (auto-apply permanently off in v1.1). `target: "wasm-wasi"` and `connectivity: "x0x"` stay strictly refused.
+  - Install verifies the archive digest and `wasm-app.json` policy inside the bundle; launch re-verifies the installed bundle and binds `--wasm-serve-helper` to the verified archive (`--archive` + `--expected-sha256`), serving over dual-stack `127.0.0.1` + `::1` at `http://<52-char-base32-ant-id>.localhost:<persisted-port>/` with amended v1.1 CSP and conditional COOP/COEP.
+  - Parent launch orchestrator (`wasm_launch.blood`) probes host facts (`probe_host_facts`), runs the same fail-closed first-party launch gate (`FIRST_PARTY_DEV_AGENTS_COUNT = 0` in shipped builds), manages In-App WebView (macOS 14+ `WKWebView` via `--wasm-host-helper`) vs System Browser (`*.localhost` isolation-verified fallback on Linux/Windows or user choice), supervises helper exit codes (`HOST_EXIT_LOAD_FAILED = 5`, `HOST_EXIT_TIMEOUT = 6`, `HOST_EXIT_RENDERER_CRASHED = 8`), keeps the App Store alive on renderer/host crash with clean server teardown (zero orphan processes/ports), and supports **Open**, **Stop**, **Focus**, **Reload** (same persisted port), and **Reset App Storage** (`x0x_wasm_host_reset_store`).
+  - UI surfaces `"Pinned Web App"` and `"Third-Party Servers"` (`connectivity == "external"`) badges, mandatory WebRTC warning when `connectivity != "none"`, per-launch unchecked camera/microphone approval checkboxes (only for capabilities declared in `wasm-app.json`), In-App vs System Browser selector with explicit host-switch storage separation warning, fresh-storage-per-`ant_id` export/import & non-extractable keys guidance, and `app-store`-only macOS hardened-runtime entitlements (`com.apple.security.device.camera`, `com.apple.security.device.audio-input`; `constellation` untouched).
+  - Windows WebView2 native hosting remains deferred to Slice 11e (Windows uses the verified `*.localhost` system browser path); quarantined `LinkListing` External Directory remains deferred to Slice 11f.
+- **Reproducible local devnet E2E harness (`fixtures/toy-hello/`, `fixtures/toy-calc/`, `fixtures/toy-notes/`, `fixtures/hostile-probe/`, `fixtures/upgrade-probe/`, `fixtures/wasm-web-toy/`, `apps/app-store/devnet_runner.blood`, `scripts/devnet-proof.sh`):**
   - Non-shipping devnet runner (`x0x_app_store.devnet_runner.main`, unreachable from the shipped
     `x0x_app_store.main` binary, which remains strictly `--evm-network arbitrum-one` only) plus
     `fixtures/toy-hello/`, `fixtures/toy-calc/` (deterministic stdio-only calculator),
     `fixtures/toy-notes/` (writes/reads one note inside its sandboxed private data dir),
     `fixtures/hostile-probe/` (including `--exit-code <N>` crash mode), `fixtures/upgrade-probe/`
     (packaged into real ad-hoc-codesigned macOS `.app` probe bundles as plain ustar `.tar.gz`
-    archives: `v1`, `v2-good`, `v2-crash`, `v2-hang`, `v2-scam`), and `scripts/devnet-proof.sh`
+    archives: `v1`, `v2-good`, `v2-crash`, `v2-hang`, `v2-scam`), `fixtures/wasm-web-toy/`
+    (packaged into v1 and v2 `wasm-web` plain ustar `.tar.gz` bundles), and `scripts/devnet-proof.sh`
     for isolated 3-node `x0xd` + local Autonomi devnet verification on `studio1` (macOS arm64).
     Note: shipped builds cannot launch even toy fixtures while the compiled-in first-party
-    allowlist stays empty (`FIRST_PARTY_DEV_AGENTS_COUNT = 0`); sandboxed launches are proven
-    only via an explicit test `LaunchPolicy` in CI tests and the non-shipping devnet runner.
-  - Proves end-to-end: all Slice 4b/5b/6a/6b/7b proofs PLUS all Slice 8b payments/toy proofs
-    (local archive inspect + 5-minute bound read-only cost quote with exact integer ANT/ETH and
-    unchanged Anvil nonce/balance; local-devnet upload/read-back/publish/discovery/install and
-    Seatbelt-sandboxed launches of `toy.calc` and `toy.notes`; simulated tip preview + confirm
-    with zero network/store/DM/Anvil side effects; `seq+1` changed-payout detection, pair-bound
-    acknowledgement, and corrupt pin fail-closed check; full negative control matrix; wallet-key
-    env stripping for shipped binary checks; and unpinned-key signature-path verification under
-    the pinned key prefix).
+    allowlist stays empty (`FIRST_PARTY_DEV_AGENTS_COUNT = 0`); sandboxed CLI and `wasm-web`
+    launches are proven only via an explicit test `LaunchPolicy` in CI tests and the non-shipping
+    devnet runner.
+  - Proves end-to-end: all Slice 4b/5b/6a/6b/7b/8b proofs PLUS the Slice 11d `wasm-web` E2E
+    scenario (deterministic `fixtures/wasm-web-toy/` v1/v2 packaging; local-devnet upload,
+    read-back, signed `AppManifest` v1 `target: "wasm-web"` publish, reviewer `good` attestation,
+    and consumer catalog sync with `auto_apply_eligible == false`; consumer download, verify,
+    install, `wasm_launch.inspect_installed_wasm_disclosure` check, and shipped empty-allowlist
+    refusal; live archive-bound `--wasm-serve-helper` `*.localhost` origin + `GET /` &
+    `GET /app.wasm` CSP/COOP/COEP check; real macOS `WKWebView` `--wasm-host-helper --self-test --headless`
+    proof with storage persistence and isolated fresh storage on v2 `ant_id_v2` + `reset_store`
+    cleanup; `wasm_launch.execute_wasm_launch` crash-and-reload check preserving the persisted
+    port; and zero-leak helper/port teardown without disturbing any pre-existing host `x0xd`).
 - **Untrusted text sanitization (`view.blood`):** every rendered app and status field is passed
   through `x0x_base.text.clean` before drawing.
 
@@ -460,7 +470,7 @@ scripts/devnet-proof.sh
 
 Evidence (redacted logs, redacted `runner-report.json`, `summary.json`, `teardown.json`) is
 written outside git to `EVIDENCE_DIR` (default
-`~/x0x-review/app-store-gates/slice8b/devnet-evidence/<run-id>`).
+`~/x0x-review/app-store-gates/slice11d/devnet-evidence/<run-id>`).
 
 ## Run
 
@@ -505,7 +515,7 @@ Options: `app-store [data-dir] [--picture file.png]` (or `app-store --help` / `-
 | `payments_tests.blood` | offline and temp-FS unit tests for payout validation (zero echo), payout-pin persistence & corrupt-file non-overwrite, pair-bound change ack, rebuild-before-confirm Scam/revocation/rotation checks, exact integer ANT/ETH formatting & tip parsing, archive inspect, bound quote expiry/mutation, and display-command metacharacter filtering |
 | `incident.blood` | opt-in incident report (`x0x-app-store.incident.v1`) builder from explicit fields, strict `deny_unknown_fields` parser (<= 2048 B, note <= 256 chars), explicit local crash prefill extractor, and fail-closed host-path/secret detector |
 | `incident_tests.blood` | offline unit tests for incident report round-trip, unknown-field denial, 300-char note cap, fail-closed secret/path rejection, and crash prefill extraction |
-| `devnet_runner.blood` | non-shipping `x0x_app_store.devnet_runner.main` CLI called by `scripts/devnet-proof.sh` on `studio1` (opt-in gated, `--evm-network local` + `--devnet-manifest` only, proving 4b/5b/6a/6b, Slice 7b macOS `.app` self-upgrade positive/rollback/negative controls, and Slice 8b payments/quote/tip/toy.calc/toy.notes proofs; never packaged) |
+| `devnet_runner.blood` | non-shipping `x0x_app_store.devnet_runner.main` CLI called by `scripts/devnet-proof.sh` on `studio1` (opt-in gated, `--evm-network local` + `--devnet-manifest` only, proving 4b/5b/6a/6b, Slice 7b macOS `.app` self-upgrade positive/rollback/negative controls, Slice 8b payments/quote/tip/toy.calc/toy.notes proofs, and Slice 11d `wasm-web` publish/discover/download/verify/install/archive-bound serve/WKWebView isolation/v2 fresh storage/crash-reload/zero-leak teardown; never packaged) |
 | `view.blood` | pure Blood UI layout, pre-alpha banner, startup recovery banners, `x0xd` + `ant` status bar with Cancel/Retry/Start controls, incomplete-trust warning, sanitized catalog cards + local crash badges, on-demand `ant` confirm box, Join Store (`self_keyed`) panel, pre-alpha POC Publish panel (payout/recovery validation, archive inspect, bound cost quote, display-only upload notice), Tip Developer (PRE-ALPHA POC simulation) panel with pair-bound changed-payout ack and pin-save warnings, App Store Self-Upgrade panel, Developer DM & Incident Report panel, Sandbox Launch Summary Card (macOS Seatbelt / Linux `bwrap` / Windows LPAC/AppContainer, crash history, multiline AppArmor instructions), and action controls |
 | `view_tests.blood` | unit tests for status formatting, selection preservation & transient `/stores` preservation, recovery/bootstrap rendering, seeded/incomplete-trust button hiding, Join Store UI, Publish POC & Tip Developer POC UI (including catalog-update tip/target invalidation, selection reset, pin-save warning surfacing, and stale self-upgrade probe matching), crash-history warnings, and ConfirmCard invalidation/preservation |
 | `main.blood` | early zero-token `--wasm-serve-helper` and `--wasm-host-helper` dispatch, CLI options (`--help`/`-h`, `--picture`), pre-window recovery, fast `x0xd`/`ant` probe worker, `/health`-re-verified cached live-store worker, guaranteed-delivery action worker (downloads/installs, local archive inspect, bound cost quotes, `payout-pins.json` load/record, confirmed publish/attestation/heartbeat/DM, session-only blocked-topic `join_store`), dedicated cross-OS `launch_worker` (providing `x0x_win_sandbox.WinSandboxFfi`), off-UI bootstrap & self-upgrade workers, and window runner |
@@ -514,8 +524,9 @@ Options: `app-store [data-dir] [--picture file.png]` (or `app-store --help` / `-
 | `wasm_bundle.blood` / `wasm_bundle_tests.blood` | Slice 11b bundle tree verifier, archive SHA-256 cross-check, no-follow per-request SHA-256 tamper re-verification, and file/byte limits |
 | `wasm_browser.blood` / `wasm_browser_tests.blood` | Slice 11b canonical origin validator, zero-shell system-browser launch command builder, and `*.localhost` isolation probe decision contract |
 | `wasm_server.blood` / `wasm_serve_entry.blood` / `wasm_server_tests.blood` | Slice 11b hardened dual-stack loopback server and `--wasm-serve-helper` zero-token helper mode |
-| `wasm_host.blood` / `wasm_host_entry.blood` / `wasm_host_tests.blood` | Slice 11c `--wasm-host-helper` zero-token CLI parser/entrypoint and cross-platform + real macOS WKWebView tests |
+| `wasm_host.blood` / `wasm_host_entry.blood` / `wasm_host_tests.blood` | Slice 11c/11d `--wasm-host-helper` zero-token CLI parser/entrypoint (exit codes `HOST_EXIT_LOAD_FAILED = 5`, `HOST_EXIT_TIMEOUT = 6`, `HOST_EXIT_RENDERER_CRASHED = 8`) and cross-platform + real macOS WKWebView tests |
+| `wasm_launch.blood` / `wasm_launch_tests.blood` | Slice 11d parent launch orchestrator (`probe_host_facts`, `inspect_installed_wasm_disclosure`, `check_wasm_launch_gate`, `execute_wasm_launch`, `reset_app_storage`), persisted-port tracking, helper supervision, crash/reload handling, and In-App WebView vs System Browser coordination |
 | `smoke.py` | runs the packaged app against a fake loopback `x0xd`, verifies bare `/health`, auth on other GET routes, GET-only browse, zero passive state writes, non-blank PNG output, packaged `--wasm-serve-helper` (with `--archive`/`--expected-sha256`), packaged `--wasm-host-helper` (real macOS WKWebView self-test + isolation + QUIT; non-macOS unsupported refusal), and unwritable-HOME early-dispatch guards |
 | `../../packages/x0x_base/` | shared 100% FFI-free Blood library (`daemon`, `stores`, `wot`, `identity`, `ant`, `archive`, `sandbox`, `dm`, `bootstrap`, `ant_bootstrap`, `upgrade`, `text`, `places`) |
 | `../../packages/x0x_win_sandbox/` | statically linked C11 Win32 AppContainer/LPAC sandbox shim (`c/win_sandbox_win.c`, `c/win_sandbox_stub.c`, `c/win_sandbox_abi.h`) + Blood supervision wrapper & `windows-x64` containment tests |
-| `../../packages/x0x_wasm_host/` | plain C11 runtime-probed macOS WKWebView host shim (`c/wasm_host_mac.c`, `c/wasm_host_policy.c`, `c/wasm_host_stub.c`, `c/wasm_host_abi.h`; `dlopen` WebKit/AppKit/Network with zero link-time WebView dependency, per-`ant_id` `WKWebsiteDataStore.dataStoreForIdentifier:`, public macOS 14+ `WKWebsiteDataStore.proxyConfigurations` exact-host loopback SOCKS5 mapping for macOS 15 `*.localhost`, native `_setScreenCaptureEnabled:NO` + UI delegate display-capture deny + mandatory document-start `WKUserScript` defence-in-depth, fail-closed navigation/popup/download/media gates, and labelled `native_hook`/`DeferredHidden` CI-only fallbacks documented in `docs/WASM-IN-APP-SPEC.md`) + Blood wrapper & cross-platform tests |
+| `../../packages/x0x_wasm_host/` | plain C11 runtime-probed macOS WKWebView host shim (`c/wasm_host_mac.c`, `c/wasm_host_policy.c`, `c/wasm_host_stub.c`, `c/wasm_host_abi.h`; `dlopen` WebKit/AppKit/Network with zero link-time WebView dependency, per-`ant_id` `WKWebsiteDataStore.dataStoreForIdentifier:`, `x0x_wasm_host_reset_store`, public macOS 14+ `WKWebsiteDataStore.proxyConfigurations` exact-host loopback SOCKS5 mapping with `u2c` ordering guard for macOS 15 `*.localhost`, normal-mode `WASM_HOST_LOADED` + fail-closed `X0X_WASM_ERR_LOAD_FAILED`, native `_setScreenCaptureEnabled:NO` + UI delegate display-capture deny + mandatory document-start `WKUserScript` defence-in-depth, fail-closed navigation/popup/download/media gates, and labelled `native_hook`/`DeferredHidden` CI-only fallbacks documented in `docs/WASM-IN-APP-SPEC.md`) + Blood wrapper & cross-platform tests |

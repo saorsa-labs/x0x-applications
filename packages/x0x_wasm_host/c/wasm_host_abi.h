@@ -107,6 +107,11 @@ int32_t x0x_wasm_host_run(
     uint8_t *report_ptr, size_t report_len,
     uint64_t *report_written_ptr, size_t report_written_len);
 
+int32_t x0x_wasm_host_reset_store(
+    const uint8_t *ant_id_ptr, size_t ant_id_len,
+    uint8_t *diag_ptr, size_t diag_len,
+    uint64_t *diag_written_ptr, size_t diag_written_len);
+
 #ifdef __cplusplus
 }
 #endif

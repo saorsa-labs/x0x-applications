@@ -8,6 +8,14 @@ source "$(dirname "$0")/lib.sh"
 BUNDLE="$DIST/$APP_NAME.app"
 DMG="$DIST/$NAME.dmg"
 
+ENTITLEMENTS_DIR=""
+cleanup_entitlements() {
+  if [[ -n "$ENTITLEMENTS_DIR" ]]; then
+    rm -rf "$ENTITLEMENTS_DIR"
+  fi
+}
+trap cleanup_entitlements EXIT
+
 # An "Invalid" result can still exit 0, so check the status itself.
 notarize() {
   local out id
@@ -20,7 +28,26 @@ notarize() {
   return 1
 }
 
-codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$BUNDLE"
+if [[ "$APP" == "app-store" ]]; then
+  ENTITLEMENTS_DIR="$(mktemp -d)"
+  ENTITLEMENTS_PLIST="$ENTITLEMENTS_DIR/entitlements.plist"
+  cat > "$ENTITLEMENTS_PLIST" <<'ENTITLEMENTS'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.device.camera</key>
+  <true/>
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
+</dict>
+</plist>
+ENTITLEMENTS
+  plutil -lint "$ENTITLEMENTS_PLIST"
+  codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS_PLIST" --sign "$MACOS_SIGNING_IDENTITY" "$BUNDLE"
+else
+  codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$BUNDLE"
+fi
 codesign --verify --deep --strict --verbose=2 "$BUNDLE"
 ZIP="$(mktemp -d)/app.zip"
 ditto -c -k --keepParent "$BUNDLE" "$ZIP"

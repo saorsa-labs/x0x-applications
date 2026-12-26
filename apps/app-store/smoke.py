@@ -396,6 +396,42 @@ def check_macos_bundle_plist(program, errs):
         val = pl.get(key)
         if not isinstance(val, str) or not val.strip():
             errs.append(f"Info.plist missing non-empty {key}")
+    check_macos_bundle_entitlements(app_bundle, errs)
+
+
+def check_macos_bundle_entitlements(app_bundle, errs):
+    """On macOS, asserts the signed .app bundle carries hardened-runtime camera and
+    audio-input entitlements via `codesign -d --entitlements - --xml`."""
+    res = subprocess.run(
+        ["codesign", "-d", "--entitlements", "-", "--xml", str(app_bundle)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=10.0,
+    )
+    if res.returncode != 0:
+        errs.append(
+            f"codesign -d --entitlements failed for {app_bundle} (rc={res.returncode}): "
+            f"{res.stderr.decode('utf-8', errors='replace').strip()}"
+        )
+        return
+    raw = res.stdout.strip()
+    xml_pos = raw.find(b"<?xml")
+    if xml_pos >= 0:
+        raw = raw[xml_pos:]
+    if not raw:
+        errs.append(f"macOS .app bundle {app_bundle} has no embedded entitlements")
+        return
+    try:
+        ent = plistlib.loads(raw)
+    except Exception as exc:
+        errs.append(f"failed to parse codesign entitlements XML for {app_bundle}: {exc}")
+        return
+    if not isinstance(ent, dict):
+        errs.append(f"codesign entitlements for {app_bundle} did not parse to a dict")
+        return
+    for key in ("com.apple.security.device.camera", "com.apple.security.device.audio-input"):
+        if ent.get(key) is not True:
+            errs.append(f"macOS .app bundle missing hardened-runtime entitlement {key}=true")
 
 
 def check_wasm_helpers(program):
@@ -505,13 +541,13 @@ def check_wasm_helpers(program):
                                 errs.append(
                                     f"wasm-host-helper A1 missing {required!r}: stdout={out_a1!r} stderr={err_a1!r}"
                                 )
-                        if not re.search(r"\bdisplay_err=Unavailable\b", out_a1):
+                        if not re.search(r"\bdisplay_err=(Unavailable|UnavailableHeadless)\b", out_a1):
                             errs.append(
-                                f"wasm-host-helper A1 missing native display_err=Unavailable: stdout={out_a1!r}"
+                                f"wasm-host-helper A1 missing native display_err=Unavailable|UnavailableHeadless: stdout={out_a1!r}"
                             )
-                        if not re.search(r"\bdisplay_iframe_err=Unavailable\b", out_a1):
+                        if not re.search(r"\bdisplay_iframe_err=(Unavailable|UnavailableHeadless)\b", out_a1):
                             errs.append(
-                                f"wasm-host-helper A1 missing native display_iframe_err=Unavailable: stdout={out_a1!r}"
+                                f"wasm-host-helper A1 missing native display_iframe_err=Unavailable|UnavailableHeadless: stdout={out_a1!r}"
                             )
                         if not re.search(r"\bdisplay_delegate_denied_count=[0-9]+\b", out_a1):
                             errs.append(
@@ -539,9 +575,11 @@ def check_wasm_helpers(program):
                     print(f"smoke wasm-host A2 (rc={res_a2.returncode}): {out_a2 or err_a2}", flush=True)
                     if (
                         res_a2.returncode != 0
+                        or "secure_context=1" not in out_a2
+                        or "display_native_deny=1" not in out_a2
                         or f"storage_prev=store:{WASM_SMOKE_UUID}" not in out_a2
-                        or not re.search(r"\bdisplay_err=Unavailable\b", out_a2)
-                        or not re.search(r"\bdisplay_iframe_err=Unavailable\b", out_a2)
+                        or not re.search(r"\bdisplay_err=(Unavailable|UnavailableHeadless)\b", out_a2)
+                        or not re.search(r"\bdisplay_iframe_err=(Unavailable|UnavailableHeadless)\b", out_a2)
                         or not re.search(r"\bproxy_hits=[1-9][0-9]*\b", out_a2)
                     ):
                         errs.append(
@@ -616,8 +654,10 @@ def check_wasm_helpers(program):
                     elif (
                         f"store_uuid={WASM_SMOKE_UUID_B}" not in out_b
                         or WASM_SMOKE_UUID in out_b
-                        or not re.search(r"\bdisplay_err=Unavailable\b", out_b)
-                        or not re.search(r"\bdisplay_iframe_err=Unavailable\b", out_b)
+                        or "secure_context=1" not in out_b
+                        or "display_native_deny=1" not in out_b
+                        or not re.search(r"\bdisplay_err=(Unavailable|UnavailableHeadless)\b", out_b)
+                        or not re.search(r"\bdisplay_iframe_err=(Unavailable|UnavailableHeadless)\b", out_b)
                         or not re.search(r"\bproxy_hits=[1-9][0-9]*\b", out_b)
                     ):
                         errs.append(
