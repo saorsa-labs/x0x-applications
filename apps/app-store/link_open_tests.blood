@@ -1,0 +1,843 @@
+/// Unit tests for external link interstitial preparation, fail-closed OS default
+/// system-browser command planning, stripped child environment hygiene, and
+/// wasm-web browser-rule preservation (`Slice 11f`).
+///
+/// Strictly zero real browser/process spawns and zero network calls.
+namespace x0x_app_store.link_open
+
+priv const LO_TEST_DEV_A: str = "1111111111111111111111111111111111111111111111111111111111111111"
+priv const LO_TEST_DEV_B: str = "2222222222222222222222222222222222222222222222222222222222222222"
+priv const LO_TEST_REVIEWER: str = "3333333333333333333333333333333333333333333333333333333333333333"
+priv const LO_TEST_NOW: u64 = 1_750_000_000u64
+priv const LO_TEST_VALID_EXPIRY: u64 = 1_750_000_000u64 + 86_400u64 * 30u64
+
+priv struct LoTestCapturedExec {
+    calls: u64 = 0
+    program: str = ""
+    args: Vec<str> = []
+    env: Option<Vec<str>> = .None
+    raw_win_args_is_none: bool = false
+    stdout_is_null: bool = false
+    stderr_is_null: bool = false
+    plan_os: Option<std.os.Os> = .None
+    plan_origin: str = ""
+    plan_url: str = ""
+}
+
+priv fn lo_test_record_capture(
+    cap: std.sync.Shared<std.sync.Mutex<LoTestCapturedExec>>,
+    plan: LinkOpenPlan,
+    cmd: std.sys.Command,
+    pid: u32,
+) -> Result<u32, str> {
+    cap.with_mutex({ mut st =>
+        st.calls += 1u64
+        st.program = cmd.program.clone()
+        st.args = cmd.args.clone()
+        st.env = cmd.env.clone()
+        st.raw_win_args_is_none = cmd.raw_win_args is .None
+        st.stdout_is_null = cmd.stdout is .Null
+        st.stderr_is_null = cmd.stderr is .Null
+        st.plan_os = .Some(plan.os)
+        st.plan_origin = plan.canonical_origin.clone()
+        st.plan_url = plan.validated_url.clone()
+    })
+    .Ok(pid)
+}
+
+priv fn lo_test_b64_str(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    buf.push_str(s)
+    std.enc.base64_str(buf.view_of(), .Standard)
+}
+
+priv fn lo_test_make_verified_record(
+    dev_agent_id: str,
+    link_id: str,
+    title: str,
+    url: str,
+    expiry: u64,
+) -> x0x_app_store.link_listing.VerifiedLinkRecord fails { x0x_app_store.link_listing.LinkError } {
+    let listing = x0x_app_store.link_listing.LinkListing {
+        link_id: link_id.clone()
+        dev_agent_id: dev_agent_id.clone()
+        title: title.clone()
+        summary: "External web site listing"
+        url: url.clone()
+        seq: 1u64
+        expiry
+    }
+    let payload_json = x0x_app_store.link_listing.encode_link_listing_json(listing)?
+    let env_json = std.json.encode<x0x_app_store.link_listing.SignedLinkEnvelope>(
+        x0x_app_store.link_listing.SignedLinkEnvelope {
+            payload_b64: lo_test_b64_str(payload_json)
+            public_key_b64: "dGVzdC1wdWJrZXktYjY0"
+            signature_b64: "dGVzdC1zaWduYXR1cmUtYjY0"
+            context: x0x_app_store.link_listing.LINK_SIGN_CONTEXT
+        },
+    )
+    let key = x0x_app_store.link_listing.link_store_key(dev_agent_id, link_id)?
+    let verify_now = if x0x_app_store.link_listing.is_within_expiry_window(expiry, LO_TEST_NOW) {
+        LO_TEST_NOW
+    } else if expiry > 1u64 {
+        expiry - 1u64
+    } else {
+        1u64
+    }
+    x0x_app_store.link_listing.verify_signed_link_envelope_with_verifier(
+        key,
+        env_json,
+        verify_now,
+        [],
+        |_d: str, _pk: str, _p: str, _s: str, _c: str| -> Result<(), str> { .Ok(()) },
+    )?
+}
+
+priv fn lo_test_ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    try { buf.into_str()? } catch { _ => s.clone() }
+}
+
+priv fn lo_test_basename_lower(path: str) -> str {
+    let last_sep: Option<u64> = .None
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = .Some(i)
+        }
+    }
+    let base = match last_sep {
+        .Some(idx) => {
+            let v: view str = path[(idx + 1u64)..path.len()]
+            "$v"
+        }
+        .None => path.clone()
+    }
+    lo_test_ascii_lower(base)
+}
+
+priv fn lo_test_assert_no_forbidden_targets(plan: LinkOpenPlan) {
+    let prog_l = lo_test_ascii_lower(plan.program.clone())
+    let base_l = lo_test_basename_lower(plan.program.clone())
+    assert !prog_l.contains("--wasm-host-helper")
+    assert !prog_l.contains("--wasm-serve-helper")
+    assert !prog_l.contains("wkwebview")
+    assert !prog_l.contains("webview2")
+    assert !prog_l.contains("cmd.exe")
+    assert !prog_l.contains("powershell")
+    assert base_l != "sh"
+    assert base_l != "bash"
+    assert base_l != "zsh"
+    assert base_l != "cmd"
+    assert base_l != "cmd.exe"
+    assert base_l != "powershell"
+    assert base_l != "powershell.exe"
+    assert base_l != "pwsh"
+    assert base_l != "pwsh.exe"
+
+    for arg in plan.args {
+        let al = lo_test_ascii_lower(arg.clone())
+        assert !al.contains("--wasm-host-helper")
+        assert !al.contains("--wasm-serve-helper")
+        assert !al.contains("wkwebview")
+        assert !al.contains("webview2")
+        assert !al.contains("cmd.exe")
+        assert !al.contains("powershell")
+        assert al != "-c"
+        assert al != "/c"
+    }
+}
+
+priv fn lo_test_env_contains(env: Vec<str>, exact: str) -> bool {
+    for item in env {
+        if item == exact { return true }
+    }
+    false
+}
+
+priv fn lo_test_env_contains_key_ci(env: Vec<str>, key_lower: str) -> bool {
+    let prefix = "$key_lower="
+    for item in env {
+        if lo_test_ascii_lower(item.clone()).starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+test "prepare_interstitial populates exact origin, URL, warning, CTA, negative WoT warning, and shared-host note" {
+    let rec = lo_test_make_verified_record(
+        LO_TEST_DEV_A,
+        "docs.portal",
+        "Example Docs Portal",
+        "https://DOCS.Example.org:443/guide?tab=1#top",
+        LO_TEST_VALID_EXPIRY,
+    )?
+
+    // 1. Clean evaluation (even when positive "good" attestation was submitted and rejected).
+    let wot_clean = x0x_app_store.link_wot.evaluate_link_wot(
+        LO_TEST_DEV_A,
+        "https://docs.example.org",
+        [LO_TEST_DEV_A, LO_TEST_REVIEWER],
+        [],
+        [
+            x0x_app_store.link_wot.LinkAttestation {
+                attester_agent_id: LO_TEST_REVIEWER
+                writer_verified: true
+                dev_agent_id: LO_TEST_DEV_A
+                canonical_origin: "https://docs.example.org"
+                rating_raw: "good"
+            },
+        ],
+    )
+    assert wot_clean.verdict == .None
+    assert wot_clean.rejected_positive_count == 1u64
+
+    let inter_clean = prepare_interstitial(rec.clone(), wot_clean, LO_TEST_NOW, [])?
+    assert inter_clean.store_key == "$LO_TEST_DEV_A/link/docs.portal"
+    assert inter_clean.link_id == "docs.portal"
+    assert inter_clean.dev_agent_id == LO_TEST_DEV_A
+    assert inter_clean.title == "Example Docs Portal"
+    assert inter_clean.canonical_origin == "https://docs.example.org"
+    assert inter_clean.url == "https://docs.example.org/guide?tab=1#top"
+    assert inter_clean.warning_banner == EXTERNAL_LINK_WARNING
+    assert inter_clean.detail_text == INTERSTITIAL_DETAIL
+    assert inter_clean.cta_text == EXTERNAL_LINK_CTA
+    assert inter_clean.wot_warning is .None
+    assert inter_clean.shared_host_note is .None
+
+    // 2. Scam warning + shared-host notice from another publisher on the same origin.
+    let wot_flagged = x0x_app_store.link_wot.evaluate_link_wot(
+        LO_TEST_DEV_A,
+        "https://docs.example.org",
+        [LO_TEST_DEV_A, LO_TEST_REVIEWER],
+        [],
+        [
+            x0x_app_store.link_wot.LinkAttestation {
+                attester_agent_id: LO_TEST_REVIEWER
+                writer_verified: true
+                dev_agent_id: LO_TEST_DEV_A
+                canonical_origin: "https://docs.example.org"
+                rating_raw: "scam"
+            },
+            x0x_app_store.link_wot.LinkAttestation {
+                attester_agent_id: LO_TEST_REVIEWER
+                writer_verified: true
+                dev_agent_id: LO_TEST_DEV_B
+                canonical_origin: "https://docs.example.org"
+                rating_raw: "caution"
+            },
+        ],
+    )
+    let inter_flagged = prepare_interstitial(rec, wot_flagged, LO_TEST_NOW, [])?
+    assert inter_flagged.wot_warning == .Some("Contact scam warning (1)")
+    assert inter_flagged.shared_host_note == .Some("Note: another publisher's listing on this site has a contact flag")
+}
+
+test "prepare_interstitial fails closed on unverified record, wrong context, key mismatch, revocation, expiry, and mutated URL" {
+    let base = lo_test_make_verified_record(
+        LO_TEST_DEV_A,
+        "web.app",
+        "Web App",
+        "https://example.org/app",
+        LO_TEST_VALID_EXPIRY,
+    )?
+    let empty_wot = x0x_app_store.link_wot.evaluate_link_wot(
+        LO_TEST_DEV_A,
+        "https://example.org",
+        [],
+        [],
+        [],
+    )
+
+    // Unverified signature flag.
+    let unverified = base.clone()
+    unverified.signature_verified = false
+    assert (try prepare_interstitial(unverified, empty_wot.clone(), LO_TEST_NOW, [])) is .Err(.NotVerifiedLink(_))
+
+    // Wrong signing context (manifest v1 context must never be accepted for links).
+    let wrong_ctx = base.clone()
+    wrong_ctx.signature_context = "x0x-app-store.manifest.v1"
+    assert (try prepare_interstitial(wrong_ctx, empty_wot.clone(), LO_TEST_NOW, [])) is .Err(.NotVerifiedLink(_))
+
+    // Invalid store key format.
+    let bad_key = base.clone()
+    bad_key.store_key = "$LO_TEST_DEV_A/manifest/web.app"
+    assert (try prepare_interstitial(bad_key, empty_wot.clone(), LO_TEST_NOW, [])) is .Err(.NotVerifiedLink(_))
+
+    // Store key agent mismatch.
+    let wrong_agent_key = base.clone()
+    wrong_agent_key.store_key = "$LO_TEST_DEV_B/link/web.app"
+    assert (try prepare_interstitial(wrong_agent_key, empty_wot.clone(), LO_TEST_NOW, [])) is .Err(.NotVerifiedLink(_))
+
+    // Store key link_id mismatch.
+    let wrong_id_key = base.clone()
+    wrong_id_key.store_key = "$LO_TEST_DEV_A/link/other.app"
+    assert (try prepare_interstitial(wrong_id_key, empty_wot.clone(), LO_TEST_NOW, [])) is .Err(.NotVerifiedLink(_))
+
+    // Revoked publisher.
+    assert (try prepare_interstitial(base.clone(), empty_wot.clone(), LO_TEST_NOW, [LO_TEST_DEV_A])) is .Err(.RevokedPublisher(_))
+
+    // Expired link (now == expiry and now > expiry).
+    assert (try prepare_interstitial(base.clone(), empty_wot.clone(), LO_TEST_VALID_EXPIRY, [])) is .Err(.Expired { .. })
+    assert (try prepare_interstitial(base.clone(), empty_wot.clone(), LO_TEST_VALID_EXPIRY + 1u64, [])) is .Err(.Expired { .. })
+
+    // >90-day expiry window.
+    let too_far = base.clone()
+    too_far.link.listing.expiry = LO_TEST_NOW + x0x_app_store.link_listing.MAX_LINK_EXPIRY_WINDOW_SECS + 1u64
+    assert (try prepare_interstitial(too_far, empty_wot.clone(), LO_TEST_NOW, [])) is .Err(.ExpiryTooFar { .. })
+
+    // Mutated in-memory URLs: http://, javascript:, loopback IPv4, and origin mismatch.
+    let mut_http = base.clone()
+    mut_http.link.listing.url = "http://example.org/app"
+    assert (try prepare_interstitial(mut_http, empty_wot.clone(), LO_TEST_NOW, [])) is .Err(.InvalidUrl(_))
+
+    let mut_js = base.clone()
+    mut_js.link.listing.url = "javascript:alert(1)"
+    assert (try prepare_interstitial(mut_js, empty_wot.clone(), LO_TEST_NOW, [])) is .Err(.InvalidUrl(_))
+
+    let mut_loopback = base.clone()
+    mut_loopback.link.listing.url = "https://127.0.0.1/"
+    assert (try prepare_interstitial(mut_loopback, empty_wot.clone(), LO_TEST_NOW, [])) is .Err(.InvalidUrl(_))
+
+    let mut_origin_mismatch = base.clone()
+    mut_origin_mismatch.link.listing.url = "https://other.example/app"
+    assert (try prepare_interstitial(mut_origin_mismatch, empty_wot, LO_TEST_NOW, [])) is .Err(.InvalidUrl(_))
+}
+
+test "plan_system_browser_open and open_confirmed_link_with_executor enforce confirmation and exact per-OS direct argv" {
+    let url = "https://portal.example.org/dashboard"
+    let rec = lo_test_make_verified_record(
+        LO_TEST_DEV_A,
+        "portal.web",
+        "Portal",
+        url,
+        LO_TEST_VALID_EXPIRY,
+    )?
+
+    // 1. Unconfirmed (confirmed: false) MUST fail with NotConfirmed and NEVER call executor.
+    for os in [std.os.Os.MacOs, std.os.Os.Linux, std.os.Os.Windows] {
+        let cap = std.sync.Shared.new_mutex<LoTestCapturedExec>(LoTestCapturedExec {})
+        defer std.sync.Shared.release_mutex(move cap)
+        let cap_cb = cap.share()
+        defer std.sync.Shared.release_mutex(move cap_cb)
+
+        let res = try open_confirmed_link_with_executor(
+            rec.clone(),
+            false,
+            os,
+            LO_TEST_NOW,
+            [],
+            [("PATH", "/usr/bin")],
+            { plan, cmd => lo_test_record_capture(cap_cb, plan, cmd, 1u32) },
+        )
+        assert res is .Err(.NotConfirmed)
+        assert cap.with_mutex({ mut st => st.calls }) == 0u64
+    }
+
+    // 2. macOS confirmed: exact /usr/bin/open + [url].
+    let cap_mac = std.sync.Shared.new_mutex<LoTestCapturedExec>(LoTestCapturedExec {})
+    defer std.sync.Shared.release_mutex(move cap_mac)
+    let cap_mac_cb = cap_mac.share()
+    defer std.sync.Shared.release_mutex(move cap_mac_cb)
+    let mac_plan = open_confirmed_link_with_executor(
+        rec.clone(),
+        true,
+        .MacOs,
+        LO_TEST_NOW,
+        [],
+        [("PATH", "/usr/bin:/bin"), ("HOME", "/Users/tester"), ("X0X_TOKEN", "secret-tok")],
+        { plan, cmd => lo_test_record_capture(cap_mac_cb, plan, cmd, 101u32) },
+    )?
+    assert mac_plan.os == .MacOs
+    assert mac_plan.program == "/usr/bin/open"
+    assert mac_plan.args == [url.clone()]
+    lo_test_assert_no_forbidden_targets(mac_plan)
+    cap_mac.with_mutex({ mut st =>
+        assert st.calls == 1u64
+        assert st.program == "/usr/bin/open"
+        assert st.args == [url.clone()]
+        assert st.raw_win_args_is_none
+        assert st.stdout_is_null
+        assert st.stderr_is_null
+    })
+
+    // 3. Linux confirmed: exact xdg-open + [url] (NOT sh, NOT -c).
+    let cap_lin = std.sync.Shared.new_mutex<LoTestCapturedExec>(LoTestCapturedExec {})
+    defer std.sync.Shared.release_mutex(move cap_lin)
+    let cap_lin_cb = cap_lin.share()
+    defer std.sync.Shared.release_mutex(move cap_lin_cb)
+    let lin_plan = open_confirmed_link_with_executor(
+        rec.clone(),
+        true,
+        .Linux,
+        LO_TEST_NOW,
+        [],
+        [("PATH", "/usr/bin"), ("DISPLAY", ":0"), ("X0X_TOKEN", "secret-tok")],
+        { plan, cmd => lo_test_record_capture(cap_lin_cb, plan, cmd, 102u32) },
+    )?
+    assert lin_plan.os == .Linux
+    assert lin_plan.program == "xdg-open"
+    assert lin_plan.args == [url.clone()]
+    lo_test_assert_no_forbidden_targets(lin_plan)
+    cap_lin.with_mutex({ mut st =>
+        assert st.calls == 1u64
+        assert st.program == "xdg-open"
+        assert st.args == [url.clone()]
+        assert st.raw_win_args_is_none
+    })
+
+    // 4. Windows confirmed: safe SystemRoot respected, trailing slash normalized, invalid/missing falls back to C:\Windows\System32\rundll32.exe.
+    let cap_win = std.sync.Shared.new_mutex<LoTestCapturedExec>(LoTestCapturedExec {})
+    defer std.sync.Shared.release_mutex(move cap_win)
+    let cap_win_cb = cap_win.share()
+    defer std.sync.Shared.release_mutex(move cap_win_cb)
+    let win_plan = open_confirmed_link_with_executor(
+        rec.clone(),
+        true,
+        .Windows,
+        LO_TEST_NOW,
+        [],
+        [("SystemRoot", "D:\\WinOS\\"), ("PATH", "D:\\WinOS\\System32")],
+        { plan, cmd => lo_test_record_capture(cap_win_cb, plan, cmd, 103u32) },
+    )?
+    assert win_plan.os == .Windows
+    assert win_plan.program == "D:\\WinOS\\System32\\rundll32.exe"
+    assert win_plan.program.ends_with("\\System32\\rundll32.exe")
+    assert win_plan.args == ["url.dll,FileProtocolHandler", url.clone()]
+    lo_test_assert_no_forbidden_targets(win_plan)
+    cap_win.with_mutex({ mut st =>
+        assert st.calls == 1u64
+        assert st.program == "D:\\WinOS\\System32\\rundll32.exe"
+        assert st.args == ["url.dll,FileProtocolHandler", url.clone()]
+        assert st.raw_win_args_is_none
+    })
+
+    // Invalid or missing SystemRoot values fall back to C:\Windows\System32\rundll32.exe.
+    for bad_root in [
+        "",
+        "\\\\evil\\share",
+        "C:\\Windows\\..\\evil",
+        "C:\\Windows&calc",
+        "Windows",
+        "C:\\Windows ",
+        "C:\\Windows.",
+        "C:\\Windows:ads",
+    ] {
+        let fb_plan = plan_system_browser_open(
+            rec.clone(),
+            true,
+            .Windows,
+            LO_TEST_NOW,
+            [],
+            [("SystemRoot", bad_root.clone())],
+        )?
+        assert fb_plan.program == "C:\\Windows\\System32\\rundll32.exe"
+        assert fb_plan.args == ["url.dll,FileProtocolHandler", url.clone()]
+        lo_test_assert_no_forbidden_targets(fb_plan)
+    }
+
+    // 5. Wasm OS target fails closed with UnsupportedOs and never calls executor.
+    let cap_wasm = std.sync.Shared.new_mutex<LoTestCapturedExec>(LoTestCapturedExec {})
+    defer std.sync.Shared.release_mutex(move cap_wasm)
+    let cap_wasm_cb = cap_wasm.share()
+    defer std.sync.Shared.release_mutex(move cap_wasm_cb)
+    let wasm_res = try open_confirmed_link_with_executor(
+        rec.clone(),
+        true,
+        .Wasm,
+        LO_TEST_NOW,
+        [],
+        [],
+        { plan, cmd => lo_test_record_capture(cap_wasm_cb, plan, cmd, 0u32) },
+    )
+    assert wasm_res is .Err(.UnsupportedOs(_))
+    assert cap_wasm.with_mutex({ mut st => st.calls }) == 0u64
+
+    // 6. Executor failure maps to ExecFailed.
+    let exec_err = try open_confirmed_link_with_executor(
+        rec,
+        true,
+        .MacOs,
+        LO_TEST_NOW,
+        [],
+        [],
+        { _plan, _cmd => .Err("spawn boom") },
+    )
+    assert exec_err == .Err(.ExecFailed("spawn boom"))
+}
+
+test "URL with query ampersands, percent-20, and fragment is passed verbatim as one argv element" {
+    let complex_url = "https://docs.example.org/guide?a=1&b=two%20three&c=4#sec-1"
+    let rec = lo_test_make_verified_record(
+        LO_TEST_DEV_A,
+        "docs.complex",
+        "Complex Query Link",
+        complex_url,
+        LO_TEST_VALID_EXPIRY,
+    )?
+
+    let mac_plan = plan_system_browser_open(rec.clone(), true, .MacOs, LO_TEST_NOW, [], [])?
+    assert mac_plan.args.len() == 1u64
+    assert mac_plan.args[0] == complex_url
+    lo_test_assert_no_forbidden_targets(mac_plan)
+
+    let lin_plan = plan_system_browser_open(rec.clone(), true, .Linux, LO_TEST_NOW, [], [])?
+    assert lin_plan.args.len() == 1u64
+    assert lin_plan.args[0] == complex_url
+    lo_test_assert_no_forbidden_targets(lin_plan)
+
+    let win_plan = plan_system_browser_open(rec, true, .Windows, LO_TEST_NOW, [], [])?
+    assert win_plan.args.len() == 2u64
+    assert win_plan.args[0] == "url.dll,FileProtocolHandler"
+    assert win_plan.args[1] == complex_url
+    lo_test_assert_no_forbidden_targets(win_plan)
+}
+
+test "build_stripped_browser_env and to_sys_command keep safe OS session vars and strip secrets and control bytes" {
+    let raw_env: Vec<(str, str)> = [
+        ("PATH", "/usr/local/bin:/usr/bin"),
+        ("HOME", "/home/tester"),
+        ("DISPLAY", ":0"),
+        ("WAYLAND_DISPLAY", "wayland-0"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("SystemRoot", "C:\\Windows"),
+        ("USERPROFILE", "C:\\Users\\tester"),
+        ("LC_ALL", "en_US.UTF-8"),
+        ("X0X_TOKEN", "bearer-super-secret"),
+        ("X0X_HOME", "/home/tester/.x0x"),
+        ("ANT_SECRET_KEY", "0xdeadbeef"),
+        ("AWS_SECRET_ACCESS_KEY", "aws-secret"),
+        ("WALLET_SEED", "twelve secret words"),
+        ("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib"),
+        ("LD_PRELOAD", "/tmp/evil.so"),
+        ("TMPDIR", "/tmp/bad\nvalue"),
+        ("TEMP", "/tmp/bad\rvalue"),
+        ("TMP", "/tmp/bad\u{0000}value"),
+        ("LANG", ""),
+        ("BAD=KEY", "value"),
+    ]
+
+    // Linux keeps PATH, HOME, DISPLAY, WAYLAND_DISPLAY, XDG_RUNTIME_DIR, LC_ALL; strips secrets + control values + Windows-only keys.
+    let lin_env = build_stripped_browser_env(raw_env.clone(), .Linux)
+    assert lo_test_env_contains(lin_env.clone(), "PATH=/usr/local/bin:/usr/bin")
+    assert lo_test_env_contains(lin_env.clone(), "HOME=/home/tester")
+    assert lo_test_env_contains(lin_env.clone(), "DISPLAY=:0")
+    assert lo_test_env_contains(lin_env.clone(), "WAYLAND_DISPLAY=wayland-0")
+    assert lo_test_env_contains(lin_env.clone(), "XDG_RUNTIME_DIR=/run/user/1000")
+    assert lo_test_env_contains(lin_env.clone(), "LC_ALL=en_US.UTF-8")
+    assert !lo_test_env_contains_key_ci(lin_env.clone(), "x0x_token")
+    assert !lo_test_env_contains_key_ci(lin_env.clone(), "x0x_home")
+    assert !lo_test_env_contains_key_ci(lin_env.clone(), "ant_secret_key")
+    assert !lo_test_env_contains_key_ci(lin_env.clone(), "aws_secret_access_key")
+    assert !lo_test_env_contains_key_ci(lin_env.clone(), "wallet_seed")
+    assert !lo_test_env_contains_key_ci(lin_env.clone(), "dyld_insert_libraries")
+    assert !lo_test_env_contains_key_ci(lin_env.clone(), "ld_preload")
+    assert !lo_test_env_contains_key_ci(lin_env.clone(), "tmpdir")
+    assert !lo_test_env_contains_key_ci(lin_env.clone(), "temp")
+    assert !lo_test_env_contains_key_ci(lin_env.clone(), "tmp")
+    assert !lo_test_env_contains_key_ci(lin_env.clone(), "lang")
+    assert !lo_test_env_contains_key_ci(lin_env.clone(), "systemroot")
+
+    // macOS keeps PATH, HOME, LC_ALL; strips secrets and Linux/Windows-specific keys.
+    let mac_env = build_stripped_browser_env(raw_env.clone(), .MacOs)
+    assert lo_test_env_contains(mac_env.clone(), "PATH=/usr/local/bin:/usr/bin")
+    assert lo_test_env_contains(mac_env.clone(), "HOME=/home/tester")
+    assert lo_test_env_contains(mac_env.clone(), "LC_ALL=en_US.UTF-8")
+    assert !lo_test_env_contains_key_ci(mac_env.clone(), "x0x_token")
+    assert !lo_test_env_contains_key_ci(mac_env.clone(), "x0x_home")
+    assert !lo_test_env_contains_key_ci(mac_env.clone(), "ant_secret_key")
+    assert !lo_test_env_contains_key_ci(mac_env.clone(), "aws_secret_access_key")
+    assert !lo_test_env_contains_key_ci(mac_env.clone(), "wallet_seed")
+    assert !lo_test_env_contains_key_ci(mac_env.clone(), "display")
+
+    // Windows keeps PATH, SystemRoot, USERPROFILE, HOME; deduplicates case-insensitively (last wins); strips secrets.
+    let win_raw = raw_env.clone()
+    win_raw.push(("SYSTEMROOT", "D:\\WinOS"))
+    let win_env = build_stripped_browser_env(win_raw, .Windows)
+    assert lo_test_env_contains(win_env.clone(), "PATH=/usr/local/bin:/usr/bin")
+    assert lo_test_env_contains(win_env.clone(), "SYSTEMROOT=D:\\WinOS")
+    assert !lo_test_env_contains(win_env.clone(), "SystemRoot=C:\\Windows")
+    assert lo_test_env_contains(win_env.clone(), "USERPROFILE=C:\\Users\\tester")
+    assert !lo_test_env_contains_key_ci(win_env.clone(), "x0x_token")
+    assert !lo_test_env_contains_key_ci(win_env.clone(), "x0x_home")
+    assert !lo_test_env_contains_key_ci(win_env.clone(), "ant_secret_key")
+    assert !lo_test_env_contains_key_ci(win_env.clone(), "aws_secret_access_key")
+    assert !lo_test_env_contains_key_ci(win_env.clone(), "wallet_seed")
+
+    // to_sys_command wires stripped env (.Some), null stdio, and raw_win_args: .None.
+    let rec = lo_test_make_verified_record(
+        LO_TEST_DEV_A,
+        "env.check",
+        "Env Check",
+        "https://example.org/env",
+        LO_TEST_VALID_EXPIRY,
+    )?
+    let plan = plan_system_browser_open(rec, true, .Windows, LO_TEST_NOW, [], raw_env.clone())?
+    let cmd = to_sys_command(plan, raw_env)
+    assert cmd.raw_win_args is .None
+    assert cmd.stdout is .Null
+    assert cmd.stderr is .Null
+    match cmd.env {
+        .Some(e) => {
+            assert lo_test_env_contains(e.clone(), "SystemRoot=C:\\Windows")
+            assert !lo_test_env_contains_key_ci(e.clone(), "x0x_token")
+            assert !lo_test_env_contains_key_ci(e.clone(), "ant_secret_key")
+            assert !lo_test_env_contains_key_ci(e, "wallet_seed")
+        }
+        .None => assert false
+    }
+}
+
+test "open_confirmed_link_with_executor re-validates mutated URLs, expiry, revocation, and verification even when confirmed" {
+    let base = lo_test_make_verified_record(
+        LO_TEST_DEV_A,
+        "recheck.site",
+        "Recheck Site",
+        "https://example.org/safe",
+        LO_TEST_VALID_EXPIRY,
+    )?
+
+    let cap = std.sync.Shared.new_mutex<LoTestCapturedExec>(LoTestCapturedExec {})
+    defer std.sync.Shared.release_mutex(move cap)
+    let cap_cb = cap.share()
+    defer std.sync.Shared.release_mutex(move cap_cb)
+
+    // 1. Mutated http:// URL.
+    let bad_http = base.clone()
+    bad_http.link.listing.url = "http://evil.example/"
+    assert (try open_confirmed_link_with_executor(
+        bad_http,
+        true,
+        .MacOs,
+        LO_TEST_NOW,
+        [],
+        [],
+        { plan, cmd => lo_test_record_capture(cap_cb, plan, cmd, 0u32) },
+    )) is .Err(.InvalidUrl(_))
+
+    // 2. Mutated loopback URL.
+    let bad_loop = base.clone()
+    bad_loop.link.listing.url = "https://127.0.0.1/"
+    assert (try open_confirmed_link_with_executor(
+        bad_loop,
+        true,
+        .Linux,
+        LO_TEST_NOW,
+        [],
+        [],
+        { plan, cmd => lo_test_record_capture(cap_cb, plan, cmd, 0u32) },
+    )) is .Err(.InvalidUrl(_))
+
+    // 3. Mutated origin mismatch URL.
+    let bad_orig = base.clone()
+    bad_orig.link.listing.url = "https://other.example/"
+    assert (try open_confirmed_link_with_executor(
+        bad_orig,
+        true,
+        .Windows,
+        LO_TEST_NOW,
+        [],
+        [],
+        { plan, cmd => lo_test_record_capture(cap_cb, plan, cmd, 0u32) },
+    )) is .Err(.InvalidUrl(_))
+
+    // 4. Expired link (now == expiry and now > expiry).
+    assert (try open_confirmed_link_with_executor(
+        base.clone(),
+        true,
+        .MacOs,
+        LO_TEST_VALID_EXPIRY,
+        [],
+        [],
+        { plan, cmd => lo_test_record_capture(cap_cb, plan, cmd, 0u32) },
+    )) is .Err(.Expired { .. })
+    assert (try open_confirmed_link_with_executor(
+        base.clone(),
+        true,
+        .MacOs,
+        LO_TEST_VALID_EXPIRY + 10u64,
+        [],
+        [],
+        { plan, cmd => lo_test_record_capture(cap_cb, plan, cmd, 0u32) },
+    )) is .Err(.Expired { .. })
+
+    // 5. >90-day link.
+    let over_90d = base.clone()
+    over_90d.link.listing.expiry = LO_TEST_NOW + x0x_app_store.link_listing.MAX_LINK_EXPIRY_WINDOW_SECS + 1u64
+    assert (try open_confirmed_link_with_executor(
+        over_90d,
+        true,
+        .MacOs,
+        LO_TEST_NOW,
+        [],
+        [],
+        { plan, cmd => lo_test_record_capture(cap_cb, plan, cmd, 0u32) },
+    )) is .Err(.ExpiryTooFar { .. })
+
+    // 6. Revoked publisher.
+    assert (try open_confirmed_link_with_executor(
+        base.clone(),
+        true,
+        .MacOs,
+        LO_TEST_NOW,
+        [LO_TEST_DEV_A],
+        [],
+        { plan, cmd => lo_test_record_capture(cap_cb, plan, cmd, 0u32) },
+    )) is .Err(.RevokedPublisher(_))
+
+    // 7. Unverified signature record.
+    let unverified = base.clone()
+    unverified.signature_verified = false
+    assert (try open_confirmed_link_with_executor(
+        unverified,
+        true,
+        .MacOs,
+        LO_TEST_NOW,
+        [],
+        [],
+        { plan, cmd => lo_test_record_capture(cap_cb, plan, cmd, 0u32) },
+    )) is .Err(.NotVerifiedLink(_))
+
+    // 8. Wrong signing context.
+    let wrong_ctx = base
+    wrong_ctx.signature_context = "x0x-app-store.manifest.v1"
+    assert (try open_confirmed_link_with_executor(
+        wrong_ctx,
+        true,
+        .MacOs,
+        LO_TEST_NOW,
+        [],
+        [],
+        { plan, cmd => lo_test_record_capture(cap_cb, plan, cmd, 0u32) },
+    )) is .Err(.NotVerifiedLink(_))
+
+    // Executor MUST NOT have been called for any rejected case.
+    assert cap.with_mutex({ mut st => st.calls }) == 0u64
+}
+
+test "in-memory listing.url vs canonical_url split, non-canonical listing.url, and seq == 0 fail closed" {
+    let base = lo_test_make_verified_record(
+        LO_TEST_DEV_A,
+        "split.check",
+        "Split Check",
+        "https://example.org/safe",
+        LO_TEST_VALID_EXPIRY,
+    )?
+    let empty_wot = x0x_app_store.link_wot.evaluate_link_wot(
+        LO_TEST_DEV_A,
+        "https://example.org",
+        [],
+        [],
+        [],
+    )
+
+    let cap = std.sync.Shared.new_mutex<LoTestCapturedExec>(LoTestCapturedExec {})
+    defer std.sync.Shared.release_mutex(move cap)
+    let cap_cb = cap.share()
+    defer std.sync.Shared.release_mutex(move cap_cb)
+
+    // (a) Mutating listing.url to a different same-origin path while leaving canonical_url at /safe.
+    let split_path = base.clone()
+    split_path.link.listing.url = "https://example.org/phish?steal=1"
+    assert (try prepare_interstitial(split_path.clone(), empty_wot.clone(), LO_TEST_NOW, [])) is .Err(.InvalidUrl(_))
+    assert (try plan_system_browser_open(split_path.clone(), true, .MacOs, LO_TEST_NOW, [], [])) is .Err(.InvalidUrl(_))
+    assert (try open_confirmed_link_with_executor(
+        split_path,
+        true,
+        .MacOs,
+        LO_TEST_NOW,
+        [],
+        [],
+        { plan, cmd => lo_test_record_capture(cap_cb, plan, cmd, 0u32) },
+    )) is .Err(.InvalidUrl(_))
+
+    // Non-canonical listing.url (even when canonicalizing to canonical_url) must fail closed.
+    let non_canon = base.clone()
+    non_canon.link.listing.url = "https://EXAMPLE.ORG:443/safe"
+    assert (try prepare_interstitial(non_canon.clone(), empty_wot.clone(), LO_TEST_NOW, [])) is .Err(.InvalidUrl(_))
+    assert (try open_confirmed_link_with_executor(
+        non_canon,
+        true,
+        .Linux,
+        LO_TEST_NOW,
+        [],
+        [],
+        { plan, cmd => lo_test_record_capture(cap_cb, plan, cmd, 0u32) },
+    )) is .Err(.InvalidUrl(_))
+
+    // (b) Mutating canonical_url while leaving listing.url valid (javascript: and spoofed https://).
+    let bad_canon_js = base.clone()
+    bad_canon_js.link.canonical_url = "javascript:alert(1)"
+    assert (try prepare_interstitial(bad_canon_js.clone(), empty_wot.clone(), LO_TEST_NOW, [])) is .Err(.InvalidUrl(_))
+    assert (try open_confirmed_link_with_executor(
+        bad_canon_js,
+        true,
+        .MacOs,
+        LO_TEST_NOW,
+        [],
+        [],
+        { plan, cmd => lo_test_record_capture(cap_cb, plan, cmd, 0u32) },
+    )) is .Err(.InvalidUrl(_))
+
+    let bad_canon_spoof = base.clone()
+    bad_canon_spoof.link.canonical_url = "https://spoof.example/ok"
+    assert (try prepare_interstitial(bad_canon_spoof.clone(), empty_wot.clone(), LO_TEST_NOW, [])) is .Err(.InvalidUrl(_))
+    assert (try open_confirmed_link_with_executor(
+        bad_canon_spoof,
+        true,
+        .Windows,
+        LO_TEST_NOW,
+        [],
+        [],
+        { plan, cmd => lo_test_record_capture(cap_cb, plan, cmd, 0u32) },
+    )) is .Err(.InvalidUrl(_))
+
+    // (c) Mutating seq = 0 fails closed with NotVerifiedLink.
+    let zero_seq = base
+    zero_seq.link.listing.seq = 0u64
+    assert (try prepare_interstitial(zero_seq.clone(), empty_wot, LO_TEST_NOW, [])) is .Err(.NotVerifiedLink(_))
+    assert (try open_confirmed_link_with_executor(
+        zero_seq,
+        true,
+        .MacOs,
+        LO_TEST_NOW,
+        [],
+        [],
+        { plan, cmd => lo_test_record_capture(cap_cb, plan, cmd, 0u32) },
+    )) is .Err(.NotVerifiedLink(_))
+
+    assert cap.with_mutex({ mut st => st.calls }) == 0u64
+}
+
+test "wasm-web browser validation rule was not relaxed and still refuses open, xdg-open, rundll32.exe, and shells" {
+    assert (try x0x_app_store.wasm_browser.validate_browser_binary_path(.MacOs, "open")) is .Err(.InvalidBrowserBinary(_))
+    assert (try x0x_app_store.wasm_browser.validate_browser_binary_path(.MacOs, "/usr/bin/open")) is .Err(.InvalidBrowserBinary(_))
+    assert (try x0x_app_store.wasm_browser.validate_browser_binary_path(.Linux, "xdg-open")) is .Err(.InvalidBrowserBinary(_))
+    assert (try x0x_app_store.wasm_browser.validate_browser_binary_path(.Linux, "/usr/bin/xdg-open")) is .Err(.InvalidBrowserBinary(_))
+    assert (try x0x_app_store.wasm_browser.validate_browser_binary_path(.Windows, "rundll32.exe")) is .Err(.InvalidBrowserBinary(_))
+    assert (try x0x_app_store.wasm_browser.validate_browser_binary_path(.Windows, "C:\\Windows\\System32\\rundll32.exe")) is .Err(.InvalidBrowserBinary(_))
+    assert (try x0x_app_store.wasm_browser.validate_browser_binary_path(.Windows, "C:\\Windows\\System32\\cmd.exe")) is .Err(.InvalidBrowserBinary(_))
+    assert (try x0x_app_store.wasm_browser.validate_browser_binary_path(.Windows, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")) is .Err(.InvalidBrowserBinary(_))
+    assert (try x0x_app_store.wasm_browser.validate_browser_binary_path(.MacOs, "/bin/sh")) is .Err(.InvalidBrowserBinary(_))
+    assert (try x0x_app_store.wasm_browser.validate_browser_binary_path(.Linux, "/bin/bash")) is .Err(.InvalidBrowserBinary(_))
+    assert (try x0x_app_store.wasm_browser.validate_browser_binary_path(.MacOs, "/bin/zsh")) is .Err(.InvalidBrowserBinary(_))
+
+    // Sanity-check error_summary formats all variants without control characters.
+    assert error_summary(.NotConfirmed).contains("confirmation")
+    assert error_summary(.NotVerifiedLink("bad\u{202E}ctx")).contains("badctx")
+    assert error_summary(.RevokedPublisher(LO_TEST_DEV_A)).contains("revoked")
+    assert error_summary(.Expired { expiry: 10u64, now: 20u64 }).contains("expired")
+    assert error_summary(.ExpiryTooFar { expiry: 99u64, max_expiry: 50u64 }).contains("maximum lifetime")
+    assert error_summary(.InvalidUrl("bad")).contains("invalid")
+    assert error_summary(.UnsupportedOs("wasm")).contains("unsupported")
+    assert error_summary(.ExecFailed("oops")).contains("Failed")
+}
