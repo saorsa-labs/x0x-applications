@@ -2683,6 +2683,118 @@ pub struct ExternalDirectoryState {
     pub now_secs: u64 = 0
 }
 
+/// Returns `true` when `msg` is a Verified Apps / catalog-app action that MUST be
+/// quarantined (blocked) while the user is viewing the External Directory tab.
+/// Called directly by `main.blood` and `view.on` so production uses the exact
+/// tested predicate.
+pub fn external_directory_blocks_app_action(section: CatalogSection, msg: Msg) -> bool {
+    if section != .ExternalDirectory {
+        return false
+    }
+    match msg {
+        .SelectApp(_)
+        | .DownloadSelected
+        | .InstallSelected
+        | .OpenLaunchCard
+        | .ConfirmLaunch
+        | .OpenWasmLaunchCard
+        | .ConfirmWasmLaunch
+        | .RequestResetWasmStorage(_)
+        | .ConfirmResetWasmStorage => true
+        _ => false
+    }
+}
+
+/// Returns `true` when `ClearSelection` must stay quarantined to External Directory
+/// state and NOT touch Verified Apps / DM poll state.
+pub fn external_directory_quarantines_clear_selection(section: CatalogSection) -> bool {
+    section == .ExternalDirectory
+}
+
+priv fn dedupe_verified_links(
+    links: Vec<x0x_app_store.link_listing.VerifiedLinkRecord>,
+) -> Vec<x0x_app_store.link_listing.VerifiedLinkRecord> {
+    let best = std.BTreeMap.new<str, x0x_app_store.link_listing.VerifiedLinkRecord>()
+    for rec in links {
+        if !rec.is_verified() {
+            continue
+        }
+        match best.get_cloned(rec.store_key) {
+            .None => {
+                best.insert(rec.store_key.clone(), rec.clone())
+            }
+            .Some(prev) => {
+                if rec.link.listing.seq > prev.link.listing.seq {
+                    best.insert(rec.store_key.clone(), rec.clone())
+                }
+            }
+        }
+    }
+    let out: Vec<x0x_app_store.link_listing.VerifiedLinkRecord> = []
+    for pair in best.entries_cloned() {
+        let (_, rec) = pair
+        out.push(rec.clone())
+    }
+    move out
+}
+
+priv fn pending_interstitial_still_matches(
+    s: State,
+    inter: x0x_app_store.link_open.LinkInterstitial,
+    prev_links: Vec<x0x_app_store.link_listing.VerifiedLinkRecord>,
+) -> bool {
+    let found: Option<x0x_app_store.link_listing.VerifiedLinkRecord> = .None
+    for rec in s.external_directory.links {
+        if rec.store_key == inter.store_key {
+            found = .Some(rec.clone())
+            break
+        }
+    }
+    let rec = match found {
+        .Some(r) => r
+        .None => return false
+    }
+    if rec.link.listing.dev_agent_id != inter.dev_agent_id
+        || rec.link.listing.link_id != inter.link_id
+        || rec.link.canonical_origin != inter.canonical_origin
+        || rec.link.canonical_url != inter.url
+        || rec.link.listing.url != inter.url
+        || x0x_base.text.clean(rec.link.listing.title, 120u64) != inter.title
+    {
+        return false
+    }
+    if s.external_directory.now_secs > 0u64
+        && !x0x_app_store.link_listing.is_within_expiry_window(
+            rec.link.listing.expiry,
+            s.external_directory.now_secs,
+        )
+    {
+        return false
+    }
+    let eval = evaluate_external_link_wot(s, rec.clone())
+    if x0x_app_store.link_wot.link_warning_badge(eval.clone()) != inter.wot_warning
+        || x0x_app_store.link_wot.shared_host_notice(eval) != inter.shared_host_note
+    {
+        return false
+    }
+    let saw_prev = false
+    for prev_rec in prev_links {
+        if prev_rec.store_key == inter.store_key {
+            saw_prev = true
+            if prev_rec.link.listing.seq != rec.link.listing.seq
+                || prev_rec.link.listing.expiry != rec.link.listing.expiry
+            {
+                return false
+            }
+            break
+        }
+    }
+    if !saw_prev {
+        return false
+    }
+    true
+}
+
 priv fn ascii_lower_str(s: str) -> str {
     let buf = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() {
@@ -2771,6 +2883,26 @@ pub fn take_confirmed_external_link_open(mut s: State) -> Option<x0x_app_store.l
                         && d_url == interstitial.url
                         && d_url == rec.link.canonical_url
                     {
+                        let fresh_wot = evaluate_external_link_wot(s, rec.clone())
+                        let fresh_warn = x0x_app_store.link_wot.link_warning_badge(fresh_wot.clone())
+                        let fresh_shared = x0x_app_store.link_wot.shared_host_notice(fresh_wot.clone())
+                        if fresh_warn != interstitial.wot_warning || fresh_shared != interstitial.shared_host_note {
+                            match try x0x_app_store.link_open.prepare_interstitial(
+                                rec.clone(),
+                                fresh_wot,
+                                s.external_directory.now_secs,
+                                s.revoked_ids.clone(),
+                            ) {
+                                .Ok(refreshed) => {
+                                    s.external_directory.pending_interstitial = .Some(move refreshed)
+                                    s.external_directory.open_status = .Some("External link warning updated — review and confirm again")
+                                }
+                                .Err(err) => {
+                                    s.external_directory.open_status = .Some(x0x_app_store.link_open.error_summary(err))
+                                }
+                            }
+                            return .None
+                        }
                         return .Some(rec.clone())
                     }
                 }
@@ -2894,6 +3026,7 @@ pub fn apply_catalog_update(mut s: State, cat: x0x_app_store.live.LiveCatalogRes
     let prev_trust_complete = s.trust_complete
     let prev_revoked_ids = s.revoked_ids.clone()
     let prev_trusted_contacts = s.trusted_contacts.clone()
+    let prev_links = s.external_directory.links.clone()
     let prev_revoked = match s.launch_ui {
         .ConfirmCard { app, .. } => list_contains_str(s.revoked_ids.clone(), app.dev_agent_id)
         _ => false
@@ -2950,16 +3083,32 @@ pub fn apply_catalog_update(mut s: State, cat: x0x_app_store.live.LiveCatalogRes
 
     s.stores_scanned = cat.stores_scanned
     s.catalog_truncated = cat.catalog_truncated
-    s.trust_complete = cat.trust_complete
-    s.revoked_ids = cat.revoked_ids.clone()
-    s.trusted_contacts = cat.trusted_contacts.clone()
-    if !s.trust_complete
-        || s.trust_complete != prev_trust_complete
-        || s.revoked_ids != prev_revoked_ids
-        || s.trusted_contacts != prev_trusted_contacts
-    {
+    if cat.transient_error {
+        // Preserve last known revocations, trusted contacts, and external links
+        // across transient scan errors even when `!s.live_mode` (seeded apps +
+        // live External Directory), while failing closed on trust completeness
+        // and active confirmation previews.
+        s.trust_complete = false
         clear_self_upgrade_preview(mut s.self_upgrade)
         s.external_directory.pending_interstitial = .None
+    } else {
+        s.trust_complete = cat.trust_complete
+        s.revoked_ids = cat.revoked_ids.clone()
+        s.trusted_contacts = cat.trusted_contacts.clone()
+        if !s.trust_complete
+            || s.trust_complete != prev_trust_complete
+            || s.revoked_ids != prev_revoked_ids
+            || s.trusted_contacts != prev_trusted_contacts
+        {
+            clear_self_upgrade_preview(mut s.self_upgrade)
+            s.external_directory.pending_interstitial = .None
+        }
+        s.external_directory.links = dedupe_verified_links(cat.links.clone())
+        if s.external_directory.pending_interstitial is .Some(inter) {
+            if !pending_interstitial_still_matches(s, inter.clone(), prev_links) {
+                s.external_directory.pending_interstitial = .None
+            }
+        }
     }
     if cat.live_mode && !cat.apps.is_empty() {
         s.apps = cat.apps.clone()
@@ -5113,11 +5262,16 @@ priv fn external_directory_body(s: State, mut v: ui.View<Msg>) {
             }
 
             if visible.is_empty() {
+                let empty_body = if is_contacts_only {
+                    "No non-expired (<= 90 day) external links from your trusted contacts were found in the scanned app-store stores. Non-contact links appear only under 'Include non-contacts' above, or adjust the directory filter."
+                } else {
+                    "No non-expired (<= 90 day) external links matching the current filter were found in the scanned app-store stores."
+                }
                 v.col("ext-empty", ui.Box { gap: 8.0, style: panel_st }) { mut v =>
                     v.text("ee-h", "No external links visible", head_st)
                     v.text_box(
                         "ee-body",
-                        "By default only non-expired (<= 90 day) external links signed by your trusted contacts are shown. Switch to 'Include non-contacts' above to view non-contact links, or adjust the directory filter.",
+                        empty_body,
                         .Fill,
                         .Hug,
                         body_st,
@@ -5144,7 +5298,7 @@ priv fn external_directory_body(s: State, mut v: ui.View<Msg>) {
                     let title = x0x_base.text.clean(rec.link.listing.title, 120)
                     let summary = x0x_base.text.clean(rec.link.listing.summary, 240)
                     let origin = x0x_base.text.clean(rec.link.canonical_origin, 300u64)
-                    let url_disp = x0x_base.text.clean(rec.link.canonical_url, 256)
+                    let url_disp = x0x_base.text.clean(rec.link.canonical_url, x0x_app_store.link_listing.MAX_URL_BYTES)
                     let pub_label = x0x_app_store.link_wot.publisher_identity_label(
                         rec.link.listing.dev_agent_id.clone(),
                         s.trusted_contacts.clone(),
@@ -5356,7 +5510,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             let va_fg = if is_verified { 0xffffffu32 } else { 0x9aa5ccu32 }
             let ed_bg = if !is_verified { 0x423012u32 } else { 0x1b1710u32 }
             let ed_fg = if !is_verified { 0xffd166u32 } else { 0xd9b36cu32 }
-            action_button(mut v, "tab-verified", "Verified Apps", .SwitchCatalogSection(.VerifiedApps), va_bg, 0x283c72u32, va_fg)
+            let apps_tab_label = if s.live_mode { "Verified Apps" } else { "Catalog" }
+            action_button(mut v, "tab-verified", apps_tab_label, .SwitchCatalogSection(.VerifiedApps), va_bg, 0x283c72u32, va_fg)
             action_button(mut v, "tab-ext", "External Directory", .SwitchCatalogSection(.ExternalDirectory), ed_bg, 0x574018u32, ed_fg)
         }
 
@@ -5390,7 +5545,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         .SelectApp(i) => {
-            if s.external_directory.section == .ExternalDirectory {
+            if external_directory_blocks_app_action(s.external_directory.section, .SelectApp(i)) {
                 return
             }
             if i < s.apps.len() {
@@ -5414,7 +5569,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         .ClearSelection => {
-            if s.external_directory.section == .ExternalDirectory {
+            if external_directory_quarantines_clear_selection(s.external_directory.section) {
                 s.external_directory.selected_link_key = .None
                 s.external_directory.pending_interstitial = .None
                 return
@@ -5462,7 +5617,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         .RequestResetWasmStorage(target_app) => {
-            if s.external_directory.section != .ExternalDirectory {
+            if !external_directory_blocks_app_action(s.external_directory.section, .RequestResetWasmStorage(target_app.clone())) {
                 let _ = open_wasm_reset_confirm(mut s.wasm_ui, s.startup.mode, target_app)
             }
         }
