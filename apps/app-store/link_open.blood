@@ -1,0 +1,568 @@
+/// External link interstitial preparation and fail-closed OS default system-browser
+/// opening for `x0x-app-store` (Slice 11f).
+///
+/// Safety invariants:
+/// - External `link` listings are NEVER loaded inside x0x App Store, NEVER routed through
+///   `--wasm-host-helper`, `--wasm-serve-helper`, WKWebView, or WebView2, and NEVER opened
+///   automatically without explicit user confirmation (`confirmed == true`) after reviewing
+///   the interstitial (`LinkInterstitial`).
+/// - Both `prepare_interstitial` and `plan_system_browser_open` re-verify signature state,
+///   exact signing context (`LINK_SIGN_CONTEXT`), store-key/payload binding, publisher
+///   revocation, listing expiry, and fresh `https://` URL validation + canonical-origin
+///   consistency immediately before planning or spawning (catching any in-memory mutation
+///   or stale confirmation).
+/// - Every OS launch uses direct argv execution (`posix_spawn` / `CreateProcessW`) with
+///   `raw_win_args: .None`, ZERO shell interpolation (never `/bin/sh -c`, never `cmd.exe /c`),
+///   and a strictly allowlisted child environment (`env: .Some(...)`, never inherit-all and
+///   never forwarding `X0X_*`, `ANT_*`, tokens, or wallet keys).
+namespace x0x_app_store.link_open
+
+pub const EXTERNAL_LINK_WARNING: str = "External unverified link — not pinned on Autonomi, content may change at any time"
+pub const EXTERNAL_LINK_CTA: str = "Pin on Autonomi to unlock WoT rankings"
+pub const INTERSTITIAL_DETAIL: str = "This link points to an unverified, mutable external website. It is not pinned on Autonomi, is never loaded inside x0x App Store, and its content may change at any time. Opening it will launch your OS default system browser."
+
+const DEFAULT_WINDOWS_RUNDLL32: str = "C:\\Windows\\System32\\rundll32.exe"
+
+@derive(Eq, Show)
+pub struct LinkInterstitial {
+    pub store_key: str
+    pub link_id: str
+    pub dev_agent_id: str
+    pub title: str
+    pub canonical_origin: str
+    pub url: str
+    pub warning_banner: str
+    pub detail_text: str
+    pub cta_text: str
+    pub wot_warning: Option<str>
+    pub shared_host_note: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct LinkOpenPlan {
+    pub os: std.os.Os
+    pub program: str
+    pub args: Vec<str>
+    pub canonical_origin: str
+    pub validated_url: str
+}
+
+@derive(Eq, Show)
+pub enum LinkOpenError {
+    NotConfirmed
+    NotVerifiedLink(str)
+    RevokedPublisher(str)
+    Expired { expiry: u64, now: u64 }
+    ExpiryTooFar { expiry: u64, max_expiry: u64 }
+    InvalidUrl(str)
+    UnsupportedOs(str)
+    ExecFailed(str)
+}
+
+// ============================================================================
+// Internal validation & environment hygiene helpers
+// ============================================================================
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_env_ident_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '_'
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn ascii_upper_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_upper_byte(a.byte(i)) != ascii_upper_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_upper_starts_with(s: str, prefix_upper: str) -> bool {
+    if s.len() < prefix_upper.len() { return false }
+    for i in 0u64..prefix_upper.len() {
+        if ascii_upper_byte(s.byte(i)) != prefix_upper.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_nul_or_crlf(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == '\r' || b == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_control_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_forbidden_win_root_byte(b: u8) -> bool {
+    b < 0x20u8
+        || b == 0x7Fu8
+        || b == ':'
+        || b == '/'
+        || b == '"'
+        || b == '\''
+        || b == '<'
+        || b == '>'
+        || b == '|'
+        || b == '?'
+        || b == '*'
+        || b == ';'
+        || b == '&'
+        || b == '%'
+        || b == '!'
+        || b == '^'
+        || b == '`'
+}
+
+/// Validates that `raw` is a safe drive-rooted Windows directory path such as `C:\Windows`
+/// (accepting a single optional trailing backslash, rejecting UNC paths, device paths,
+/// relative paths, NTFS alternate data streams, `.` / `..` segments, empty segments,
+/// trailing dots/spaces, control bytes, and shell metacharacters).
+priv fn sanitize_windows_system_root(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.trim() != raw {
+        return .None
+    }
+    let cleaned = if raw.len() > 3u64 && raw.byte(raw.len() - 1u64) == '\\' {
+        // '\\' is 1-byte ASCII, so `raw.len() - 1` is always a valid UTF-8 boundary.
+        let prefix: view str = raw[0u64..(raw.len() - 1u64)]
+        "$prefix"
+    } else {
+        raw.clone()
+    }
+    let n = cleaned.len()
+    // Must be at least `X:\Y` (drive letter, colon, backslash, and a directory component).
+    if n < 4u64 {
+        return .None
+    }
+    if !is_ascii_alpha(cleaned.byte(0u64))
+        || cleaned.byte(1u64) != ':'
+        || cleaned.byte(2u64) != '\\'
+    {
+        return .None
+    }
+    let last = cleaned.byte(n - 1u64)
+    if last == '\\' || last == '.' || last == ' ' {
+        return .None
+    }
+    for i in 3u64..n {
+        if is_forbidden_win_root_byte(cleaned.byte(i)) {
+            return .None
+        }
+    }
+    let seg_start: u64 = 3u64
+    for i in 3u64..=n {
+        if i == n || cleaned.byte(i) == '\\' {
+            let seg_len = i - seg_start
+            if seg_len == 0u64 {
+                return .None
+            }
+            if seg_len == 1u64 && cleaned.byte(seg_start) == '.' {
+                return .None
+            }
+            if seg_len == 2u64
+                && cleaned.byte(seg_start) == '.'
+                && cleaned.byte(seg_start + 1u64) == '.'
+            {
+                return .None
+            }
+            let seg_last = cleaned.byte(i - 1u64)
+            if seg_last == '.' || seg_last == ' ' {
+                return .None
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Some(move cleaned)
+}
+
+priv fn last_env_ci(env_vars: Vec<(str, str)>, target_upper: str) -> Option<str> {
+    let found: Option<str> = .None
+    for pair in env_vars {
+        let (ek, ev) = pair
+        if ascii_upper_eq(ek, target_upper) && !ev.is_empty() {
+            found = .Some(ev.clone())
+        }
+    }
+    move found
+}
+
+/// Resolves `%SystemRoot%\System32\rundll32.exe` (or `%WINDIR%\System32\rundll32.exe`) when
+/// the environment provides a safe drive-rooted Windows directory path, falling back to
+/// `"C:\\Windows\\System32\\rundll32.exe"`.
+priv fn windows_rundll32_path(env_vars: Vec<(str, str)>) -> str {
+    if last_env_ci(env_vars, "SYSTEMROOT") is .Some(sr) {
+        if sanitize_windows_system_root(sr) is .Some(root) {
+            return "$root\\System32\\rundll32.exe"
+        }
+    }
+    if last_env_ci(env_vars, "WINDIR") is .Some(wd) {
+        if sanitize_windows_system_root(wd) is .Some(root) {
+            return "$root\\System32\\rundll32.exe"
+        }
+    }
+    DEFAULT_WINDOWS_RUNDLL32
+}
+
+priv fn has_valid_ident_suffix(s: str, prefix_len: u64) -> bool {
+    if s.len() <= prefix_len { return false }
+    for i in prefix_len..s.len() {
+        if !is_ascii_env_ident_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_common_browser_env_key(key: str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        if ascii_upper_eq(key, "PATH")
+            || ascii_upper_eq(key, "HOME")
+            || ascii_upper_eq(key, "TMPDIR")
+            || ascii_upper_eq(key, "TEMP")
+            || ascii_upper_eq(key, "TMP")
+            || ascii_upper_eq(key, "LANG")
+            || ascii_upper_eq(key, "USER")
+            || ascii_upper_eq(key, "LOGNAME")
+        {
+            return true
+        }
+        return ascii_upper_starts_with(key, "LC_") && has_valid_ident_suffix(key, 3u64)
+    }
+    if key == "PATH"
+        || key == "HOME"
+        || key == "TMPDIR"
+        || key == "TEMP"
+        || key == "TMP"
+        || key == "LANG"
+        || key == "USER"
+        || key == "LOGNAME"
+    {
+        return true
+    }
+    key.starts_with("LC_") && has_valid_ident_suffix(key, 3u64)
+}
+
+priv fn is_allowed_browser_env_key(key: str, os: std.os.Os) -> bool {
+    if key.is_empty() || key.contains("=") || has_control_byte(key) {
+        return false
+    }
+    match os {
+        .Windows => {
+            if is_common_browser_env_key(key, true) {
+                return true
+            }
+            ascii_upper_eq(key, "SYSTEMROOT")
+                || ascii_upper_eq(key, "WINDIR")
+                || ascii_upper_eq(key, "USERPROFILE")
+                || ascii_upper_eq(key, "LOCALAPPDATA")
+                || ascii_upper_eq(key, "APPDATA")
+                || ascii_upper_eq(key, "PROGRAMFILES")
+                || ascii_upper_eq(key, "PROGRAMFILES(X86)")
+                || ascii_upper_eq(key, "COMMONPROGRAMFILES")
+                || ascii_upper_eq(key, "SYSTEMDRIVE")
+                || ascii_upper_eq(key, "PATHEXT")
+                || ascii_upper_eq(key, "NUMBER_OF_PROCESSORS")
+        }
+        .Linux => {
+            if is_common_browser_env_key(key, false) {
+                return true
+            }
+            if key == "DISPLAY"
+                || key == "WAYLAND_DISPLAY"
+                || key == "DBUS_SESSION_BUS_ADDRESS"
+                || key == "XAUTHORITY"
+            {
+                return true
+            }
+            key.starts_with("XDG_") && has_valid_ident_suffix(key, 4u64)
+        }
+        .MacOs | .Wasm => is_common_browser_env_key(key, false)
+    }
+}
+
+/// Shared fail-closed re-verification executed immediately before preparing the interstitial
+/// and again immediately before planning/spawning the OS browser open.
+priv fn revalidate_record_for_open(
+    record: x0x_app_store.link_listing.VerifiedLinkRecord,
+    now_secs: u64,
+    revoked_ids: Vec<str>,
+) -> (str, str) fails { LinkOpenError } {
+    if !record.is_verified() {
+        fail LinkOpenError.NotVerifiedLink("link record signature is not verified")
+    }
+    if record.signature_context != x0x_app_store.link_listing.LINK_SIGN_CONTEXT {
+        fail LinkOpenError.NotVerifiedLink(
+            "unexpected signature context '${x0x_base.text.clean(record.signature_context, 80u64)}' (expected '${x0x_app_store.link_listing.LINK_SIGN_CONTEXT}')"
+        )
+    }
+    if record.link.listing.seq == 0u64 {
+        fail LinkOpenError.NotVerifiedLink("link seq must be >= 1")
+    }
+
+    match x0x_app_store.link_listing.parse_link_store_key(record.store_key) {
+        .None => fail LinkOpenError.NotVerifiedLink("link record store key is invalid")
+        .Some(parsed) => {
+            if parsed.agent != record.link.listing.dev_agent_id
+                || parsed.link_id != record.link.listing.link_id
+            {
+                fail LinkOpenError.NotVerifiedLink("link record store key does not match signed listing payload")
+            }
+        }
+    }
+
+    for rev in revoked_ids {
+        if rev == record.link.listing.dev_agent_id {
+            fail LinkOpenError.RevokedPublisher(record.link.listing.dev_agent_id.clone())
+        }
+    }
+
+    try {
+        x0x_app_store.link_listing.check_expiry(record.link.listing.expiry, now_secs)?
+    } catch {
+        x0x_app_store.link_listing.LinkError.Expired { expiry, now } => {
+            fail LinkOpenError.Expired { expiry, now }
+        }
+        x0x_app_store.link_listing.LinkError.ExpiryTooFar { expiry, max_expiry } => {
+            fail LinkOpenError.ExpiryTooFar { expiry, max_expiry }
+        }
+        other => fail LinkOpenError.NotVerifiedLink(x0x_app_store.link_listing.error_summary(other))
+    }
+
+    let (derived_origin, canonical_url) = try {
+        x0x_app_store.link_listing.validate_and_canonicalize_url(record.link.listing.url.clone())?
+    } catch {
+        x0x_app_store.link_listing.LinkError.InvalidUrl(msg) => fail LinkOpenError.InvalidUrl(msg)
+        other => fail LinkOpenError.InvalidUrl(x0x_app_store.link_listing.error_summary(other))
+    }
+
+    if derived_origin != record.link.canonical_origin {
+        fail LinkOpenError.InvalidUrl("record canonical_origin does not match re-validated URL origin")
+    }
+    if canonical_url != record.link.canonical_url {
+        fail LinkOpenError.InvalidUrl("record canonical_url does not match re-validated URL")
+    }
+    if canonical_url != record.link.listing.url {
+        fail LinkOpenError.InvalidUrl("record listing.url does not match re-validated canonical URL")
+    }
+
+    if !canonical_url.starts_with("https://") || has_nul_or_crlf(canonical_url) {
+        fail LinkOpenError.InvalidUrl("re-validated URL must be a single-line https:// URL without control characters")
+    }
+
+    (move derived_origin, move canonical_url)
+}
+
+// ============================================================================
+// Public API
+// ============================================================================
+
+/// Re-verifies a `VerifiedLinkRecord` and builds the explicit interstitial payload that MUST
+/// be presented to the user before confirming an external OS browser launch.
+pub fn prepare_interstitial(
+    record: x0x_app_store.link_listing.VerifiedLinkRecord,
+    wot: x0x_app_store.link_wot.LinkWotEvaluation,
+    now_secs: u64,
+    revoked_ids: Vec<str>,
+) -> LinkInterstitial fails { LinkOpenError } {
+    let (canonical_origin, canonical_url) = revalidate_record_for_open(record, now_secs, revoked_ids)?
+    LinkInterstitial {
+        store_key: record.store_key.clone()
+        link_id: record.link.listing.link_id.clone()
+        dev_agent_id: record.link.listing.dev_agent_id.clone()
+        title: x0x_base.text.clean(record.link.listing.title, 120u64)
+        canonical_origin: move canonical_origin
+        url: move canonical_url
+        warning_banner: EXTERNAL_LINK_WARNING
+        detail_text: INTERSTITIAL_DETAIL
+        cta_text: EXTERNAL_LINK_CTA
+        wot_warning: x0x_app_store.link_wot.link_warning_badge(wot)
+        shared_host_note: x0x_app_store.link_wot.shared_host_notice(wot)
+    }
+}
+
+/// Plans a direct-argv OS default system-browser launch for an explicitly confirmed external
+/// link listing. Fails closed when `confirmed == false`, when re-verification fails, or on
+/// unsupported OS targets (`.Wasm`).
+///
+/// Platform command vectors (ZERO shell interpolation; NEVER `sh -c`, `cmd.exe /c`,
+/// `--wasm-host-helper`, `--wasm-serve-helper`, WKWebView, or WebView2):
+/// - macOS: `/usr/bin/open <validated_url>`
+/// - Linux: `xdg-open <validated_url>`
+/// - Windows: `<SystemRoot>\System32\rundll32.exe url.dll,FileProtocolHandler <validated_url>`
+///   invoked directly via `CreateProcessW` with `raw_win_args: .None` so Blood's Windows
+///   process builder MSVCRT-quotes every argv element with zero `cmd.exe /c` shell parsing.
+pub fn plan_system_browser_open(
+    record: x0x_app_store.link_listing.VerifiedLinkRecord,
+    confirmed: bool,
+    os: std.os.Os,
+    now_secs: u64,
+    revoked_ids: Vec<str>,
+    env_vars: Vec<(str, str)> = [],
+) -> LinkOpenPlan fails { LinkOpenError } {
+    if !confirmed {
+        fail LinkOpenError.NotConfirmed
+    }
+
+    let (canonical_origin, validated_url) = revalidate_record_for_open(record, now_secs, revoked_ids)?
+    if !validated_url.starts_with("https://") || has_nul_or_crlf(validated_url) {
+        fail LinkOpenError.InvalidUrl("validated link URL must be a single-line https:// URL without control characters")
+    }
+
+    let (program, args): (str, Vec<str>) = match os {
+        .MacOs => ("/usr/bin/open", [validated_url.clone()])
+        .Linux => ("xdg-open", [validated_url.clone()])
+        .Windows => (
+            // Direct CreateProcessW argv invocation with `raw_win_args: .None` (zero `cmd.exe /c`):
+            // Blood's Windows CreateProcessW builder MSVCRT-quotes each argv element cleanly,
+            // handing the already-validated https:// URL straight to url.dll's FileProtocolHandler
+            // without any shell expansion or in-app WebView hosting.
+            windows_rundll32_path(env_vars),
+            ["url.dll,FileProtocolHandler", validated_url.clone()],
+        )
+        .Wasm => fail LinkOpenError.UnsupportedOs("wasm")
+    }
+
+    LinkOpenPlan {
+        os
+        program: move program
+        args: move args
+        canonical_origin: move canonical_origin
+        validated_url: move validated_url
+    }
+}
+
+/// Strictly allowlists only OS/GUI session environment variables for the external browser
+/// opener child process, returning `"KEY=VAL"` entries.
+///
+/// NEVER forwards `X0X_*`, `ANT_*`, API tokens, wallet keys, or arbitrary secret variables.
+/// Skips empty keys/values and any key or value containing NUL, CR, or LF (or `=` in keys).
+/// Deduplicates keys with last-entry-wins semantics (case-insensitively on Windows).
+pub fn build_stripped_browser_env(env_vars: Vec<(str, str)>, os: std.os.Os) -> Vec<str> {
+    let kept_keys: Vec<str> = []
+    let kept_vals: Vec<str> = []
+    for pair in env_vars {
+        let (ek, ev) = pair
+        if ek.is_empty() || ev.is_empty() { continue }
+        if ek.contains("=") || has_nul_or_crlf(ek) || has_nul_or_crlf(ev) { continue }
+        if !is_allowed_browser_env_key(ek, os) { continue }
+
+        let replaced = false
+        for i in 0u64..kept_keys.len() {
+            let matched = if os == .Windows {
+                ascii_upper_eq(kept_keys[i], ek)
+            } else {
+                kept_keys[i] == ek
+            }
+            if matched {
+                kept_keys[i] = ek.clone()
+                kept_vals[i] = ev.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            kept_keys.push(ek.clone())
+            kept_vals.push(ev.clone())
+        }
+    }
+
+    let out: Vec<str> = []
+    for i in 0u64..kept_keys.len() {
+        let k = kept_keys[i].clone()
+        let v = kept_vals[i].clone()
+        out.push("$k=$v")
+    }
+    move out
+}
+
+/// Converts a `LinkOpenPlan` into a `std.sys.Command` with a strictly stripped environment
+/// and `raw_win_args: .None` so Windows `CreateProcessW` MSVCRT-quotes every argv element
+/// with zero shell involvement.
+pub fn to_sys_command(plan: LinkOpenPlan, env_vars: Vec<(str, str)>) -> std.sys.Command {
+    std.sys.Command {
+        program: plan.program.clone()
+        args: plan.args.clone()
+        cwd: ""
+        env: .Some(build_stripped_browser_env(env_vars, plan.os))
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 0u64
+        raw_win_args: .None
+    }
+}
+
+/// Plans, converts to `std.sys.Command`, and executes a confirmed external link open via
+/// the caller-supplied `executor` (used by unit/integration tests and custom runners).
+pub fn open_confirmed_link_with_executor(
+    record: x0x_app_store.link_listing.VerifiedLinkRecord,
+    confirmed: bool,
+    os: std.os.Os,
+    now_secs: u64,
+    revoked_ids: Vec<str>,
+    env_vars: Vec<(str, str)>,
+    executor: (LinkOpenPlan, std.sys.Command) -> Result<u32, str>,
+) -> LinkOpenPlan fails { LinkOpenError } {
+    let plan = plan_system_browser_open(record, confirmed, os, now_secs, revoked_ids, env_vars)?
+    let cmd = to_sys_command(plan, env_vars)
+    match executor(plan, cmd) {
+        .Ok(_) => move plan
+        .Err(msg) => fail LinkOpenError.ExecFailed(msg)
+    }
+}
+
+/// Plans, converts to `std.sys.Command`, and spawns the OS default browser opener detached
+/// via `x0x_base.upgrade.spawn_detached`.
+pub fn open_confirmed_link_detached(
+    record: x0x_app_store.link_listing.VerifiedLinkRecord,
+    confirmed: bool,
+    os: std.os.Os,
+    now_secs: u64,
+    revoked_ids: Vec<str>,
+    env_vars: Vec<(str, str)>,
+) -> LinkOpenPlan needs { std.sys.Process } fails { LinkOpenError } {
+    let plan = plan_system_browser_open(record, confirmed, os, now_secs, revoked_ids, env_vars)?
+    let cmd = to_sys_command(plan, env_vars)
+    match try x0x_base.upgrade.spawn_detached(cmd) {
+        .Ok(_) => move plan
+        .Err(err) => fail LinkOpenError.ExecFailed(x0x_base.text.clean(std.text.show(err), 160u64))
+    }
+}
+
+/// Returns a sanitized human-readable summary for a `LinkOpenError`.
+pub fn error_summary(err: LinkOpenError) -> str {
+    match err {
+        .NotConfirmed => "External link open refused: explicit user confirmation on the interstitial is required."
+        .NotVerifiedLink(reason) => "External link refused (unverified record): ${x0x_base.text.clean(reason, 140u64)}"
+        .RevokedPublisher(agent) => "External link refused: publisher ${x0x_base.text.short_id(x0x_base.text.clean(agent, 64u64), 12u64)} is revoked."
+        .Expired { expiry, now } => "External link expired (expiry=$expiry, now=$now)."
+        .ExpiryTooFar { expiry, max_expiry } => "External link expiry exceeds maximum lifetime (expiry=$expiry, max=$max_expiry)."
+        .InvalidUrl(reason) => "External link URL is invalid: ${x0x_base.text.clean(reason, 140u64)}"
+        .UnsupportedOs(os_name) => "External link open is unsupported on OS: ${x0x_base.text.clean(os_name, 40u64)}"
+        .ExecFailed(reason) => "Failed to launch OS system browser: ${x0x_base.text.clean(reason, 140u64)}"
+    }
+}

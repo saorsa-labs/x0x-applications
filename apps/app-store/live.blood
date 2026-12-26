@@ -9,11 +9,15 @@ pub const MAX_PARSED_KEY_ROWS: u64 = 1_000_000
 pub const MAX_TIER1_TASKS: u64 = 512
 pub const MAX_MANIFESTS_PER_PUBLISHER: u64 = 16
 pub const MAX_MANIFESTS_PER_SCAN: u64 = 256
+pub const MAX_LINKS_PER_PUBLISHER: u64 = 16
+pub const MAX_LINKS_PER_SCAN: u64 = 128
+pub const MAX_LINK_COPIES_PER_KEY: u64 = 8
 pub const MAX_HEARTBEAT_BYTES: u64 = 512
 pub const MAX_ATTESTATION_BYTES: u64 = 2048
 pub const MAX_RAW_MANIFEST_BYTES: u64 = 2048
 pub const MAX_SIGNED_ENVELOPE_BYTES: u64 = x0x_base.stores.MAX_SIGNED_ENVELOPE_BYTES
 pub const MAX_SIGNED_MANIFEST_PAYLOAD_BYTES: u64 = 4096
+pub const MAX_LINK_ENVELOPE_BYTES: u64 = x0x_app_store.link_listing.MAX_LINK_ENVELOPE_BYTES
 pub const MAX_CACHE_ENTRIES: u64 = 2048
 pub const MANIFEST_SIGN_CONTEXT: str = "x0x-app-store.manifest.v1"
 
@@ -68,6 +72,7 @@ pub struct LiveCatalogResult {
     pub transient_error: bool = false
     pub revoked_ids: Vec<str> = []
     pub trusted_contacts: Vec<x0x_base.stores.Contact> = []
+    pub links: Vec<x0x_app_store.link_listing.VerifiedLinkRecord> = []
 }
 
 priv struct VerifiedListingCandidate {
@@ -77,6 +82,11 @@ priv struct VerifiedListingCandidate {
     price: str
     publisher: str
     source_topic: str = ""
+    source_policy: str = ""
+}
+
+priv struct CachedLinkCandidate {
+    record: x0x_app_store.link_listing.VerifiedLinkRecord
     source_policy: str = ""
 }
 
@@ -90,6 +100,7 @@ pub struct CatalogCache {
     /// Maps rejected `(topic, policy, key, content_hash)` -> `true` if rejected for non-UTF-8
     /// (which marks `trust_complete = false`), `false` for other parse/content rejections.
     priv rejected_tier1: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    priv links: std.BTreeMap<str, CachedLinkCandidate> = std.BTreeMap.new<str, CachedLinkCandidate>()
 }
 
 pub fn CatalogCache.new() -> CatalogCache {
@@ -97,7 +108,7 @@ pub fn CatalogCache.new() -> CatalogCache {
 }
 
 pub fn CatalogCache.len(c: CatalogCache) -> u64 {
-    c.manifests.len() + c.attestations.len() + c.heartbeats.len() + c.rejected_tier1.len()
+    c.manifests.len() + c.attestations.len() + c.heartbeats.len() + c.rejected_tier1.len() + c.links.len()
 }
 
 priv fn cache_key_for(topic: str, policy: str, key: str, content_hash: Option<str>) -> Option<str> {
@@ -116,6 +127,7 @@ priv fn trim_cache_if_needed(mut cache: CatalogCache) {
         cache.attestations = std.BTreeMap.new<str, x0x_base.wot.Attestation>()
         cache.heartbeats = std.BTreeMap.new<str, (str, u64)>()
         cache.rejected_tier1 = std.BTreeMap.new<str, bool>()
+        cache.links = std.BTreeMap.new<str, CachedLinkCandidate>()
     }
 }
 
@@ -190,6 +202,34 @@ pub fn parse_store_key(key: str) -> ParsedStoreKey {
         return .Manifest { agent: move agent, app_id: move app_id, target: move target }
     }
     .Unknown
+}
+
+/// Classifies a store key as a signed HTTPS link key only when `parse_store_key(key)`
+/// returns `.Unknown` (belt-and-suspenders against kind confusion).
+pub fn classify_link_store_key(key: str) -> Option<x0x_app_store.link_listing.ParsedLinkKey> {
+    if parse_store_key(key) != .Unknown {
+        return .None
+    }
+    x0x_app_store.link_listing.parse_link_store_key(key)
+}
+
+/// Enforces writer-provenance rules for a fetched link store entry (matching manifests):
+/// - If x0xd attached a verified per-entry writer mark, it MUST agree with `key_agent`.
+/// - Otherwise, only `self_keyed` stores are allowed (fail closed on non-`self_keyed` stores).
+pub fn link_entry_writer_allowed(
+    writer_verified: bool,
+    writer_agent: Option<str>,
+    key_agent: str,
+    is_self_keyed: bool,
+) -> bool {
+    if writer_verified {
+        match writer_agent {
+            .Some(a) => a == key_agent
+            .None => false
+        }
+    } else {
+        is_self_keyed
+    }
 }
 
 priv fn wot_tone_for(v: x0x_base.wot.WotVerdict) -> x0x_app_store.catalog.WotTone {
@@ -489,6 +529,309 @@ priv struct Tier2ManifestTask {
     target: str
 }
 
+priv struct LinkScanTask {
+    topic: str
+    policy: str
+    is_self_keyed: bool
+    key: str
+    content_hash: Option<str>
+    agent: str
+    link_id: str
+}
+
+priv struct LinkKeyGroup {
+    store_key: str
+    agent: str
+    self_keyed_tasks: Vec<LinkScanTask>
+    other_tasks: Vec<LinkScanTask>
+}
+
+priv fn has_topic_in_link_tasks(tasks: Vec<LinkScanTask>, topic: str) -> bool {
+    for t in tasks {
+        if t.topic == topic {
+            return true
+        }
+    }
+    false
+}
+
+priv fn prioritize_topic_first(tasks: Vec<LinkScanTask>, preferred_topic: str) -> Vec<LinkScanTask> {
+    let reordered: Vec<LinkScanTask> = []
+    for t in tasks.clone() {
+        if t.topic == preferred_topic {
+            reordered.push(t.clone())
+        }
+    }
+    for t in tasks {
+        if t.topic != preferred_topic {
+            reordered.push(t.clone())
+        }
+    }
+    move reordered
+}
+
+priv fn schedule_tier_link_tasks(
+    pubs: Vec<str>,
+    selected_sk: std.BTreeMap<str, Vec<LinkKeyGroup>>,
+    selected_ns: std.BTreeMap<str, Vec<LinkKeyGroup>>,
+    mut selected_links: Vec<LinkScanTask>,
+) {
+    // Sub-phase A: self_keyed primary copies.
+    let round_a: u64 = 0
+    while round_a < MAX_LINKS_PER_PUBLISHER && selected_links.len() < MAX_LINKS_PER_SCAN {
+        let any_in_round = false
+        for pub_id in pubs.clone() {
+            if selected_links.len() >= MAX_LINKS_PER_SCAN {
+                break
+            }
+            let sk_groups = selected_sk.get_cloned(pub_id) ?? []
+            if round_a < sk_groups.len() {
+                any_in_round = true
+                if !sk_groups[round_a].self_keyed_tasks.is_empty() {
+                    selected_links.push(sk_groups[round_a].self_keyed_tasks[0].clone())
+                }
+            }
+        }
+        if !any_in_round {
+            break
+        }
+        round_a += 1
+    }
+
+    // Sub-phase B: self_keyed mirror copies of selected_sk.
+    let copy_idx_b: u64 = 1
+    while copy_idx_b < MAX_LINK_COPIES_PER_KEY && selected_links.len() < MAX_LINKS_PER_SCAN {
+        let any_at_copy = false
+        let round_b: u64 = 0
+        while round_b < MAX_LINKS_PER_PUBLISHER && selected_links.len() < MAX_LINKS_PER_SCAN {
+            let any_in_round = false
+            for pub_id in pubs.clone() {
+                if selected_links.len() >= MAX_LINKS_PER_SCAN {
+                    break
+                }
+                let sk_groups = selected_sk.get_cloned(pub_id) ?? []
+                if round_b < sk_groups.len() {
+                    any_in_round = true
+                    if copy_idx_b < sk_groups[round_b].self_keyed_tasks.len() {
+                        selected_links.push(sk_groups[round_b].self_keyed_tasks[copy_idx_b].clone())
+                        any_at_copy = true
+                    }
+                }
+            }
+            if !any_in_round {
+                break
+            }
+            round_b += 1
+        }
+        if !any_at_copy {
+            break
+        }
+        copy_idx_b += 1
+    }
+
+    // Sub-phase C: non-self_keyed copies (mirrors of selected_sk + copies of selected_ns)
+    // scheduled in diagonal order `diag = round + copy_idx` so deeper copies of early keys
+    // (e.g. a genuine later signed store when an earlier junk signed store mirrors the same
+    // key name) are fetched promptly before all 16 rounds of copy_idx = 0 can saturate
+    // MAX_LINKS_PER_SCAN across multiple contacts.
+    let has_any_other = false
+    for pub_id in pubs.clone() {
+        let sk_groups = selected_sk.get_cloned(pub_id) ?? []
+        for g in sk_groups {
+            if g.self_keyed_tasks.len() < MAX_LINK_COPIES_PER_KEY && !g.other_tasks.is_empty() {
+                has_any_other = true
+                break
+            }
+        }
+        if has_any_other { break }
+        let ns_groups = selected_ns.get_cloned(pub_id) ?? []
+        if !ns_groups.is_empty() {
+            has_any_other = true
+            break
+        }
+    }
+    if has_any_other {
+        let max_diag = (MAX_LINKS_PER_PUBLISHER - 1u64) + (MAX_LINK_COPIES_PER_KEY - 1u64)
+        let diag: u64 = 0
+        while diag <= max_diag && selected_links.len() < MAX_LINKS_PER_SCAN {
+            let max_copy = if diag < MAX_LINK_COPIES_PER_KEY {
+                diag
+            } else {
+                MAX_LINK_COPIES_PER_KEY - 1u64
+            }
+            let copy_idx: u64 = 0
+            while copy_idx <= max_copy && selected_links.len() < MAX_LINKS_PER_SCAN {
+                let round_c = diag - copy_idx
+                if round_c < MAX_LINKS_PER_PUBLISHER {
+                    for pub_id in pubs.clone() {
+                        if selected_links.len() >= MAX_LINKS_PER_SCAN {
+                            break
+                        }
+                        let sk_groups = selected_sk.get_cloned(pub_id) ?? []
+                        if round_c < sk_groups.len() {
+                            let g = sk_groups[round_c].clone()
+                            if g.self_keyed_tasks.len() + copy_idx < MAX_LINK_COPIES_PER_KEY
+                                && copy_idx < g.other_tasks.len()
+                            {
+                                if selected_links.len() < MAX_LINKS_PER_SCAN {
+                                    selected_links.push(g.other_tasks[copy_idx].clone())
+                                }
+                            }
+                        }
+                        if selected_links.len() >= MAX_LINKS_PER_SCAN {
+                            break
+                        }
+                        let ns_groups = selected_ns.get_cloned(pub_id) ?? []
+                        if round_c < ns_groups.len() {
+                            let g = ns_groups[round_c].clone()
+                            if copy_idx < g.other_tasks.len() {
+                                if selected_links.len() < MAX_LINKS_PER_SCAN {
+                                    selected_links.push(g.other_tasks[copy_idx].clone())
+                                }
+                            }
+                        }
+                    }
+                }
+                copy_idx += 1
+            }
+            diag += 1
+        }
+    }
+}
+
+priv fn select_link_scan_tasks(
+    discovered: Vec<LinkScanTask>,
+    trusted_set: std.BTreeSet<str>,
+) -> Vec<LinkScanTask> {
+    let groups_by_key = std.BTreeMap.new<str, LinkKeyGroup>()
+    for task in discovered {
+        let grp = match groups_by_key.get_cloned(task.key) {
+            .Some(g) => g
+            .None => LinkKeyGroup {
+                store_key: task.key.clone()
+                agent: task.agent.clone()
+                self_keyed_tasks: []
+                other_tasks: []
+            }
+        }
+        if has_topic_in_link_tasks(grp.self_keyed_tasks, task.topic)
+            || has_topic_in_link_tasks(grp.other_tasks, task.topic)
+        {
+            continue
+        }
+        if task.is_self_keyed {
+            grp.self_keyed_tasks.push(task.clone())
+        } else {
+            grp.other_tasks.push(task.clone())
+        }
+        groups_by_key.insert(task.key.clone(), move grp)
+    }
+
+    let sk_by_pub = std.BTreeMap.new<str, Vec<LinkKeyGroup>>()
+    let ns_stores_by_pub = std.BTreeMap.new<str, std.BTreeMap<str, Vec<str>>>()
+    let all_pubs = std.BTreeSet.new<str>()
+    for pair in groups_by_key.entries_cloned() {
+        let (store_key, grp) = pair
+        let _ = all_pubs.insert(grp.agent.clone())
+        if !grp.self_keyed_tasks.is_empty() {
+            let list = sk_by_pub.remove(grp.agent) ?? []
+            list.push(grp.clone())
+            sk_by_pub.insert(grp.agent.clone(), move list)
+        } else {
+            let store_map = ns_stores_by_pub.remove(grp.agent) ?? std.BTreeMap.new<str, Vec<str>>()
+            for ot in grp.other_tasks {
+                let bucket = store_map.remove(ot.topic) ?? []
+                bucket.push(store_key.clone())
+                store_map.insert(ot.topic.clone(), move bucket)
+            }
+            ns_stores_by_pub.insert(grp.agent.clone(), move store_map)
+        }
+    }
+
+    let selected_sk = std.BTreeMap.new<str, Vec<LinkKeyGroup>>()
+    let selected_ns = std.BTreeMap.new<str, Vec<LinkKeyGroup>>()
+    let sorted_pubs = all_pubs.to_vec_cloned()
+    for pub_id in sorted_pubs {
+        let sk_list = sk_by_pub.remove(pub_id) ?? []
+        let picked_sk: Vec<LinkKeyGroup> = []
+        for g in sk_list {
+            if picked_sk.len() >= MAX_LINKS_PER_PUBLISHER {
+                break
+            }
+            picked_sk.push(g.clone())
+        }
+        let picked_sk_len = picked_sk.len()
+        if !picked_sk.is_empty() {
+            selected_sk.insert(pub_id.clone(), move picked_sk)
+        }
+
+        let remaining = MAX_LINKS_PER_PUBLISHER - picked_sk_len
+        if remaining > 0 {
+            if ns_stores_by_pub.remove(pub_id) is .Some(store_map) {
+                let store_topics: Vec<str> = []
+                let store_buckets: Vec<Vec<str>> = []
+                let store_cursors: Vec<u64> = []
+                for pair in store_map.entries_cloned() {
+                    let (st_topic, keys_in_store) = pair
+                    store_topics.push(st_topic.clone())
+                    store_buckets.push(keys_in_store.clone())
+                    store_cursors.push(0u64)
+                }
+                let picked_ns: Vec<LinkKeyGroup> = []
+                let picked_ns_keys = std.BTreeSet.new<str>()
+                while picked_ns.len() < remaining {
+                    let any_picked = false
+                    for s_idx in 0..store_buckets.len() {
+                        if picked_ns.len() >= remaining {
+                            break
+                        }
+                        let cursor = store_cursors[s_idx]
+                        let bucket_len = store_buckets[s_idx].len()
+                        while cursor < bucket_len {
+                            let cand_key = store_buckets[s_idx][cursor].clone()
+                            cursor += 1
+                            if !picked_ns_keys.contains(cand_key) {
+                                let _ = picked_ns_keys.insert(cand_key.clone())
+                                if groups_by_key.get_cloned(cand_key) is .Some(full_grp) {
+                                    full_grp.other_tasks = prioritize_topic_first(
+                                        full_grp.other_tasks,
+                                        store_topics[s_idx].clone(),
+                                    )
+                                    picked_ns.push(move full_grp)
+                                    any_picked = true
+                                }
+                                break
+                            }
+                        }
+                        store_cursors[s_idx] = cursor
+                    }
+                    if !any_picked {
+                        break
+                    }
+                }
+                if !picked_ns.is_empty() {
+                    selected_ns.insert(pub_id.clone(), move picked_ns)
+                }
+            }
+        }
+    }
+
+    let trusted_link_pubs: Vec<str> = []
+    let other_link_pubs: Vec<str> = []
+    for p in sorted_pubs {
+        if trusted_set.contains(p) {
+            trusted_link_pubs.push(p.clone())
+        } else {
+            other_link_pubs.push(p.clone())
+        }
+    }
+
+    let selected_links: Vec<LinkScanTask> = []
+    schedule_tier_link_tasks(trusted_link_pubs, selected_sk, selected_ns, mut selected_links)
+    schedule_tier_link_tasks(other_link_pubs, selected_sk, selected_ns, mut selected_links)
+    move selected_links
+}
+
 priv fn manifest_target_admitted(target: str, host_target: str) -> bool {
     if target == x0x_app_store.wasm_policy.TARGET_WASM_WEB {
         return x0x_app_store.wasm_policy.wasm_web_install_allowed()
@@ -591,6 +934,7 @@ pub fn load_live_catalog_cached(
 
     let tier1_tasks: Vec<Tier1KeyTask> = []
     let tier2_by_pub = std.BTreeMap.new<str, Vec<Tier2ManifestTask>>()
+    let discovered_link_tasks: Vec<LinkScanTask> = []
     let catalog_truncated = false
     let scanned: u64 = 0
 
@@ -617,7 +961,24 @@ pub fn load_live_catalog_cached(
             if seen_rows >= MAX_PARSED_KEY_ROWS { break }
             seen_rows += 1
             match parse_store_key(km.key) {
-                .Unknown => continue
+                .Unknown => {
+                    if revocations_ok {
+                        if classify_link_store_key(km.key) is .Some(plk) {
+                            if km.size > MAX_LINK_ENVELOPE_BYTES { continue }
+                            if revoked_set.contains(plk.agent) { continue }
+                            discovered_link_tasks.push(LinkScanTask {
+                                topic: st.topic.clone()
+                                policy: st.policy.clone()
+                                is_self_keyed
+                                key: km.key.clone()
+                                content_hash: km.content_hash.clone()
+                                agent: plk.agent.clone()
+                                link_id: plk.link_id.clone()
+                            })
+                        }
+                    }
+                    continue
+                }
                 .Heartbeat { agent } => {
                     // Fable 3: never enqueue Tier-1 tasks from non-self_keyed app-store topics
                     // (x0xd omits x0x.writer.* outside x0x/group/, so they cannot validate and
@@ -1032,6 +1393,123 @@ pub fn load_live_catalog_cached(
         })
     }
 
+    // Separate bounded link pass: budgets distinct `store_key`s per publisher (up to
+    // MAX_LINKS_PER_PUBLISHER), reserving `self_keyed` keys ahead of non-`self_keyed`-only
+    // keys and round-robining remaining slots across non-`self_keyed` stores, then schedules
+    // trusted publishers before non-contact publishers with bounded multi-store copies (up to
+    // MAX_LINK_COPIES_PER_KEY per key) within MAX_LINKS_PER_SCAN, never consuming
+    // Tier-1/Tier-2 manifest budgets, never setting `catalog_truncated`, and never affecting
+    // `trust_complete` or `live_mode`.
+    // Fails closed when `/identity/revocations` failed or was incomplete (`!revocations_ok`):
+    // zero link fetches occur and no external links are surfaced.
+    let verified_links: Vec<x0x_app_store.link_listing.VerifiedLinkRecord> = []
+    if revocations_ok {
+        let selected_links = select_link_scan_tasks(discovered_link_tasks, trusted_set.clone())
+
+        // Count how many selected tasks share each store key so multi-store duplicates
+        // verify authentic expired higher-`seq` revisions for deduplication without
+        // causing `/agent/verify` POSTs for single-store expired keys.
+        let key_task_counts = std.BTreeMap.new<str, u64>()
+        for i in 0..selected_links.len() {
+            let k = selected_links[i].key.clone()
+            let prev = key_task_counts.get_cloned(k) ?? 0u64
+            key_task_counts.insert(move k, prev + 1u64)
+        }
+
+        let link_candidates: Vec<CachedLinkCandidate> = []
+        for lt in selected_links {
+            let ckey = cache_key_for(lt.topic, lt.policy, lt.key, lt.content_hash)
+            let cached_link: Option<CachedLinkCandidate> = match ckey.clone() {
+                .Some(ck) => cache.links.get_cloned(ck)
+                .None => .None
+            }
+            let verified_link_opt: Option<CachedLinkCandidate> = match cached_link {
+                .Some(hit) => .Some(hit)
+                .None => {
+                    let entry = match try x0x_base.stores.get_value_with_limit(ep.clone(), lt.topic, lt.key, MAX_LINK_ENVELOPE_BYTES) {
+                        .Ok(v) => v
+                        .Err(_) => continue
+                    }
+                    if revoked_set.contains(lt.agent) {
+                        continue
+                    }
+                    if !link_entry_writer_allowed(entry.writer_verified, entry.writer_agent.clone(), lt.agent, lt.is_self_keyed) {
+                        continue
+                    }
+                    let json_text = match decode_utf8(entry.value_bytes.view_of()) {
+                        .Some(s) => s
+                        .None => continue
+                    }
+                    let rec = if (key_task_counts.get_cloned(lt.key) ?? 0u64) > 1u64 {
+                        match try x0x_app_store.link_listing.verify_signed_link_envelope_for_dedup(
+                            ep.clone(),
+                            lt.key,
+                            json_text,
+                            now_secs,
+                            revoked_ids.clone(),
+                        ) {
+                            .Ok(r) => r
+                            .Err(_) => continue
+                        }
+                    } else {
+                        match try x0x_app_store.link_listing.verify_signed_link_envelope(
+                            ep.clone(),
+                            lt.key,
+                            json_text,
+                            now_secs,
+                            revoked_ids.clone(),
+                        ) {
+                            .Ok(r) => r
+                            .Err(_) => continue
+                        }
+                    }
+                    let cand = CachedLinkCandidate {
+                        record: move rec
+                        source_policy: lt.policy.clone()
+                    }
+                    if ckey is .Some(ck) {
+                        trim_cache_if_needed(mut cache)
+                        cache.links.insert(ck, cand.clone())
+                    }
+                    .Some(move cand)
+                }
+            }
+            if verified_link_opt is .Some(cand) {
+                if !revoked_set.contains(cand.record.link.listing.dev_agent_id) {
+                    link_candidates.push(move cand)
+                }
+            }
+        }
+
+        // Deduplicate verified links by `store_key` BEFORE filtering by expiry so an
+        // authentic expired higher-`seq` revision blocks older non-expired revisions
+        // instead of resurrecting them. Keep highest `seq`; on equal `seq`, prefer
+        // `source_policy == "self_keyed"` over non-`self_keyed`.
+        let best_links_by_key = std.BTreeMap.new<str, CachedLinkCandidate>()
+        for cand in link_candidates {
+            let dedup_key = cand.record.store_key.clone()
+            let keep = match best_links_by_key.get_cloned(dedup_key) {
+                .None => true
+                .Some(prev) => cand.record.link.listing.seq > prev.record.link.listing.seq
+                    || (cand.record.link.listing.seq == prev.record.link.listing.seq
+                        && cand.source_policy == "self_keyed"
+                        && prev.source_policy != "self_keyed")
+            }
+            if keep {
+                best_links_by_key.insert(move dedup_key, cand.clone())
+            }
+        }
+
+        for pair in best_links_by_key.entries_cloned() {
+            let (_, cand) = pair
+            if !revoked_set.contains(cand.record.link.listing.dev_agent_id)
+                && x0x_app_store.link_listing.is_within_expiry_window(cand.record.link.listing.expiry, now_secs)
+            {
+                verified_links.push(cand.record.clone())
+            }
+        }
+    }
+
     let live_mode = !listings.is_empty()
     LiveCatalogResult {
         apps: move listings
@@ -1041,6 +1519,7 @@ pub fn load_live_catalog_cached(
         catalog_truncated
         revoked_ids: move revoked_ids
         trusted_contacts: move trusted_contacts
+        links: move verified_links
     }
 }
 

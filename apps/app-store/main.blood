@@ -51,6 +51,7 @@ pub enum Reading {
     }
     SelfUpgradeApplyVerified(Result<x0x_app_store.self_upgrade.StagedSelfUpgrade, x0x_app_store.self_upgrade.SelfUpgradeCheckResult>)
     PayoutPins(x0x_app_store.payments.PayoutPinLoadResult)
+    ExternalLinkOpened(Result<str, str>)
 }
 
 priv enum SelfUpgradeCmd {
@@ -86,6 +87,12 @@ priv enum WasmControlCmd {
     Focus { host_pid: u64 }
     ResetStorage { app: x0x_app_store.catalog.AppListing, gate_reserved: bool = false }
     InspectDisclosure { app: x0x_app_store.catalog.AppListing }
+}
+
+priv struct ExtLinkOpenJob {
+    record: x0x_app_store.link_listing.VerifiedLinkRecord
+    now_secs: u64
+    revoked_ids: Vec<str>
 }
 
 const PROBE_INTERVAL_MS: u64 = 2000
@@ -1001,6 +1008,45 @@ priv fn wasm_browser_isolation_worker(
     let _ = send_guaranteed(feed, Reading.WasmBrowserIsolation(move probe))
 }
 
+/// Off-UI-thread worker for opening user-confirmed External Directory links in the OS
+/// default browser. Strictly inactive in `--picture` / `--help` passive modes (exits
+/// immediately with zero network requests, zero disk writes, and zero subprocesses).
+priv fn ext_link_worker(
+    mode: x0x_app_store.startup.StartupMode,
+    os: std.os.Os,
+    env_vars: Vec<(str, str)>,
+    jobs: std.sync.Channel<ExtLinkOpenJob>,
+    feed: std.sync.Channel<Reading>,
+) needs { std.sys.Process, std.tasks.Tasks } {
+    if mode != .Normal {
+        return
+    }
+    loop {
+        match jobs.try_recv() {
+            .Ok(job) => {
+                let res: Result<str, str> = match try x0x_app_store.link_open.open_confirmed_link_detached(
+                    job.record,
+                    true,
+                    os,
+                    job.now_secs,
+                    job.revoked_ids,
+                    env_vars.clone(),
+                ) {
+                    .Ok(plan) => .Ok("Launched system browser: ${plan.canonical_origin}")
+                    .Err(err) => .Err(x0x_app_store.link_open.error_summary(err))
+                }
+                if !send_guaranteed(feed, Reading.ExternalLinkOpened(move res)) {
+                    break
+                }
+            }
+            .Err(_) => {
+                let stop = try { std.tasks.sleep(std.time.millis(50))?; false } catch { std.tasks.Cancelled {} => true }
+                if stop { break }
+            }
+        }
+    }
+}
+
 /// Off-UI-thread `wasm-web` control worker (independent of `wasm_launch_worker` so Focus,
 /// Reset App Storage, and verified bundle disclosure inspection never block behind a running
 /// web app). Strictly disabled in `--picture` / `--help` passive modes (ZERO subprocesses,
@@ -1318,6 +1364,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
         defer std.sync.Channel.release(move boot_tx)
         let self_upgrade_tx = std.sync.Channel.new<SelfUpgradeCmd>(4)
         defer std.sync.Channel.release(move self_upgrade_tx)
+        let ext_link_tx = std.sync.Channel.new<ExtLinkOpenJob>(4)
+        defer std.sync.Channel.release(move ext_link_tx)
         let shared_ep = std.sync.Shared.new_mutex<SharedEndpointState>(SharedEndpointState {})
         defer std.sync.Shared.release_mutex(move shared_ep)
         let dm_poll = std.sync.Shared.new_mutex<DmPollTarget>(DmPollTarget {})
@@ -1362,6 +1410,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
             let wasm_iso_task = fork {
                 wasm_browser_isolation_worker(opts.mode, os, env_snapshot, feed)
             }
+            let ext_link_task = fork {
+                ext_link_worker(opts.mode, os, env_snapshot, ext_link_tx, feed)
+            }
             let boot_task = fork {
                 bootstrap_worker(
                     opts.mode,
@@ -1405,6 +1456,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
             defer r.close()
             let s = x0x_app_store.view.State {
                 data_dir: opts.dir.clone()
+                external_directory: x0x_app_store.view.ExternalDirectoryState {
+                    now_secs: if opts.mode == .Normal { now_unix_secs() } else { 0u64 }
+                }
                 launch_records: move initial_launch_records
                 recovery: initial_recovery.clone()
                 startup: x0x_app_store.startup.StartupTracker {
@@ -1433,7 +1487,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                         .Tick => {
                             s.ticks += 1
                             if opts.mode == .Normal {
-                                x0x_app_store.view.refresh_publish_bound_quote(mut s.publish, now_unix_secs())
+                                let cur_now = now_unix_secs()
+                                x0x_app_store.view.refresh_publish_bound_quote(mut s.publish, cur_now)
+                                s.external_directory.now_secs = cur_now
                             }
                             // After the first rendered frame (independent of x0xd health),
                             // confirm startup health once if a pending_health journal is active.
@@ -1457,6 +1513,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                             x0x_app_store.view.reset_dm_on_agent_change(mut s.dm)
                                             x0x_app_store.view.clear_tip_preview(mut s.tip)
                                             x0x_app_store.view.clear_self_upgrade_preview(mut s.self_upgrade)
+                                            s.external_directory.pending_interstitial = .None
                                         }
                                         let next_cmd = x0x_app_store.startup.on_daemon_status(mut s.startup, st.clone())
                                         s.status = .Some(move st)
@@ -1604,6 +1661,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                     .PayoutPins(pin_res) => {
                                         x0x_app_store.view.apply_payout_pins_loaded(mut s.tip, pin_res)
                                     }
+                                    .ExternalLinkOpened(res) => {
+                                        x0x_app_store.view.apply_external_link_open_result(mut s, res)
+                                    }
                                     .SelfUpgradeApplyVerified(v_res) => {
                                         if x0x_app_store.view.complete_self_upgrade_apply_verify(
                                             mut s.self_upgrade,
@@ -1620,7 +1680,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                             }
                         }
                         .DownloadSelected => {
-                            if s.action_status is .Working(_) {
+                            if x0x_app_store.view.external_directory_blocks_app_action(s.external_directory.section, .DownloadSelected) {
+                                // Quarantined: never mutate app download/install state from External Directory.
+                            } else if s.action_status is .Working(_) {
                                 // Ignore duplicate click while an action is already in flight.
                             } else if !s.selection_cleared && s.selected < s.apps.len() {
                                 let app = s.apps[s.selected].clone()
@@ -1645,7 +1707,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                             }
                         }
                         .InstallSelected => {
-                            if s.action_status is .Working(_) {
+                            if x0x_app_store.view.external_directory_blocks_app_action(s.external_directory.section, .InstallSelected) {
+                                // Quarantined: never mutate app install state from External Directory.
+                            } else if s.action_status is .Working(_) {
                                 // Ignore duplicate click while an action is already in flight.
                             } else if !s.selection_cleared && s.selected < s.apps.len() {
                                 let app = s.apps[s.selected].clone()
@@ -1666,7 +1730,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                             }
                         }
                         .OpenLaunchCard => {
-                            if opts.mode == .Normal && !(s.launch_ui is .Running { .. }) {
+                            if !x0x_app_store.view.external_directory_blocks_app_action(s.external_directory.section, .OpenLaunchCard) && opts.mode == .Normal && !(s.launch_ui is .Running { .. }) {
                                 if !s.selection_cleared && s.selected < s.apps.len() {
                                     let app = s.apps[s.selected].clone()
                                     s.launch_ui = x0x_app_store.view.build_launch_confirm_card(
@@ -1680,7 +1744,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                             }
                         }
                         .ConfirmLaunch => {
-                            if opts.mode == .Normal {
+                            if !x0x_app_store.view.external_directory_blocks_app_action(s.external_directory.section, .ConfirmLaunch) && opts.mode == .Normal {
                                 if s.launch_ui is .ConfirmCard { app, backend_label, confirmed_tone, caution_acknowledged, can_confirm: true, .. } {
                                     s.launch_gen += 1
                                     let run_gen = s.launch_gen
@@ -1720,7 +1784,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                             }
                         }
                         .OpenWasmLaunchCard => {
-                            if opts.mode == .Normal && !(s.wasm_ui.launch is .Running { .. }) {
+                            if !x0x_app_store.view.external_directory_blocks_app_action(s.external_directory.section, .OpenWasmLaunchCard) && opts.mode == .Normal && !(s.wasm_ui.launch is .Running { .. }) {
                                 if !s.selection_cleared && s.selected < s.apps.len() {
                                     let app = s.apps[s.selected].clone()
                                     if x0x_app_store.view.is_wasm_web_listing(app.clone()) {
@@ -1742,7 +1806,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                             }
                         }
                         .ConfirmWasmLaunch => {
-                            if opts.mode == .Normal {
+                            if !x0x_app_store.view.external_directory_blocks_app_action(s.external_directory.section, .ConfirmWasmLaunch) && opts.mode == .Normal {
                                 if s.wasm_ui.launch.clone() is .ConfirmCard {
                                     app,
                                     disclosure,
@@ -1955,6 +2019,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                             }
                         }
                         .ConfirmResetWasmStorage => {
+                            if !x0x_app_store.view.external_directory_blocks_app_action(s.external_directory.section, .ConfirmResetWasmStorage) {
                             match x0x_app_store.view.take_wasm_reset_confirm_target(mut s.wasm_ui, opts.mode) {
                                 .Ready { app } => {
                                     match wasm_gate.with_mutex({ mut g => g.try_begin_reset(app.ant_id.clone()) }) {
@@ -1972,6 +2037,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                     }
                                 }
                                 .RunningConflict { .. } | .NoTarget => {}
+                            }
                             }
                         }
                         .CheckUpdates => {
@@ -2342,21 +2408,55 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                             }
                         }
                         .SelectApp(i) => {
-                            x0x_app_store.view.on(mut s, .SelectApp(i), mut cmds)
-                            let peer = x0x_app_store.view.active_dm_poll_peer(s)
-                            update_dm_poll_target(dm_poll, s.dm.open && !peer.is_empty(), peer, false)
-                            if opts.mode == .Normal && !s.selection_cleared && s.selected < s.apps.len() {
-                                let sel_app = s.apps[s.selected].clone()
-                                if x0x_app_store.view.is_wasm_web_listing(sel_app.clone())
-                                    && s.wasm_ui.disclosures.get_cloned(x0x_app_store.view.wasm_listing_key(sel_app.clone())).is_none()
-                                {
-                                    let _ = wasm_ctrl_tx.try_send(.InspectDisclosure { app: sel_app })
+                            if !x0x_app_store.view.external_directory_blocks_app_action(s.external_directory.section, .SelectApp(i)) {
+                                x0x_app_store.view.on(mut s, .SelectApp(i), mut cmds)
+                                let peer = x0x_app_store.view.active_dm_poll_peer(s)
+                                update_dm_poll_target(dm_poll, s.dm.open && !peer.is_empty(), peer, false)
+                                if opts.mode == .Normal && !s.selection_cleared && s.selected < s.apps.len() {
+                                    let sel_app = s.apps[s.selected].clone()
+                                    if x0x_app_store.view.is_wasm_web_listing(sel_app.clone())
+                                        && s.wasm_ui.disclosures.get_cloned(x0x_app_store.view.wasm_listing_key(sel_app.clone())).is_none()
+                                    {
+                                        let _ = wasm_ctrl_tx.try_send(.InspectDisclosure { app: sel_app })
+                                    }
                                 }
                             }
                         }
                         .ClearSelection => {
                             x0x_app_store.view.on(mut s, .ClearSelection, mut cmds)
-                            update_dm_poll_target(dm_poll, false, "", false)
+                            if !x0x_app_store.view.external_directory_quarantines_clear_selection(s.external_directory.section) {
+                                update_dm_poll_target(dm_poll, false, "", false)
+                            }
+                        }
+                        .SwitchCatalogSection(sec) => {
+                            if opts.mode == .Normal {
+                                s.external_directory.now_secs = now_unix_secs()
+                            }
+                            x0x_app_store.view.on(mut s, .SwitchCatalogSection(sec), mut cmds)
+                        }
+                        .RequestOpenExternalLink(key) => {
+                            if opts.mode == .Normal {
+                                s.external_directory.now_secs = now_unix_secs()
+                            }
+                            x0x_app_store.view.on(mut s, .RequestOpenExternalLink(move key), mut cmds)
+                        }
+                        .ConfirmOpenExternalLink => {
+                            if opts.mode == .Normal {
+                                let cur_now = now_unix_secs()
+                                s.external_directory.now_secs = cur_now
+                                if x0x_app_store.view.take_confirmed_external_link_open(mut s) is .Some(rec) {
+                                    let job = ExtLinkOpenJob {
+                                        record: move rec
+                                        now_secs: cur_now
+                                        revoked_ids: s.revoked_ids.clone()
+                                    }
+                                    if ext_link_tx.try_send(move job).is_ok() {
+                                        s.external_directory.open_status = .Some("Launching system browser...")
+                                    } else {
+                                        s.external_directory.open_status = .Some("External link worker busy; please retry.")
+                                    }
+                                }
+                            }
                         }
                         other => x0x_app_store.view.on(mut s, move other, mut cmds)
                     }
@@ -2391,6 +2491,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
             std.tasks.Task.cancel(move wasm_launch_task)
             std.tasks.Task.cancel(move wasm_ctrl_task)
             std.tasks.Task.cancel(move wasm_iso_task)
+            std.tasks.Task.cancel(move ext_link_task)
             std.tasks.Task.cancel(move boot_task)
             std.tasks.Task.cancel(move self_upgrade_task)
         }

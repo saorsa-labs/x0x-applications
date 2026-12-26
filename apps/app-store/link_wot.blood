@@ -1,0 +1,460 @@
+/// Negative-only Web-of-Trust (WoT) evaluator and directory visibility filter for
+/// external HTTPS web links (`Slice 11f`).
+///
+/// Security invariants:
+/// - Negative-only ratings: `Good` / `Trusted` / `Approved` / `Verified` do NOT exist in
+///   `LinkRating` or `LinkWotVerdict`. Any positive rating attempt (`"good"`, etc.) from a
+///   trusted, non-revoked, writer-verified contact for the target `(dev_agent_id, canonical_origin)`
+///   is rejected and counted in `rejected_positive_count` without ever producing endorsement.
+/// - Attestations are scoped strictly to `(dev_agent_id, canonical_origin)`:
+///   - `target_canonical_origin` must already be a canonical public `https://` origin.
+///   - Only verified (`writer_verified == true`), trusted, non-revoked contacts count.
+///   - Self-attestations (`attester_agent_id == dev_agent_id`) are unconditionally ignored.
+///   - Duplicate votes from the same contact collapse to a single vote with worst-severity
+///     precedence (`Scam > Caution`).
+///   - Flags against a DIFFERENT `dev_agent_id` on the same `canonical_origin` never smear
+///     the target publisher's `verdict`/`caution_count`/`scam_count`, and instead surface
+///     separately via `shared_host_other_flagged` and a neutral `shared_host_notice`.
+/// - Zero carry-over from native app WoT (`x0x_base.wot` is never read).
+/// - Directory visibility fails closed on unverified signatures, mismatched signing context
+///   or store key, failed listing re-validation or origin/URL mismatches, expired listings,
+///   revoked publishers, and (under `ContactsOnly`) non-contact publishers.
+/// - Directory deduplication retains the highest authentic `seq` per `(dev_agent_id, link_id)`
+///   before applying expiry/visibility filters so an expired higher `seq` cannot resurrect an
+///   older non-expired revision.
+namespace x0x_app_store.link_wot
+
+/// Negative-only rating enum for external links. `Good` does not exist here.
+@derive(Copy, Eq, Show)
+pub enum LinkRating {
+    Caution
+    Scam
+}
+
+/// Negative-only verdict for external links. Zero trusted/good/verified/approved variant.
+@derive(Copy, Eq, Show)
+pub enum LinkWotVerdict {
+    None
+    Caution
+    Scam
+}
+
+@derive(Eq, Show)
+pub struct LinkAttestation {
+    pub attester_agent_id: str
+    pub writer_verified: bool
+    pub dev_agent_id: str
+    pub canonical_origin: str
+    pub rating_raw: str
+    pub url_evidence: Option<str> = .None
+    pub created_at: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct LinkWotEvaluation {
+    pub verdict: LinkWotVerdict
+    pub caution_count: u64
+    pub scam_count: u64
+    pub rejected_positive_count: u64
+    pub shared_host_other_flagged: bool
+    pub shared_host_other_caution_count: u64
+    pub shared_host_other_scam_count: u64
+    pub publisher_is_trusted_contact: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum LinkVisibilityFilter {
+    ContactsOnly
+    IncludeNonContacts
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn is_positive_rating_attempt(raw: str) -> bool {
+    let t = raw.trim()
+    eq_ascii_ci(t, "good")
+        || eq_ascii_ci(t, "trusted")
+        || eq_ascii_ci(t, "approved")
+        || eq_ascii_ci(t, "verified")
+}
+
+priv fn rating_severity(r: LinkRating) -> u8 {
+    match r {
+        .Caution => 1u8
+        .Scam => 2u8
+    }
+}
+
+priv fn record_worst_vote(mut votes: std.BTreeMap<str, LinkRating>, attester: str, rating: LinkRating) {
+    match votes.get_cloned(attester) {
+        .None => {
+            votes.insert(attester.clone(), rating)
+        }
+        .Some(prev) => {
+            if rating_severity(rating) > rating_severity(prev) {
+                votes.insert(attester.clone(), rating)
+            }
+        }
+    }
+}
+
+priv fn build_revoked_set(revoked_ids: Vec<str>) -> std.BTreeSet<str> {
+    let revoked_set = std.BTreeSet.new<str>()
+    for r in revoked_ids {
+        if x0x_app_store.manifest.is_64_lower_hex(r) {
+            let _ = revoked_set.insert(r.clone())
+        }
+    }
+    revoked_set
+}
+
+priv fn build_trusted_set(trusted_contacts: Vec<str>, revoked_set: std.BTreeSet<str>) -> std.BTreeSet<str> {
+    let trusted_set = std.BTreeSet.new<str>()
+    for c in trusted_contacts {
+        if x0x_app_store.manifest.is_64_lower_hex(c) && !revoked_set.contains(c) {
+            let _ = trusted_set.insert(c.clone())
+        }
+    }
+    trusted_set
+}
+
+/// Parses a link rating string strictly fail-closed.
+/// Only exact lowercase `"caution"` and `"scam"` are accepted; `"good"` (any case) and
+/// everything else return `.None`.
+pub fn parse_link_rating(raw: str) -> Option<LinkRating> {
+    if raw == "caution" { return .Some(.Caution) }
+    if raw == "scam" { return .Some(.Scam) }
+    .None
+}
+
+priv fn empty_link_wot_eval() -> LinkWotEvaluation {
+    LinkWotEvaluation {
+        verdict: LinkWotVerdict.None
+        caution_count: 0
+        scam_count: 0
+        rejected_positive_count: 0
+        shared_host_other_flagged: false
+        shared_host_other_caution_count: 0
+        shared_host_other_scam_count: 0
+        publisher_is_trusted_contact: false
+    }
+}
+
+/// Evaluates negative-only subjective Web-of-Trust signals for an external link scoped to
+/// `(target_dev_agent_id, target_canonical_origin)`. Never reads native app WoT state and
+/// never accepts positive ratings.
+///
+/// Fails closed (returning an empty evaluation) if `target_dev_agent_id` is not 64 lowercase
+/// hex characters or if `target_canonical_origin` is not an already-canonical public `https://`
+/// origin with no path, query, fragment, or default `:443` port.
+///
+/// Self-attestations (`att.attester_agent_id == att.dev_agent_id`) are unconditionally rejected
+/// so a publisher cannot self-attest nor self-flag on a shared host to trigger
+/// `shared_host_other_flagged` on unrelated publishers.
+///
+/// Provenance (`writer_verified`), valid 64-hex IDs, trust/revocation, non-self, and
+/// `canonical_origin` scope are checked before rating parsing; `rejected_positive_count` is
+/// incremented only when a trusted, non-revoked, writer-verified contact attests a positive
+/// rating for the target `(target_dev_agent_id, target_canonical_origin)`.
+pub fn evaluate_link_wot(
+    target_dev_agent_id: str,
+    target_canonical_origin: str,
+    trusted_contacts: Vec<str>,
+    revoked_agents: Vec<str>,
+    attestations: Vec<LinkAttestation>,
+) -> LinkWotEvaluation {
+    if !x0x_app_store.manifest.is_64_lower_hex(target_dev_agent_id) {
+        return empty_link_wot_eval()
+    }
+    let (derived_origin, derived_url) = try {
+        x0x_app_store.link_listing.validate_and_canonicalize_url(target_canonical_origin)?
+    } catch {
+        _ => return empty_link_wot_eval()
+    }
+    if derived_origin != target_canonical_origin || derived_url != target_canonical_origin {
+        return empty_link_wot_eval()
+    }
+
+    let revoked_set = build_revoked_set(revoked_agents)
+    let trusted_set = build_trusted_set(trusted_contacts, revoked_set)
+    let publisher_is_trusted_contact = trusted_set.contains(target_dev_agent_id)
+
+    let rejected_positive_count: u64 = 0
+    let direct_votes = std.BTreeMap.new<str, LinkRating>()
+    let other_pub_votes = std.BTreeMap.new<str, LinkRating>()
+
+    for att in attestations {
+        if !att.writer_verified { continue }
+        if !x0x_app_store.manifest.is_64_lower_hex(att.attester_agent_id) { continue }
+        if !trusted_set.contains(att.attester_agent_id) { continue }
+        if revoked_set.contains(att.attester_agent_id) { continue }
+        if !x0x_app_store.manifest.is_64_lower_hex(att.dev_agent_id) { continue }
+        if att.attester_agent_id == att.dev_agent_id { continue }
+        if att.canonical_origin != target_canonical_origin { continue }
+
+        let rating = match parse_link_rating(att.rating_raw) {
+            .Some(r) => r
+            .None => {
+                if att.dev_agent_id == target_dev_agent_id
+                    && is_positive_rating_attempt(att.rating_raw)
+                {
+                    rejected_positive_count += 1
+                }
+                continue
+            }
+        }
+
+        if att.dev_agent_id == target_dev_agent_id {
+            record_worst_vote(mut direct_votes, att.attester_agent_id, rating)
+        } else {
+            record_worst_vote(mut other_pub_votes, att.attester_agent_id, rating)
+        }
+    }
+
+    let caution_count: u64 = 0
+    let scam_count: u64 = 0
+    for pair in direct_votes.entries_cloned() {
+        let (_, r) = pair
+        match r {
+            .Scam => scam_count += 1
+            .Caution => caution_count += 1
+        }
+    }
+
+    let verdict = if scam_count > 0 {
+        LinkWotVerdict.Scam
+    } else if caution_count > 0 {
+        LinkWotVerdict.Caution
+    } else {
+        LinkWotVerdict.None
+    }
+
+    let shared_host_other_caution_count: u64 = 0
+    let shared_host_other_scam_count: u64 = 0
+    for pair in other_pub_votes.entries_cloned() {
+        let (_, r) = pair
+        match r {
+            .Scam => shared_host_other_scam_count += 1
+            .Caution => shared_host_other_caution_count += 1
+        }
+    }
+    let shared_host_other_flagged = (shared_host_other_caution_count + shared_host_other_scam_count) > 0
+
+    LinkWotEvaluation {
+        verdict
+        caution_count
+        scam_count
+        rejected_positive_count
+        shared_host_other_flagged
+        shared_host_other_caution_count
+        shared_host_other_scam_count
+        publisher_is_trusted_contact
+    }
+}
+
+/// Negative-only warning badge label for an external link. Returns `.None` when no
+/// contact caution/scam warning exists; never emits positive endorsement wording.
+pub fn link_warning_badge(eval: LinkWotEvaluation) -> Option<str> {
+    match eval.verdict {
+        .Scam => .Some("Contact scam warning (${eval.scam_count})")
+        .Caution => .Some("Contact caution (${eval.caution_count})")
+        .None => .None
+    }
+}
+
+/// Neutral notice when a different publisher's listing on the same `canonical_origin` has
+/// a contact warning. Never smears the current publisher and never implies endorsement.
+pub fn shared_host_notice(eval: LinkWotEvaluation) -> Option<str> {
+    if eval.shared_host_other_flagged {
+        return .Some("Note: another publisher's listing on this site has a contact flag")
+    }
+    .None
+}
+
+priv fn strip_extra_bidi_and_bom(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == 0x061Cu32 || c == 0xFEFFu32 { continue }
+        std.text.push_scalar(mut out, c)
+    }
+    move out
+}
+
+/// Factual identity label describing who listed an external link (never an approval badge).
+/// Checks `Contact.trust_level == "trusted"` (matching `x0x_base.stores.trusted_contact_ids`)
+/// and excludes revoked agent IDs.
+pub fn publisher_identity_label(
+    dev_agent_id: str,
+    trusted_contacts: Vec<x0x_base.stores.Contact>,
+    revoked_ids: Vec<str>,
+) -> str {
+    let revoked_set = build_revoked_set(revoked_ids)
+    let is_valid_id = x0x_app_store.manifest.is_64_lower_hex(dev_agent_id)
+    if is_valid_id && !revoked_set.contains(dev_agent_id) {
+        let matched_trusted = false
+        for c in trusted_contacts {
+            if c.trust_level == "trusted" && c.agent_id == dev_agent_id {
+                matched_trusted = true
+                if c.label is .Some(raw_label) {
+                    let clean_name = x0x_base.text.clean_capped(strip_extra_bidi_and_bom(raw_label), 48)
+                    if !clean_name.is_empty() {
+                        return "Listed by your contact $clean_name"
+                    }
+                }
+            }
+        }
+        if matched_trusted {
+            return "Listed by your contact ${x0x_base.text.short_id(dev_agent_id, 12)}..."
+        }
+    }
+    let safe_id = x0x_base.text.clean(dev_agent_id, 64)
+    "Listed by external publisher ${x0x_base.text.short_id(safe_id, 12)}..."
+}
+
+/// Validates all expiry-independent authenticity and schema invariants of a
+/// `VerifiedLinkRecord` so deduplication can retain the highest authentic `seq`
+/// before applying expiry and contact visibility checks.
+priv fn is_authentic_record(
+    record: x0x_app_store.link_listing.VerifiedLinkRecord,
+    revoked_set: std.BTreeSet<str>,
+) -> bool {
+    if !record.is_verified() { return false }
+    if record.signature_context != x0x_app_store.link_listing.LINK_SIGN_CONTEXT { return false }
+    if record.link.listing.seq < 1u64 { return false }
+    if record.link.listing.expiry == 0u64 { return false }
+
+    if !x0x_app_store.manifest.is_64_lower_hex(record.link.listing.dev_agent_id) { return false }
+
+    let parsed = match x0x_app_store.link_listing.parse_link_store_key(record.store_key) {
+        .Some(k) => k
+        .None => return false
+    }
+    if parsed.agent != record.link.listing.dev_agent_id || parsed.link_id != record.link.listing.link_id {
+        return false
+    }
+    if revoked_set.contains(record.link.listing.dev_agent_id) { return false }
+
+    let probe = record.link.listing.clone()
+    probe.expiry = 2u64
+    let revalidated = try {
+        x0x_app_store.link_listing.validate_link_listing(move probe, 1u64)?
+    } catch {
+        _ => return false
+    }
+    if revalidated.canonical_origin != record.link.canonical_origin
+        || revalidated.canonical_url != record.link.canonical_url
+        || revalidated.canonical_url != record.link.listing.url
+    {
+        return false
+    }
+    true
+}
+
+priv fn is_visible_with_sets(
+    record: x0x_app_store.link_listing.VerifiedLinkRecord,
+    now_secs: u64,
+    filter: LinkVisibilityFilter,
+    trusted_set: std.BTreeSet<str>,
+    revoked_set: std.BTreeSet<str>,
+) -> bool {
+    if !record.is_verified() { return false }
+    if record.signature_context != x0x_app_store.link_listing.LINK_SIGN_CONTEXT { return false }
+    if record.link.listing.seq < 1u64 { return false }
+
+    if !x0x_app_store.manifest.is_64_lower_hex(record.link.listing.dev_agent_id) { return false }
+
+    let parsed = match x0x_app_store.link_listing.parse_link_store_key(record.store_key) {
+        .Some(k) => k
+        .None => return false
+    }
+    if parsed.agent != record.link.listing.dev_agent_id || parsed.link_id != record.link.listing.link_id {
+        return false
+    }
+
+    if !x0x_app_store.link_listing.is_within_expiry_window(record.link.listing.expiry, now_secs) {
+        return false
+    }
+    if revoked_set.contains(record.link.listing.dev_agent_id) { return false }
+
+    let revalidated = try {
+        x0x_app_store.link_listing.validate_link_listing(record.link.listing.clone(), now_secs)?
+    } catch {
+        _ => return false
+    }
+    if revalidated.canonical_origin != record.link.canonical_origin
+        || revalidated.canonical_url != record.link.canonical_url
+        || revalidated.canonical_url != record.link.listing.url
+    {
+        return false
+    }
+
+    match filter {
+        .ContactsOnly => trusted_set.contains(record.link.listing.dev_agent_id)
+        .IncludeNonContacts => true
+    }
+}
+
+/// Fail-closed visibility gate for a verified external link directory record.
+pub fn is_link_visible_in_directory(
+    record: x0x_app_store.link_listing.VerifiedLinkRecord,
+    now_secs: u64,
+    filter: LinkVisibilityFilter,
+    trusted_contacts: Vec<str>,
+    revoked_ids: Vec<str>,
+) -> bool {
+    let revoked_set = build_revoked_set(revoked_ids)
+    let trusted_set = build_trusted_set(trusted_contacts, revoked_set)
+    is_visible_with_sets(record, now_secs, filter, trusted_set, revoked_set)
+}
+
+/// Deduplicates authentic link directory records by `(dev_agent_id, link_id)` retaining the
+/// highest `seq` revision first, then filters winning records through
+/// `is_link_visible_in_directory` so an expired higher `seq` cannot resurrect an older
+/// non-expired revision.
+pub fn filter_directory_links(
+    records: Vec<x0x_app_store.link_listing.VerifiedLinkRecord>,
+    now_secs: u64,
+    filter: LinkVisibilityFilter,
+    trusted_contacts: Vec<str>,
+    revoked_ids: Vec<str>,
+) -> Vec<x0x_app_store.link_listing.VerifiedLinkRecord> {
+    let revoked_set = build_revoked_set(revoked_ids)
+    let trusted_set = build_trusted_set(trusted_contacts, revoked_set)
+
+    let best_by_key = std.BTreeMap.new<str, x0x_app_store.link_listing.VerifiedLinkRecord>()
+    for rec in records {
+        if !is_authentic_record(rec, revoked_set) {
+            continue
+        }
+        let dedup_key = "${rec.link.listing.dev_agent_id}/${rec.link.listing.link_id}"
+        match best_by_key.get_cloned(dedup_key) {
+            .None => {
+                best_by_key.insert(dedup_key.clone(), rec.clone())
+            }
+            .Some(prev) => {
+                if rec.link.listing.seq > prev.link.listing.seq {
+                    best_by_key.insert(dedup_key.clone(), rec.clone())
+                }
+            }
+        }
+    }
+
+    let out: Vec<x0x_app_store.link_listing.VerifiedLinkRecord> = []
+    for pair in best_by_key.entries_cloned() {
+        let (_, rec) = pair
+        if is_visible_with_sets(rec, now_secs, filter, trusted_set, revoked_set) {
+            out.push(rec.clone())
+        }
+    }
+    out
+}
