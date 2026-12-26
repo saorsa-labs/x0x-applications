@@ -309,16 +309,17 @@ mkdir -p \
   "$RUN_DIR/x0x-rev/identity" "$RUN_DIR/x0x-rev/x0x-home" "$RUN_DIR/x0x-rev/home" "$RUN_DIR/x0x-rev/xdg-config" "$RUN_DIR/x0x-rev/xdg-data" \
   "$RUN_DIR/x0x-con/identity" "$RUN_DIR/x0x-con/x0x-home" "$RUN_DIR/x0x-con/home" "$RUN_DIR/x0x-con/xdg-config" "$RUN_DIR/x0x-con/xdg-data"
 
-# Determine host target string. Slice 7b live self-upgrade proof packages and codesigns macOS .app
-# bundles (plutil + codesign + MacAppBundle swap unit) and runs on macOS arm64 (studio1) only;
-# Linux and Windows are covered by real-process CI swap tests.
+# Determine host target string. Slice 7b/11d live macOS proofs (Slice 7b packages and codesigns
+# macOS .app bundles via plutil + codesign + MacAppBundle swap unit; Slice 11d proves live macOS
+# WKWebView + WebContent renderer crash) run on macOS arm64 (studio1) only; Linux and Windows are
+# covered by real-process CI tests.
 TARGET=""
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64|Darwin-aarch64) TARGET="macos-aarch64" ;;
   *) echo "ERROR: devnet-proof.sh Slice 7b live self-upgrade proof supports macOS arm64 (studio1) only (got $(uname -s)-$(uname -m)); Linux/Windows use CI real-process swap tests" >&2; exit 1 ;;
 esac
 
-# Step 1: Build or validate prebuilt toy.hello, hostile.probe, upgrade.probe, and app-store-devnet-runner binaries.
+# Step 1: Build or validate prebuilt toy.hello, toy.calc, toy.notes, hostile.probe, upgrade.probe, and app-store-devnet-runner binaries.
 if [[ -z "$TOY_BIN" ]]; then
   if [[ -z "$BLOOD" ]]; then
     if command -v blood >/dev/null 2>&1; then

@@ -5,7 +5,7 @@ Blood library packages live in `packages/` (`packages/x0x_base`, which stays 100
 `packages/x0x_win_sandbox`, which statically links the C11 Win32 AppContainer/LPAC sandbox shim on
 Windows with a no-op stub on macOS/Linux, and `packages/x0x_wasm_host`, which links the plain C11
 runtime-probed macOS WKWebView host shim via `libobjc` + `dlopen` with a clean stub on
-Linux/Windows and zero link-time WebKit/AppKit dependency).
+Linux/Windows and zero link-time WebKit/AppKit/Network dependency).
 
 - Blood syntax: `blood guide`, `blood guide std`, `blood guide list`.
 - After an edit: `blood check && scripts/prebuild-wasm-helpers.sh && blood test`. For a UI change, also `scripts/build.sh APP`,
@@ -38,11 +38,17 @@ Linux/Windows and zero link-time WebKit/AppKit dependency).
   with pair-bound changed-payout acknowledgement, fail-closed `payout-pins.json`, 0% cut, hidden
   totals, zero copy/QR/wallet/upload affordances), and a non-shipping local devnet proof harness
   (`fixtures/toy-hello/`, `fixtures/toy-calc/`, `fixtures/toy-notes/`, `fixtures/hostile-probe/`,
-  `fixtures/upgrade-probe/`, `apps/app-store/devnet_runner.blood`, `scripts/devnet-proof.sh`), plus
-  v1.1 WebAssembly helper modes wired at the top of `apps/app-store/main.blood` before UI/HOME/`x0xd`
-  init (`--wasm-serve-helper` hardened dual-stack loopback server and `--wasm-host-helper`
-  runtime-probed macOS WKWebView host via `packages/x0x_wasm_host`; `wasm-web` install stays refused
-  in the UI pending Slice 11d).
+  `fixtures/upgrade-probe/`, `fixtures/wasm-web-toy/`, `apps/app-store/devnet_runner.blood`,
+  `scripts/devnet-proof.sh`), plus v1.1 WebAssembly (`wasm-web`) support (Slices 11a–11d): early
+  zero-token helper modes at the top of `apps/app-store/main.blood` before UI/HOME/`x0xd` init
+  (archive-bound `--wasm-serve-helper` hardened dual-stack loopback server and `--wasm-host-helper`
+  runtime-probed macOS WKWebView host via `packages/x0x_wasm_host`), `wasm-web` install enabled
+  with auto-apply off, parent launch orchestrator `apps/app-store/wasm_launch.blood`, live
+  off-UI-thread `*.localhost` headless isolation probe + exact-probed-binary browser launch without
+  OS default-handler fallback, target-bound Reset App Storage, and `app-store`-only macOS
+  hardened-runtime media entitlements (`constellation` untouched), while
+  `FIRST_PARTY_DEV_AGENTS_COUNT = 0`, `ReleaseKeyPin.UnsetPreAlpha`, `AppManifest` v1 11 fields,
+  and `wasm-wasi`/`connectivity: "x0x"` refusals remain active.
 - The Blood version is pinned in `workspace.blood` and `scripts/toolchain.env`; change both, then
   run `blood pkg update`.
 - Pictures committed here come from `smoke.py`, never from a live network: real agent and space
