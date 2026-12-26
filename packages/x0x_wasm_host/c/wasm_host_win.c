@@ -100,24 +100,36 @@
  * from `main()` (after stdout/stderr flush) or immediately on crash/kill. */
 static HANDLE g_process_job = NULL;
 
-static void ensure_process_job_object(void)
+static bool ensure_process_job_object(DWORD *out_winerr)
 {
+    if (out_winerr != NULL) {
+        *out_winerr = ERROR_SUCCESS;
+    }
     if (g_process_job != NULL) {
-        return;
+        return true;
     }
     HANDLE hJob = CreateJobObjectW(NULL, NULL);
     if (hJob == NULL) {
-        return;
+        DWORD err = GetLastError();
+        if (out_winerr != NULL) {
+            *out_winerr = err;
+        }
+        return false;
     }
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
     memset(&jeli, 0, sizeof(jeli));
     jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))
         || !AssignProcessToJobObject(hJob, GetCurrentProcess())) {
+        DWORD err = GetLastError();
         CloseHandle(hJob);
-        return;
+        if (out_winerr != NULL) {
+            *out_winerr = err;
+        }
+        return false;
     }
     g_process_job = hJob;
+    return true;
 }
 
 /* Local GUID definitions (zero -luuid linker dependency) */
@@ -1416,6 +1428,7 @@ struct X0xHostContext {
     ICoreWebView2_4 *webview4;
     ICoreWebView2_27 *webview27;
     UINT32 browser_pid;
+    HANDLE browser_proc;
 
     EventRegistrationToken tok_nav_start;
     EventRegistrationToken tok_frame_nav_start;
@@ -1438,7 +1451,10 @@ struct X0xHostContext {
     int return_code;
     int timed_out;
     int renderer_crashed;
+    int job_assigned;
     int store_id_match;
+    int settings_bridge_disabled;
+    int web_message_blocked_native;
     int load_finished;
     int initial_load_succeeded;
     int load_failed;
@@ -1503,10 +1519,36 @@ static void stop_host_loop(X0xHostContext *ctx)
 }
 
 /* Forward declarations for self-test & synthetic permission probe */
+static void finalize_self_test(X0xHostContext *ctx);
 static void schedule_next_eval(X0xHostContext *ctx, UINT delay_ms);
 static void run_current_stage_eval(X0xHostContext *ctx);
 static void run_native_permission_probe(X0xHostContext *ctx);
 static void run_perm_saves_in_profile_self_test(X0xHostContext *ctx);
+
+static void fail_closed_veto(X0xHostContext *ctx, const char *veto_name, HRESULT hr)
+{
+    const char *name = (veto_name != NULL) ? veto_name : "unknown";
+    fprintf(stderr, "WASM_HOST_VETO_FAILED veto=%s hr=0x%08lX\n", name, (unsigned long)hr);
+    fflush(stderr);
+    if (ctx == NULL) {
+        return;
+    }
+    if (ctx->load_err[0] == '\0') {
+        snprintf(
+            ctx->load_err, sizeof(ctx->load_err),
+            "veto_failed:%s:hr=0x%08lX",
+            name, (unsigned long)hr);
+    }
+    ctx->load_failed = 1;
+    if (ctx->self_test && ctx->stage != ST_DONE && !ctx->stopping) {
+        finalize_self_test(ctx);
+        ctx->return_code = X0X_WASM_ERR_INTERNAL;
+    } else if (!ctx->stopping) {
+        snprintf(ctx->report, sizeof(ctx->report), "%s", ctx->load_err);
+        ctx->return_code = X0X_WASM_ERR_INTERNAL;
+        stop_host_loop(ctx);
+    }
+}
 
 static void finalize_self_test(X0xHostContext *ctx)
 {
@@ -1535,6 +1577,7 @@ static void finalize_self_test(X0xHostContext *ctx)
     int all_ok = (!ctx->timed_out
                   && !ctx->load_failed
                   && !ctx->renderer_crashed
+                  && ctx->job_assigned
                   && ctx->store_id_match
                   && ctx->load_finished
                   && host_match
@@ -1572,7 +1615,7 @@ static void finalize_self_test(X0xHostContext *ctx)
     snprintf(
         ctx->report, sizeof(ctx->report),
         "WASM_HOST_SELFTEST ok=%d probe=supported webview2=%u.%u.%u store_uuid=%s store_id_match=%d "
-        "host=%s host_match=%d secure_context=%d cross_origin_isolated=%d wasm_ready=%d "
+        "job_assigned=%d host=%s host_match=%d secure_context=%d cross_origin_isolated=%d wasm_ready=%d "
         "bridge_absent=%d storage_rw=%d storage_prev=%s ext_nav_blocked=%d popup_blocked=%d "
         "download_native_deny=%d download_blocked=%d camera_denied=%d camera_delegate_denied=%d "
         "camera_delegate_via=%s camera_err=%s perm_saves_in_profile_ok=%d "
@@ -1583,6 +1626,7 @@ static void finalize_self_test(X0xHostContext *ctx)
         (unsigned)ctx->wv2_major, (unsigned)ctx->wv2_minor, (unsigned)ctx->wv2_patch,
         ctx->uuid_str,
         ctx->store_id_match,
+        ctx->job_assigned,
         clean_host,
         host_match,
         ctx->secure_context,
@@ -1697,7 +1741,7 @@ static HRESULT STDMETHODCALLTYPE exec_script_invoke(
 
     if (ctx->stage == ST_POLL_WASM) {
         if (res_str != NULL && strncmp(res_str, "READY\t", 6) == 0) {
-            char f_sec[16], f_iso[16], f_wasm[16], f_bridge[16];
+            char f_sec[16], f_iso[16], f_wasm[16], f_custom[16], f_ho[16], f_pm[32];
             split_tab_field(res_str, 1, ctx->observed_host, sizeof(ctx->observed_host));
             split_tab_field(res_str, 2, ctx->observed_origin, sizeof(ctx->observed_origin));
             split_tab_field(res_str, 3, f_sec, sizeof(f_sec));
@@ -1705,11 +1749,34 @@ static HRESULT STDMETHODCALLTYPE exec_script_invoke(
             split_tab_field(res_str, 5, f_wasm, sizeof(f_wasm));
             split_tab_field(res_str, 6, ctx->status_text, sizeof(ctx->status_text));
             split_tab_field(res_str, 7, ctx->visibility_state, sizeof(ctx->visibility_state));
-            split_tab_field(res_str, 8, f_bridge, sizeof(f_bridge));
+            split_tab_field(res_str, 8, f_custom, sizeof(f_custom));
+            split_tab_field(res_str, 9, f_ho, sizeof(f_ho));
+            split_tab_field(res_str, 10, f_pm, sizeof(f_pm));
             ctx->secure_context = (f_sec[0] == '1') ? 1 : 0;
             ctx->cross_origin_isolated = (f_iso[0] == '1') ? 1 : 0;
             ctx->wasm_ready = (f_wasm[0] == '1') ? 1 : 0;
-            ctx->bridge_absent = (f_bridge[0] == '1') ? 1 : 0;
+
+            HRESULT pm_hr = (ctx->webview != NULL)
+                ? ICoreWebView2_PostWebMessageAsString(ctx->webview, L"x0x-bridge-probe")
+                : E_FAIL;
+            ctx->web_message_blocked_native = FAILED(pm_hr) ? 1 : 0;
+
+            int js_custom_ok = (f_custom[0] == '1') ? 1 : 0;
+            int js_ho_ok = (f_ho[0] == '1' && ctx->settings_bridge_disabled) ? 1 : 0;
+            int js_pm_ok = (strcmp(f_pm, "absent") == 0
+                            || strcmp(f_pm, "threw") == 0
+                            || (strcmp(f_pm, "noop") == 0
+                                && ctx->settings_bridge_disabled
+                                && ctx->web_message_blocked_native)) ? 1 : 0;
+            ctx->bridge_absent = (js_custom_ok && js_ho_ok && js_pm_ok) ? 1 : 0;
+            if (!ctx->bridge_absent) {
+                fprintf(
+                    stderr,
+                    "WASM_HOST_BRIDGE_DIAG custom=%s ho=%s pm=%s settings=%d pm_hr=0x%08lX\n",
+                    f_custom, f_ho, f_pm, ctx->settings_bridge_disabled, (unsigned long)pm_hr);
+                fflush(stderr);
+            }
+
             ctx->stage = ST_STORAGE;
             ctx->poll_count = 0;
             schedule_next_eval(ctx, 10u);
@@ -1888,12 +1955,28 @@ static void run_current_stage_eval(X0xHostContext *ctx)
             "(function(){"
             "if(typeof window.__x0xWasmToyReady==='undefined')return 'PENDING';"
             "var st=document.getElementById('status');"
-            "var ba=1;"
+            "var customOk=(typeof window.x0x==='undefined'"
+            "&&typeof window.__x0x==='undefined'"
+            "&&!(window.webkit&&window.webkit.messageHandlers))?'1':'0';"
+            "var hoOk='1';"
+            "var pmState='absent';"
             "try{"
-            "if(window.chrome&&window.chrome.webview){"
-            "if(typeof window.chrome.webview.hostObjects!=='undefined')ba=0;"
-            "if(typeof window.chrome.webview.postMessage==='function'){"
-            "try{window.chrome.webview.postMessage('x0x-bridge-probe');ba=0;}catch(_e){}"
+            "var wv=window.chrome&&window.chrome.webview;"
+            "if(wv){"
+            "try{"
+            "var ho=wv.hostObjects;"
+            "if(typeof ho!=='undefined'&&ho!==null){"
+            "var b=['sync','async','options','cleanupSome'];"
+            "var ks=Object.keys(ho);"
+            "for(var i=0;i<ks.length;i++){if(b.indexOf(ks[i])<0){hoOk='0';break;}}"
+            "if(hoOk==='1'&&typeof ho.sync!=='undefined'&&ho.sync!==null){"
+            "var sk=Object.keys(ho.sync);"
+            "for(var j=0;j<sk.length;j++){if(b.indexOf(sk[j])<0){hoOk='0';break;}}"
+            "}"
+            "}"
+            "}catch(_he){}"
+            "if(typeof wv.postMessage==='function'){"
+            "try{wv.postMessage('x0x-bridge-probe');pmState='noop';}catch(_pe){pmState='threw';}"
             "}"
             "}"
             "}catch(_e){}"
@@ -1901,9 +1984,9 @@ static void run_current_stage_eval(X0xHostContext *ctx)
             "+(window.isSecureContext?'1':'0')+'\\t'"
             "+(self.crossOriginIsolated?'1':'0')+'\\t'"
             "+(window.__x0xWasmToyReady?'1':'0')+'\\t'"
-            "+(st?st.textContent:'')+'\\t'"
+            "+(st?String(st.textContent||'').slice(0,96):'')+'\\t'"
             "+String(document.visibilityState||'unknown')+'\\t'"
-            "+String(ba);"
+            "+customOk+'\\t'+hoOk+'\\t'+pmState;"
             "})()");
         return;
     }
@@ -2076,11 +2159,14 @@ static HRESULT STDMETHODCALLTYPE nav_start_invoke(
     X0xNavStartingHandler *self = (X0xNavStartingHandler *)This;
     X0xHostContext *ctx = self->slot ? self->slot->ctx : NULL;
     if (args == NULL) {
-        return S_OK;
+        if (ctx != NULL) {
+            fail_closed_veto(ctx, "NavigationStarting.null_args", E_POINTER);
+        }
+        return E_POINTER;
     }
     if (ctx == NULL) {
-        ICoreWebView2NavigationStartingEventArgs_put_Cancel(args, TRUE);
-        return S_OK;
+        HRESULT cancel_hr = ICoreWebView2NavigationStartingEventArgs_put_Cancel(args, TRUE);
+        return FAILED(cancel_hr) ? cancel_hr : S_OK;
     }
 
     LPWSTR uri_w = NULL;
@@ -2104,7 +2190,11 @@ static HRESULT STDMETHODCALLTYPE nav_start_invoke(
     }
 
     if (verdict != X0X_WASM_NAV_ALLOW) {
-        ICoreWebView2NavigationStartingEventArgs_put_Cancel(args, TRUE);
+        HRESULT cancel_hr = ICoreWebView2NavigationStartingEventArgs_put_Cancel(args, TRUE);
+        if (FAILED(cancel_hr)) {
+            fail_closed_veto(ctx, "NavigationStarting.put_Cancel", cancel_hr);
+            return cancel_hr;
+        }
         ctx->nav_denied_count++;
         if (ok_uri && strncmp(uri_utf8, "https://extnav-probe.example.invalid/", 37) == 0) {
             ctx->ext_nav_blocked_count++;
@@ -2288,8 +2378,18 @@ static HRESULT STDMETHODCALLTYPE new_win_invoke(
     (void)sender;
     X0xNewWindowHandler *self = (X0xNewWindowHandler *)This;
     X0xHostContext *ctx = self->slot ? self->slot->ctx : NULL;
-    if (args != NULL) {
-        ICoreWebView2NewWindowRequestedEventArgs_put_Handled(args, TRUE);
+    if (args == NULL) {
+        if (ctx != NULL) {
+            fail_closed_veto(ctx, "NewWindowRequested.null_args", E_POINTER);
+        }
+        return E_POINTER;
+    }
+    HRESULT handled_hr = ICoreWebView2NewWindowRequestedEventArgs_put_Handled(args, TRUE);
+    if (FAILED(handled_hr)) {
+        if (ctx != NULL) {
+            fail_closed_veto(ctx, "NewWindowRequested.put_Handled", handled_hr);
+        }
+        return handled_hr;
     }
     if (ctx != NULL) {
         ctx->popup_delegate_denied_count++;
@@ -2351,7 +2451,10 @@ static HRESULT STDMETHODCALLTYPE perm_invoke(
     X0xPermissionHandler *self = (X0xPermissionHandler *)This;
     X0xHostContext *ctx = self->slot ? self->slot->ctx : NULL;
     if (args == NULL) {
-        return S_OK;
+        if (ctx != NULL) {
+            fail_closed_veto(ctx, "PermissionRequested.null_args", E_POINTER);
+        }
+        return E_POINTER;
     }
 
     COREWEBVIEW2_PERMISSION_STATE state = COREWEBVIEW2_PERMISSION_STATE_DENY;
@@ -2410,6 +2513,14 @@ static HRESULT STDMETHODCALLTYPE perm_invoke(
         state = COREWEBVIEW2_PERMISSION_STATE_DENY;
     }
 
+    HRESULT state_hr = ICoreWebView2PermissionRequestedEventArgs_put_State(args, state);
+    if (FAILED(state_hr)) {
+        if (ctx != NULL) {
+            fail_closed_veto(ctx, "PermissionRequested.put_State", state_hr);
+        }
+        return state_hr;
+    }
+
     if (ctx != NULL && is_media_kind) {
         if (state == COREWEBVIEW2_PERMISSION_STATE_ALLOW) {
             ctx->media_delegate_granted_count++;
@@ -2421,7 +2532,6 @@ static HRESULT STDMETHODCALLTYPE perm_invoke(
         }
     }
 
-    (void)ICoreWebView2PermissionRequestedEventArgs_put_State(args, state);
     return S_OK;
 }
 
@@ -2592,6 +2702,7 @@ typedef struct {
     BOOL handled;
     BOOL saves_in_profile;
     int saves_in_profile_set;
+    HRESULT put_saves_in_profile_hr;
 } X0xSyntheticPermArgs3;
 
 static X0xSyntheticPermArgs3 *synth_perm3_from_v3(ICoreWebView2PermissionRequestedEventArgs3 *This)
@@ -2810,8 +2921,11 @@ static HRESULT STDMETHODCALLTYPE synth_perm3_v3_put_saves_in_profile(
     ICoreWebView2PermissionRequestedEventArgs3 *This, BOOL value)
 {
     X0xSyntheticPermArgs3 *self = synth_perm3_from_v3(This);
-    self->saves_in_profile = value;
     self->saves_in_profile_set = 1;
+    if (FAILED(self->put_saves_in_profile_hr)) {
+        return self->put_saves_in_profile_hr;
+    }
+    self->saves_in_profile = value;
     return S_OK;
 }
 
@@ -2846,6 +2960,7 @@ static void run_perm_saves_in_profile_self_test(X0xHostContext *ctx)
     scratch->port = ctx->port;
     memcpy(scratch->origin_w, ctx->origin_w, sizeof(scratch->origin_w));
     scratch->in_native_perm_hook = 1;
+    scratch->stopping = 1;
 
     X0xHostSlot scratch_slot;
     scratch_slot.ref_count = 1;
@@ -2915,8 +3030,33 @@ static void run_perm_saves_in_profile_self_test(X0xHostContext *ctx)
              && scratch->media_delegate_granted_count == 0
              && scratch->media_delegate_denied_count == 1;
 
+    /* (d) Args3 + allow_camera = 1 + put_SavesInProfile returns E_FAIL -> fail-closed DENY */
+    scratch->allow_camera = 1;
+    scratch->allow_microphone = 0;
+    scratch->media_delegate_granted_count = 0;
+    scratch->media_delegate_denied_count = 0;
+    X0xSyntheticPermArgs3 args3_sip_fail;
+    memset(&args3_sip_fail, 0, sizeof(args3_sip_fail));
+    args3_sip_fail.iface.lpVtbl = &g_synth_perm_args3_base_vtbl;
+    args3_sip_fail.iface3.lpVtbl = &g_synth_perm_args3_v3_vtbl;
+    args3_sip_fail.ref_count = 1;
+    args3_sip_fail.uri_w = scratch->origin_w;
+    args3_sip_fail.kind = COREWEBVIEW2_PERMISSION_KIND_CAMERA;
+    args3_sip_fail.state = COREWEBVIEW2_PERMISSION_STATE_DEFAULT;
+    args3_sip_fail.saves_in_profile = TRUE;
+    args3_sip_fail.saves_in_profile_set = 0;
+    args3_sip_fail.put_saves_in_profile_hr = E_FAIL;
+    (void)perm_invoke(&handler.iface, NULL, &args3_sip_fail.iface);
+    bool ok_d = args3_sip_fail.state_set
+             && args3_sip_fail.state == COREWEBVIEW2_PERMISSION_STATE_DENY
+             && args3_sip_fail.saves_in_profile_set == 1
+             && args3_sip_fail.saves_in_profile == TRUE
+             && args3_sip_fail.ref_count == 1
+             && scratch->media_delegate_granted_count == 0
+             && scratch->media_delegate_denied_count == 1;
+
     free(scratch);
-    ctx->perm_saves_in_profile_ok = (ok_a && ok_b && ok_c) ? 1 : 0;
+    ctx->perm_saves_in_profile_ok = (ok_a && ok_b && ok_c && ok_d) ? 1 : 0;
 }
 
 /* 6. ProcessFailedEventHandler */
@@ -3043,9 +3183,23 @@ static HRESULT STDMETHODCALLTYPE dl_start_invoke(
     (void)sender;
     X0xDownloadStartingHandler *self = (X0xDownloadStartingHandler *)This;
     X0xHostContext *ctx = self->slot ? self->slot->ctx : NULL;
-    if (args != NULL) {
-        ICoreWebView2DownloadStartingEventArgs_put_Cancel(args, TRUE);
-        ICoreWebView2DownloadStartingEventArgs_put_Handled(args, TRUE);
+    if (args == NULL) {
+        if (ctx != NULL) {
+            fail_closed_veto(ctx, "DownloadStarting.null_args", E_POINTER);
+        }
+        return E_POINTER;
+    }
+    HRESULT cancel_hr = ICoreWebView2DownloadStartingEventArgs_put_Cancel(args, TRUE);
+    HRESULT handled_hr = ICoreWebView2DownloadStartingEventArgs_put_Handled(args, TRUE);
+    if (FAILED(cancel_hr) || FAILED(handled_hr)) {
+        HRESULT fail_hr = FAILED(cancel_hr) ? cancel_hr : handled_hr;
+        const char *veto_name = FAILED(cancel_hr)
+            ? "DownloadStarting.put_Cancel"
+            : "DownloadStarting.put_Handled";
+        if (ctx != NULL) {
+            fail_closed_veto(ctx, veto_name, fail_hr);
+        }
+        return fail_hr;
     }
     if (ctx != NULL) {
         ctx->download_blocked_count++;
@@ -3106,9 +3260,23 @@ static HRESULT STDMETHODCALLTYPE screen_cap_invoke(
     (void)sender;
     X0xScreenCaptureHandler *self = (X0xScreenCaptureHandler *)This;
     X0xHostContext *ctx = self->slot ? self->slot->ctx : NULL;
-    if (args != NULL) {
-        ICoreWebView2ScreenCaptureStartingEventArgs_put_Cancel(args, TRUE);
-        ICoreWebView2ScreenCaptureStartingEventArgs_put_Handled(args, TRUE);
+    if (args == NULL) {
+        if (ctx != NULL) {
+            fail_closed_veto(ctx, "ScreenCaptureStarting.null_args", E_POINTER);
+        }
+        return E_POINTER;
+    }
+    HRESULT cancel_hr = ICoreWebView2ScreenCaptureStartingEventArgs_put_Cancel(args, TRUE);
+    HRESULT handled_hr = ICoreWebView2ScreenCaptureStartingEventArgs_put_Handled(args, TRUE);
+    if (FAILED(cancel_hr) || FAILED(handled_hr)) {
+        HRESULT fail_hr = FAILED(cancel_hr) ? cancel_hr : handled_hr;
+        const char *veto_name = FAILED(cancel_hr)
+            ? "ScreenCaptureStarting.put_Cancel"
+            : "ScreenCaptureStarting.put_Handled";
+        if (ctx != NULL) {
+            fail_closed_veto(ctx, veto_name, fail_hr);
+        }
+        return fail_hr;
     }
     if (ctx != NULL) {
         ctx->display_delegate_denied_count++;
@@ -3302,12 +3470,25 @@ static HRESULT STDMETHODCALLTYPE ctrl_comp_invoke(
         return S_OK;
     }
     ctx->webview = wv;
-    (void)ICoreWebView2_get_BrowserProcessId(wv, &ctx->browser_pid);
+    UINT32 bpid = 0u;
+    if (SUCCEEDED(ICoreWebView2_get_BrowserProcessId(wv, &bpid))) {
+        ctx->browser_pid = bpid;
+        if (bpid != 0u && bpid != (UINT32)GetCurrentProcessId()) {
+            if (ctx->browser_proc != NULL) {
+                CloseHandle(ctx->browser_proc);
+                ctx->browser_proc = NULL;
+            }
+            ctx->browser_proc = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, (DWORD)bpid);
+        }
+    }
 
     /* Hardened ICoreWebView2Settings (zero JS bridge, no DevTools, no script dialogs) */
     ICoreWebView2Settings *settings = NULL;
     hr = ICoreWebView2_get_Settings(wv, &settings);
     if (FAILED(hr) || settings == NULL) {
+        if (settings != NULL) {
+            ICoreWebView2Settings_Release(settings);
+        }
         snprintf(ctx->load_err, sizeof(ctx->load_err), "get_Settings_failed:hr=0x%08lX", (unsigned long)hr);
         if (ctx->self_test) {
             ctx->load_failed = 1;
@@ -3350,6 +3531,20 @@ static HRESULT STDMETHODCALLTYPE ctrl_comp_invoke(
         hr = ICoreWebView2Settings_put_IsBuiltInErrorPageEnabled(settings, FALSE);
         if (FAILED(hr)) { failed_setting = "IsBuiltInErrorPageEnabled"; }
     }
+    if (failed_setting == NULL) {
+        BOOL wm_enabled = TRUE;
+        hr = ICoreWebView2Settings_get_IsWebMessageEnabled(settings, &wm_enabled);
+        if (FAILED(hr) || wm_enabled != FALSE) {
+            failed_setting = "IsWebMessageEnabled_verify";
+        }
+    }
+    if (failed_setting == NULL) {
+        BOOL ho_allowed = TRUE;
+        hr = ICoreWebView2Settings_get_AreHostObjectsAllowed(settings, &ho_allowed);
+        if (FAILED(hr) || ho_allowed != FALSE) {
+            failed_setting = "AreHostObjectsAllowed_verify";
+        }
+    }
     ICoreWebView2Settings_Release(settings);
     if (failed_setting != NULL) {
         snprintf(
@@ -3366,6 +3561,7 @@ static HRESULT STDMETHODCALLTYPE ctrl_comp_invoke(
         }
         return S_OK;
     }
+    ctx->settings_bridge_disabled = 1;
 
     /* Wire core event handlers */
     X0xNavStartingHandler *h_nav = (X0xNavStartingHandler *)calloc(1u, sizeof(X0xNavStartingHandler));
@@ -4014,7 +4210,18 @@ int32_t x0x_wasm_host_run(
 
     /* Assign current process to a process-lifetime kill-on-close Job Object so child
      * msedgewebview2.exe processes never outlive this helper (never closed early). */
-    ensure_process_job_object();
+    DWORD job_err = ERROR_SUCCESS;
+    if (!ensure_process_job_object(&job_err)) {
+        unload_webview2_loader(&loader);
+        char job_msg[192];
+        snprintf(
+            job_msg, sizeof(job_msg),
+            "failed to assign process to kill-on-close Win32 Job Object (winerr=%lu)",
+            (unsigned long)job_err);
+        write_buf(job_msg, report_ptr, report_len, report_written_ptr, report_written_len);
+        return X0X_WASM_ERR_INTERNAL;
+    }
+    ctx.job_assigned = 1;
 
     memcpy(ctx.expected_store_dir, store_paths.dir_store, sizeof(ctx.expected_store_dir));
     memcpy(ctx.label, label_ptr, label_len);
@@ -4132,6 +4339,9 @@ int32_t x0x_wasm_host_run(
         ctx.return_code = X0X_WASM_ERR_STORE_FAILED;
         goto cleanup;
     }
+    if (ctx.stopping) {
+        goto cleanup;
+    }
 
     /* Start stdin watcher in normal mode (exits cleanly on stdin EOF or QUIT/SHUTDOWN). */
     if (!ctx.self_test) {
@@ -4146,9 +4356,6 @@ int32_t x0x_wasm_host_run(
         stdin_state->hwnd = hwnd;
         ctx.stdin_state = stdin_state;
 
-        fprintf(stdout, "WASM_HOST_READY uuid=%s origin=%s\n", ctx.uuid_str, ctx.origin);
-        fflush(stdout);
-
         hStdinThread = CreateThread(NULL, 0u, stdin_watcher_thread, stdin_state, 0u, NULL);
         if (hStdinThread == NULL) {
             ctx.stdin_state = NULL;
@@ -4158,6 +4365,11 @@ int32_t x0x_wasm_host_run(
             fail_code = X0X_WASM_ERR_INTERNAL;
             fail_msg = "failed to start stdin lifecycle watcher thread";
             goto cleanup;
+        }
+
+        if (!ctx.stopping) {
+            fprintf(stdout, "WASM_HOST_READY uuid=%s origin=%s\n", ctx.uuid_str, ctx.origin);
+            fflush(stdout);
         }
     }
 
@@ -4229,10 +4441,6 @@ cleanup:
         ICoreWebView2_Release(ctx.webview);
         ctx.webview = NULL;
     }
-    HANDLE hBrowserProc = NULL;
-    if (ctx.browser_pid != 0u && ctx.browser_pid != (UINT32)GetCurrentProcessId()) {
-        hBrowserProc = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, (DWORD)ctx.browser_pid);
-    }
     if (ctx.controller != NULL) {
         (void)ICoreWebView2Controller_Close(ctx.controller);
         ICoreWebView2Controller_Release(ctx.controller);
@@ -4253,12 +4461,13 @@ cleanup:
 
     /* Give Chromium's browser process a brief window to flush storage and exit cleanly;
      * if it lingers past 500 ms, terminate it so userDataFolder locks release promptly. */
-    if (hBrowserProc != NULL) {
-        if (WaitForSingleObject(hBrowserProc, 500u) == WAIT_TIMEOUT) {
-            (void)TerminateProcess(hBrowserProc, 0u);
-            (void)WaitForSingleObject(hBrowserProc, 200u);
+    if (ctx.browser_proc != NULL) {
+        if (WaitForSingleObject(ctx.browser_proc, 500u) == WAIT_TIMEOUT) {
+            (void)TerminateProcess(ctx.browser_proc, 0u);
+            (void)WaitForSingleObject(ctx.browser_proc, 200u);
         }
-        CloseHandle(hBrowserProc);
+        CloseHandle(ctx.browser_proc);
+        ctx.browser_proc = NULL;
     }
 
     if (com_inited) {

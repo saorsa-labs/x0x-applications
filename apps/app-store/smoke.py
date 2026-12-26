@@ -794,26 +794,33 @@ def check_wasm_helpers(program):
                                 f"Windows wasm-host-helper --probe supported line missing major/minor/patch: {out_probe!r}"
                             )
                     elif out_probe.startswith("WASM_HOST_PROBE status=unsupported"):
-                        print(
-                            "smoke wasm-host win: SKIPPED live WebView2 self-test (runtime absent)",
-                            flush=True,
-                        )
-                        res_unsup = subprocess.run(
-                            [program, "--wasm-host-helper", "--origin", origin_a, "--self-test"],
-                            stdin=subprocess.DEVNULL,
-                            capture_output=True,
-                            text=True,
-                            timeout=10.0,
-                            cwd=tmp,
-                            env=env,
-                        )
-                        if res_unsup.returncode == 0 or "unsupported" not in res_unsup.stderr.lower():
+                        ci_loader = os.environ.get("X0X_WEBVIEW2_LOADER_DLL", "").strip()
+                        if ci_loader:
                             errs.append(
-                                f"Windows runtime-absent wasm-host-helper did not fail closed unsupported: "
-                                f"rc={res_unsup.returncode} stderr={res_unsup.stderr.strip()!r}"
+                                f"Windows wasm-host-helper --probe returned unsupported while "
+                                f"X0X_WEBVIEW2_LOADER_DLL={ci_loader!r} is set: {out_probe!r}"
                             )
-                        if WASM_SMOKE_SECRET in res_unsup.stdout or WASM_SMOKE_SECRET in res_unsup.stderr:
-                            errs.append("Windows runtime-absent wasm-host-helper leaked decoy secret")
+                        else:
+                            print(
+                                "smoke wasm-host win: SKIPPED live WebView2 self-test (runtime absent)",
+                                flush=True,
+                            )
+                            res_unsup = subprocess.run(
+                                [program, "--wasm-host-helper", "--origin", origin_a, "--self-test"],
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True,
+                                text=True,
+                                timeout=10.0,
+                                cwd=tmp,
+                                env=env,
+                            )
+                            if res_unsup.returncode == 0 or "unsupported" not in res_unsup.stderr.lower():
+                                errs.append(
+                                    f"Windows runtime-absent wasm-host-helper did not fail closed unsupported: "
+                                    f"rc={res_unsup.returncode} stderr={res_unsup.stderr.strip()!r}"
+                                )
+                            if WASM_SMOKE_SECRET in res_unsup.stdout or WASM_SMOKE_SECRET in res_unsup.stderr:
+                                errs.append("Windows runtime-absent wasm-host-helper leaked decoy secret")
                     else:
                         errs.append(
                             f"Windows wasm-host-helper --probe unexpected output: {out_probe!r}"
