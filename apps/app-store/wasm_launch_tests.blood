@@ -939,10 +939,68 @@ test "parse_host_web_pid_line strictly validates positive PIDs and rejects malfo
 // 2. Real bounded crash/teardown and reload proof test
 // ============================================================================
 
+priv fn wl_println(line: str) needs { std.sys.Stdio } {
+    let out = "$line\n"
+    let b = std.bytes.Bytes.with_capacity(out.len())
+    b.push_str(out)
+    let _ = try std.sys.Stdio.write_out(b.view_of())
+}
+
+priv fn wl_win_run2_budget_from_elapsed_ns(elapsed_ns: u64) -> Result<(u64, u64), str> {
+    let hard_run2_end_ns: u64 = 25_000_000_000u64
+    let teardown_slack_ms: u64 = 2_000u64
+    let min_active_ms: u64 = 1_500u64
+    let max_active_ms: u64 = 6_000u64
+    let rem_ms = if elapsed_ns < hard_run2_end_ns {
+        (hard_run2_end_ns - elapsed_ns) / 1_000_000u64
+    } else {
+        0u64
+    }
+    let avail_ms = if rem_ms > teardown_slack_ms { rem_ms - teardown_slack_ms } else { 0u64 }
+    if avail_ms < min_active_ms {
+        let elapsed_ms = elapsed_ns / 1_000_000u64
+        return .Err("insufficient remaining Windows time budget for Run 2 (elapsed=${elapsed_ms} ms, rem=${rem_ms} ms, avail_active=${avail_ms} ms < ${min_active_ms} ms)")
+    }
+    let active_ms = std.num.min(avail_ms, max_active_ms)
+    let srv_ready_ms = std.num.min(2_500u64, active_ms)
+    .Ok((active_ms, srv_ready_ms))
+}
+
+test "wl_win_run2_budget_from_elapsed_ns enforces 25s hard ceiling and fails fast below 3.5s remaining" {
+    let ceiling_ns: u64 = 25_000_000_000u64
+    let ok_cases: Vec<(u64, u64, u64)> = [
+        (0u64, 6_000u64, 2_500u64),
+        (19_000_000_000u64, 4_000u64, 2_500u64),
+        (21_500_000_000u64, 1_500u64, 1_500u64),
+    ]
+    for c in ok_cases {
+        let (elapsed_ns, want_active, want_srv) = c
+        match wl_win_run2_budget_from_elapsed_ns(elapsed_ns) {
+            .Ok(budget) => {
+                let (active_ms, srv_ready_ms) = budget
+                assert active_ms == want_active
+                assert srv_ready_ms == want_srv
+                assert elapsed_ns + (active_ms + 2_000u64) * 1_000_000u64 <= ceiling_ns
+            }
+            .Err(msg) => {
+                std.test.fail_msg("expected .Ok for elapsed_ns=$elapsed_ns, got .Err: $msg")
+            }
+        }
+    }
+    for bad_elapsed_ns in [
+        21_500_000_001u64,
+        21_501_000_000u64,
+        25_000_000_000u64,
+        30_000_000_000u64,
+    ] {
+        assert wl_win_run2_budget_from_elapsed_ns(bad_elapsed_ns).is_err()
+    }
+}
+
 priv fn wl_send_http_get(port: u16, host_hdr: str, path: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
     let addr = std.sys.SocketAddr.localhost(port)
-    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
-    let req = wl_str_bytes("GET $path HTTP/1.1\r\nHost: $host_hdr\r\n\r\n")
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1i64, nsec: 0i64 }))?
+    let req = wl_str_bytes("GET $path HTTP/1.1\r\nHost: $host_hdr\r\nConnection: close\r\n\r\n")
     let _ = try std.sys.Net.send(fd, req.view_of())
     let _ = try std.sys.Net.shutdown_write(fd)
     let out = std.bytes.Bytes.with_capacity(2048u64)
@@ -969,7 +1027,7 @@ priv fn wl_assert_port_immediately_rebindable(port: u16) needs { std.sys.Net, st
     }
 }
 
-priv fn wl_assert_no_windows_webview2_orphans(udf_dir: str, store_uuid: str) needs { std.sys.Process, std.sys.Env, std.test.Asserts } {
+priv fn wl_assert_no_windows_webview2_orphans(udf_dir: str, store_uuid: str, max_timeout_ms: u64) needs { std.sys.Process, std.sys.Env, std.test.Asserts } {
     assert !udf_dir.is_empty()
     assert !store_uuid.is_empty()
     let env_list: Vec<str> = []
@@ -999,7 +1057,7 @@ priv fn wl_assert_no_windows_webview2_orphans(udf_dir: str, store_uuid: str) nee
     ps.push_str("  ${d}targets.Add('wasm-webview2\\' + ${d}uuid)\n")
     ps.push_str("  ${d}targets.Add('wasm-webview2/' + ${d}uuid)\n")
     ps.push_str("}\n")
-    ps.push_str("${d}deadline = [DateTime]::UtcNow.AddSeconds(3)\n")
+    ps.push_str("${d}deadline = [DateTime]::UtcNow.AddSeconds(2)\n")
     ps.push_str("while (${d}true) {\n")
     ps.push_str("  ${d}all = @(Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" -ErrorAction Stop)\n")
     ps.push_str("  ${d}procs = @(${d}all | Where-Object {\n")
@@ -1026,7 +1084,7 @@ priv fn wl_assert_no_windows_webview2_orphans(udf_dir: str, store_uuid: str) nee
         env: .Some(env_list)
         stdout: .Capture
         stderr: .Capture
-        timeout_ns: 6_000_000_000u64
+        timeout_ns: max_timeout_ms * 1_000_000u64
     }) {
         .Ok(o) => o
         .Err(err) => {
@@ -1042,7 +1100,8 @@ priv fn wl_assert_no_windows_webview2_orphans(udf_dir: str, store_uuid: str) nee
 }
 
 test "test_wasm_launch_crash_teardown_and_reload_proof" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, x0x_wasm_host.WasmHostFfi } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, x0x_wasm_host.WasmHostFfi } {
+        let t_start = std.sys.Clock.now()
         let os = std.os.target()
         let host_target = x0x_app_store.manifest.current_host_target()
         assert !host_target.is_empty()
@@ -1101,7 +1160,39 @@ test "test_wasm_launch_crash_teardown_and_reload_proof" {
             store_uuid.text.clone(),
         )
         let iso_reset_env = wl_isolated_reset_env(std.sys.Env.vars(), iso_reset_home)
-        defer { let _ = reset_app_storage_with_env(app.clone(), data_dir.clone(), os, host_bin.clone(), iso_reset_env.clone()) }
+
+        // Probe host facts BEFORE registering deferred reset so a clean Windows skip does not
+        // spawn a doomed reset subprocess and NEVER falls back to wl_macos_facts().
+        let probed_facts = if os == .MacOs || os == .Windows {
+            probe_host_facts_with_env_timeout(
+                os,
+                host_bin.clone(),
+                iso_reset_env.clone(),
+                if os == .Windows { 2_500u64 } else { 5_000u64 },
+            )
+        } else {
+            wl_macos_facts()
+        }
+        if os == .Windows && !probed_facts.webview_runtime_present {
+            let ci_loader = std.sys.Env.var("X0X_WEBVIEW2_LOADER_DLL") ?? ""
+            if !ci_loader.trim().is_empty() {
+                std.test.fail_msg("wasm-launch-crash-reload: X0X_WEBVIEW2_LOADER_DLL is set ($ci_loader) but Windows WebView2 --probe returned unsupported: ${probed_facts.runtime_reason}")
+                return
+            }
+            wl_println("SKIPPED: WebView2 runtime absent (wasm-launch-crash-reload: ${probed_facts.runtime_reason})")
+            return
+        }
+
+        defer {
+            let _ = reset_app_storage_with_env_timeout(
+                app.clone(),
+                data_dir.clone(),
+                os,
+                host_bin.clone(),
+                iso_reset_env.clone(),
+                if os == .Windows { 2_500u64 } else { 10_000u64 },
+            )
+        }
         let expected_host = x0x_app_store.wasm_policy.format_origin_host(WL_CRASH_RELOAD_ANT_ID)?
 
         let dl_path = std.path.join(
@@ -1135,22 +1226,23 @@ test "test_wasm_launch_crash_teardown_and_reload_proof" {
             caution_acknowledged: false
             confirmed_host_mode: .InAppWebView
         }
-        let run_opts = WasmLaunchOptions {
+        let run1_opts = WasmLaunchOptions {
             headless_host: true
-            host_timeout_ms: 9_000u32
+            host_timeout_ms: if os == .Windows { 7_000u32 } else { 9_000u32 }
         }
 
-        let probed_facts = if os == .MacOs || os == .Windows {
-            probe_host_facts_with_env(os, host_bin.clone(), iso_reset_env.clone())
-        } else {
-            wl_macos_facts()
-        }
         let native_host_supported = (os == .MacOs || os == .Windows) && probed_facts.webview_runtime_present
         let effective_facts = if native_host_supported { probed_facts.clone() } else { wl_macos_facts() }
 
         // ====================================================================
         // Run 1: Simulated renderer/host crash + immediate server teardown
         // ====================================================================
+        let run1_kill_deadline_ns = t_start + 12_000_000_000u64
+        let run1_abort_deadline_ns = t_start + 13_500_000_000u64
+        let run1_srv_ready_ms: u64 = if os == .Windows { 2_500u64 } else { SERVER_READY_TIMEOUT_MS }
+        let run1_host_graceful_ms: u64 = if os == .Windows { 1_000u64 } else { HOST_GRACEFUL_SHUTDOWN_MS }
+        let run1_srv_graceful_ms: u64 = if os == .Windows { 1_000u64 } else { SERVER_GRACEFUL_SHUTDOWN_MS }
+
         let run1_pid = std.sync.Shared.new_atomic<u64>(0u64)
         defer std.sync.Shared.release_atomic(move run1_pid)
         let run1_web_pid = std.sync.Shared.new_atomic<u64>(0u64)
@@ -1168,37 +1260,75 @@ test "test_wasm_launch_crash_teardown_and_reload_proof" {
                 defer std.sync.Shared.release_atomic(move done_ref)
 
                 if native_host_supported {
-                    let max_wait_ms: u64 = if os == .Windows { 7_000u64 } else { 5_000u64 }
-                    let waited: u64 = 0u64
-                    while waited < max_wait_ms {
-                        if done_ref.with({ a => a.load(.Acquire) }) { break }
-                        let pid = pid_ref.with({ a => a.load(.Acquire) })
-                        if os == .Windows {
-                            let web_pid = web_pid_ref.with({ a => a.load(.Acquire) })
-                            if pid > 0u64 && (web_pid > 0u64 || waited >= 5_500u64) {
-                                if web_pid > 0u64 {
-                                    std.sys.Clock.sleep(std.time.millis(150))
+                    if os == .Windows {
+                        let pid_seen_ns: u64 = 0u64
+                        let killed = false
+                        while !done_ref.with({ a => a.load(.Acquire) }) && std.sys.Clock.now() < run1_kill_deadline_ns {
+                            let pid = pid_ref.with({ a => a.load(.Acquire) })
+                            if pid > 0u64 {
+                                let now = std.sys.Clock.now()
+                                if pid_seen_ns == 0u64 {
+                                    pid_seen_ns = now
                                 }
+                                let web_pid = web_pid_ref.with({ a => a.load(.Acquire) })
+                                if web_pid > 0u64
+                                    || now >= pid_seen_ns + 5_500_000_000u64
+                                    || now + 150_000_000u64 >= run1_kill_deadline_ns
+                                {
+                                    if web_pid > 0u64 && now + 150_000_000u64 < run1_kill_deadline_ns {
+                                        std.sys.Clock.sleep(std.time.millis(150))
+                                    }
+                                    let kill_cmd = std.sys.command("taskkill")
+                                    std.sys.arg(mut kill_cmd, "/PID")
+                                    std.sys.arg(mut kill_cmd, "$pid")
+                                    std.sys.arg(mut kill_cmd, "/F")
+                                    std.sys.timeout(mut kill_cmd, 1_500_000_000u64)
+                                    let _ = try std.sys.Process.run_status(kill_cmd)
+                                    killed = true
+                                    break
+                                }
+                            }
+                            let now_after = std.sys.Clock.now()
+                            if now_after >= run1_kill_deadline_ns {
+                                break
+                            }
+                            let rem_ns = run1_kill_deadline_ns - now_after
+                            let sleep_ms = std.num.min(rem_ns / 1_000_000u64, 25u64)
+                            if sleep_ms > 0u64 {
+                                std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
+                            } else {
+                                break
+                            }
+                        }
+                        if !killed && !done_ref.with({ a => a.load(.Acquire) }) {
+                            let pid = pid_ref.with({ a => a.load(.Acquire) })
+                            if pid > 0u64 {
                                 let kill_cmd = std.sys.command("taskkill")
                                 std.sys.arg(mut kill_cmd, "/PID")
                                 std.sys.arg(mut kill_cmd, "$pid")
                                 std.sys.arg(mut kill_cmd, "/F")
-                                std.sys.timeout(mut kill_cmd, 3_000_000_000u64)
+                                std.sys.timeout(mut kill_cmd, 1_500_000_000u64)
                                 let _ = try std.sys.Process.run_status(kill_cmd)
+                            }
+                        }
+                    } else {
+                        let waited: u64 = 0u64
+                        while waited < 5_000u64 {
+                            if done_ref.with({ a => a.load(.Acquire) }) { break }
+                            let pid = pid_ref.with({ a => a.load(.Acquire) })
+                            if pid > 0u64 {
+                                std.sys.Clock.sleep(std.time.millis(300))
+                                let _ = try std.sys.Process.kill(pid, 9i32)
                                 break
                             }
-                        } else if pid > 0u64 {
-                            std.sys.Clock.sleep(std.time.millis(300))
-                            let _ = try std.sys.Process.kill(pid, 9i32)
-                            break
+                            std.sys.Clock.sleep(std.time.millis(25))
+                            waited += 25u64
                         }
-                        std.sys.Clock.sleep(std.time.millis(25))
-                        waited += 25u64
                     }
                 }
             }
 
-            let launch_res = try execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
+            let launch_res = try execute_wasm_launch_with_host_facts_and_env_and_renderer_cb_timeouts(
                 app.clone(),
                 true,
                 true,
@@ -1209,16 +1339,19 @@ test "test_wasm_launch_crash_teardown_and_reload_proof" {
                 os,
                 policy.clone(),
                 ack,
-                run_opts.clone(),
+                run1_opts.clone(),
                 effective_facts.clone(),
                 serve_bin.clone(),
                 host_bin.clone(),
                 iso_reset_env.clone(),
-                || -> bool { false },
+                || -> bool { os == .Windows && std.sys.Clock.now() >= run1_abort_deadline_ns },
                 |_origin: str, pid: u64| -> () {
                     run1_pid.with({ a => a.store(pid, .Release) })
                 },
                 { web_pid => run1_web_pid.with({ a => a.store(web_pid, .Release) }) },
+                run1_srv_ready_ms,
+                run1_host_graceful_ms,
+                run1_srv_graceful_ms,
             )
             run1_done.with({ a => a.store(true, .Release) })
             std.tasks.Task.join(move killer_task)
@@ -1254,12 +1387,61 @@ test "test_wasm_launch_crash_teardown_and_reload_proof" {
             let observed_web_pid = run1_web_pid.with({ a => a.load(.Acquire) })
             let eb_webview_dir = std.path.join(win_udf_dir.clone(), "EBWebView")
             assert observed_web_pid > 0u64 || (std.sys.Fs.exists(eb_webview_dir) ?? false)
-            wl_assert_no_windows_webview2_orphans(win_udf_dir.clone(), store_uuid.text.clone())
+
+            let now_orphan = std.sys.Clock.now()
+            let elapsed_orphan_ns = if now_orphan > t_start { now_orphan - t_start } else { 0u64 }
+            let hard_pre_reset_ns: u64 = 25_000_000_000u64
+            let rem_before_25s_ms = if elapsed_orphan_ns < hard_pre_reset_ns {
+                (hard_pre_reset_ns - elapsed_orphan_ns) / 1_000_000u64
+            } else {
+                0u64
+            }
+            if rem_before_25s_ms < 3_500u64 {
+                std.test.fail_msg("wasm-launch-crash-reload: insufficient Windows time budget before orphan check (${rem_before_25s_ms} ms remaining before 25 s ceiling)")
+                return
+            }
+            let orphan_cap_ns: u64 = 20_000_000_000u64
+            let rem_before_20s_ms = if elapsed_orphan_ns < orphan_cap_ns {
+                (orphan_cap_ns - elapsed_orphan_ns) / 1_000_000u64
+            } else {
+                0u64
+            }
+            if rem_before_20s_ms == 0u64 {
+                std.test.fail_msg("wasm-launch-crash-reload: exceeded 20 s ceiling before Windows orphan check (elapsed=${elapsed_orphan_ns / 1_000_000u64} ms)")
+                return
+            }
+            let orphan_timeout_ms = std.num.min(3_500u64, rem_before_20s_ms)
+            wl_assert_no_windows_webview2_orphans(win_udf_dir.clone(), store_uuid.text.clone(), orphan_timeout_ms)
         }
 
         // ====================================================================
         // Run 2: Reload proof — re-binds the EXACT same persisted port cleanly
         // ====================================================================
+        let run2_opts = run1_opts.clone()
+        let run2_srv_ready_ms: u64 = SERVER_READY_TIMEOUT_MS
+        let run2_host_graceful_ms: u64 = HOST_GRACEFUL_SHUTDOWN_MS
+        let run2_srv_graceful_ms: u64 = SERVER_GRACEFUL_SHUTDOWN_MS
+        let run2_abort_deadline_ns: u64 = 0u64
+        if os == .Windows {
+            let now_r2 = std.sys.Clock.now()
+            let elapsed_r2_ns = if now_r2 > t_start { now_r2 - t_start } else { 0u64 }
+            let (active_ms, srv_ready_ms) = match wl_win_run2_budget_from_elapsed_ns(elapsed_r2_ns) {
+                .Ok(budget) => budget
+                .Err(msg) => {
+                    std.test.fail_msg("wasm-launch-crash-reload: $msg")
+                    return
+                }
+            }
+            run2_opts = WasmLaunchOptions {
+                headless_host: true
+                host_timeout_ms: active_ms.to_u32()
+            }
+            run2_srv_ready_ms = srv_ready_ms
+            run2_host_graceful_ms = 1_000u64
+            run2_srv_graceful_ms = 1_000u64
+            run2_abort_deadline_ns = now_r2 + active_ms * 1_000_000u64
+        }
+
         let run2_abort = std.sync.Shared.new_atomic<bool>(false)
         defer std.sync.Shared.release_atomic(move run2_abort)
         let run2_started = std.sync.Shared.new_atomic<bool>(false)
@@ -1282,26 +1464,50 @@ test "test_wasm_launch_crash_teardown_and_reload_proof" {
                 defer std.sync.Shared.release_atomic(move http_ref)
 
                 if native_host_supported {
-                    let max_wait_ms: u64 = if os == .Windows { 7_000u64 } else { 5_000u64 }
-                    let waited: u64 = 0u64
-                    while waited < max_wait_ms {
-                        if done_ref.with({ a => a.load(.Acquire) }) { break }
-                        if started_ref.with({ a => a.load(.Acquire) }) {
-                            // Verify reloaded --wasm-serve-helper is serving HTTP 200 on the persisted port.
-                            let resp = wl_send_http_get(expected_port, "$expected_host:$expected_port", "/") ?? ""
-                            if resp.starts_with("HTTP/1.1 200 OK\r\n") && resp.contains("app.js") {
-                                http_ref.with({ a => a.store(true, .Release) })
+                    if os == .Windows {
+                        while !done_ref.with({ a => a.load(.Acquire) }) && std.sys.Clock.now() < run2_abort_deadline_ns {
+                            if started_ref.with({ a => a.load(.Acquire) }) {
+                                // Verify reloaded --wasm-serve-helper is serving HTTP 200 on the persisted port.
+                                let resp = wl_send_http_get(expected_port, "$expected_host:$expected_port", "/") ?? ""
+                                if resp.starts_with("HTTP/1.1 200 OK\r\n") && resp.contains("app.js") {
+                                    http_ref.with({ a => a.store(true, .Release) })
+                                }
+                                abort_ref.with({ a => a.store(true, .Release) })
+                                break
                             }
-                            abort_ref.with({ a => a.store(true, .Release) })
-                            break
+                            let now_after = std.sys.Clock.now()
+                            if now_after >= run2_abort_deadline_ns {
+                                break
+                            }
+                            let rem_ns = run2_abort_deadline_ns - now_after
+                            let sleep_ms = std.num.min(rem_ns / 1_000_000u64, 25u64)
+                            if sleep_ms > 0u64 {
+                                std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
+                            } else {
+                                break
+                            }
                         }
-                        std.sys.Clock.sleep(std.time.millis(25))
-                        waited += 25u64
+                    } else {
+                        let waited: u64 = 0u64
+                        while waited < 5_000u64 {
+                            if done_ref.with({ a => a.load(.Acquire) }) { break }
+                            if started_ref.with({ a => a.load(.Acquire) }) {
+                                // Verify reloaded --wasm-serve-helper is serving HTTP 200 on the persisted port.
+                                let resp = wl_send_http_get(expected_port, "$expected_host:$expected_port", "/") ?? ""
+                                if resp.starts_with("HTTP/1.1 200 OK\r\n") && resp.contains("app.js") {
+                                    http_ref.with({ a => a.store(true, .Release) })
+                                }
+                                abort_ref.with({ a => a.store(true, .Release) })
+                                break
+                            }
+                            std.sys.Clock.sleep(std.time.millis(25))
+                            waited += 25u64
+                        }
                     }
                 }
             }
 
-            let launch_res2 = try execute_wasm_launch_with_host_facts_and_env(
+            let launch_res2 = try execute_wasm_launch_with_host_facts_and_env_and_renderer_cb_timeouts(
                 app.clone(),
                 true,
                 true,
@@ -1312,15 +1518,19 @@ test "test_wasm_launch_crash_teardown_and_reload_proof" {
                 os,
                 policy,
                 ack,
-                run_opts,
+                run2_opts,
                 effective_facts,
                 serve_bin,
                 host_bin,
                 iso_reset_env.clone(),
-                || -> bool { run2_abort.with({ a => a.load(.Acquire) }) },
+                || -> bool { run2_abort.with({ a => a.load(.Acquire) }) || (os == .Windows && std.sys.Clock.now() >= run2_abort_deadline_ns) },
                 |_origin: str, _pid: u64| -> () {
                     run2_started.with({ a => a.store(true, .Release) })
                 },
+                { _ => {} },
+                run2_srv_ready_ms,
+                run2_host_graceful_ms,
+                run2_srv_graceful_ms,
             )
             run2_done.with({ a => a.store(true, .Release) })
             std.tasks.Task.join(move stopper_task)

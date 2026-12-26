@@ -1486,6 +1486,10 @@ struct X0xHostContext {
     int cross_origin_isolated;
     int wasm_ready;
     int bridge_absent;
+    char bridge_f_custom[16];
+    char bridge_f_ho[16];
+    char bridge_f_pm[32];
+    HRESULT bridge_pm_hr;
     char status_text[128];
     int storage_rw;
     char storage_prev[96];
@@ -1741,7 +1745,7 @@ static HRESULT STDMETHODCALLTYPE exec_script_invoke(
 
     if (ctx->stage == ST_POLL_WASM) {
         if (res_str != NULL && strncmp(res_str, "READY\t", 6) == 0) {
-            char f_sec[16], f_iso[16], f_wasm[16], f_custom[16], f_ho[16], f_pm[32];
+            char f_sec[16], f_iso[16], f_wasm[16];
             split_tab_field(res_str, 1, ctx->observed_host, sizeof(ctx->observed_host));
             split_tab_field(res_str, 2, ctx->observed_origin, sizeof(ctx->observed_origin));
             split_tab_field(res_str, 3, f_sec, sizeof(f_sec));
@@ -1749,37 +1753,20 @@ static HRESULT STDMETHODCALLTYPE exec_script_invoke(
             split_tab_field(res_str, 5, f_wasm, sizeof(f_wasm));
             split_tab_field(res_str, 6, ctx->status_text, sizeof(ctx->status_text));
             split_tab_field(res_str, 7, ctx->visibility_state, sizeof(ctx->visibility_state));
-            split_tab_field(res_str, 8, f_custom, sizeof(f_custom));
-            split_tab_field(res_str, 9, f_ho, sizeof(f_ho));
-            split_tab_field(res_str, 10, f_pm, sizeof(f_pm));
+            split_tab_field(res_str, 8, ctx->bridge_f_custom, sizeof(ctx->bridge_f_custom));
+            split_tab_field(res_str, 9, ctx->bridge_f_ho, sizeof(ctx->bridge_f_ho));
+            split_tab_field(res_str, 10, ctx->bridge_f_pm, sizeof(ctx->bridge_f_pm));
             ctx->secure_context = (f_sec[0] == '1') ? 1 : 0;
             ctx->cross_origin_isolated = (f_iso[0] == '1') ? 1 : 0;
             ctx->wasm_ready = (f_wasm[0] == '1') ? 1 : 0;
 
-            HRESULT pm_hr = (ctx->webview != NULL)
+            ctx->bridge_pm_hr = (ctx->webview != NULL)
                 ? ICoreWebView2_PostWebMessageAsString(ctx->webview, L"x0x-bridge-probe")
                 : E_FAIL;
-            ctx->web_message_blocked_native = FAILED(pm_hr) ? 1 : 0;
-
-            int js_custom_ok = (f_custom[0] == '1') ? 1 : 0;
-            int js_ho_ok = (f_ho[0] == '1' && ctx->settings_bridge_disabled) ? 1 : 0;
-            int js_pm_ok = (strcmp(f_pm, "absent") == 0
-                            || strcmp(f_pm, "threw") == 0
-                            || (strcmp(f_pm, "noop") == 0
-                                && ctx->settings_bridge_disabled
-                                && ctx->web_message_blocked_native)) ? 1 : 0;
-            ctx->bridge_absent = (js_custom_ok && js_ho_ok && js_pm_ok) ? 1 : 0;
-            if (!ctx->bridge_absent) {
-                fprintf(
-                    stderr,
-                    "WASM_HOST_BRIDGE_DIAG custom=%s ho=%s pm=%s settings=%d pm_hr=0x%08lX\n",
-                    f_custom, f_ho, f_pm, ctx->settings_bridge_disabled, (unsigned long)pm_hr);
-                fflush(stderr);
-            }
 
             ctx->stage = ST_STORAGE;
             ctx->poll_count = 0;
-            schedule_next_eval(ctx, 10u);
+            schedule_next_eval(ctx, 25u);
             return S_OK;
         }
         ctx->poll_count++;
@@ -1792,12 +1779,40 @@ static HRESULT STDMETHODCALLTYPE exec_script_invoke(
     }
 
     if (ctx->stage == ST_STORAGE) {
+        char f_msg_cnt[16];
+        f_msg_cnt[0] = '\0';
         if (res_str != NULL && strncmp(res_str, "STORAGE\t", 8) == 0) {
             char f_rw[16];
             split_tab_field(res_str, 1, f_rw, sizeof(f_rw));
             split_tab_field(res_str, 2, ctx->storage_prev, sizeof(ctx->storage_prev));
+            split_tab_field(res_str, 3, f_msg_cnt, sizeof(f_msg_cnt));
             ctx->storage_rw = (f_rw[0] == '1') ? 1 : 0;
         }
+
+        int zero_msgs = (strcmp(f_msg_cnt, "0") == 0) ? 1 : 0;
+        ctx->web_message_blocked_native = (FAILED(ctx->bridge_pm_hr)
+                                           || (ctx->settings_bridge_disabled && zero_msgs)) ? 1 : 0;
+
+        int js_custom_ok = (ctx->bridge_f_custom[0] == '1') ? 1 : 0;
+        int js_ho_ok = (ctx->bridge_f_ho[0] == '1' && ctx->settings_bridge_disabled) ? 1 : 0;
+        int js_pm_ok = (((strcmp(ctx->bridge_f_pm, "absent") == 0
+                          || strcmp(ctx->bridge_f_pm, "threw") == 0)
+                         && zero_msgs)
+                        || (strcmp(ctx->bridge_f_pm, "noop") == 0
+                            && ctx->settings_bridge_disabled
+                            && ctx->web_message_blocked_native
+                            && zero_msgs)) ? 1 : 0;
+        ctx->bridge_absent = (js_custom_ok && js_ho_ok && js_pm_ok) ? 1 : 0;
+        if (!ctx->bridge_absent) {
+            fprintf(
+                stderr,
+                "WASM_HOST_BRIDGE_DIAG custom=%s ho=%s pm=%s settings=%d pm_hr=0x%08lX msg_cnt=%s\n",
+                ctx->bridge_f_custom, ctx->bridge_f_ho, ctx->bridge_f_pm,
+                ctx->settings_bridge_disabled, (unsigned long)ctx->bridge_pm_hr,
+                f_msg_cnt[0] != '\0' ? f_msg_cnt : "missing");
+            fflush(stderr);
+        }
+
         ctx->stage = ST_MEDIA_START;
         ctx->poll_count = 0;
         schedule_next_eval(ctx, 10u);
@@ -1960,9 +1975,20 @@ static void run_current_stage_eval(X0xHostContext *ctx)
             "&&!(window.webkit&&window.webkit.messageHandlers))?'1':'0';"
             "var hoOk='1';"
             "var pmState='absent';"
+            "window.__x0xBridgeMsgCount=0;"
             "try{"
             "var wv=window.chrome&&window.chrome.webview;"
             "if(wv){"
+            "if(typeof wv.addEventListener==='function'){"
+            "try{"
+            "if(!window.__x0xBridgeListenerAdded){"
+            "wv.addEventListener('message',function(){"
+            "window.__x0xBridgeMsgCount=(window.__x0xBridgeMsgCount||0)+1;"
+            "});"
+            "window.__x0xBridgeListenerAdded=true;"
+            "}"
+            "}catch(_le){window.__x0xBridgeMsgCount=-1;}"
+            "}"
             "try{"
             "var ho=wv.hostObjects;"
             "if(typeof ho!=='undefined'&&ho!==null){"
@@ -1974,12 +2000,12 @@ static void run_current_stage_eval(X0xHostContext *ctx)
             "for(var j=0;j<sk.length;j++){if(b.indexOf(sk[j])<0){hoOk='0';break;}}"
             "}"
             "}"
-            "}catch(_he){}"
+            "}catch(_he){hoOk='0';}"
             "if(typeof wv.postMessage==='function'){"
             "try{wv.postMessage('x0x-bridge-probe');pmState='noop';}catch(_pe){pmState='threw';}"
             "}"
             "}"
-            "}catch(_e){}"
+            "}catch(_e){hoOk='0';pmState='err';}"
             "return 'READY\\t'+location.host+'\\t'+location.origin+'\\t'"
             "+(window.isSecureContext?'1':'0')+'\\t'"
             "+(self.crossOriginIsolated?'1':'0')+'\\t'"
@@ -1992,19 +2018,20 @@ static void run_current_stage_eval(X0xHostContext *ctx)
     }
 
     if (ctx->stage == ST_STORAGE) {
-        char js[512];
+        char js[768];
         snprintf(
             js, sizeof(js),
             "(function(){"
+            "var mc=String(typeof window.__x0xBridgeMsgCount==='number'?window.__x0xBridgeMsgCount:-1);"
             "try{"
             "var prev=localStorage.getItem('__x0x_store_probe');"
             "if(prev===null)prev='none';"
             "var val='store:%s';"
             "localStorage.setItem('__x0x_store_probe',val);"
             "var got=localStorage.getItem('__x0x_store_probe');"
-            "return 'STORAGE\\t'+(got===val?'1':'0')+'\\t'+prev;"
+            "return 'STORAGE\\t'+(got===val?'1':'0')+'\\t'+prev+'\\t'+mc;"
             "}catch(e){"
-            "return 'STORAGE\\t0\\tERR:'+String(e&&e.name?e.name:e);"
+            "return 'STORAGE\\t0\\tERR:'+String(e&&e.name?e.name:e)+'\\t'+mc;"
             "}"
             "})()",
             ctx->uuid_str);
