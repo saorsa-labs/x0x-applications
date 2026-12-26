@@ -8,6 +8,14 @@ source "$(dirname "$0")/lib.sh"
 ICON="$ROOT/apps/$APP/bundle/icon.png"
 [[ -f "$DIST/$APP_BIN$EXE" ]] || { echo "run scripts/build.sh $APP first" >&2; exit 1; }
 
+ENTITLEMENTS_DIR=""
+cleanup_entitlements() {
+  if [[ -n "$ENTITLEMENTS_DIR" ]]; then
+    rm -rf "$ENTITLEMENTS_DIR"
+  fi
+}
+trap cleanup_entitlements EXIT
+
 mac() {
   local app="$DIST/$APP_NAME.app" set extra_plist=""
   rm -rf "$app"
@@ -56,7 +64,26 @@ mac() {
 </plist>
 PLIST
   plutil -lint "$app/Contents/Info.plist"
-  codesign --force --options runtime --sign - "$app"
+  if [[ "$APP" == "app-store" ]]; then
+    ENTITLEMENTS_DIR="$(mktemp -d)"
+    local entitlements_plist="$ENTITLEMENTS_DIR/entitlements.plist"
+    cat > "$entitlements_plist" <<'ENTITLEMENTS'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.device.camera</key>
+  <true/>
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
+</dict>
+</plist>
+ENTITLEMENTS
+    plutil -lint "$entitlements_plist"
+    codesign --force --options runtime --entitlements "$entitlements_plist" --sign - "$app"
+  else
+    codesign --force --options runtime --sign - "$app"
+  fi
   codesign --verify --strict "$app"
   echo "packaged dist/$APP_NAME.app"
 }

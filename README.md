@@ -39,13 +39,13 @@ Shared Blood packages live under `packages/`:
   (LPAC first, falling back only to verified zero-capability plain AppContainer, never unsandboxed;
   shipped launches remain held by the empty first-party allowlist in pre-alpha).
 - `packages/x0x_wasm_host`: plain C11 runtime-probed macOS WKWebView host shim
-  (`c/wasm_host_mac.c`, `c/wasm_host_policy.c`, `c/wasm_host_stub.c`; `dlopen` WebKit/AppKit with
-  zero link-time WebView dependency, clean stub on Linux/Windows) backing `apps/app-store`'s
-  zero-token `--wasm-host-helper` mode alongside `--wasm-serve-helper` (`wasm-web` install remains
-  refused in the UI).
+  (`c/wasm_host_mac.c`, `c/wasm_host_policy.c`, `c/wasm_host_stub.c`; `dlopen` WebKit/AppKit/Network
+  with zero link-time WebView dependency, clean stub on Linux/Windows) backing `apps/app-store`'s
+  zero-token `--wasm-host-helper` mode alongside archive-bound `--wasm-serve-helper`.
 
 First-class v1 native targets are `macos-aarch64`, `linux-x86_64`, `linux-aarch64`, and
-`windows-x86_64` (`wasm-web` stays refused).
+`windows-x86_64`; v1.1 `wasm-web` install is enabled (auto-apply off; launches gated by
+`FIRST_PARTY_DEV_AGENTS_COUNT = 0`), while `wasm-wasi` and `connectivity: "x0x"` remain refused.
 
 ## Mandatory app requirements
 

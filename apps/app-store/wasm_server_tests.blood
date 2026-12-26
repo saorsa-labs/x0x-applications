@@ -665,3 +665,216 @@ test "real built --wasm-serve-helper prints *.localhost readiness, serves toy fi
         assert home_entries.is_empty()
     }
 }
+
+priv fn ws_build_safe_helper_env(os: std.os.Os) -> Vec<str> needs { std.sys.Env } {
+    let child_env: Vec<str> = []
+    if std.sys.Env.var("PATH") is .Some(p) { child_env.push("PATH=$p") }
+    if std.sys.Env.var("TMPDIR") is .Some(v) { child_env.push("TMPDIR=$v") }
+    if std.sys.Env.var("TEMP") is .Some(v) { child_env.push("TEMP=$v") }
+    if std.sys.Env.var("TMP") is .Some(v) { child_env.push("TMP=$v") }
+    if std.sys.Env.var("SystemRoot") is .Some(sr) { child_env.push("SystemRoot=$sr") }
+    if std.sys.Env.var("SYSTEMROOT") is .Some(sr2) { child_env.push("SYSTEMROOT=$sr2") }
+    if std.sys.Env.var("WINDIR") is .Some(wd) { child_env.push("WINDIR=$wd") }
+    if std.sys.Env.var("windir") is .Some(wd2) { child_env.push("windir=$wd2") }
+    if os == .Linux {
+        let ld = match std.sys.Env.var("LD_LIBRARY_PATH") {
+            .Some(existing) => if existing.is_empty() { "/usr/local/lib" } else { "$existing:/usr/local/lib" }
+            .None => "/usr/local/lib"
+        }
+        child_env.push("LD_LIBRARY_PATH=$ld")
+    }
+    move child_env
+}
+
+priv fn ws_expect_helper_fail_closed(
+    bin_path: str,
+    args: Vec<str>,
+    cwd: str,
+    env: Vec<str>,
+) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } {
+    let cmd = std.sys.Command {
+        program: bin_path.clone()
+        args: args.clone()
+        cwd: cwd.clone()
+        env: .Some(env.clone())
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0u64
+    }
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) {
+        .Ok(c) => c
+        .Err(err) => {
+            std.test.fail_msg("failed to spawn helper for negative test: ${std.text.show(err.kind)}")
+            return
+        }
+    }
+    let exit_opt: Option<std.sys.Exit> = match try child.wait_within(3_000_000_000u64) {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+    let out_buf = std.bytes.Bytes.new()
+    let _ = try child.read_stdout_within(mut out_buf, 100_000_000u64)
+    let out_txt = std.bytes.to_str(out_buf.view_of()) ?? ""
+    match exit_opt {
+        .Some(status) => {
+            let _ = try child.close_exit()
+            assert status != .Code { code: 0u8 }
+        }
+        .None => {
+            child.abort()
+            std.test.fail_msg("helper did not exit fail-closed within 3 s")
+            return
+        }
+    }
+    assert !out_txt.contains(READY_PREFIX)
+}
+
+test "test_wasm_serve_helper_archive_bound_verification_and_tamper_refusal" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Clock.Live } {
+        let os = std.os.target()
+        let toy = ws_locate_toy_fixture()
+        assert !toy.is_empty()
+
+        let tmp = ws_temp_dir("wasm-srv-arch")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp.clone()) }
+
+        let bin_path = ws_require_helper_binary(os)
+        assert !bin_path.is_empty()
+
+        // Pack fixtures/wasm-web-toy/ into a real .tar.gz archive and extract to bundle_dir.
+        let policy_b = std.sys.Fs.read(std.path.join(toy, "wasm-app.json"))?
+        let index_b = std.sys.Fs.read(std.path.join(toy, "index.html"))?
+        let js_b = std.sys.Fs.read(std.path.join(toy, "app.js"))?
+        let wasm_b = std.sys.Fs.read(std.path.join(toy, "app.wasm"))?
+
+        let items: Vec<(x0x_base.archive.ArchiveEntry, Vec<u8>)> = [
+            (x0x_base.archive.ArchiveEntry { path: "wasm-app.json", kind: .RegularFile, mode: x0x_base.archive.SAFE_FILE_MODE, size: policy_b.len() }, policy_b)
+            (x0x_base.archive.ArchiveEntry { path: "index.html", kind: .RegularFile, mode: x0x_base.archive.SAFE_FILE_MODE, size: index_b.len() }, index_b)
+            (x0x_base.archive.ArchiveEntry { path: "app.js", kind: .RegularFile, mode: x0x_base.archive.SAFE_FILE_MODE, size: js_b.len() }, js_b)
+            (x0x_base.archive.ArchiveEntry { path: "app.wasm", kind: .RegularFile, mode: x0x_base.archive.SAFE_FILE_MODE, size: wasm_b.len() }, wasm_b.clone())
+        ]
+        let arch_bytes = x0x_base.archive.build_ustar_gzip(items)
+        let arch_sha = std.enc.hex_32(std.crypto.sha256(arch_bytes.view_of()))
+
+        let archive_path = std.path.join(tmp, "toy.tar.gz")
+        std.sys.Fs.write(archive_path.clone(), arch_bytes.clone())?
+
+        let bundle_dir = std.path.join(tmp, "bundle")
+        let _ = x0x_base.archive.extract_archive_bytes(.TarGz, arch_bytes.view_of(), bundle_dir.clone())?
+
+        let safe_env = ws_build_safe_helper_env(os)
+
+        // Case 1 (valid): real prebuilt --wasm-serve-helper with matching --archive + --expected-sha256
+        let cmd1 = std.sys.Command {
+            program: bin_path.clone()
+            args: [
+                HELPER_FLAG,
+                "--bundle-dir", bundle_dir.clone(),
+                "--ant-id", SRV_ANT_ID_A,
+                "--port", "0",
+                "--archive", archive_path.clone(),
+                "--expected-sha256", arch_sha.clone(),
+            ]
+            cwd: tmp.clone()
+            env: .Some(safe_env.clone())
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 0u64
+        }
+        let child1 = std.sys.spawn_io(cmd1, std.sys.SpawnOptions.piped())?
+        let ready_opt = ws_wait_ready_line(mut child1, 4_000u64)
+        let ready_raw = match ready_opt {
+            .Some(line) => line
+            .None => {
+                let err_buf = std.bytes.Bytes.new()
+                let _ = try child1.read_stderr_within(mut err_buf, 200_000_000u64)
+                let err_txt = std.bytes.to_str(err_buf.view_of()) ?? ""
+                child1.abort()
+                std.test.fail_msg("archive-bound helper did not emit WASM_SERVE_READY within 4 s; stderr: $err_txt")
+                return
+            }
+        }
+        let first_line = ready_raw.trim()
+        assert first_line.starts_with(READY_PREFIX)
+        let url_v: view str = first_line[READY_PREFIX.len()..first_line.len()]
+        let origin_url = "$url_v"
+        let bound_port = match try x0x_app_store.wasm_browser.validate_canonical_origin_url(origin_url) {
+            .Ok(p) => p
+            .Err(_) => {
+                child1.abort()
+                std.test.fail_msg("invalid origin URL from archive-bound helper: $origin_url")
+                return
+            }
+        }
+        assert origin_url == "http://$SRV_ANT_HOST_A:$bound_port/"
+
+        let addr = std.sys.SocketAddr.localhost(bound_port)
+        let host_hdr = "$SRV_ANT_HOST_A:$bound_port"
+        let r_root = try ws_send_raw_http(addr, "GET / HTTP/1.1\r\nHost: $host_hdr\r\n\r\n")
+        let r_wasm = try ws_send_raw_http(addr, "GET /app.wasm HTTP/1.1\r\nHost: $host_hdr\r\n\r\n")
+
+        child1.close_stdin()
+        let exit1: Option<std.sys.Exit> = match try child1.wait_within(3_000_000_000u64) {
+            .Ok(v) => v
+            .Err(_) => .None
+        }
+        let ok_exit1 = match exit1 {
+            .Some(st) => {
+                let final_res = try child1.close_exit()
+                st == .Code { code: 0u8 } && final_res == .Ok(.Code { code: 0u8 })
+            }
+            .None => {
+                child1.abort()
+                false
+            }
+        }
+        assert ok_exit1
+
+        let (h_root, b_root) = r_root?
+        assert h_root.starts_with("HTTP/1.1 200 OK\r\n")
+        ws_assert_security_headers(h_root, true)
+        assert (std.bytes.to_str(b_root.view_of())?).contains("app.js")
+
+        let (h_wasm, b_wasm) = r_wasm?
+        assert h_wasm.starts_with("HTTP/1.1 200 OK\r\n")
+        assert h_wasm.contains("Content-Type: application/wasm\r\n")
+        ws_assert_security_headers(h_wasm, true)
+        assert b_wasm == wasm_b
+
+        // Case 2 (mismatched --expected-sha256): MUST fail closed with non-zero exit & no READY line
+        let wrong_sha = if arch_sha == "0000000000000000000000000000000000000000000000000000000000000000" {
+            "1111111111111111111111111111111111111111111111111111111111111111"
+        } else {
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+        ws_expect_helper_fail_closed(
+            bin_path.clone(),
+            [
+                HELPER_FLAG,
+                "--bundle-dir", bundle_dir.clone(),
+                "--ant-id", SRV_ANT_ID_A,
+                "--port", "0",
+                "--archive", archive_path.clone(),
+                "--expected-sha256", wrong_sha,
+            ],
+            tmp.clone(),
+            safe_env.clone(),
+        )
+
+        // Case 3 (tampered disk file): modify index.html while keeping valid archive + sha256 -> MUST fail closed
+        std.sys.Fs.write(std.path.join(bundle_dir, "index.html"), ws_str_bytes("<!doctype html><h1>TAMPERED</h1>"))?
+        ws_expect_helper_fail_closed(
+            bin_path,
+            [
+                HELPER_FLAG,
+                "--bundle-dir", bundle_dir,
+                "--ant-id", SRV_ANT_ID_A,
+                "--port", "0",
+                "--archive", archive_path,
+                "--expected-sha256", arch_sha,
+            ],
+            tmp,
+            safe_env,
+        )
+    }
+}

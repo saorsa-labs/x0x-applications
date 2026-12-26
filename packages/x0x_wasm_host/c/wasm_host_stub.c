@@ -75,3 +75,27 @@ int32_t x0x_wasm_host_run(
         report_ptr, report_len, report_written_ptr, report_written_len);
     return X0X_WASM_ERR_UNSUPPORTED;
 }
+
+int32_t x0x_wasm_host_reset_store(
+    const uint8_t *ant_id_ptr, size_t ant_id_len,
+    uint8_t *diag_ptr, size_t diag_len,
+    uint64_t *diag_written_ptr, size_t diag_written_len)
+{
+    uint8_t uuid_bytes[16];
+    uint8_t uuid_str[40];
+    uint64_t uuid_str_len = 0u;
+    if (x0x_wasm_host_derive_store_uuid(
+            ant_id_ptr, ant_id_len,
+            uuid_bytes, sizeof(uuid_bytes),
+            uuid_str, sizeof(uuid_str),
+            &uuid_str_len, 1u) != X0X_WASM_OK || uuid_str_len != 36u) {
+        write_msg(
+            "ant_id must be exactly 64 lowercase hex characters",
+            diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        return X0X_WASM_ERR_INVALID_ARG;
+    }
+    write_msg(
+        "in-app WebView data store reset is not available on this OS; clear site data in your browser",
+        diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+    return X0X_WASM_ERR_UNSUPPORTED;
+}

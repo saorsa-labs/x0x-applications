@@ -31,7 +31,7 @@
 #   UPGRADE_PROBE_BIN  Path to prebuilt upgrade.probe binary (from Mac or built via BLOOD; packaged into macOS .app probe bundles)
 #   APP_STORE_BIN      Required packaged App Store binary (default: dist/App Store.app/Contents/MacOS/app-store if present; verified in passive --help/--picture and brief normal mode with fake override env vars and stripped wallet keys)
 #   GIT_SHA            Optional explicit 40-hex git commit SHA (validated & cross-checked vs .git)
-#   EVIDENCE_DIR       Output directory outside git (default: ~/x0x-review/app-store-gates/slice8b/devnet-evidence/<run-id>)
+#   EVIDENCE_DIR       Output directory outside git (default: ~/x0x-review/app-store-gates/slice11d/devnet-evidence/<run-id>)
 #   SYNC_TIMEOUT_SECS  Catalog sync timeout in seconds (default: 90)
 set -euo pipefail
 
@@ -67,7 +67,7 @@ GIT_SHA="${GIT_SHA:-}"
 SYNC_TIMEOUT_SECS="${SYNC_TIMEOUT_SECS:-90}"
 
 RUN_ID="$(date -u +%Y%m%dt%H%M%Sz)-$$"
-EVIDENCE_BASE="${EVIDENCE_DIR:-$HOME/x0x-review/app-store-gates/slice8b/devnet-evidence/$RUN_ID}"
+EVIDENCE_BASE="${EVIDENCE_DIR:-$HOME/x0x-review/app-store-gates/slice11d/devnet-evidence/$RUN_ID}"
 
 # Validate GIT_SHA (Fable 6 / PR #9 Fable 5): resolve from git when unset, require exact 40 lowercase hex,
 # cross-check against `git rev-parse HEAD`, and refuse a dirty tracked working tree whenever .git exists.
@@ -309,16 +309,17 @@ mkdir -p \
   "$RUN_DIR/x0x-rev/identity" "$RUN_DIR/x0x-rev/x0x-home" "$RUN_DIR/x0x-rev/home" "$RUN_DIR/x0x-rev/xdg-config" "$RUN_DIR/x0x-rev/xdg-data" \
   "$RUN_DIR/x0x-con/identity" "$RUN_DIR/x0x-con/x0x-home" "$RUN_DIR/x0x-con/home" "$RUN_DIR/x0x-con/xdg-config" "$RUN_DIR/x0x-con/xdg-data"
 
-# Determine host target string. Slice 7b live self-upgrade proof packages and codesigns macOS .app
-# bundles (plutil + codesign + MacAppBundle swap unit) and runs on macOS arm64 (studio1) only;
-# Linux and Windows are covered by real-process CI swap tests.
+# Determine host target string. Slice 7b/11d live macOS proofs (Slice 7b packages and codesigns
+# macOS .app bundles via plutil + codesign + MacAppBundle swap unit; Slice 11d proves live macOS
+# WKWebView + WebContent renderer crash) run on macOS arm64 (studio1) only; Linux and Windows are
+# covered by real-process CI tests.
 TARGET=""
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64|Darwin-aarch64) TARGET="macos-aarch64" ;;
   *) echo "ERROR: devnet-proof.sh Slice 7b live self-upgrade proof supports macOS arm64 (studio1) only (got $(uname -s)-$(uname -m)); Linux/Windows use CI real-process swap tests" >&2; exit 1 ;;
 esac
 
-# Step 1: Build or validate prebuilt toy.hello, hostile.probe, upgrade.probe, and app-store-devnet-runner binaries.
+# Step 1: Build or validate prebuilt toy.hello, toy.calc, toy.notes, hostile.probe, upgrade.probe, and app-store-devnet-runner binaries.
 if [[ -z "$TOY_BIN" ]]; then
   if [[ -z "$BLOOD" ]]; then
     if command -v blood >/dev/null 2>&1; then
@@ -493,6 +494,74 @@ python3 "$HELPERS" pack-dir-ustar "$SU_V2_CRASH_BUNDLE" "App Store Probe.app" "$
 python3 "$HELPERS" pack-dir-ustar "$SU_V2_HANG_BUNDLE" "App Store Probe.app" "$SU_V2_HANG_ARCHIVE" > "$EVIDENCE_BASE/su-v2-hang-archive.json"
 python3 "$HELPERS" pack-dir-ustar "$SU_V2_SCAM_BUNDLE" "App Store Probe.app" "$SU_V2_SCAM_ARCHIVE" > "$EVIDENCE_BASE/su-v2-scam-archive.json"
 
+# Slice 11d: Deterministically package fixtures/wasm-web-toy/ (v1 and v2) as flat plain USTAR
+# .tar.gz archives (wasm-app.json, index.html, app.js, app.wasm at archive root; zero PAX / AppleDouble).
+WASM_WEB_FIXTURE_DIR="$ROOT/fixtures/wasm-web-toy"
+for req_f in wasm-app.json index.html app.js app.wasm; do
+  if [[ ! -f "$WASM_WEB_FIXTURE_DIR/$req_f" ]]; then
+    echo "ERROR: missing required wasm-web-toy fixture file: $WASM_WEB_FIXTURE_DIR/$req_f" >&2
+    exit 1
+  fi
+done
+WASM_WEB_ARCHIVE="$RUN_DIR/work/wasm-web-toy-0.1.0-wasm-web.tar.gz"
+WASM_WEB_V2_STAGE="$RUN_DIR/work/wasm-web-toy-v2"
+mkdir -p "$WASM_WEB_V2_STAGE"
+cp "$WASM_WEB_FIXTURE_DIR/wasm-app.json" "$WASM_WEB_V2_STAGE/wasm-app.json"
+cp "$WASM_WEB_FIXTURE_DIR/app.js" "$WASM_WEB_V2_STAGE/app.js"
+cp "$WASM_WEB_FIXTURE_DIR/app.wasm" "$WASM_WEB_V2_STAGE/app.wasm"
+cat > "$WASM_WEB_V2_STAGE/index.html" <<'HTML'
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>x0x Wasm Web Toy v2</title>
+</head>
+<body>
+  <h1>x0x Wasm Web Toy v2</h1>
+  <p id="status">Loading WebAssembly module (v2)...</p>
+  <script src="./app.js"></script>
+</body>
+</html>
+HTML
+WASM_WEB_V2_ARCHIVE="$RUN_DIR/work/wasm-web-toy-0.2.0-wasm-web.tar.gz"
+pack_flat_wasm_ustar() {
+  local src_dir="$1"
+  local out_path="$2"
+  python3 - "$src_dir" "$out_path" <<'PY'
+import gzip, hashlib, io, json, os, sys, tarfile
+
+src_dir, out_path = sys.argv[1], sys.argv[2]
+files = ["app.js", "app.wasm", "index.html", "wasm-app.json"]
+with open(out_path, "wb") as raw_f:
+    with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, compresslevel=9, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+            for fname in files:
+                full = os.path.join(src_dir, fname)
+                if os.path.islink(full) or not os.path.isfile(full):
+                    print(f"pack_flat_wasm_ustar: invalid fixture file {full}", file=sys.stderr)
+                    sys.exit(1)
+                with open(full, "rb") as in_f:
+                    data = in_f.read()
+                info = tarfile.TarInfo(name=fname)
+                info.type = tarfile.REGTYPE
+                info.size = len(data)
+                info.mode = 0o644
+                info.mtime = 0
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                tf.addfile(info, io.BytesIO(data))
+with open(out_path, "rb") as out_f:
+    sha = hashlib.sha256(out_f.read()).hexdigest()
+print(json.dumps({"path": out_path, "sha256": sha, "byte_size": os.path.getsize(out_path)}))
+PY
+}
+pack_flat_wasm_ustar "$WASM_WEB_FIXTURE_DIR" "$WASM_WEB_ARCHIVE" > "$EVIDENCE_BASE/wasm-web-archive.json"
+pack_flat_wasm_ustar "$WASM_WEB_V2_STAGE" "$WASM_WEB_V2_ARCHIVE" > "$EVIDENCE_BASE/wasm-web-v2-archive.json"
+WASM_WEB_ARCHIVE_SHA="$(sha256_file "$WASM_WEB_ARCHIVE")"
+WASM_WEB_V2_ARCHIVE_SHA="$(sha256_file "$WASM_WEB_V2_ARCHIVE")"
+
 # Step 3: Start local Autonomi devnet with isolated HOME (never touches user ant data dir).
 echo "Starting isolated local Autonomi devnet..."
 DEVNET_PID="$(HOME="$RUN_DIR/devnet-home" XDG_DATA_HOME="$RUN_DIR/devnet-home/data" \
@@ -620,7 +689,8 @@ python3 - "$SPEC_FILE" "$ANT_BIN" "$DEVNET_MANIFEST" "$STORE_TOPIC" "$TARGET" \
   "$TOY_ARCHIVE" "$TOY_CALC_ARCHIVE" "$TOY_NOTES_ARCHIVE" "$HOSTILE_ARCHIVE" "$SCAM_ARCHIVE" \
   "$TOY_BIN_SHA" "$TOY_CALC_BIN_SHA" "$TOY_NOTES_BIN_SHA" "$TOY_OUT" "$RUN_DIR/work" "$SYNC_TIMEOUT_SECS" \
   "$SU_V1_BUNDLE" "$SU_V2_GOOD_ARCHIVE" "$SU_V2_CRASH_ARCHIVE" "$SU_V2_HANG_ARCHIVE" "$SU_V2_SCAM_ARCHIVE" \
-  "$APP_STORE_BIN" "$ANVIL_RPC_URL" "$ANVIL_WALLET_ADDR" <<'PY'
+  "$APP_STORE_BIN" "$ANVIL_RPC_URL" "$ANVIL_WALLET_ADDR" \
+  "$WASM_WEB_ARCHIVE" "$WASM_WEB_V2_ARCHIVE" <<'PY'
 import json, sys
 spec = {
     "ant_bin": sys.argv[2],
@@ -649,12 +719,14 @@ spec = {
     "app_store_bin": sys.argv[25],
     "anvil_rpc_url": sys.argv[26],
     "anvil_wallet_addr": sys.argv[27],
+    "wasm_web_archive_path": sys.argv[28],
+    "wasm_web_v2_archive_path": sys.argv[29],
 }
 with open(sys.argv[1], "w", encoding="utf-8") as f:
     json.dump(spec, f, indent=2)
 PY
 
-echo "Running x0x_app_store.devnet_runner (Phase 1: online 4b/5b/6a/6b/7b/8b proofs)..."
+echo "Running x0x_app_store.devnet_runner (Phase 1: online 4b/5b/6a/6b/7b/8b/11d proofs)..."
 if ! python3 "$HELPERS" run-runner "$DEVNET_RUNNER" "$SPEC_FILE" "$REPORT_FILE" "$DEVNET_MANIFEST"; then
   PROOF_EXIT=1
   echo "ERROR: devnet_runner Phase 1 failed (see $REPORT_FILE)" >&2
@@ -687,11 +759,70 @@ if ! python3 "$HELPERS" redact-file "$REPORT_FILE" "$REPORT_FILE" \
   exit 1
 fi
 
-# Step 6: Verify every Slice 7b (and carried-over Slice 4b/5b/6a/6b) assertion in runner-report.json.
+# Step 6: Verify every Slice 7b/8b/11d (and carried-over Slice 4b/5b/6a/6b) assertion in runner-report.json.
 # The installed toy is NEVER executed unsandboxed here.
 if ! python3 "$HELPERS" verify-report "$REPORT_FILE"; then
   PROOF_EXIT=1
-  echo "ERROR: Slice 7b runner-report.json verification failed" >&2
+  echo "ERROR: runner-report.json core verification failed" >&2
+  exit 1
+fi
+if ! python3 - "$REPORT_FILE" "$(uname -s)" <<'PY'
+import json, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as rf:
+    rep = json.load(rf)
+host_os = sys.argv[2]
+
+required = (
+    "wasm_web_published_and_discovered_ok",
+    "wasm_web_auto_apply_off",
+    "wasm_web_downloaded_verified_installed_ok",
+    "wasm_web_disclosure_and_gate_ok",
+    "wasm_web_serve_helper_origin_and_headers_ok",
+    "wasm_web_host_selftest_and_v2_isolation_ok",
+    "wasm_web_crash_reload_and_reset_ok",
+    "wasm_web_zero_leak_teardown_ok",
+)
+failed = [k for k in required if rep.get(k) is not True]
+if failed:
+    print(
+        f"runner-report.json failed Slice 11d wasm-web assertions: {', '.join(failed)} "
+        f"(error={rep.get('error')!r})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+host_status = rep.get("wasm_web_host_status", "")
+renderer_crash_ok = rep.get("wasm_web_renderer_crash_ok")
+if host_os == "Darwin" and host_status != "wkwebview-verified":
+    print(
+        "runner-report.json failed Slice 11d macOS proof honesty check: "
+        f"expected wasm_web_host_status=='wkwebview-verified' on Darwin, got {host_status!r} "
+        f"(skipped hosts never count as PASS; error={rep.get('error')!r})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+if host_status == "wkwebview-verified" and renderer_crash_ok is not True:
+    print(
+        "runner-report.json failed Slice 11d renderer-crash proof honesty check: "
+        "wasm_web_host_status=='wkwebview-verified' requires wasm_web_renderer_crash_ok==true "
+        f"(got {renderer_crash_ok!r}; error={rep.get('error')!r})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+print(
+    "PASS: Slice 11d wasm-web E2E verified "
+    f"(ant_id_v1={rep.get('wasm_web_ant_id_v1', '')[:12]}..., "
+    f"ant_id_v2={rep.get('wasm_web_ant_id_v2', '')[:12]}..., "
+    f"persisted_port={rep.get('wasm_web_persisted_port', 0)}, "
+    f"host_status={host_status}, "
+    f"renderer_crash_ok={renderer_crash_ok})"
+)
+PY
+then
+  PROOF_EXIT=1
+  echo "ERROR: Slice 11d wasm-web runner-report.json verification failed" >&2
   exit 1
 fi
 
@@ -726,6 +857,8 @@ cat > "$EVIDENCE_BASE/summary.json" <<JSON
   "upgrade_probe_binary_sha256": "$UPGRADE_PROBE_BIN_SHA",
   "devnet_runner_binary_sha256": "$DEVNET_RUNNER_SHA",
   "app_store_binary_sha256": "$APP_STORE_BIN_SHA",
+  "wasm_web_archive_sha256": "$WASM_WEB_ARCHIVE_SHA",
+  "wasm_web_v2_archive_sha256": "$WASM_WEB_V2_ARCHIVE_SHA",
   "runner_refused_without_opt_in": true,
   "consumer_joined_store_verified": true,
   "cross_writer_refused_http_403": true,
@@ -768,6 +901,16 @@ cat > "$EVIDENCE_BASE/summary.json" <<JSON
   "s8b_payout_change_warn_block_and_ack_ok": true,
   "s8b_negative_controls_ok": true,
   "s8b_shipped_passive_and_env_stripped_ok": true,
+  "wasm_web_published_and_discovered_ok": true,
+  "wasm_web_auto_apply_off": true,
+  "wasm_web_downloaded_verified_installed_ok": true,
+  "wasm_web_disclosure_and_gate_ok": true,
+  "wasm_web_serve_helper_origin_and_headers_ok": true,
+  "wasm_web_host_selftest_and_v2_isolation_ok": true,
+  "wasm_web_host_status": "wkwebview-verified",
+  "wasm_web_renderer_crash_ok": true,
+  "wasm_web_crash_reload_and_reset_ok": true,
+  "wasm_web_zero_leak_teardown_ok": true,
   "ui_picture_captured": $UI_PICTURE_CAPTURED,
   "runner_report": "runner-report.json",
   "teardown_report": "teardown.json"

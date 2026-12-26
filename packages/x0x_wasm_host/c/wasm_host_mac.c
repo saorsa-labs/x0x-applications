@@ -82,6 +82,12 @@ struct x0x_block_descriptor_1 {
     unsigned long size;
 };
 
+struct x0x_block_descriptor_cd {
+    struct x0x_block_descriptor_1 base;
+    void (*copy_helper)(void *dst, const void *src);
+    void (*dispose_helper)(void *src);
+};
+
 struct x0x_block_header {
     void *isa;
     int flags;
@@ -90,8 +96,9 @@ struct x0x_block_header {
     struct x0x_block_descriptor_1 *descriptor;
 };
 
-/* Apple Block flag for static global blocks (_Block_copy/_Block_release no-op) */
-#define X0X_BLOCK_IS_GLOBAL (1 << 28)
+/* Apple Block flags */
+#define X0X_BLOCK_HAS_COPY_DISPOSE (1 << 25)
+#define X0X_BLOCK_IS_GLOBAL        (1 << 28)
 
 typedef void (*x0x_block_void_fn)(void *block);
 typedef void (*x0x_block_bool_fn)(void *block, signed char val);
@@ -167,6 +174,16 @@ static inline id msg_id_bytes(id obj, SEL s, const unsigned char *b)
     return ((id (*)(id, SEL, const unsigned char *))objc_msgSend)(obj, s, b);
 }
 
+static inline id msg_id_double(id obj, SEL s, double v)
+{
+    return ((id (*)(id, SEL, double))objc_msgSend)(obj, s, v);
+}
+
+static inline signed char msg_bool_id_id(id obj, SEL s, id a, id b)
+{
+    return ((signed char (*)(id, SEL, id, id))objc_msgSend)(obj, s, a, b);
+}
+
 static inline void msg_void(id obj, SEL s)
 {
     ((void (*)(id, SEL))objc_msgSend)(obj, s);
@@ -210,6 +227,11 @@ static inline signed char msg_bool_sel(id obj, SEL s, SEL arg)
 static inline signed char msg_bool_long(id obj, SEL s, long v)
 {
     return ((signed char (*)(id, SEL, long))objc_msgSend)(obj, s, v);
+}
+
+static inline int msg_int(id obj, SEL s)
+{
+    return ((int (*)(id, SEL))objc_msgSend)(obj, s);
 }
 
 static inline long msg_long(id obj, SEL s)
@@ -508,6 +530,7 @@ typedef struct {
     int renderer_crashed;
     int store_id_match;
     int load_finished;
+    int initial_load_succeeded;
     int load_failed;
     char load_err[192];
 
@@ -796,8 +819,16 @@ static void finalize_self_test(X0xHostContext *ctx)
         ? "webkit"
         : (ctx->media_delegate_via_hook ? "native_hook" : "none");
     int cam_ok = ctx->allow_camera ? 1 : ((ctx->camera_denied && cam_delegate_denied) ? 1 : 0);
-    int display_native_unavailable = (strcmp(ctx->display_err, "Unavailable") == 0
-                                      && strcmp(ctx->display_iframe_err, "Unavailable") == 0) ? 1 : 0;
+    int headless_media_absent_ok = (ctx->secure_context == 1
+                                    && ctx->display_native_deny == 1
+                                    && strcmp(ctx->camera_err, "Unavailable") == 0) ? 1 : 0;
+    int display_main_ok = (strcmp(ctx->display_err, "Unavailable") == 0
+                           || (headless_media_absent_ok
+                               && strcmp(ctx->display_err, "UnavailableHeadless") == 0)) ? 1 : 0;
+    int display_iframe_ok = (strcmp(ctx->display_iframe_err, "Unavailable") == 0
+                             || (headless_media_absent_ok
+                                 && strcmp(ctx->display_iframe_err, "UnavailableHeadless") == 0)) ? 1 : 0;
+    int display_native_unavailable = (display_main_ok && display_iframe_ok) ? 1 : 0;
     int socks_hits_val = atomic_load_explicit(&ctx->socks_hits, memory_order_relaxed);
 
     int all_ok = (!ctx->timed_out
@@ -1176,7 +1207,15 @@ static void run_current_stage_eval(void *arg)
             "}catch(e){window.__x0xMediaResult.camDone=true;window.__x0xMediaResult.camDenied=1;window.__x0xMediaResult.camErr=String(e&&e.name?e.name:e);}"
             "}"
             "setTimeout(function(){"
-            "if(!navigator.mediaDevices||typeof navigator.mediaDevices.getDisplayMedia!=='function'){"
+            "if(!navigator.mediaDevices){"
+            "if(window.isSecureContext===true){"
+            "window.__x0xMediaResult.dispDone=true;window.__x0xMediaResult.dispDenied=1;window.__x0xMediaResult.dispErr='UnavailableHeadless';"
+            "}else{"
+            "window.__x0xMediaResult.dispDone=true;window.__x0xMediaResult.dispDenied=0;window.__x0xMediaResult.dispErr='InsecureContext';"
+            "}"
+            "}else if(typeof navigator.mediaDevices.getUserMedia!=='function'){"
+            "window.__x0xMediaResult.dispDone=true;window.__x0xMediaResult.dispDenied=0;window.__x0xMediaResult.dispErr='NoGetUserMedia';"
+            "}else if(typeof navigator.mediaDevices.getDisplayMedia!=='function'){"
             "window.__x0xMediaResult.dispDone=true;window.__x0xMediaResult.dispDenied=1;window.__x0xMediaResult.dispErr='Unavailable';"
             "}else{"
             "try{navigator.mediaDevices.getDisplayMedia({video:true}).then("
@@ -1191,7 +1230,15 @@ static void run_current_stage_eval(void *arg)
             "var imd=iw&&iw.navigator&&iw.navigator.mediaDevices;"
             "if(!iw){"
             "window.__x0xMediaResult.ifrDone=true;window.__x0xMediaResult.ifrDenied=0;window.__x0xMediaResult.ifrErr='NoIframeWin';"
-            "}else if(!imd||typeof imd.getDisplayMedia!=='function'){"
+            "}else if(!imd){"
+            "if(iw.isSecureContext===true){"
+            "window.__x0xMediaResult.ifrDone=true;window.__x0xMediaResult.ifrDenied=1;window.__x0xMediaResult.ifrErr='UnavailableHeadless';"
+            "}else{"
+            "window.__x0xMediaResult.ifrDone=true;window.__x0xMediaResult.ifrDenied=0;window.__x0xMediaResult.ifrErr='InsecureContext';"
+            "}"
+            "}else if(typeof imd.getUserMedia!=='function'){"
+            "window.__x0xMediaResult.ifrDone=true;window.__x0xMediaResult.ifrDenied=0;window.__x0xMediaResult.ifrErr='NoGetUserMedia';"
+            "}else if(typeof imd.getDisplayMedia!=='function'){"
             "window.__x0xMediaResult.ifrDone=true;window.__x0xMediaResult.ifrDenied=1;window.__x0xMediaResult.ifrErr='Unavailable';"
             "}else{"
             "imd.getDisplayMedia({video:true}).then("
@@ -1420,11 +1467,43 @@ static void nav_did_finish(id self, SEL _cmd, id webView, id navigation)
 
     ctx->load_finished = 1;
     ctx->allow_about_blank = 0;
+    if (!ctx->self_test && !ctx->initial_load_succeeded) {
+        ctx->initial_load_succeeded = 1;
+        fprintf(stdout, "WASM_HOST_LOADED uuid=%s origin=%s\n", ctx->uuid_str, ctx->origin);
+        fflush(stdout);
+        if (webView) {
+            SEL sel_wpid = sel_registerName("_webProcessIdentifier");
+            if (msg_bool_sel(webView, sel_registerName("respondsToSelector:"), sel_wpid)) {
+                int wpid = msg_int(webView, sel_wpid);
+                if (wpid > 0 && wpid != (int)getpid()) {
+                    fprintf(stdout, "WASM_HOST_WEB_PID pid=%d\n", wpid);
+                    fflush(stdout);
+                }
+            }
+        }
+    }
     if (ctx->self_test && ctx->stage == ST_WAIT_LOAD) {
         ctx->stage = ST_POLL_WASM;
         ctx->poll_count = 0;
         schedule_next_eval(ctx, 20);
     }
+}
+
+static int is_nav_policy_cancel_error(id error)
+{
+    if (!error) {
+        return 0;
+    }
+    id dom_ns = msg_id(error, sel_registerName("domain"));
+    const char *dom = nsstring_utf8(dom_ns);
+    long code = msg_long(error, sel_registerName("code"));
+    if (dom && strcmp(dom, "NSURLErrorDomain") == 0 && code == -999L) {
+        return 1;
+    }
+    if (dom && strcmp(dom, "WebKitErrorDomain") == 0 && code == 102L) {
+        return 1;
+    }
+    return 0;
 }
 
 static void nav_did_fail(id self, SEL _cmd, id webView, id navigation, id error)
@@ -1438,17 +1517,34 @@ static void nav_did_fail(id self, SEL _cmd, id webView, id navigation, id error)
     if (!ctx || ctx->stopping) {
         return;
     }
-    /* Ignore cancellation errors raised when our own policy cancels an external nav! */
-    if (ctx->self_test && ctx->stage >= ST_POPUP_AND_EXT_NAV) {
-        return;
-    }
-    if (!ctx->load_finished) {
-        ctx->load_failed = 1;
-        format_nserror(error, "nav", ctx->load_err, sizeof(ctx->load_err));
-        if (ctx->self_test) {
+    if (ctx->self_test) {
+        /* Ignore cancellation errors raised when our own policy cancels an external nav! */
+        if (ctx->stage >= ST_POPUP_AND_EXT_NAV) {
+            return;
+        }
+        if (!ctx->load_finished) {
+            ctx->load_failed = 1;
+            format_nserror(error, "nav", ctx->load_err, sizeof(ctx->load_err));
             finalize_self_test(ctx);
         }
+        return;
     }
+
+    /* Normal mode:
+     * - Before initial load succeeds, ANY provisional or committed navigation error
+     *   (including -1003, -1004, -999) fails closed and stops the runloop with
+     *   X0X_WASM_ERR_LOAD_FAILED.
+     * - After initial load succeeded, ignore NSURLErrorCancelled (-999) and
+     *   WebKitErrorFrameLoadInterruptedByPolicyChange (102) raised when our own
+     *   navigation policy blocks an off-origin click or download. */
+    if (ctx->initial_load_succeeded && is_nav_policy_cancel_error(error)) {
+        return;
+    }
+    ctx->load_failed = 1;
+    format_nserror(error, "nav", ctx->load_err, sizeof(ctx->load_err));
+    snprintf(ctx->report, sizeof(ctx->report), "%s", ctx->load_err);
+    ctx->return_code = X0X_WASM_ERR_LOAD_FAILED;
+    stop_app_on_main(ctx);
 }
 
 static void nav_process_terminated(id self, SEL _cmd, id webView)
@@ -2072,7 +2168,7 @@ static void *socks_proxy_main(void *arg)
                     if (!c->c_eof && c->c2u_len < X0X_SOCKS_BUF_CAP) {
                         ev |= POLLIN;
                     }
-                    if (c->u2c_off < c->u2c_len) {
+                    if (c->c_out_off == c->c_out_len && c->u2c_off < c->u2c_len) {
                         ev |= POLLOUT;
                     }
                 }
@@ -2191,7 +2287,7 @@ static void *socks_proxy_main(void *arg)
                     }
                 }
                 if (c->state == SOCKS_GREET || c->state == SOCKS_AUTH || c->state == SOCKS_REQ) {
-                    if (rev & (POLLIN | POLLHUP)) {
+                    if (c->c_out_off == c->c_out_len && (rev & (POLLIN | POLLHUP))) {
                         size_t space = sizeof(c->c_in) - c->c_in_len;
                         if (space == 0u) {
                             socks_conn_close(c);
@@ -2207,7 +2303,9 @@ static void *socks_proxy_main(void *arg)
                         }
                     }
                 } else if (c->state == SOCKS_RELAY) {
-                    if ((rev & POLLOUT) && c->u2c_off < c->u2c_len) {
+                    /* Strict ordering guard: never interleave upstream u2c bytes with a
+                     * partially written SOCKS5 reply still draining from c_out. */
+                    if ((rev & POLLOUT) && c->c_out_off == c->c_out_len && c->u2c_off < c->u2c_len) {
                         ssize_t w = write(c->cfd, c->u2c + c->u2c_off, c->u2c_len - c->u2c_off);
                         if (w > 0) {
                             c->u2c_off += (size_t)w;
@@ -2960,4 +3058,422 @@ cleanup:
     }
     write_buf(ctx.report, report_ptr, report_len, report_written_ptr, report_written_len);
     return ctx.return_code;
+}
+
+/* ========================================================================= */
+/* Public ABI: Remove isolated per-ant_id WKWebsiteDataStore (macOS 14+)     */
+/* ========================================================================= */
+
+static pthread_mutex_t g_reset_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_reset_cb_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_reset_cb_cond = PTHREAD_COND_INITIALIZER;
+static uint64_t g_reset_next_gen = 0u;
+static uint64_t g_reset_active_gen = 0u;
+
+typedef struct {
+    uint64_t generation;
+    uint8_t uuid_bytes[16];
+    int refcount;
+    int cancelled;
+    int done;
+    int dispatch_failed;
+    int has_error;
+    long err_code;
+    char err_domain[96];
+    char err_desc[192];
+    void *stack_block_isa;
+} X0xResetRequest;
+
+typedef struct {
+    struct x0x_block_header hdr;
+    X0xResetRequest *req;
+} X0xResetCompletionBlock;
+
+static void reset_req_retain(X0xResetRequest *req)
+{
+    if (!req) {
+        return;
+    }
+    pthread_mutex_lock(&g_reset_cb_mu);
+    req->refcount++;
+    pthread_mutex_unlock(&g_reset_cb_mu);
+}
+
+static void reset_req_release(X0xResetRequest *req)
+{
+    if (!req) {
+        return;
+    }
+    int should_free = 0;
+    pthread_mutex_lock(&g_reset_cb_mu);
+    req->refcount--;
+    if (req->refcount <= 0) {
+        should_free = 1;
+    }
+    pthread_mutex_unlock(&g_reset_cb_mu);
+    if (should_free) {
+        free(req);
+    }
+}
+
+static void reset_block_copy_helper(void *dst, const void *src)
+{
+    const X0xResetCompletionBlock *src_blk = (const X0xResetCompletionBlock *)src;
+    X0xResetCompletionBlock *dst_blk = (X0xResetCompletionBlock *)dst;
+    dst_blk->req = src_blk->req;
+    if (dst_blk->req != NULL) {
+        reset_req_retain(dst_blk->req);
+    }
+}
+
+static void reset_block_dispose_helper(void *src)
+{
+    X0xResetCompletionBlock *blk = (X0xResetCompletionBlock *)src;
+    if (blk->req != NULL) {
+        reset_req_release(blk->req);
+        blk->req = NULL;
+    }
+}
+
+static struct x0x_block_descriptor_cd g_reset_block_desc = {
+    { 0UL, sizeof(X0xResetCompletionBlock) },
+    reset_block_copy_helper,
+    reset_block_dispose_helper
+};
+
+static void reset_store_completion(void *block, id error)
+{
+    X0xResetCompletionBlock *blk = (X0xResetCompletionBlock *)block;
+    X0xResetRequest *req = blk ? blk->req : NULL;
+    if (!req) {
+        return;
+    }
+    pthread_mutex_lock(&g_reset_cb_mu);
+    if (!req->cancelled && !req->done && req->generation == g_reset_active_gen) {
+        if (error != NULL) {
+            req->has_error = 1;
+            req->err_code = msg_long(error, sel_registerName("code"));
+            id dom_ns = msg_id(error, sel_registerName("domain"));
+            const char *dom = nsstring_utf8(dom_ns);
+            id desc_ns = msg_id(error, sel_registerName("localizedDescription"));
+            const char *desc = nsstring_utf8(desc_ns);
+            snprintf(req->err_domain, sizeof(req->err_domain), "%s", dom ? dom : "unknown");
+            snprintf(req->err_desc, sizeof(req->err_desc), "%s", desc ? desc : "none");
+        }
+        req->done = 1;
+        pthread_cond_broadcast(&g_reset_cb_cond);
+    }
+    pthread_mutex_unlock(&g_reset_cb_mu);
+}
+
+static void reset_store_invoke_on_main(void *arg)
+{
+    X0xResetRequest *req = (X0xResetRequest *)arg;
+    if (!req) {
+        return;
+    }
+
+    pthread_mutex_lock(&g_reset_cb_mu);
+    int skip = (req->cancelled || req->generation != g_reset_active_gen) ? 1 : 0;
+    pthread_mutex_unlock(&g_reset_cb_mu);
+    if (skip) {
+        reset_req_release(req);
+        return;
+    }
+
+    void *pool = objc_autoreleasePoolPush();
+
+    Class cls_uuid = objc_getClass("NSUUID");
+    Class cls_ds = objc_getClass("WKWebsiteDataStore");
+    /* Apple WebKit's class method +[WKWebsiteDataStore removeDataStoreForIdentifier:completionHandler:]
+     * dispatches its completion onto WTF::RunLoop::main() from com.apple.WebKit.WebsiteDataStoreIO
+     * without first calling InitializeWebKit2(). Constructing and releasing a transient
+     * WKWebViewConfiguration once ensures WTF::RunLoop::initializeMain() has run before
+     * invoking the class method, without touching defaultDataStore or creating any disk state. */
+    Class cls_cfg = objc_getClass("WKWebViewConfiguration");
+    if (cls_cfg) {
+        id init_cfg = msg_id(msg_id((id)cls_cfg, sel_registerName("alloc")), sel_registerName("init"));
+        if (init_cfg) {
+            msg_void(init_cfg, sel_registerName("release"));
+        }
+    }
+    id nsuuid = cls_uuid
+        ? msg_id_bytes(msg_id((id)cls_uuid, sel_registerName("alloc")), sel_registerName("initWithUUIDBytes:"), req->uuid_bytes)
+        : NULL;
+    if (!cls_ds || !nsuuid) {
+        if (nsuuid) {
+            msg_void(nsuuid, sel_registerName("release"));
+        }
+        pthread_mutex_lock(&g_reset_cb_mu);
+        if (!req->cancelled && req->generation == g_reset_active_gen) {
+            req->dispatch_failed = 1;
+            req->done = 1;
+            pthread_cond_broadcast(&g_reset_cb_cond);
+        }
+        pthread_mutex_unlock(&g_reset_cb_mu);
+        objc_autoreleasePoolPop(pool);
+        reset_req_release(req);
+        return;
+    }
+
+    pthread_mutex_lock(&g_reset_cb_mu);
+    skip = (req->cancelled || req->generation != g_reset_active_gen) ? 1 : 0;
+    pthread_mutex_unlock(&g_reset_cb_mu);
+    if (skip) {
+        msg_void(nsuuid, sel_registerName("release"));
+        objc_autoreleasePoolPop(pool);
+        reset_req_release(req);
+        return;
+    }
+
+    X0xResetCompletionBlock stack_blk;
+    stack_blk.hdr.isa = req->stack_block_isa;
+    stack_blk.hdr.flags = X0X_BLOCK_HAS_COPY_DISPOSE;
+    stack_blk.hdr.reserved = 0;
+    stack_blk.hdr.invoke = (void (*)(void *, ...))reset_store_completion;
+    stack_blk.hdr.descriptor = &g_reset_block_desc.base;
+    stack_blk.req = req;
+
+    msg_void_id_ptr(
+        (id)cls_ds,
+        sel_registerName("removeDataStoreForIdentifier:completionHandler:"),
+        nsuuid,
+        &stack_blk);
+    msg_void(nsuuid, sel_registerName("release"));
+    objc_autoreleasePoolPop(pool);
+    reset_req_release(req);
+}
+
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0u;
+    }
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+int32_t x0x_wasm_host_reset_store(
+    const uint8_t *ant_id_ptr, size_t ant_id_len,
+    uint8_t *diag_ptr, size_t diag_len,
+    uint64_t *diag_written_ptr, size_t diag_written_len)
+{
+    if (diag_written_ptr != NULL && diag_written_len >= 1u) {
+        diag_written_ptr[0] = 0u;
+    }
+
+    uint8_t uuid_bytes[16];
+    uint8_t uuid_str_buf[40];
+    uint64_t uuid_str_len = 0u;
+    if (x0x_wasm_host_derive_store_uuid(
+            ant_id_ptr, ant_id_len,
+            uuid_bytes, sizeof(uuid_bytes),
+            uuid_str_buf, sizeof(uuid_str_buf),
+            &uuid_str_len, 1u) != X0X_WASM_OK || uuid_str_len != 36u) {
+        write_buf("ant_id must be exactly 64 lowercase hex characters", diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        return X0X_WASM_ERR_INVALID_ARG;
+    }
+    uuid_str_buf[36] = '\0';
+
+    uint32_t maj = 0u, min = 0u, pat = 0u;
+    uint8_t probe_diag[256];
+    uint64_t probe_diag_len = 0u;
+    if (x0x_wasm_host_probe(
+            &maj, 1u, &min, 1u, &pat, 1u,
+            probe_diag, sizeof(probe_diag) - 1u, &probe_diag_len, 1u) != X0X_WASM_PROBE_SUPPORTED) {
+        probe_diag[probe_diag_len < sizeof(probe_diag) ? probe_diag_len : sizeof(probe_diag) - 1u] = '\0';
+        write_buf((const char *)probe_diag, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        return X0X_WASM_ERR_UNSUPPORTED;
+    }
+
+    Class cls_ds = objc_getClass("WKWebsiteDataStore");
+    Class ds_meta = cls_ds ? object_getClass((id)cls_ds) : NULL;
+    SEL sel_remove = sel_registerName("removeDataStoreForIdentifier:completionHandler:");
+    if (!ds_meta || !class_respondsToSelector(ds_meta, sel_remove)) {
+        write_buf(
+            "WKWebsiteDataStore does not support +removeDataStoreForIdentifier:completionHandler: on this macOS version",
+            diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        return X0X_WASM_ERR_UNSUPPORTED;
+    }
+
+    void *stack_block_isa = dlsym(RTLD_DEFAULT, "_NSConcreteStackBlock");
+    if (!stack_block_isa) {
+        write_buf("failed to resolve _NSConcreteStackBlock", diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        return X0X_WASM_ERR_INTERNAL;
+    }
+
+    pthread_mutex_lock(&g_reset_mu);
+
+    X0xResetRequest *req = (X0xResetRequest *)calloc(1u, sizeof(X0xResetRequest));
+    if (!req) {
+        pthread_mutex_unlock(&g_reset_mu);
+        write_buf("out of memory allocating reset store request", diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        return X0X_WASM_ERR_INTERNAL;
+    }
+    memcpy(req->uuid_bytes, uuid_bytes, sizeof(uuid_bytes));
+    req->stack_block_isa = stack_block_isa;
+
+    pthread_mutex_lock(&g_reset_cb_mu);
+    uint64_t gen = ++g_reset_next_gen;
+    if (gen == 0u) {
+        gen = ++g_reset_next_gen;
+    }
+    req->generation = gen;
+    req->refcount = 2; /* 1 for caller, 1 for reset_store_invoke_on_main */
+    g_reset_active_gen = gen;
+    pthread_mutex_unlock(&g_reset_cb_mu);
+
+    int completed = 0;
+    int dispatch_failed = 0;
+    int has_error = 0;
+    long err_code = 0L;
+    char err_domain[96];
+    char err_desc[192];
+    err_domain[0] = '\0';
+    err_desc[0] = '\0';
+
+    if (pthread_main_np() != 0) {
+        void *pool = objc_autoreleasePoolPush();
+        reset_store_invoke_on_main(req);
+
+        typedef int32_t (*x0x_cf_runloop_run_in_mode_fn)(
+            const void *mode, double seconds, unsigned char return_after_source_handled);
+        x0x_cf_runloop_run_in_mode_fn cf_run_in_mode = NULL;
+        void *cf_run_sym = dlsym(RTLD_DEFAULT, "CFRunLoopRunInMode");
+        if (cf_run_sym != NULL) {
+            memcpy(&cf_run_in_mode, &cf_run_sym, sizeof(cf_run_in_mode));
+        }
+        const void *cf_default_mode = NULL;
+        void *cf_mode_sym = dlsym(RTLD_DEFAULT, "kCFRunLoopDefaultMode");
+        if (cf_mode_sym != NULL) {
+            memcpy(&cf_default_mode, cf_mode_sym, sizeof(cf_default_mode));
+        }
+
+        Class cls_rl = NULL;
+        Class cls_date = NULL;
+        id rl = NULL;
+        id rl_mode = NULL;
+        if (!cf_run_in_mode || !cf_default_mode) {
+            cls_rl = objc_getClass("NSRunLoop");
+            cls_date = objc_getClass("NSDate");
+            rl = cls_rl ? msg_id((id)cls_rl, sel_registerName("currentRunLoop")) : NULL;
+            void *mode_sym = dlsym(RTLD_DEFAULT, "NSDefaultRunLoopMode");
+            if (mode_sym != NULL) {
+                rl_mode = *(id *)mode_sym;
+            }
+            if (!rl_mode) {
+                rl_mode = nsstring_from_cstr("kCFRunLoopDefaultMode");
+            }
+        }
+
+        uint64_t deadline_ms = monotonic_ms() + 5000u;
+        for (;;) {
+            pthread_mutex_lock(&g_reset_cb_mu);
+            completed = req->done;
+            pthread_mutex_unlock(&g_reset_cb_mu);
+            if (completed) {
+                break;
+            }
+            if (monotonic_ms() >= deadline_ms) {
+                break;
+            }
+            if (cf_run_in_mode != NULL && cf_default_mode != NULL) {
+                void *iter_pool = objc_autoreleasePoolPush();
+                int32_t rl_res = cf_run_in_mode(cf_default_mode, 0.05, 1u);
+                objc_autoreleasePoolPop(iter_pool);
+                /* 1 = kCFRunLoopRunFinished, 2 = kCFRunLoopRunStopped */
+                if (rl_res == 1 || rl_res == 2) {
+                    pthread_mutex_lock(&g_reset_cb_mu);
+                    completed = req->done;
+                    pthread_mutex_unlock(&g_reset_cb_mu);
+                    if (completed || monotonic_ms() >= deadline_ms) {
+                        break;
+                    }
+                    struct timespec slp = { 0, 10000000L };
+                    nanosleep(&slp, NULL);
+                }
+            } else if (rl && cls_date && rl_mode) {
+                void *iter_pool = objc_autoreleasePoolPush();
+                id limit = msg_id_double((id)cls_date, sel_registerName("dateWithTimeIntervalSinceNow:"), 0.05);
+                if (limit) {
+                    (void)msg_bool_id_id(rl, sel_registerName("runMode:beforeDate:"), rl_mode, limit);
+                }
+                objc_autoreleasePoolPop(iter_pool);
+            } else {
+                struct timespec slp = { 0, 10000000L };
+                nanosleep(&slp, NULL);
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+    } else {
+        dispatch_async_f(dispatch_get_main_queue(), req, reset_store_invoke_on_main);
+
+        uint64_t deadline_ms = monotonic_ms() + 5000u;
+        pthread_mutex_lock(&g_reset_cb_mu);
+        while (!req->done) {
+            uint64_t now_ms = monotonic_ms();
+            if (now_ms >= deadline_ms) {
+                break;
+            }
+            uint64_t rem_ms = deadline_ms - now_ms;
+            struct timespec rel;
+            rel.tv_sec = (time_t)(rem_ms / 1000u);
+            rel.tv_nsec = (long)((rem_ms % 1000u) * 1000000u);
+            int wait_rc = pthread_cond_timedwait_relative_np(&g_reset_cb_cond, &g_reset_cb_mu, &rel);
+            if (wait_rc == ETIMEDOUT || wait_rc != 0) {
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_reset_cb_mu);
+    }
+
+    pthread_mutex_lock(&g_reset_cb_mu);
+    completed = req->done;
+    if (!completed) {
+        req->cancelled = 1;
+    }
+    if (g_reset_active_gen == gen) {
+        g_reset_active_gen = 0u;
+    }
+    dispatch_failed = req->dispatch_failed;
+    has_error = req->has_error;
+    err_code = req->err_code;
+    snprintf(err_domain, sizeof(err_domain), "%s", req->err_domain);
+    snprintf(err_desc, sizeof(err_desc), "%s", req->err_desc);
+    pthread_mutex_unlock(&g_reset_cb_mu);
+
+    reset_req_release(req);
+    req = NULL;
+
+    pthread_mutex_unlock(&g_reset_mu);
+
+    char msg[384];
+    if (!completed) {
+        snprintf(msg, sizeof(msg), "timed out waiting for WKWebsiteDataStore removal (%s)", (const char *)uuid_str_buf);
+        write_buf(msg, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        return X0X_WASM_ERR_TIMEOUT;
+    }
+    if (dispatch_failed) {
+        snprintf(msg, sizeof(msg), "failed to construct NSUUID for WKWebsiteDataStore removal (%s)", (const char *)uuid_str_buf);
+        write_buf(msg, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+        return X0X_WASM_ERR_STORE_FAILED;
+    }
+    if (has_error) {
+        /* Removing a store that has not been materialized on disk yet may return a benign
+         * not-found error on some macOS releases; treat missing store as cleanly cleared. */
+        int is_not_found = (strcmp(err_domain, "NSCocoaErrorDomain") == 0 && err_code == 4L)
+            || (strcmp(err_domain, "NSPOSIXErrorDomain") == 0 && err_code == 2L);
+        if (!is_not_found) {
+            snprintf(
+                msg, sizeof(msg),
+                "failed to clear WKWebsiteDataStore %s: %s:%ld:%s",
+                (const char *)uuid_str_buf, err_domain, err_code, err_desc);
+            write_buf(msg, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+            return X0X_WASM_ERR_STORE_FAILED;
+        }
+    }
+
+    snprintf(msg, sizeof(msg), "cleared WKWebsiteDataStore %s", (const char *)uuid_str_buf);
+    write_buf(msg, diag_ptr, diag_len, diag_written_ptr, diag_written_len);
+    return X0X_WASM_OK;
 }
