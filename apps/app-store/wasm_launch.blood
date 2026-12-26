@@ -1,7 +1,7 @@
 /// Parent-side v1.1 `wasm-web` launch orchestrator (Slice 11d).
 ///
 /// Responsibilities:
-/// - Probes native WebView host capabilities via `x0x_wasm_host.probe()`.
+/// - Probes native WebView host capabilities via the isolated `--wasm-host-helper --probe` subprocess.
 /// - Persists per-`ant_id` loopback ports immutably in `<data_dir>/app-store/wasm-ports.json`.
 /// - Builds honest pre-launch disclosures from archive-bound verified bundles (never trusting
 ///   unverified on-disk files).
@@ -27,8 +27,12 @@ const SERVER_READY_TIMEOUT_MS: u64 = 5_000
 const POLL_SLICE_NS: u64 = 40_000_000u64 // 40 ms
 const SERVER_GRACEFUL_SHUTDOWN_MS: u64 = 1_500
 const HOST_GRACEFUL_SHUTDOWN_MS: u64 = 1_000
+const HOST_PROBE_TIMEOUT_MS: u64 = 5_000u64
+const HOST_RESET_TIMEOUT_MS: u64 = 10_000u64
 const MAX_DIAG_STDERR_BYTES: u64 = 4_096
 const MAX_HOST_STDOUT_LINE_BYTES: u64 = 4_096
+const MAX_ONESHOT_STDOUT_BYTES: u64 = 4_096u64
+const MAX_ONESHOT_STDERR_BYTES: u64 = 4_096u64
 
 @derive(Copy, Eq, Show)
 pub enum WasmHostMode {
@@ -141,16 +145,221 @@ pub fn host_os_from_std(os: std.os.Os) -> x0x_app_store.wasm_policy.HostOs {
     }
 }
 
-pub fn probe_host_facts(os: std.os.Os) -> WasmHostFacts needs { x0x_wasm_host.WasmHostFfi } {
-    let p = x0x_wasm_host.probe()
+priv struct HostHelperOneshotOutcome {
+    exit: Option<std.sys.Exit>
+    stdout: str
+    stderr: str
+    timed_out: bool
+    error: str
+}
+
+priv fn find_prefixed_line(text: str, prefix: str) -> Option<str> {
+    let n = text.len()
+    let start: u64 = 0u64
+    for i in 0u64..=n {
+        if i == n || text.byte(i) == '\n' {
+            let end = i
+            if end > start && text.byte(end - 1u64) == '\r' {
+                end -= 1u64
+            }
+            let line_v: view str = text[start..end]
+            let line = "$line_v"
+            if line.starts_with(prefix) {
+                return .Some(move line)
+            }
+            start = i + 1u64
+        }
+    }
+    .None
+}
+
+priv fn run_host_helper_oneshot(
+    os: std.os.Os,
+    host_helper_bin: str,
+    args: Vec<str>,
+    env_vars: Vec<(str, str)>,
+    timeout_ms: u64,
+) -> HostHelperOneshotOutcome needs { std.sys.Clock, std.sys.Process } {
+    if host_helper_bin.trim().is_empty() {
+        return HostHelperOneshotOutcome {
+            exit: .None
+            stdout: ""
+            stderr: ""
+            timed_out: false
+            error: "host helper binary path is empty"
+        }
+    }
+    let env_strings = env_pairs_to_strings(build_stripped_helper_env_from(os, env_vars))
+    let cmd = std.sys.Command {
+        program: host_helper_bin.clone()
+        args: args.clone()
+        cwd: ""
+        env: .Some(move env_strings)
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0u64
+        raw_win_args: .None
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+    let child = match try std.sys.spawn_io(cmd, spawn_opts) {
+        .Ok(c) => c
+        .Err(err) => return HostHelperOneshotOutcome {
+            exit: .None
+            stdout: ""
+            stderr: ""
+            timed_out: false
+            error: "failed to spawn --wasm-host-helper: ${std.text.show(err.kind)}"
+        }
+    }
+
+    let out_acc = std.bytes.Bytes.with_capacity(256u64)
+    let err_acc = std.bytes.Bytes.with_capacity(256u64)
+    let deadline_ns = std.sys.Clock.now() + (timeout_ms * 1_000_000u64)
+    let exit_opt: Option<std.sys.Exit> = .None
+    let timed_out = false
+    let wait_err = ""
+
+    loop {
+        let tmp_out = std.bytes.Bytes.new()
+        let n_out = try { child.read_stdout_within(mut tmp_out, 2_000_000u64)? } catch { _ => 0u64 }
+        if n_out > 0u64 {
+            append_bounded(mut out_acc, tmp_out.view_of(), MAX_ONESHOT_STDOUT_BYTES)
+        }
+        let tmp_err = std.bytes.Bytes.new()
+        let n_err = try { child.read_stderr_within(mut tmp_err, 2_000_000u64)? } catch { _ => 0u64 }
+        if n_err > 0u64 {
+            append_bounded(mut err_acc, tmp_err.view_of(), MAX_ONESHOT_STDERR_BYTES)
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            if (try child.try_wait()) is .Ok(.Some(ex)) {
+                exit_opt = .Some(ex)
+            } else {
+                timed_out = true
+            }
+            break
+        }
+        let rem_ns = deadline_ns - now
+        let slice_ns = std.num.min(rem_ns, POLL_SLICE_NS)
+        match try child.wait_within(slice_ns) {
+            .Ok(.Some(ex)) => {
+                exit_opt = .Some(ex)
+                break
+            }
+            .Ok(.None) => {}
+            .Err(err) => {
+                wait_err = "wait failed: ${std.text.show(err.kind)}"
+                break
+            }
+        }
+    }
+
+    match exit_opt {
+        .Some(ex) => {
+            let drain_iters: u64 = 0u64
+            while drain_iters < 16u64 {
+                let tmp_out = std.bytes.Bytes.new()
+                let n_out = try { child.read_stdout_within(mut tmp_out, 20_000_000u64)? } catch { _ => 0u64 }
+                if n_out > 0u64 {
+                    append_bounded(mut out_acc, tmp_out.view_of(), MAX_ONESHOT_STDOUT_BYTES)
+                }
+                let tmp_err = std.bytes.Bytes.new()
+                let n_err = try { child.read_stderr_within(mut tmp_err, 20_000_000u64)? } catch { _ => 0u64 }
+                if n_err > 0u64 {
+                    append_bounded(mut err_acc, tmp_err.view_of(), MAX_ONESHOT_STDERR_BYTES)
+                }
+                if n_out == 0u64 && n_err == 0u64 {
+                    break
+                }
+                drain_iters += 1u64
+            }
+            let _ = try (move child).close_exit()
+            HostHelperOneshotOutcome {
+                exit: .Some(ex)
+                stdout: std.sys.decode_utf8_lossy(out_acc.into_vec())
+                stderr: std.sys.decode_utf8_lossy(err_acc.into_vec())
+                timed_out: false
+                error: ""
+            }
+        }
+        .None => {
+            (move child).abort()
+            HostHelperOneshotOutcome {
+                exit: .None
+                stdout: std.sys.decode_utf8_lossy(out_acc.into_vec())
+                stderr: std.sys.decode_utf8_lossy(err_acc.into_vec())
+                timed_out
+                error: if timed_out {
+                    "timed out after ${timeout_ms} ms"
+                } else if !wait_err.is_empty() {
+                    move wait_err
+                } else {
+                    "helper terminated abnormally"
+                }
+            }
+        }
+    }
+}
+
+pub fn probe_host_facts_with_env(
+    os: std.os.Os,
+    host_helper_bin: str,
+    env_vars: Vec<(str, str)>,
+) -> WasmHostFacts needs { std.sys.Clock, std.sys.Process } {
     match os {
-        .MacOs => WasmHostFacts {
-            os: .MacOs
-            macos_major_version: p.macos_major
-            webview_runtime_present: p.supported
-            runtime_reason: move p.reason
-            windows_host_landed: false
-            macos_origin_probe: if p.supported { .Works } else { .NotProbed }
+        .MacOs => {
+            let res = run_host_helper_oneshot(
+                os,
+                host_helper_bin,
+                [x0x_app_store.wasm_host.HOST_HELPER_FLAG, "--probe"],
+                env_vars,
+                HOST_PROBE_TIMEOUT_MS,
+            )
+            if res.exit is .Some(.Code { code: 0u8 }) {
+                if find_prefixed_line(res.stdout.clone(), x0x_app_store.wasm_host.HOST_PROBE_PREFIX) is .Some(line) {
+                    if x0x_app_store.wasm_host.parse_host_probe_line(line) is .Some(p) {
+                        return WasmHostFacts {
+                            os: .MacOs
+                            macos_major_version: p.macos_major
+                            webview_runtime_present: p.supported
+                            runtime_reason: move p.reason
+                            windows_host_landed: false
+                            macos_origin_probe: if p.supported { .Works } else { .NotProbed }
+                        }
+                    }
+                }
+            }
+            let raw_detail = if !res.error.is_empty() {
+                res.error.clone()
+            } else {
+                let err_line = first_line_trimmed(res.stderr.clone())
+                if !err_line.is_empty() {
+                    err_line
+                } else {
+                    match res.exit {
+                        .Some(.Code { code: 0u8 }) => "malformed or missing WASM_HOST_PROBE output"
+                        .Some(.Code { code }) => "helper exited with code $code"
+                        .Some(.Signal { number }) => "helper terminated by signal $number"
+                        _ => "helper exited without status"
+                    }
+                }
+            }
+            let clean_detail = x0x_base.text.clean(raw_detail, 180u64)
+            WasmHostFacts {
+                os: .MacOs
+                macos_major_version: 0u32
+                webview_runtime_present: false
+                runtime_reason: "Failed to probe in-app macOS WebView host helper: $clean_detail"
+                windows_host_landed: false
+                macos_origin_probe: .NotProbed
+            }
         }
         .Windows => WasmHostFacts {
             os: .Windows
@@ -169,6 +378,13 @@ pub fn probe_host_facts(os: std.os.Os) -> WasmHostFacts needs { x0x_wasm_host.Wa
             macos_origin_probe: .NotProbed
         }
     }
+}
+
+pub fn probe_host_facts(
+    os: std.os.Os,
+    host_helper_bin: str,
+) -> WasmHostFacts needs { std.sys.Clock, std.sys.Process, std.sys.Env } {
+    probe_host_facts_with_env(os, host_helper_bin, std.sys.Env.vars())
 }
 
 // ============================================================================
@@ -774,6 +990,55 @@ pub fn build_stripped_helper_env(os: std.os.Os) -> Vec<(str, str)> needs { std.s
     move out
 }
 
+priv fn browser_env_allowlist(os: std.os.Os) -> Vec<str> {
+    let allowlist = helper_env_allowlist(os)
+    if os == .Linux {
+        allowlist.push("XAUTHORITY")
+        allowlist.push("XDG_CONFIG_HOME")
+        allowlist.push("XDG_SESSION_TYPE")
+    } else if os == .Windows {
+        allowlist.push("SYSTEMDRIVE")
+        allowlist.push("HOMEDRIVE")
+        allowlist.push("HOMEPATH")
+        allowlist.push("PROGRAMDATA")
+        allowlist.push("PROGRAMFILES")
+        allowlist.push("PROGRAMFILES(X86)")
+        allowlist.push("COMMONPROGRAMFILES")
+        allowlist.push("COMMONPROGRAMFILES(X86)")
+        allowlist.push("OS")
+        allowlist.push("NUMBER_OF_PROCESSORS")
+        allowlist.push("PROCESSOR_ARCHITECTURE")
+    }
+    move allowlist
+}
+
+/// Pure allowlist filter for the verified `.SystemBrowser` child process over an
+/// already-captured environment snapshot. Preserves desktop session variables needed by
+/// Linux/Windows browsers while NEVER forwarding `X0X_*`, `ANT_*`, API tokens, wallet
+/// keys, or arbitrary secret variables.
+pub fn build_stripped_browser_env_from(os: std.os.Os, env_vars: Vec<(str, str)>) -> Vec<(str, str)> {
+    let allowlist = browser_env_allowlist(os)
+    let out: Vec<(str, str)> = []
+    for key in allowlist {
+        for pair in env_vars {
+            let (ek, ev) = pair
+            let matched = if os == .Windows { ascii_upper_eq(ek, key) } else { ek == key }
+            if matched && !ev.is_empty() {
+                out.push((key.clone(), ev.clone()))
+                break
+            }
+        }
+    }
+    move out
+}
+
+/// Builds a strictly allowlisted environment for the verified `.SystemBrowser` child
+/// process. NEVER forwards `X0X_*`, `ANT_*`, API tokens, wallet keys, or arbitrary
+/// secret variables.
+pub fn build_stripped_browser_env(os: std.os.Os) -> Vec<(str, str)> needs { std.sys.Env } {
+    build_stripped_browser_env_from(os, std.sys.Env.vars())
+}
+
 priv fn env_pairs_to_strings(pairs: Vec<(str, str)>) -> Vec<str> {
     let out: Vec<str> = []
     for pair in pairs {
@@ -814,13 +1079,16 @@ pub fn build_host_helper_args(
 
 /// Resets isolated per-`ant_id` storage for a `wasm-web` app (never deleting the installed
 /// bundle or kept archive). On macOS 14+, wipes the isolated `WKWebsiteDataStore` via
-/// `x0x_wasm_host.reset_store`; on Linux/Windows/unsupported platforms, reports honestly
-/// that browser site data must be cleared in browser settings.
-pub fn reset_app_storage(
+/// the isolated `--wasm-host-helper --reset-store --ant-id <64-hex>` subprocess; on
+/// Linux/Windows/unsupported platforms, reports honestly that browser site data must be
+/// cleared in browser settings.
+pub fn reset_app_storage_with_env(
     app: x0x_app_store.catalog.AppListing,
     data_dir: str,
     os: std.os.Os,
-) -> WasmStorageResetResult needs { std.sys.Fs, x0x_wasm_host.WasmHostFfi } {
+    host_helper_bin: str,
+    env_vars: Vec<(str, str)>,
+) -> WasmStorageResetResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if !x0x_app_store.manifest.is_canonical_ant_id(app.ant_id) {
         return WasmStorageResetResult {
             cleared: false
@@ -837,29 +1105,88 @@ pub fn reset_app_storage(
         }
     }
 
-    match try x0x_wasm_host.reset_store(app.ant_id) {
-        .Ok(_) => WasmStorageResetResult {
-            cleared: true
-            summary: "Reset isolated in-app storage for ant_id ${x0x_app_store.catalog.short_ant_id(app.ant_id)} (system browser storage, if used separately, must be cleared in your browser)."
-        }
-        .Err(.Unsupported(_)) => WasmStorageResetResult {
+    if os != .MacOs {
+        return WasmStorageResetResult {
             cleared: false
             summary: "On this platform/browser path, site storage is managed by your browser. Clear site data for the app's *.localhost origin in your browser settings."
         }
-        .Err(other) => {
-            if os != .MacOs {
+    }
+
+    let res = run_host_helper_oneshot(
+        os,
+        host_helper_bin,
+        [x0x_app_store.wasm_host.HOST_HELPER_FLAG, "--reset-store", "--ant-id", app.ant_id.clone()],
+        env_vars,
+        HOST_RESET_TIMEOUT_MS,
+    )
+    let parsed_opt: Option<x0x_app_store.wasm_host.ParsedHostReset> = match find_prefixed_line(res.stdout.clone(), x0x_app_store.wasm_host.HOST_RESET_PREFIX) {
+        .Some(line) => x0x_app_store.wasm_host.parse_host_reset_line(line)
+        .None => .None
+    }
+    match parsed_opt {
+        .Some(parsed) => {
+            if (res.exit is .Some(.Code { code: 0u8 })) && parsed.ok {
+                WasmStorageResetResult {
+                    cleared: true
+                    summary: "Reset isolated in-app storage for ant_id ${x0x_app_store.catalog.short_ant_id(app.ant_id)} (system browser storage, if used separately, must be cleared in your browser)."
+                }
+            } else if parsed.unsupported {
                 WasmStorageResetResult {
                     cleared: false
                     summary: "On this platform/browser path, site storage is managed by your browser. Clear site data for the app's *.localhost origin in your browser settings."
                 }
             } else {
+                let raw_detail = if !parsed.message.is_empty() {
+                    parsed.message.clone()
+                } else if !res.error.is_empty() {
+                    res.error.clone()
+                } else {
+                    let err_line = first_line_trimmed(res.stderr.clone())
+                    if !err_line.is_empty() {
+                        err_line
+                    } else {
+                        "host helper reset failed"
+                    }
+                }
+                let clean_detail = x0x_base.text.clean(raw_detail, 180u64)
                 WasmStorageResetResult {
                     cleared: false
-                    summary: "Failed to reset isolated in-app storage: ${x0x_base.text.clean(std.text.show(other), 180)}"
+                    summary: "Failed to reset isolated in-app storage: $clean_detail"
                 }
             }
         }
+        .None => {
+            let raw_detail = if !res.error.is_empty() {
+                res.error.clone()
+            } else {
+                let err_line = first_line_trimmed(res.stderr.clone())
+                if !err_line.is_empty() {
+                    err_line
+                } else {
+                    match res.exit {
+                        .Some(.Code { code: 0u8 }) => "malformed or missing WASM_HOST_RESET output"
+                        .Some(.Code { code }) => "helper exited with code $code"
+                        .Some(.Signal { number }) => "helper terminated by signal $number"
+                        _ => "helper exited without status"
+                    }
+                }
+            }
+            let clean_detail = x0x_base.text.clean(raw_detail, 180u64)
+            WasmStorageResetResult {
+                cleared: false
+                summary: "Failed to reset isolated in-app storage: $clean_detail"
+            }
+        }
     }
+}
+
+pub fn reset_app_storage(
+    app: x0x_app_store.catalog.AppListing,
+    data_dir: str,
+    os: std.os.Os,
+    host_helper_bin: str,
+) -> WasmStorageResetResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    reset_app_storage_with_env(app, data_dir, os, host_helper_bin, std.sys.Env.vars())
 }
 
 /// Attempts to bring a running in-app WebView session window to the front on macOS (without
@@ -1144,7 +1471,7 @@ pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
         fail WasmLaunchError.HostStartFailed("host helper binary path is empty")
     }
 
-    let env_strings = env_pairs_to_strings(build_stripped_helper_env_from(os, stripped_env))
+    let env_strings = env_pairs_to_strings(build_stripped_helper_env_from(os, stripped_env.clone()))
 
     // 1. Spawn --wasm-serve-helper with archive-bound verification and stripped env.
     let srv_cmd = std.sys.Command {
@@ -1451,8 +1778,9 @@ pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
                     fail WasmLaunchError.BrowserLaunchFailed("failed to verify probed system browser: ${std.text.show(err)}")
                 }
             }
+            let browser_env_strings = env_pairs_to_strings(build_stripped_browser_env_from(os, stripped_env))
             let browser_cmd = x0x_app_store.wasm_browser.to_sys_command(browser_spec)
-            browser_cmd.env = .Some(env_strings)
+            browser_cmd.env = .Some(browser_env_strings)
             match try x0x_base.upgrade.spawn_detached(browser_cmd) {
                 .Ok(_) => {}
                 .Err(err) => {
@@ -1614,7 +1942,7 @@ pub fn execute_wasm_launch_with_host_facts_and_renderer_cb(
     on_running: (str, u64) -> (),
     on_renderer_pid: u64 -> (),
 ) -> WasmSessionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { WasmLaunchError } {
-    let env_vars = build_stripped_helper_env(os)
+    let env_vars = build_stripped_browser_env(os)
     execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
         app,
         live_mode,
@@ -1696,8 +2024,8 @@ pub fn execute_wasm_launch_with_env(
     env_vars: Vec<(str, str)>,
     should_abort: () -> bool,
     on_running: (str, u64) -> (),
-) -> WasmSessionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, x0x_wasm_host.WasmHostFfi } fails { WasmLaunchError } {
-    let host_facts = probe_host_facts(os)
+) -> WasmSessionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WasmLaunchError } {
+    let host_facts = probe_host_facts_with_env(os, host_helper_bin.clone(), env_vars.clone())
     execute_wasm_launch_with_host_facts_and_env(
         app,
         live_mode,
@@ -1738,8 +2066,8 @@ pub fn execute_wasm_launch_with_renderer_cb(
     should_abort: () -> bool,
     on_running: (str, u64) -> (),
     on_renderer_pid: u64 -> (),
-) -> WasmSessionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, x0x_wasm_host.WasmHostFfi } fails { WasmLaunchError } {
-    let host_facts = probe_host_facts(os)
+) -> WasmSessionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { WasmLaunchError } {
+    let host_facts = probe_host_facts(os, host_helper_bin.clone())
     execute_wasm_launch_with_host_facts_and_renderer_cb(
         app,
         live_mode,
@@ -1778,7 +2106,7 @@ pub fn execute_wasm_launch(
     host_helper_bin: str,
     should_abort: () -> bool,
     on_running: (str, u64) -> (),
-) -> WasmSessionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, x0x_wasm_host.WasmHostFfi } fails { WasmLaunchError } {
+) -> WasmSessionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { WasmLaunchError } {
     execute_wasm_launch_with_renderer_cb(
         app,
         live_mode,

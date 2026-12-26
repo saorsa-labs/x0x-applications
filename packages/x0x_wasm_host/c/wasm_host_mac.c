@@ -3336,16 +3336,34 @@ int32_t x0x_wasm_host_reset_store(
         void *pool = objc_autoreleasePoolPush();
         reset_store_invoke_on_main(req);
 
-        Class cls_rl = objc_getClass("NSRunLoop");
-        Class cls_date = objc_getClass("NSDate");
-        id rl = cls_rl ? msg_id((id)cls_rl, sel_registerName("currentRunLoop")) : NULL;
-        id rl_mode = NULL;
-        void *mode_sym = dlsym(RTLD_DEFAULT, "NSDefaultRunLoopMode");
-        if (mode_sym != NULL) {
-            rl_mode = *(id *)mode_sym;
+        typedef int32_t (*x0x_cf_runloop_run_in_mode_fn)(
+            const void *mode, double seconds, unsigned char return_after_source_handled);
+        x0x_cf_runloop_run_in_mode_fn cf_run_in_mode = NULL;
+        void *cf_run_sym = dlsym(RTLD_DEFAULT, "CFRunLoopRunInMode");
+        if (cf_run_sym != NULL) {
+            memcpy(&cf_run_in_mode, &cf_run_sym, sizeof(cf_run_in_mode));
         }
-        if (!rl_mode) {
-            rl_mode = nsstring_from_cstr("kCFRunLoopDefaultMode");
+        const void *cf_default_mode = NULL;
+        void *cf_mode_sym = dlsym(RTLD_DEFAULT, "kCFRunLoopDefaultMode");
+        if (cf_mode_sym != NULL) {
+            memcpy(&cf_default_mode, cf_mode_sym, sizeof(cf_default_mode));
+        }
+
+        Class cls_rl = NULL;
+        Class cls_date = NULL;
+        id rl = NULL;
+        id rl_mode = NULL;
+        if (!cf_run_in_mode || !cf_default_mode) {
+            cls_rl = objc_getClass("NSRunLoop");
+            cls_date = objc_getClass("NSDate");
+            rl = cls_rl ? msg_id((id)cls_rl, sel_registerName("currentRunLoop")) : NULL;
+            void *mode_sym = dlsym(RTLD_DEFAULT, "NSDefaultRunLoopMode");
+            if (mode_sym != NULL) {
+                rl_mode = *(id *)mode_sym;
+            }
+            if (!rl_mode) {
+                rl_mode = nsstring_from_cstr("kCFRunLoopDefaultMode");
+            }
         }
 
         uint64_t deadline_ms = monotonic_ms() + 5000u;
@@ -3359,9 +3377,24 @@ int32_t x0x_wasm_host_reset_store(
             if (monotonic_ms() >= deadline_ms) {
                 break;
             }
-            if (rl && cls_date && rl_mode) {
+            if (cf_run_in_mode != NULL && cf_default_mode != NULL) {
                 void *iter_pool = objc_autoreleasePoolPush();
-                id limit = msg_id_double((id)cls_date, sel_registerName("dateWithTimeIntervalSinceNow:"), 0.02);
+                int32_t rl_res = cf_run_in_mode(cf_default_mode, 0.05, 1u);
+                objc_autoreleasePoolPop(iter_pool);
+                /* 1 = kCFRunLoopRunFinished, 2 = kCFRunLoopRunStopped */
+                if (rl_res == 1 || rl_res == 2) {
+                    pthread_mutex_lock(&g_reset_cb_mu);
+                    completed = req->done;
+                    pthread_mutex_unlock(&g_reset_cb_mu);
+                    if (completed || monotonic_ms() >= deadline_ms) {
+                        break;
+                    }
+                    struct timespec slp = { 0, 10000000L };
+                    nanosleep(&slp, NULL);
+                }
+            } else if (rl && cls_date && rl_mode) {
+                void *iter_pool = objc_autoreleasePoolPush();
+                id limit = msg_id_double((id)cls_date, sel_registerName("dateWithTimeIntervalSinceNow:"), 0.05);
                 if (limit) {
                     (void)msg_bool_id_id(rl, sel_registerName("runMode:beforeDate:"), rl_mode, limit);
                 }
