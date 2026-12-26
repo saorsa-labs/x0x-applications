@@ -112,6 +112,14 @@ int32_t x0x_wasm_host_reset_store(
     uint8_t *diag_ptr, size_t diag_len,
     uint64_t *diag_written_ptr, size_t diag_written_len);
 
+int32_t x0x_wasm_host_wait_no_orphans(
+    const uint8_t *udf_dir_ptr, size_t udf_dir_len,
+    const uint8_t *store_uuid_ptr, size_t store_uuid_len,
+    uint64_t expected_web_pid,
+    uint32_t timeout_ms,
+    uint8_t *diag_ptr, size_t diag_len,
+    uint64_t *diag_written_ptr, size_t diag_written_len);
+
 #ifdef __cplusplus
 }
 #endif

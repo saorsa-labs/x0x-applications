@@ -34,8 +34,9 @@ namespace x0x_app_store.wasm_server
 pub const HELPER_FLAG: str = "--wasm-serve-helper"
 pub const READY_PREFIX: str = "WASM_SERVE_READY "
 pub const MAX_REQUEST_HEAD_BYTES: u64 = 16_384
-pub const CLIENT_READ_TIMEOUT_NS: u64 = 2_000_000_000u64   // 2 s
+pub const CLIENT_READ_TIMEOUT_NS: u64 = 5_000_000_000u64   // 5 s
 pub const CLIENT_WRITE_TIMEOUT_NS: u64 = 5_000_000_000u64  // 5 s
+pub const MAX_CONCURRENT_CLIENTS: u64 = 32u64
 pub const POLL_SLICE_TIMEOUT_NS: u64 = 250_000_000u64      // 250 ms (woken immediately by Waker)
 const EPHEMERAL_DUAL_STACK_RETRIES: u64 = 8u64
 
@@ -43,6 +44,7 @@ const TOKEN_V4: std.sys.Token = std.sys.Token { raw: 1u64 }
 const TOKEN_V6: std.sys.Token = std.sys.Token { raw: 2u64 }
 const TOKEN_WAKE: std.sys.Token = std.sys.Token { raw: 3u64 }
 const TOKEN_CLIENT: std.sys.Token = std.sys.Token { raw: 4u64 }
+const CLIENT_TOKEN_BASE: u64 = 16u64
 
 @derive(Eq, Show)
 pub struct HelperCliArgs {
@@ -916,6 +918,7 @@ priv fn send_all_nonblocking(
                 let now = now_mono_u64()
                 if now >= deadline || !reg_ok { break }
                 let rem = std.num.min(deadline - now, 100_000_000u64)
+                events.clear()
                 let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(rem))
             }
             .Err(_) => break
@@ -951,6 +954,7 @@ priv fn drain_client_unread_briefly(
                 let now = now_mono_u64()
                 if now >= deadline || !reg_ok { break }
                 let rem = std.num.min(deadline - now, 25_000_000u64)
+                events.clear()
                 let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(rem))
             }
             .Err(_) => break
@@ -959,110 +963,337 @@ priv fn drain_client_unread_briefly(
     let _ = try std.sys.Poll.close(mut poller)
 }
 
-priv fn handle_client_socket(
+priv struct ServeClient {
+    fd: std.os.Fd
+    token_raw: u64
+    buf: std.bytes.Bytes
+    read_deadline_ns: u64
+    accepted_at_ns: u64
+}
+
+priv enum ServeClientStep {
+    Pending(ServeClient)
+    Done
+}
+
+priv fn should_send_timeout_408(buffered_bytes: u64) -> bool {
+    buffered_bytes > 0u64
+}
+
+priv fn send_response_and_close(
     move cfd: std.os.Fd,
+    resp: HttpResponse,
+    too_large: bool,
+    bundle: x0x_app_store.wasm_bundle.VerifiedBundle,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let is_err_resp = resp.status >= 400u16
+    let wire = serialize_http_response(resp, bundle.policy, bundle.csp)
+    send_all_nonblocking(cfd, wire, CLIENT_WRITE_TIMEOUT_NS, stop_flag)
+    let _ = try std.sys.Net.shutdown_write(cfd)
+    if too_large || is_err_resp {
+        drain_client_unread_briefly(cfd, stop_flag)
+    }
+    std.sys.Net.close_quiet(move cfd)
+}
+
+priv fn close_serve_client_quiet(
+    mut poller: std.sys.Poller,
+    move client: ServeClient,
+) needs { std.sys.Net, std.sys.Poll } {
+    let ServeClient { fd, .. } = move client
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_expired_serve_client(
+    mut poller: std.sys.Poller,
+    move client: ServeClient,
+    bundle: x0x_app_store.wasm_bundle.VerifiedBundle,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ServeClient { fd, buf, .. } = move client
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    // Idle 0-byte speculative / Happy-Eyeballs sockets close quietly without writing 408;
+    // partial stalled HTTP requests still receive 408 Request Timeout.
+    if should_send_timeout_408(buf.len()) && !stop_flag.with({ a => a.load(.Acquire) }) {
+        let resp = make_error_response(408u16, "Request Timeout", "request timeout\n", false)
+        send_response_and_close(move fd, resp, false, bundle, stop_flag)
+        return
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_all_serve_clients(
+    mut poller: std.sys.Poller,
+    move clients: Vec<ServeClient>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let cur = move clients
+    loop {
+        while !cur.is_empty_linear() {
+            match try cur.pop_linear() {
+                .Ok(c) => close_serve_client_quiet(mut poller, move c)
+                .Err(_) => break
+            }
+        }
+        match (move cur).into_empty() {
+            .Ok(()) => break
+            .Err(rest) => { cur = move rest }
+        }
+    }
+}
+
+priv fn find_serve_client_index(clients: Vec<ServeClient>, token_raw: u64) -> Option<u64> {
+    let items = clients.view_linear()
+    for i in 0u64..items.len {
+        if items[i].token_raw == token_raw {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn reap_expired_serve_clients(
+    mut poller: std.sys.Poller,
+    mut clients: Vec<ServeClient>,
+    now_ns: u64,
+    bundle: x0x_app_store.wasm_bundle.VerifiedBundle,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < clients.len_linear() {
+        let expired = {
+            let items = clients.view_linear()
+            now_ns >= items[i].read_deadline_ns
+        }
+        if expired {
+            match try clients.swap_remove(i) {
+                .Ok(c) => close_expired_serve_client(mut poller, move c, bundle, stop_flag)
+                .Err(_) => { i += 1u64 }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn evict_oldest_serve_client(
+    mut poller: std.sys.Poller,
+    mut clients: Vec<ServeClient>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let n = clients.len_linear()
+    if n == 0u64 { return }
+    let oldest_idx: u64 = 0u64
+    {
+        let items = clients.view_linear()
+        let oldest_at = items[0u64].accepted_at_ns
+        let oldest_tok = items[0u64].token_raw
+        for i in 1u64..n {
+            if items[i].accepted_at_ns < oldest_at
+                || (items[i].accepted_at_ns == oldest_at && items[i].token_raw < oldest_tok)
+            {
+                oldest_at = items[i].accepted_at_ns
+                oldest_tok = items[i].token_raw
+                oldest_idx = i
+            }
+        }
+    }
+    match try clients.swap_remove(oldest_idx) {
+        .Ok(c) => close_serve_client_quiet(mut poller, move c)
+        .Err(_) => {}
+    }
+}
+
+priv fn next_poll_wait_ns(clients: Vec<ServeClient>, now_ns: u64) -> u64 {
+    let n = clients.len_linear()
+    if n == 0u64 {
+        return POLL_SLICE_TIMEOUT_NS
+    }
+    let wait_ns = POLL_SLICE_TIMEOUT_NS
+    let items = clients.view_linear()
+    for i in 0u64..n {
+        let dl = items[i].read_deadline_ns
+        if dl <= now_ns {
+            return 1_000_000u64
+        }
+        let rem = dl - now_ns
+        if rem < wait_ns {
+            wait_ns = rem
+        }
+    }
+    if wait_ns < 1_000_000u64 { 1_000_000u64 } else { wait_ns }
+}
+
+priv fn step_serve_client(
+    mut poller: std.sys.Poller,
+    move client: ServeClient,
     expected_host_port: str,
     bundle: x0x_app_store.wasm_bundle.VerifiedBundle,
     os: std.os.Os,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let req_buf = std.bytes.Bytes.with_capacity(1024u64)
-    let deadline = now_mono_u64() + CLIENT_READ_TIMEOUT_NS
-    let poller = match try std.sys.Poll.open() {
-        .Ok(p) => p
-        .Err(_) => {
-            std.sys.Net.close_quiet(move cfd)
-            return
-        }
-    }
-    let reg_ok = (try std.sys.Poll.register_fd(mut poller, cfd.borrow(), TOKEN_CLIENT, std.sys.Interest.of(.Readable))).is_ok()
-    let events: Vec<std.sys.PollEvent> = []
-
+) -> ServeClientStep needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ServeClient { fd, token_raw, buf, read_deadline_ns, accepted_at_ns } = move client
     let head_end: Option<u64> = .None
     let too_large = false
     let timed_out = false
     let peer_closed = false
+    let done = false
 
-    while !stop_flag.with({ a => a.load(.Acquire) }) {
-        if now_mono_u64() >= deadline {
-            timed_out = true
+    loop {
+        if stop_flag.with({ a => a.load(.Acquire) }) {
+            done = true
             break
         }
-        let cap_left = (MAX_REQUEST_HEAD_BYTES + 1u64) - req_buf.len()
-        match try std.sys.Net.recv_upto(cfd, mut req_buf, cap_left) {
+        if buf.len() > MAX_REQUEST_HEAD_BYTES {
+            too_large = true
+            done = true
+            break
+        }
+        let cap_left = (MAX_REQUEST_HEAD_BYTES + 1u64) - buf.len()
+        match try std.sys.Net.recv_upto(fd, mut buf, cap_left) {
             .Ok(0u64) => {
                 peer_closed = true
+                done = true
                 break
             }
             .Ok(_) => {
-                if find_header_terminator(req_buf.view_of()) is .Some(end_pos) {
+                if find_header_terminator(buf.view_of()) is .Some(end_pos) {
                     if end_pos > MAX_REQUEST_HEAD_BYTES {
                         too_large = true
                     } else {
                         head_end = .Some(end_pos)
                     }
+                    done = true
                     break
                 }
-                if req_buf.len() > MAX_REQUEST_HEAD_BYTES {
+                if buf.len() > MAX_REQUEST_HEAD_BYTES {
                     too_large = true
+                    done = true
+                    break
+                }
+                if now_mono_u64() >= read_deadline_ns {
+                    timed_out = true
+                    done = true
                     break
                 }
             }
             .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
-                let now = now_mono_u64()
-                if now >= deadline || !reg_ok {
+                if now_mono_u64() >= read_deadline_ns {
                     timed_out = true
-                    break
+                    done = true
                 }
-                let rem = std.num.min(deadline - now, 100_000_000u64)
-                let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(rem))
+                break
             }
             .Err(_) => {
                 peer_closed = true
+                done = true
                 break
             }
         }
     }
-    let _ = try std.sys.Poll.close(mut poller)
+
+    if !done {
+        return .Pending(ServeClient {
+            fd: move fd
+            token_raw
+            buf: move buf
+            read_deadline_ns
+            accepted_at_ns
+        })
+    }
+
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
 
     if !stop_flag.with({ a => a.load(.Acquire) }) {
-        let resp = if too_large {
-            make_error_response(431u16, "Request Header Fields Too Large", "request headers too large\n", false)
-        } else if timed_out {
-            make_error_response(408u16, "Request Timeout", "request timeout\n", false)
-        } else if head_end is .Some(end_pos) {
-            let head_slice: [u8] = req_buf.view_of()[0..end_pos]
-            evaluate_http_request(head_slice, expected_host_port, bundle, os)
-        } else if peer_closed && req_buf.is_empty() {
+        if too_large {
+            let resp = make_error_response(431u16, "Request Header Fields Too Large", "request headers too large\n", false)
+            send_response_and_close(move fd, resp, true, bundle, stop_flag)
+            return .Done
+        }
+        if timed_out {
+            if should_send_timeout_408(buf.len()) {
+                let resp = make_error_response(408u16, "Request Timeout", "request timeout\n", false)
+                send_response_and_close(move fd, resp, false, bundle, stop_flag)
+                return .Done
+            }
+            std.sys.Net.close_quiet(move fd)
+            return .Done
+        }
+        if head_end is .Some(end_pos) {
+            let head_slice: [u8] = buf.view_of()[0..end_pos]
+            let resp = evaluate_http_request(head_slice, expected_host_port, bundle, os)
+            send_response_and_close(move fd, resp, false, bundle, stop_flag)
+            return .Done
+        }
+        if peer_closed && buf.is_empty() {
             // Peer closed without sending anything; just close quietly.
-            std.sys.Net.close_quiet(move cfd)
-            return
-        } else {
-            make_error_response(400u16, "Bad Request", "bad request\n", false)
+            std.sys.Net.close_quiet(move fd)
+            return .Done
         }
-        let is_err_resp = resp.status >= 400u16
-        let wire = serialize_http_response(resp, bundle.policy, bundle.csp)
-        send_all_nonblocking(cfd, wire, CLIENT_WRITE_TIMEOUT_NS, stop_flag)
-        let _ = try std.sys.Net.shutdown_write(cfd)
-        if too_large || is_err_resp {
-            drain_client_unread_briefly(cfd, stop_flag)
-        }
+        let resp = make_error_response(400u16, "Bad Request", "bad request\n", false)
+        send_response_and_close(move fd, resp, false, bundle, stop_flag)
+        return .Done
     }
-    std.sys.Net.close_quiet(move cfd)
+
+    std.sys.Net.close_quiet(move fd)
+    .Done
 }
 
-priv fn drain_accepts(
+priv fn accept_serve_clients(
     listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut clients: Vec<ServeClient>,
+    mut next_token: u64,
     expected_host_port: str,
     bundle: x0x_app_store.wasm_bundle.VerifiedBundle,
     os: std.os.Os,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    client_read_timeout_ns: u64,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     loop {
         if stop_flag.with({ a => a.load(.Acquire) }) { break }
         match try std.sys.Net.accept_nonblocking(listener) {
             .Ok(cfd) => {
-                handle_client_socket(move cfd, expected_host_port, bundle, os, stop_flag)
+                if (try std.sys.Net.set_nonblocking(cfd, true)).is_err() {
+                    std.sys.Net.close_quiet(move cfd)
+                    continue
+                }
+                let now = now_mono_u64()
+                if clients.len_linear() >= MAX_CONCURRENT_CLIENTS {
+                    reap_expired_serve_clients(mut poller, mut clients, now, bundle, stop_flag)
+                    if clients.len_linear() >= MAX_CONCURRENT_CLIENTS {
+                        evict_oldest_serve_client(mut poller, mut clients)
+                    }
+                }
+                let tok_raw = next_token
+                next_token += 1u64
+                if (try std.sys.Poll.register_fd(
+                    mut poller,
+                    cfd.borrow(),
+                    std.sys.Token { raw: tok_raw },
+                    std.sys.Interest.of(.Readable),
+                )).is_err() {
+                    std.sys.Net.close_quiet(move cfd)
+                    continue
+                }
+                let client = ServeClient {
+                    fd: move cfd
+                    token_raw: tok_raw
+                    buf: std.bytes.Bytes.with_capacity(1024u64)
+                    read_deadline_ns: now + client_read_timeout_ns
+                    accepted_at_ns: now
+                }
+                match step_serve_client(
+                    mut poller,
+                    move client,
+                    expected_host_port,
+                    bundle,
+                    os,
+                    stop_flag,
+                ) {
+                    .Pending(still_open) => clients.push_linear(move still_open)
+                    .Done => {}
+                }
             }
             .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break
             .Err(_) => break
@@ -1070,38 +1301,99 @@ priv fn drain_accepts(
     }
 }
 
-/// Runs the server accept loop until `stop_flag` becomes `true` (woken promptly via `waker`).
-/// Consumes and closes the server sockets cleanly before returning.
-pub fn serve_until_stopped(
+priv fn serve_until_stopped_with_timeout(
     move srv: BoundWasmServer,
     os: std.os.Os,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     mut poller: std.sys.Poller,
+    client_read_timeout_ns: u64,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let _ = try std.sys.Poll.register_fd(mut poller, srv.v4_fd.borrow(), TOKEN_V4, std.sys.Interest.of(.Readable))
     if srv.v6_fd is .Some(v6_ref) {
         let _ = try std.sys.Poll.register_fd(mut poller, v6_ref.borrow(), TOKEN_V6, std.sys.Interest.of(.Readable))
     }
 
+    let clients = std.Vec.new_linear<ServeClient>()
+    let next_client_token: u64 = CLIENT_TOKEN_BASE
     let events: Vec<std.sys.PollEvent> = []
     while !stop_flag.with({ a => a.load(.Acquire) }) {
-        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(POLL_SLICE_TIMEOUT_NS))
+        let now = now_mono_u64()
+        reap_expired_serve_clients(mut poller, mut clients, now, srv.bundle, stop_flag)
         if stop_flag.with({ a => a.load(.Acquire) }) { break }
+
+        let wait_ns = next_poll_wait_ns(clients, now_mono_u64())
+        events.clear()
+        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))
+        if stop_flag.with({ a => a.load(.Acquire) }) { break }
+
         for ev in events {
+            if stop_flag.with({ a => a.load(.Acquire) }) { break }
             if ev.token == TOKEN_WAKE {
                 continue
             } else if ev.token == TOKEN_V4 {
-                drain_accepts(srv.v4_fd, srv.expected_host_port, srv.bundle, os, stop_flag)
+                accept_serve_clients(
+                    srv.v4_fd,
+                    mut poller,
+                    mut clients,
+                    mut next_client_token,
+                    srv.expected_host_port,
+                    srv.bundle,
+                    os,
+                    stop_flag,
+                    client_read_timeout_ns,
+                )
             } else if ev.token == TOKEN_V6 {
                 if srv.v6_fd is .Some(v6_ref) {
-                    drain_accepts(v6_ref, srv.expected_host_port, srv.bundle, os, stop_flag)
+                    accept_serve_clients(
+                        v6_ref,
+                        mut poller,
+                        mut clients,
+                        mut next_client_token,
+                        srv.expected_host_port,
+                        srv.bundle,
+                        os,
+                        stop_flag,
+                        client_read_timeout_ns,
+                    )
+                }
+            } else if ev.token.raw >= CLIENT_TOKEN_BASE {
+                if find_serve_client_index(clients, ev.token.raw) is .Some(idx) {
+                    match try clients.swap_remove(idx) {
+                        .Ok(client) => {
+                            match step_serve_client(
+                                mut poller,
+                                move client,
+                                srv.expected_host_port,
+                                srv.bundle,
+                                os,
+                                stop_flag,
+                            ) {
+                                .Pending(still_open) => clients.push_linear(move still_open)
+                                .Done => {}
+                            }
+                        }
+                        .Err(_) => {}
+                    }
                 }
             }
         }
     }
 
+    close_all_serve_clients(mut poller, move clients)
     let _ = try std.sys.Poll.close(mut poller)
     close_server(move srv)
+}
+
+/// Runs the server accept loop until `stop_flag` becomes `true` (woken promptly via `waker`).
+/// Multiplexes accepted client sockets concurrently on the same poller so idle/slow sockets
+/// never head-of-line block active requests. Consumes and closes all sockets cleanly on exit.
+pub fn serve_until_stopped(
+    move srv: BoundWasmServer,
+    os: std.os.Os,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    serve_until_stopped_with_timeout(move srv, os, stop_flag, mut poller, CLIENT_READ_TIMEOUT_NS)
 }
 
 // ============================================================================

@@ -7,11 +7,15 @@ source scripts/toolchain.env
 grep -q "toolchain: \"$BLOOD_VERSION\"" workspace.blood || { echo "scripts/toolchain.env and workspace.blood name different Blood versions" >&2; exit 1; }
 WORK="$(mktemp -d)"
 
+verify_sha256() { # FILE EXPECTED LABEL
+  local got
+  got="$( (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1 | tr -d '\134')"
+  [[ "$got" == "$2" ]] || { echo "checksum mismatch for $3: expected $2, got $got" >&2; exit 1; }
+}
+
 fetch() { # URL SHA256 FILE
   curl -fsSL --proto '=https' --retry 3 -o "$3" "$1"
-  local got
-  got="$( (sha256sum "$3" 2>/dev/null || shasum -a 256 "$3") | cut -d' ' -f1 | tr -d '\134')"
-  [[ "$got" == "$2" ]] || { echo "checksum mismatch for $1: $got" >&2; exit 1; }
+  verify_sha256 "$3" "$2" "$1"
 }
 
 EXT=tar.gz
@@ -28,6 +32,19 @@ mkdir "$WORK/blood"
 if [[ "$EXT" == zip ]]; then 7z x -bso0 "-o$WORK/blood" "$WORK/blood.zip"; else tar -xzf "$WORK/blood.tar.gz" -C "$WORK/blood"; fi
 BIN="$(dirname "$(find "$WORK/blood" -maxdepth 3 -type f \( -name blood -o -name blood.exe \) | head -1)")"
 if [[ "$EXT" == zip ]]; then cygpath -w "$BIN" >> "$GITHUB_PATH"; else echo "$BIN" >> "$GITHUB_PATH"; fi
+
+if [[ "$PLATFORM" == windows-x86_64 ]]; then
+  WV2_URL="https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$WEBVIEW2_VERSION/microsoft.web.webview2.$WEBVIEW2_VERSION.nupkg"
+  fetch "$WV2_URL" "$WEBVIEW2_NUPKG_SHA256" "$WORK/webview2.nupkg"
+  mkdir -p "$WORK/webview2" "$WORK/x0x-webview2"
+  7z x -bso0 "-o$WORK/webview2" "$WORK/webview2.nupkg"
+  WV2_SRC="$WORK/webview2/build/native/x64/WebView2Loader.dll"
+  [[ -f "$WV2_SRC" ]] || { echo "WebView2Loader.dll missing from $WV2_URL" >&2; exit 1; }
+  verify_sha256 "$WV2_SRC" "$WEBVIEW2_LOADER_X64_SHA256" "WebView2Loader.dll ($WEBVIEW2_VERSION x64)"
+  cp "$WV2_SRC" "$WORK/x0x-webview2/WebView2Loader.dll"
+  rm -rf "$WORK/webview2" "$WORK/webview2.nupkg"
+  echo "X0X_WEBVIEW2_LOADER_DLL=$(cygpath -m "$WORK/x0x-webview2/WebView2Loader.dll")" >> "$GITHUB_ENV"
+fi
 
 if [[ "$(uname -s)" == Linux ]]; then
   sudo apt-get update -q

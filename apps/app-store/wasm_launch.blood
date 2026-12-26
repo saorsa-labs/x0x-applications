@@ -26,7 +26,12 @@ const MAX_WASM_PORTS_ENTRIES: u64 = 512
 const SERVER_READY_TIMEOUT_MS: u64 = 5_000
 const POLL_SLICE_NS: u64 = 40_000_000u64 // 40 ms
 const SERVER_GRACEFUL_SHUTDOWN_MS: u64 = 1_500
-const HOST_GRACEFUL_SHUTDOWN_MS: u64 = 1_000
+pub const HOST_GRACEFUL_SHUTDOWN_MS: u64 = 1_000
+/// Covers `wasm_host_win.c`'s worst-case graceful shutdown on Windows: up to 3,500 ms
+/// `BrowserProcessExited` + 150 ms `browser_proc` drain + 200 ms fallback terminate +
+/// up to 500 ms stdin-watcher join + teardown margin, so the Stop button / parent
+/// teardown never kills `msedgewebview2.exe` mid-storage-flush.
+pub const WINDOWS_HOST_GRACEFUL_SHUTDOWN_MS: u64 = 4_500
 const HOST_PROBE_TIMEOUT_MS: u64 = 5_000u64
 const HOST_RESET_TIMEOUT_MS: u64 = 10_000u64
 const MAX_DIAG_STDERR_BYTES: u64 = 4_096
@@ -34,10 +39,108 @@ const MAX_HOST_STDOUT_LINE_BYTES: u64 = 4_096
 const MAX_ONESHOT_STDOUT_BYTES: u64 = 4_096u64
 const MAX_ONESHOT_STDERR_BYTES: u64 = 4_096u64
 
+/// Returns the platform-appropriate default graceful shutdown timeout (in ms) for
+/// `--wasm-host-helper` before escalating to forced termination.
+pub fn default_host_graceful_shutdown_ms(os: std.os.Os) -> u64 {
+    if os == .Windows { WINDOWS_HOST_GRACEFUL_SHUTDOWN_MS } else { HOST_GRACEFUL_SHUTDOWN_MS }
+}
+
 @derive(Copy, Eq, Show)
 pub enum WasmHostMode {
     InAppWebView
     SystemBrowser
+}
+
+/// Captures the Web-of-Trust tone, Caution/Unranked warning acknowledgement, and
+/// exact host mode (`InAppWebView` vs `SystemBrowser`) that the user saw and confirmed
+/// on the `wasm-web` confirmation card so the launch worker refuses stale confirmations
+/// and NEVER silently falls back between In-App WebView and System Browser after confirm.
+@derive(Copy, Eq, Show)
+pub struct WasmLaunchAck {
+    pub confirmed_tone: x0x_app_store.catalog.WotTone
+    pub caution_acknowledged: bool
+    pub confirmed_host_mode: WasmHostMode
+}
+
+/// Shared session/reset coordination gate preventing concurrent launch and storage reset
+/// for the same `ant_id` across UI and background workers.
+@derive(Eq, Show)
+pub struct WasmSessionResetGate {
+    pub active_launch_ant_ids: Vec<str> = []
+    pub pending_reset_ant_ids: Vec<str> = []
+}
+
+priv fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn vec_remove_one_str(mut items: Vec<str>, needle: str) {
+    let next: Vec<str> = []
+    let removed = false
+    for item in items {
+        if !removed && item == needle {
+            removed = true
+        } else {
+            next.push(item.clone())
+        }
+    }
+    items = move next
+}
+
+pub fn WasmSessionResetGate.is_launching(g: WasmSessionResetGate, ant_id: str) -> bool {
+    !ant_id.is_empty() && vec_contains_str(g.active_launch_ant_ids, ant_id)
+}
+
+pub fn WasmSessionResetGate.is_resetting(g: WasmSessionResetGate, ant_id: str) -> bool {
+    !ant_id.is_empty() && vec_contains_str(g.pending_reset_ant_ids, ant_id)
+}
+
+/// Reserves a launch slot for `ant_id`, failing closed if a storage reset is in flight
+/// for that `ant_id`.
+pub fn WasmSessionResetGate.try_begin_launch(mut g: WasmSessionResetGate, ant_id: str) -> Result<(), str> {
+    if ant_id.is_empty() {
+        return .Err("Launch refused: invalid empty ant_id.")
+    }
+    if g.is_resetting(ant_id.clone()) {
+        return .Err("Launch refused: storage reset is currently in progress for this app. Wait for reset to finish and try again.")
+    }
+    g.active_launch_ant_ids.push(ant_id.clone())
+    .Ok(())
+}
+
+/// Releases one launch reservation for `ant_id`.
+pub fn WasmSessionResetGate.end_launch(mut g: WasmSessionResetGate, ant_id: str) {
+    if !ant_id.is_empty() {
+        vec_remove_one_str(mut g.active_launch_ant_ids, ant_id)
+    }
+}
+
+/// Reserves a storage reset slot for `ant_id`, failing closed if that `ant_id` is
+/// currently launching/running or already has a storage reset in flight.
+pub fn WasmSessionResetGate.try_begin_reset(mut g: WasmSessionResetGate, ant_id: str) -> Result<(), str> {
+    if ant_id.is_empty() {
+        return .Err("Cannot reset storage: invalid empty ant_id.")
+    }
+    if g.is_launching(ant_id.clone()) {
+        return .Err("Cannot reset storage: web app is currently running or launching. Stop it first.")
+    }
+    if g.is_resetting(ant_id.clone()) {
+        return .Err("Storage reset is already in progress for this app.")
+    }
+    g.pending_reset_ant_ids.push(ant_id.clone())
+    .Ok(())
+}
+
+/// Releases a storage reset reservation for `ant_id` (call on BOTH success and failure).
+pub fn WasmSessionResetGate.end_reset(mut g: WasmSessionResetGate, ant_id: str) {
+    if !ant_id.is_empty() {
+        vec_remove_one_str(mut g.pending_reset_ant_ids, ant_id)
+    }
 }
 
 @derive(Eq, Show)
@@ -73,6 +176,8 @@ pub struct WasmHostFacts {
     pub runtime_reason: str
     pub windows_host_landed: bool
     pub macos_origin_probe: x0x_app_store.wasm_policy.MacOsOriginProbe
+    /// Probed native WebView runtime major version (macOS version on macOS, WebView2 major version on Windows).
+    pub runtime_major_version: u32 = 0u32
 }
 
 @derive(Eq, Show)
@@ -308,10 +413,11 @@ priv fn run_host_helper_oneshot(
     }
 }
 
-pub fn probe_host_facts_with_env(
+pub fn probe_host_facts_with_env_timeout(
     os: std.os.Os,
     host_helper_bin: str,
     env_vars: Vec<(str, str)>,
+    timeout_ms: u64,
 ) -> WasmHostFacts needs { std.sys.Clock, std.sys.Process } {
     match os {
         .MacOs => {
@@ -320,18 +426,25 @@ pub fn probe_host_facts_with_env(
                 host_helper_bin,
                 [x0x_app_store.wasm_host.HOST_HELPER_FLAG, "--probe"],
                 env_vars,
-                HOST_PROBE_TIMEOUT_MS,
+                timeout_ms,
             )
             if res.exit is .Some(.Code { code: 0u8 }) {
                 if find_prefixed_line(res.stdout.clone(), x0x_app_store.wasm_host.HOST_PROBE_PREFIX) is .Some(line) {
                     if x0x_app_store.wasm_host.parse_host_probe_line(line) is .Some(p) {
+                        let runtime_ok = p.supported && p.major >= 14u32
+                        let reason = if p.supported && p.major < 14u32 {
+                            "macOS 14+ required (probe reported major ${p.major})"
+                        } else {
+                            p.reason.clone()
+                        }
                         return WasmHostFacts {
                             os: .MacOs
-                            macos_major_version: p.macos_major
-                            webview_runtime_present: p.supported
-                            runtime_reason: move p.reason
+                            macos_major_version: p.major
+                            webview_runtime_present: runtime_ok
+                            runtime_reason: move reason
                             windows_host_landed: false
-                            macos_origin_probe: if p.supported { .Works } else { .NotProbed }
+                            macos_origin_probe: if runtime_ok { .Works } else { .NotProbed }
+                            runtime_major_version: p.major
                         }
                     }
                 }
@@ -359,15 +472,63 @@ pub fn probe_host_facts_with_env(
                 runtime_reason: "Failed to probe in-app macOS WebView host helper: $clean_detail"
                 windows_host_landed: false
                 macos_origin_probe: .NotProbed
+                runtime_major_version: 0u32
             }
         }
-        .Windows => WasmHostFacts {
-            os: .Windows
-            macos_major_version: 0u32
-            webview_runtime_present: false
-            runtime_reason: "Windows in-app WebView2 host is planned for Slice 11e; using verified *.localhost system browser."
-            windows_host_landed: false
-            macos_origin_probe: .NotProbed
+        .Windows => {
+            let res = run_host_helper_oneshot(
+                os,
+                host_helper_bin,
+                [x0x_app_store.wasm_host.HOST_HELPER_FLAG, "--probe"],
+                env_vars,
+                timeout_ms,
+            )
+            if res.exit is .Some(.Code { code: 0u8 }) {
+                if find_prefixed_line(res.stdout.clone(), x0x_app_store.wasm_host.HOST_PROBE_PREFIX) is .Some(line) {
+                    if x0x_app_store.wasm_host.parse_host_probe_line(line) is .Some(p) {
+                        let runtime_ok = p.supported && p.major > 0u32
+                        let reason = if p.supported && p.major == 0u32 {
+                            "WebView2 runtime probe reported invalid major version 0"
+                        } else {
+                            p.reason.clone()
+                        }
+                        return WasmHostFacts {
+                            os: .Windows
+                            macos_major_version: 0u32
+                            webview_runtime_present: runtime_ok
+                            runtime_reason: move reason
+                            windows_host_landed: true
+                            macos_origin_probe: .NotProbed
+                            runtime_major_version: p.major
+                        }
+                    }
+                }
+            }
+            let raw_detail = if !res.error.is_empty() {
+                res.error.clone()
+            } else {
+                let err_line = first_line_trimmed(res.stderr.clone())
+                if !err_line.is_empty() {
+                    err_line
+                } else {
+                    match res.exit {
+                        .Some(.Code { code: 0u8 }) => "malformed or missing WASM_HOST_PROBE output"
+                        .Some(.Code { code }) => "helper exited with code $code"
+                        .Some(.Signal { number }) => "helper terminated by signal $number"
+                        _ => "helper exited without status"
+                    }
+                }
+            }
+            let clean_detail = x0x_base.text.clean(raw_detail, 180u64)
+            WasmHostFacts {
+                os: .Windows
+                macos_major_version: 0u32
+                webview_runtime_present: false
+                runtime_reason: "Failed to probe in-app Windows WebView2 host helper: $clean_detail"
+                windows_host_landed: true
+                macos_origin_probe: .NotProbed
+                runtime_major_version: 0u32
+            }
         }
         _ => WasmHostFacts {
             os: .Linux
@@ -376,8 +537,17 @@ pub fn probe_host_facts_with_env(
             runtime_reason: "Linux uses the verified *.localhost system browser in v1.1 (no WebKitGTK shim)."
             windows_host_landed: false
             macos_origin_probe: .NotProbed
+            runtime_major_version: 0u32
         }
     }
+}
+
+pub fn probe_host_facts_with_env(
+    os: std.os.Os,
+    host_helper_bin: str,
+    env_vars: Vec<(str, str)>,
+) -> WasmHostFacts needs { std.sys.Clock, std.sys.Process } {
+    probe_host_facts_with_env_timeout(os, host_helper_bin, env_vars, HOST_PROBE_TIMEOUT_MS)
 }
 
 pub fn probe_host_facts(
@@ -956,19 +1126,24 @@ priv fn ascii_upper_eq(a: str, b: str) -> bool {
 }
 
 /// Pure allowlist filter over an already-captured environment snapshot (usable inside `fork`
-/// workers without touching non-shareable `std.sys.Env`). NEVER forwards `X0X_*`, `ANT_*`,
+/// workers without touching non-shareable `std.sys.Env`). Takes the last non-empty entry per
+/// allowlisted key (case-insensitively on Windows) so appended test overrides (e.g. fake
+/// `HOME` / `LOCALAPPDATA`) take precedence cleanly. NEVER forwards `X0X_*`, `ANT_*`,
 /// API tokens, wallet keys, or arbitrary secret variables.
 pub fn build_stripped_helper_env_from(os: std.os.Os, env_vars: Vec<(str, str)>) -> Vec<(str, str)> {
     let allowlist = helper_env_allowlist(os)
     let out: Vec<(str, str)> = []
     for key in allowlist {
+        let found: Option<str> = .None
         for pair in env_vars {
             let (ek, ev) = pair
             let matched = if os == .Windows { ascii_upper_eq(ek, key) } else { ek == key }
             if matched && !ev.is_empty() {
-                out.push((key.clone(), ev.clone()))
-                break
+                found = .Some(ev.clone())
             }
+        }
+        if found is .Some(val) {
+            out.push((key.clone(), move val))
         }
     }
     move out
@@ -1013,20 +1188,24 @@ priv fn browser_env_allowlist(os: std.os.Os) -> Vec<str> {
 }
 
 /// Pure allowlist filter for the verified `.SystemBrowser` child process over an
-/// already-captured environment snapshot. Preserves desktop session variables needed by
-/// Linux/Windows browsers while NEVER forwarding `X0X_*`, `ANT_*`, API tokens, wallet
-/// keys, or arbitrary secret variables.
+/// already-captured environment snapshot. Takes the last non-empty entry per allowlisted key
+/// (case-insensitively on Windows) so appended test overrides take precedence cleanly.
+/// Preserves desktop session variables needed by Linux/Windows browsers while NEVER
+/// forwarding `X0X_*`, `ANT_*`, API tokens, wallet keys, or arbitrary secret variables.
 pub fn build_stripped_browser_env_from(os: std.os.Os, env_vars: Vec<(str, str)>) -> Vec<(str, str)> {
     let allowlist = browser_env_allowlist(os)
     let out: Vec<(str, str)> = []
     for key in allowlist {
+        let found: Option<str> = .None
         for pair in env_vars {
             let (ek, ev) = pair
             let matched = if os == .Windows { ascii_upper_eq(ek, key) } else { ek == key }
             if matched && !ev.is_empty() {
-                out.push((key.clone(), ev.clone()))
-                break
+                found = .Some(ev.clone())
             }
+        }
+        if found is .Some(val) {
+            out.push((key.clone(), move val))
         }
     }
     move out
@@ -1078,16 +1257,18 @@ pub fn build_host_helper_args(
 }
 
 /// Resets isolated per-`ant_id` storage for a `wasm-web` app (never deleting the installed
-/// bundle or kept archive). On macOS 14+, wipes the isolated `WKWebsiteDataStore` via
-/// the isolated `--wasm-host-helper --reset-store --ant-id <64-hex>` subprocess; on
-/// Linux/Windows/unsupported platforms, reports honestly that browser site data must be
-/// cleared in browser settings.
-pub fn reset_app_storage_with_env(
+/// bundle or kept archive). On macOS 14+ (WKWebView) and Windows (WebView2), wipes the
+/// isolated native WebView store via the isolated `--wasm-host-helper --reset-store --ant-id <64-hex>`
+/// subprocess (preserving `LOCALAPPDATA` on Windows so WebView2 store path resolves cleanly);
+/// on Linux/unsupported platforms, reports honestly that browser site data must be cleared
+/// in browser settings.
+pub fn reset_app_storage_with_env_timeout(
     app: x0x_app_store.catalog.AppListing,
     data_dir: str,
     os: std.os.Os,
     host_helper_bin: str,
     env_vars: Vec<(str, str)>,
+    timeout_ms: u64,
 ) -> WasmStorageResetResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if !x0x_app_store.manifest.is_canonical_ant_id(app.ant_id) {
         return WasmStorageResetResult {
@@ -1105,7 +1286,7 @@ pub fn reset_app_storage_with_env(
         }
     }
 
-    if os != .MacOs {
+    if os != .MacOs && os != .Windows {
         return WasmStorageResetResult {
             cleared: false
             summary: "On this platform/browser path, site storage is managed by your browser. Clear site data for the app's *.localhost origin in your browser settings."
@@ -1117,7 +1298,7 @@ pub fn reset_app_storage_with_env(
         host_helper_bin,
         [x0x_app_store.wasm_host.HOST_HELPER_FLAG, "--reset-store", "--ant-id", app.ant_id.clone()],
         env_vars,
-        HOST_RESET_TIMEOUT_MS,
+        timeout_ms,
     )
     let parsed_opt: Option<x0x_app_store.wasm_host.ParsedHostReset> = match find_prefixed_line(res.stdout.clone(), x0x_app_store.wasm_host.HOST_RESET_PREFIX) {
         .Some(line) => x0x_app_store.wasm_host.parse_host_reset_line(line)
@@ -1180,6 +1361,16 @@ pub fn reset_app_storage_with_env(
     }
 }
 
+pub fn reset_app_storage_with_env(
+    app: x0x_app_store.catalog.AppListing,
+    data_dir: str,
+    os: std.os.Os,
+    host_helper_bin: str,
+    env_vars: Vec<(str, str)>,
+) -> WasmStorageResetResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    reset_app_storage_with_env_timeout(app, data_dir, os, host_helper_bin, env_vars, HOST_RESET_TIMEOUT_MS)
+}
+
 pub fn reset_app_storage(
     app: x0x_app_store.catalog.AppListing,
     data_dir: str,
@@ -1187,6 +1378,42 @@ pub fn reset_app_storage(
     host_helper_bin: str,
 ) -> WasmStorageResetResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     reset_app_storage_with_env(app, data_dir, os, host_helper_bin, std.sys.Env.vars())
+}
+
+/// Worker-safe race-gated storage reset. Re-checks whether `app.ant_id` is currently
+/// running or launching before deleting any storage, refusing cleanly if active, and
+/// ALWAYS clears the pending-reset reservation on BOTH success and error/failure.
+pub fn reset_app_storage_with_gate(
+    app: x0x_app_store.catalog.AppListing,
+    data_dir: str,
+    os: std.os.Os,
+    host_helper_bin: str,
+    env_vars: Vec<(str, str)>,
+    gate: std.sync.Shared<std.sync.Mutex<WasmSessionResetGate>>,
+    gate_already_reserved: bool = false,
+) -> WasmStorageResetResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let ant_id = app.ant_id.clone()
+    if !gate_already_reserved {
+        match gate.with_mutex({ mut g => g.try_begin_reset(ant_id.clone()) }) {
+            .Ok(()) => {}
+            .Err(why) => return WasmStorageResetResult {
+                cleared: false
+                summary: move why
+            }
+        }
+    } else {
+        let active = gate.with_mutex({ mut g => g.is_launching(ant_id.clone()) })
+        if active {
+            gate.with_mutex({ mut g => g.end_reset(ant_id.clone()) })
+            return WasmStorageResetResult {
+                cleared: false
+                summary: "Cannot reset storage: web app is currently running or launching. Stop it first."
+            }
+        }
+    }
+    let res = reset_app_storage_with_env(app, data_dir, os, host_helper_bin, env_vars)
+    gate.with_mutex({ mut g => g.end_reset(ant_id) })
+    move res
 }
 
 /// Attempts to bring a running in-app WebView session window to the front on macOS (without
@@ -1396,9 +1623,12 @@ priv fn finalize_wasm_session(
     }
 }
 
-priv fn verify_wasm_acknowledgement(
+/// Verifies that the freshly planned launch still matches the WoT tone, caution warning,
+/// and exact host mode (`InAppWebView` vs `SystemBrowser`) that the user confirmed on the
+/// launch card. Refuses any silent host switch (e.g. In-App WebView -> System Browser).
+pub fn verify_wasm_acknowledgement(
     prepared: WasmPreparedLaunch,
-    ack: x0x_app_store.launch.LaunchAcknowledgement,
+    ack: WasmLaunchAck,
 ) fails { WasmLaunchError } {
     if prepared.needs_caution_warning && !ack.caution_acknowledged {
         fail WasmLaunchError.GateBlocked("Launch blocked: listing now requires a Caution/Unranked warning that was not shown on the confirmation card. Reopen the launch card to review the updated warning.")
@@ -1406,11 +1636,23 @@ priv fn verify_wasm_acknowledgement(
     if prepared.app.wot_tone != ack.confirmed_tone {
         fail WasmLaunchError.GateBlocked("Launch blocked: listing Web-of-Trust status changed (${std.text.show(ack.confirmed_tone)} -> ${std.text.show(prepared.app.wot_tone)}) since the confirmation card was opened. Reopen the launch card.")
     }
+    if prepared.host_mode != ack.confirmed_host_mode {
+        let want_lbl = match ack.confirmed_host_mode {
+            .InAppWebView => "In-App WebView"
+            .SystemBrowser => "System Browser"
+        }
+        let got_lbl = match prepared.host_mode {
+            .InAppWebView => "In-App WebView"
+            .SystemBrowser => "System Browser"
+        }
+        fail WasmLaunchError.GateBlocked("Launch blocked: runtime host mode changed ($want_lbl -> $got_lbl) after confirmation. Refusing silent host switch because In-App WebView and System Browser use separate storage and permission models; reopen the launch card to confirm $got_lbl.")
+    }
 }
 
 /// Executes a `wasm-web` launch with explicit `WasmHostFacts`, stripped env snapshot,
-/// and an optional live WebContent renderer PID callback (`on_renderer_pid`).
-pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
+/// an optional live WebContent renderer PID callback (`on_renderer_pid`), and explicit
+/// server-ready / graceful-teardown timeout ceilings.
+pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb_timeouts(
     app: x0x_app_store.catalog.AppListing,
     live_mode: bool,
     trust_complete: bool,
@@ -1420,7 +1662,7 @@ pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
     host_target: str,
     os: std.os.Os,
     policy: x0x_app_store.launch.LaunchPolicy,
-    ack: x0x_app_store.launch.LaunchAcknowledgement,
+    ack: WasmLaunchAck,
     options: WasmLaunchOptions,
     host_facts: WasmHostFacts,
     serve_helper_bin: str,
@@ -1429,6 +1671,9 @@ pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
     should_abort: () -> bool,
     on_running: (str, u64) -> (),
     on_renderer_pid: u64 -> (),
+    server_ready_timeout_ms: u64,
+    host_graceful_ms: u64,
+    server_graceful_ms: u64,
 ) -> WasmSessionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WasmLaunchError } {
     let prepared = match check_wasm_launch_gate(
         app,
@@ -1495,18 +1740,23 @@ pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
         err => fail WasmLaunchError.ServerStartFailed("failed to spawn --wasm-serve-helper: ${std.text.show(err.kind)}")
     }
 
-    // 2. Wait boundedly (up to 5 s) for WASM_SERVE_READY http://<label>.localhost:<port>/.
+    // 2. Wait boundedly (up to server_ready_timeout_ms on monotonic clock) for WASM_SERVE_READY http://<label>.localhost:<port>/.
     let ready_acc = std.bytes.Bytes.with_capacity(256u64)
     let ready_line_opt: Option<str> = .None
     let srv_aborted = false
-    let waited_ms: u64 = 0u64
-    while waited_ms < SERVER_READY_TIMEOUT_MS {
+    let srv_ready_deadline_ns = std.sys.Clock.now() + (server_ready_timeout_ms * 1_000_000u64)
+    loop {
         if should_abort() {
             srv_aborted = true
             break
         }
+        let now = std.sys.Clock.now()
+        if now >= srv_ready_deadline_ns {
+            break
+        }
+        let slice_ns = std.num.min(srv_ready_deadline_ns - now, 100_000_000u64)
         let chunk = std.bytes.Bytes.with_capacity(256u64)
-        let n = try { srv_child.read_stdout_within(mut chunk, 100_000_000u64)? } catch { _ => 0u64 }
+        let n = try { srv_child.read_stdout_within(mut chunk, slice_ns)? } catch { _ => 0u64 }
         if n > 0u64 {
             append_bounded(mut ready_acc, chunk.view_of(), 1024u64)
             if (try ready_acc.to_str()) is .Ok(s) {
@@ -1518,11 +1768,10 @@ pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
         } else if (try srv_child.try_wait()) is .Ok(.Some(_)) {
             break
         }
-        waited_ms += 100u64
     }
 
     if srv_aborted {
-        teardown_child(move srv_child, SERVER_GRACEFUL_SHUTDOWN_MS)
+        teardown_child(move srv_child, server_graceful_ms)
         return finalize_wasm_session(
             data_dir,
             prepared.app,
@@ -1543,7 +1792,7 @@ pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
             let err_acc = std.bytes.Bytes.new()
             drain_stderr_bounded(mut srv_child, mut err_acc, 100_000_000u64)
             let err_txt = x0x_base.text.clean(std.sys.decode_utf8_lossy(err_acc.into_vec()), 240u64)
-            teardown_child(move srv_child, SERVER_GRACEFUL_SHUTDOWN_MS)
+            teardown_child(move srv_child, server_graceful_ms)
             if err_txt.is_empty() {
                 fail WasmLaunchError.ServerStartFailed("--wasm-serve-helper exited or timed out without WASM_SERVE_READY")
             } else {
@@ -1553,7 +1802,7 @@ pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
     }
 
     if !ready_line.starts_with(x0x_app_store.wasm_server.READY_PREFIX) {
-        teardown_child(move srv_child, SERVER_GRACEFUL_SHUTDOWN_MS)
+        teardown_child(move srv_child, server_graceful_ms)
         fail WasmLaunchError.ServerStartFailed("--wasm-serve-helper emitted unexpected readiness line")
     }
     let origin_v: view str = ready_line[x0x_app_store.wasm_server.READY_PREFIX.len()..ready_line.len()]
@@ -1561,29 +1810,29 @@ pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
     let bound_port = match try x0x_app_store.wasm_browser.validate_canonical_origin_url(origin_url) {
         .Ok(p) => p
         .Err(err) => {
-            teardown_child(move srv_child, SERVER_GRACEFUL_SHUTDOWN_MS)
+            teardown_child(move srv_child, server_graceful_ms)
             fail WasmLaunchError.ServerStartFailed("invalid origin URL from server: ${std.text.show(err)}")
         }
     }
     let expected_origin = match try x0x_app_store.wasm_policy.format_origin_url(prepared.app.ant_id, bound_port) {
         .Ok(u) => u
         .Err(err) => {
-            teardown_child(move srv_child, SERVER_GRACEFUL_SHUTDOWN_MS)
+            teardown_child(move srv_child, server_graceful_ms)
             fail WasmLaunchError.ServerStartFailed("failed to derive expected origin: ${std.text.show(err)}")
         }
     }
     if origin_url != expected_origin {
-        teardown_child(move srv_child, SERVER_GRACEFUL_SHUTDOWN_MS)
+        teardown_child(move srv_child, server_graceful_ms)
         fail WasmLaunchError.ServerStartFailed("server origin did not match canonical ant_id origin")
     }
     if prepared.persisted_port > 0u16 && bound_port != prepared.persisted_port {
-        teardown_child(move srv_child, SERVER_GRACEFUL_SHUTDOWN_MS)
+        teardown_child(move srv_child, server_graceful_ms)
         fail WasmLaunchError.ServerStartFailed("server bound port $bound_port instead of persisted port ${prepared.persisted_port}")
     }
 
     if prepared.persisted_port == 0u16 {
         if save_persisted_port(data_dir, prepared.app.ant_id, bound_port) is .Err(err) {
-            teardown_child(move srv_child, SERVER_GRACEFUL_SHUTDOWN_MS)
+            teardown_child(move srv_child, server_graceful_ms)
             fail WasmLaunchError.IoError("failed to persist bound port: $err")
         }
     }
@@ -1604,7 +1853,7 @@ pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
             let host_child = match try std.sys.spawn_io(host_cmd, std.sys.SpawnOptions.piped()) {
                 .Ok(c) => c
                 .Err(err) => {
-                    teardown_child(move srv_child, SERVER_GRACEFUL_SHUTDOWN_MS)
+                    teardown_child(move srv_child, server_graceful_ms)
                     fail WasmLaunchError.HostStartFailed("failed to spawn --wasm-host-helper: ${std.text.show(err.kind)}")
                 }
             }
@@ -1662,8 +1911,8 @@ pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
             }
 
             if stopped_by_user {
-                teardown_child(move host_child, HOST_GRACEFUL_SHUTDOWN_MS)
-                teardown_child(move srv_child, SERVER_GRACEFUL_SHUTDOWN_MS)
+                teardown_child(move host_child, host_graceful_ms)
+                teardown_child(move srv_child, server_graceful_ms)
                 return finalize_wasm_session(
                     data_dir,
                     prepared.app,
@@ -1684,10 +1933,10 @@ pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
                     let _ = try (move host_child).close_exit()
                 }
                 .None => {
-                    teardown_child(move host_child, HOST_GRACEFUL_SHUTDOWN_MS)
+                    teardown_child(move host_child, host_graceful_ms)
                 }
             }
-            teardown_child(move srv_child, SERVER_GRACEFUL_SHUTDOWN_MS)
+            teardown_child(move srv_child, server_graceful_ms)
 
             let err_txt = x0x_base.text.clean(std.sys.decode_utf8_lossy(host_stderr.into_vec()), 240u64)
             let (exit_kind, exit_value, outcome, summary): (str, i32, WasmSessionOutcome, str) = match exit_opt {
@@ -1774,7 +2023,7 @@ pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
             ) {
                 .Ok(c) => c
                 .Err(err) => {
-                    teardown_child(move srv_child, SERVER_GRACEFUL_SHUTDOWN_MS)
+                    teardown_child(move srv_child, server_graceful_ms)
                     fail WasmLaunchError.BrowserLaunchFailed("failed to verify probed system browser: ${std.text.show(err)}")
                 }
             }
@@ -1784,7 +2033,7 @@ pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
             match try x0x_base.upgrade.spawn_detached(browser_cmd) {
                 .Ok(_) => {}
                 .Err(err) => {
-                    teardown_child(move srv_child, SERVER_GRACEFUL_SHUTDOWN_MS)
+                    teardown_child(move srv_child, server_graceful_ms)
                     fail WasmLaunchError.BrowserLaunchFailed("failed to launch verified system browser: ${std.text.show(err)}")
                 }
             }
@@ -1808,7 +2057,7 @@ pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
             }
 
             if stopped_by_user {
-                teardown_child(move srv_child, SERVER_GRACEFUL_SHUTDOWN_MS)
+                teardown_child(move srv_child, server_graceful_ms)
                 return finalize_wasm_session(
                     data_dir,
                     prepared.app,
@@ -1828,7 +2077,7 @@ pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
                     let _ = try (move srv_child).close_exit()
                 }
                 .None => {
-                    teardown_child(move srv_child, SERVER_GRACEFUL_SHUTDOWN_MS)
+                    teardown_child(move srv_child, server_graceful_ms)
                 }
             }
             let (exit_kind, exit_value, outcome, summary): (str, i32, WasmSessionOutcome, str) = match srv_exit_opt {
@@ -1879,6 +2128,53 @@ pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
     }
 }
 
+/// Executes a `wasm-web` launch with explicit `WasmHostFacts`, stripped env snapshot,
+/// and an optional live WebContent renderer PID callback (`on_renderer_pid`).
+pub fn execute_wasm_launch_with_host_facts_and_env_and_renderer_cb(
+    app: x0x_app_store.catalog.AppListing,
+    live_mode: bool,
+    trust_complete: bool,
+    current_apps: Vec<x0x_app_store.catalog.AppListing>,
+    revoked_ids: Vec<str>,
+    data_dir: str,
+    host_target: str,
+    os: std.os.Os,
+    policy: x0x_app_store.launch.LaunchPolicy,
+    ack: WasmLaunchAck,
+    options: WasmLaunchOptions,
+    host_facts: WasmHostFacts,
+    serve_helper_bin: str,
+    host_helper_bin: str,
+    stripped_env: Vec<(str, str)>,
+    should_abort: () -> bool,
+    on_running: (str, u64) -> (),
+    on_renderer_pid: u64 -> (),
+) -> WasmSessionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WasmLaunchError } {
+    execute_wasm_launch_with_host_facts_and_env_and_renderer_cb_timeouts(
+        app,
+        live_mode,
+        trust_complete,
+        current_apps,
+        revoked_ids,
+        data_dir,
+        host_target,
+        os,
+        policy,
+        ack,
+        options,
+        host_facts,
+        serve_helper_bin,
+        host_helper_bin,
+        stripped_env,
+        should_abort,
+        on_running,
+        on_renderer_pid,
+        SERVER_READY_TIMEOUT_MS,
+        default_host_graceful_shutdown_ms(os),
+        SERVER_GRACEFUL_SHUTDOWN_MS,
+    )?
+}
+
 /// Executes a `wasm-web` launch with explicit `WasmHostFacts` and stripped env snapshot.
 pub fn execute_wasm_launch_with_host_facts_and_env(
     app: x0x_app_store.catalog.AppListing,
@@ -1890,7 +2186,7 @@ pub fn execute_wasm_launch_with_host_facts_and_env(
     host_target: str,
     os: std.os.Os,
     policy: x0x_app_store.launch.LaunchPolicy,
-    ack: x0x_app_store.launch.LaunchAcknowledgement,
+    ack: WasmLaunchAck,
     options: WasmLaunchOptions,
     host_facts: WasmHostFacts,
     serve_helper_bin: str,
@@ -1933,7 +2229,7 @@ pub fn execute_wasm_launch_with_host_facts_and_renderer_cb(
     host_target: str,
     os: std.os.Os,
     policy: x0x_app_store.launch.LaunchPolicy,
-    ack: x0x_app_store.launch.LaunchAcknowledgement,
+    ack: WasmLaunchAck,
     options: WasmLaunchOptions,
     host_facts: WasmHostFacts,
     serve_helper_bin: str,
@@ -1976,7 +2272,7 @@ pub fn execute_wasm_launch_with_host_facts(
     host_target: str,
     os: std.os.Os,
     policy: x0x_app_store.launch.LaunchPolicy,
-    ack: x0x_app_store.launch.LaunchAcknowledgement,
+    ack: WasmLaunchAck,
     options: WasmLaunchOptions,
     host_facts: WasmHostFacts,
     serve_helper_bin: str,
@@ -2017,7 +2313,7 @@ pub fn execute_wasm_launch_with_env(
     host_target: str,
     os: std.os.Os,
     policy: x0x_app_store.launch.LaunchPolicy,
-    ack: x0x_app_store.launch.LaunchAcknowledgement,
+    ack: WasmLaunchAck,
     options: WasmLaunchOptions,
     serve_helper_bin: str,
     host_helper_bin: str,
@@ -2059,7 +2355,7 @@ pub fn execute_wasm_launch_with_renderer_cb(
     host_target: str,
     os: std.os.Os,
     policy: x0x_app_store.launch.LaunchPolicy,
-    ack: x0x_app_store.launch.LaunchAcknowledgement,
+    ack: WasmLaunchAck,
     options: WasmLaunchOptions,
     serve_helper_bin: str,
     host_helper_bin: str,
@@ -2100,7 +2396,7 @@ pub fn execute_wasm_launch(
     host_target: str,
     os: std.os.Os,
     policy: x0x_app_store.launch.LaunchPolicy,
-    ack: x0x_app_store.launch.LaunchAcknowledgement,
+    ack: WasmLaunchAck,
     options: WasmLaunchOptions,
     serve_helper_bin: str,
     host_helper_bin: str,

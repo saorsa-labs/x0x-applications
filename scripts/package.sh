@@ -5,6 +5,8 @@
 #   Windows: dist/<app>-<version>-windows-x64.zip
 # shellcheck source=scripts/lib.sh
 source "$(dirname "$0")/lib.sh"
+# shellcheck source=scripts/toolchain.env
+source "$ROOT/scripts/toolchain.env"
 ICON="$ROOT/apps/$APP/bundle/icon.png"
 [[ -f "$DIST/$APP_BIN$EXE" ]] || { echo "run scripts/build.sh $APP first" >&2; exit 1; }
 
@@ -114,11 +116,50 @@ DESKTOP
   echo "packaged dist/$NAME.tar.gz"
 }
 
+sha256_file() {
+  local file="$1" win_file
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{print $1}' | tr -d '\134\r' | tr '[:upper:]' '[:lower:]'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$file" | awk '{print $1}' | tr -d '\134\r' | tr '[:upper:]' '[:lower:]'
+  elif command -v certutil >/dev/null 2>&1; then
+    win_file="$file"
+    if command -v cygpath >/dev/null 2>&1; then
+      win_file="$(cygpath -w "$file")"
+    fi
+    certutil -hashfile "$win_file" SHA256 | sed -n '2p' | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]'
+  else
+    echo "no SHA-256 tool available (tried sha256sum, shasum, certutil)" >&2
+    exit 1
+  fi
+}
+
 windows() {
-  local dir="$DIST/$NAME"
+  local dir="$DIST/$NAME" got
   rm -rf "$dir"
   mkdir -p "$dir"
   cp "$DIST/$APP_BIN.exe" "$dir/"
+  if [[ "$APP" == "app-store" ]]; then
+    if [[ "$ARCH" != "x64" ]]; then
+      echo "app-store Windows packaging only supports x64 (pinned WEBVIEW2_LOADER_X64_SHA256); got ARCH=$ARCH" >&2
+      exit 1
+    fi
+    if [[ -z "${X0X_WEBVIEW2_LOADER_DLL:-}" || ! -f "$X0X_WEBVIEW2_LOADER_DLL" ]]; then
+      echo "X0X_WEBVIEW2_LOADER_DLL must be set to an existing WebView2Loader.dll file for app-store Windows packaging" >&2
+      exit 1
+    fi
+    if [[ -z "${WEBVIEW2_LOADER_X64_SHA256:-}" ]]; then
+      echo "WEBVIEW2_LOADER_X64_SHA256 is unset or empty in scripts/toolchain.env" >&2
+      exit 1
+    fi
+    got="$(sha256_file "$X0X_WEBVIEW2_LOADER_DLL")"
+    if [[ "$got" != "$WEBVIEW2_LOADER_X64_SHA256" ]]; then
+      echo "WebView2Loader.dll SHA-256 mismatch for $X0X_WEBVIEW2_LOADER_DLL: expected $WEBVIEW2_LOADER_X64_SHA256, got $got" >&2
+      exit 1
+    fi
+    cp "$X0X_WEBVIEW2_LOADER_DLL" "$dir/WebView2Loader.dll"
+    cp "$ROOT/packages/x0x_wasm_host/c/vendor/LICENSE-WebView2.txt" "$dir/LICENSE-WebView2.txt"
+  fi
   docs "$dir"
   (cd "$DIST" && rm -f "$NAME.zip" && 7z a -bso0 "$NAME.zip" "$NAME")
   echo "packaged dist/$NAME.zip"

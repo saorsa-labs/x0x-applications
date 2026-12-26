@@ -76,14 +76,15 @@ priv struct WasmLaunchRequest {
     trust_complete: bool
     current_apps: Vec<x0x_app_store.catalog.AppListing>
     revoked_ids: Vec<str>
-    ack: x0x_app_store.launch.LaunchAcknowledgement
+    ack: x0x_app_store.wasm_launch.WasmLaunchAck
     options: x0x_app_store.wasm_launch.WasmLaunchOptions
     had_declared_media: bool
+    gate_reserved: bool = false
 }
 
 priv enum WasmControlCmd {
     Focus { host_pid: u64 }
-    ResetStorage { app: x0x_app_store.catalog.AppListing }
+    ResetStorage { app: x0x_app_store.catalog.AppListing, gate_reserved: bool = false }
     InspectDisclosure { app: x0x_app_store.catalog.AppListing }
 }
 
@@ -892,6 +893,7 @@ priv fn wasm_launch_worker(
     requests: std.sync.Channel<WasmLaunchRequest>,
     feed: std.sync.Channel<Reading>,
     wasm_launch_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+    wasm_gate: std.sync.Shared<std.sync.Mutex<x0x_app_store.wasm_launch.WasmSessionResetGate>>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     if mode != .Normal {
         return
@@ -900,13 +902,38 @@ priv fn wasm_launch_worker(
         match requests.try_recv() {
             .Ok(req) => {
                 let app = req.app.clone()
+                let ant_id = app.ant_id.clone()
                 let pref_browser = req.options.prefer_browser
                 let had_media = req.had_declared_media
+                if !req.gate_reserved {
+                    match wasm_gate.with_mutex({ mut g => g.try_begin_launch(ant_id.clone()) }) {
+                        .Ok(()) => {}
+                        .Err(why) => {
+                            let blocked_ui = wasm_launch_error_to_ui(app, .GateBlocked(why), pref_browser, had_media)
+                            if !send_guaranteed(feed, Reading.WasmLaunch { gen: req.gen, state: move blocked_ui, records: .None }) { break }
+                            continue
+                        }
+                    }
+                } else {
+                    let resetting = wasm_gate.with_mutex({ mut g => g.is_resetting(ant_id.clone()) })
+                    if resetting {
+                        wasm_gate.with_mutex({ mut g => g.end_launch(ant_id.clone()) })
+                        let blocked_ui = wasm_launch_error_to_ui(
+                            app,
+                            .GateBlocked("Launch refused: storage reset is currently in progress for this app. Wait for reset to finish and try again."),
+                            pref_browser,
+                            had_media,
+                        )
+                        if !send_guaranteed(feed, Reading.WasmLaunch { gen: req.gen, state: move blocked_ui, records: .None }) { break }
+                        continue
+                    }
+                }
                 if load_gen(wasm_launch_gen) != req.gen {
+                    wasm_gate.with_mutex({ mut g => g.end_launch(ant_id.clone()) })
                     let cancelled_ui = x0x_app_store.view.WasmLaunchUiState.Ended {
                         app: app.clone()
                         outcome: .Stopped
-                        host_mode: if pref_browser { .SystemBrowser } else { .InAppWebView }
+                        host_mode: req.ack.confirmed_host_mode
                         origin_url: ""
                         summary: "Web app launch cancelled before start."
                         can_reload: true
@@ -944,6 +971,7 @@ priv fn wasm_launch_worker(
                     .Ok(res) => x0x_app_store.view.wasm_session_result_to_ui(app, res, pref_browser, had_media)
                     .Err(err) => wasm_launch_error_to_ui(app, err, pref_browser, had_media)
                 }
+                wasm_gate.with_mutex({ mut g => g.end_launch(ant_id) })
                 let updated_records = x0x_app_store.launch.read_launch_records(data_dir)
                 if !send_guaranteed(feed, Reading.WasmLaunch { gen: req.gen, state: move next_ui, records: .Some(move updated_records) }) { break }
             }
@@ -984,6 +1012,7 @@ priv fn wasm_control_worker(
     env_vars: Vec<(str, str)>,
     cmds: std.sync.Channel<WasmControlCmd>,
     feed: std.sync.Channel<Reading>,
+    wasm_gate: std.sync.Shared<std.sync.Mutex<x0x_app_store.wasm_launch.WasmSessionResetGate>>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     if mode != .Normal {
         return
@@ -1001,8 +1030,16 @@ priv fn wasm_control_worker(
                         let msg = x0x_app_store.wasm_launch.focus_running_session(os, host_pid)
                         if !send_guaranteed(feed, Reading.WasmFocusStatus(move msg)) { break }
                     }
-                    .ResetStorage { app } => {
-                        let res = x0x_app_store.wasm_launch.reset_app_storage_with_env(app, data_dir, os, helper_bin.clone(), env_vars.clone())
+                    .ResetStorage { app, gate_reserved } => {
+                        let res = x0x_app_store.wasm_launch.reset_app_storage_with_gate(
+                            app,
+                            data_dir,
+                            os,
+                            helper_bin.clone(),
+                            env_vars.clone(),
+                            wasm_gate,
+                            gate_reserved,
+                        )
                         if !send_guaranteed(feed, Reading.WasmStorageReset(move res)) { break }
                     }
                     .InspectDisclosure { app } => {
@@ -1293,6 +1330,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
         defer std.sync.Shared.release_atomic(move launch_gen)
         let wasm_launch_gen = std.sync.Shared.new_atomic<u64>(0u64)
         defer std.sync.Shared.release_atomic(move wasm_launch_gen)
+        let wasm_gate = std.sync.Shared.new_mutex<x0x_app_store.wasm_launch.WasmSessionResetGate>(x0x_app_store.wasm_launch.WasmSessionResetGate {})
+        defer std.sync.Shared.release_mutex(move wasm_gate)
 
         let pending_self_upgrade: Option<x0x_app_store.self_upgrade.StagedSelfUpgrade> = .None
         let post_close_ep: Option<x0x_base.daemon.Endpoint> = .None
@@ -1315,10 +1354,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                 launch_worker(opts.mode, opts.dir, host_target, os, launch_tx, feed, launch_gen)
             }
             let wasm_launch_task = fork {
-                wasm_launch_worker(opts.mode, opts.dir, host_target, os, env_snapshot, wasm_launch_tx, feed, wasm_launch_gen)
+                wasm_launch_worker(opts.mode, opts.dir, host_target, os, env_snapshot, wasm_launch_tx, feed, wasm_launch_gen, wasm_gate)
             }
             let wasm_ctrl_task = fork {
-                wasm_control_worker(opts.mode, opts.dir, os, env_snapshot, wasm_ctrl_tx, feed)
+                wasm_control_worker(opts.mode, opts.dir, os, env_snapshot, wasm_ctrl_tx, feed, wasm_gate)
             }
             let wasm_iso_task = fork {
                 wasm_browser_isolation_worker(opts.mode, os, env_snapshot, feed)
@@ -1720,51 +1759,77 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                         .Some(d) => d.declares_camera || d.declares_microphone
                                         .None => false
                                     }
-                                    s.wasm_ui.launch_gen += 1
-                                    let run_gen = s.wasm_ui.launch_gen
-                                    store_gen(wasm_launch_gen, run_gen)
-                                    let req = WasmLaunchRequest {
-                                        gen: run_gen
-                                        app: app.clone()
-                                        live_mode: s.live_mode
-                                        trust_complete: s.trust_complete
-                                        current_apps: s.apps.clone()
-                                        revoked_ids: s.revoked_ids.clone()
-                                        ack: x0x_app_store.launch.LaunchAcknowledgement {
-                                            confirmed_tone
-                                            caution_acknowledged
-                                        }
-                                        options: x0x_app_store.wasm_launch.WasmLaunchOptions {
-                                            prefer_browser
-                                            allow_camera
-                                            allow_microphone
-                                            browser_isolation: s.wasm_ui.browser_isolation
-                                            browser_bin: s.wasm_ui.probed_browser_bin.clone()
-                                            headless_host: false
-                                            host_timeout_ms: 0u32
-                                        }
-                                        had_declared_media: had_media
-                                    }
-                                    if wasm_launch_tx.try_send(move req).is_ok() {
-                                        s.wasm_ui.focus_status = ""
-                                        s.wasm_ui.launch = .Running {
-                                            gen: run_gen
+                                    if x0x_app_store.view.check_wasm_launch_not_resetting(s.wasm_ui.clone(), app.ant_id.clone()) is .Err(why) {
+                                        s.wasm_ui.launch = .Failed {
                                             app: app.clone()
-                                            origin_url: ""
-                                            bound_port: 0u16
-                                            host_mode
-                                            host_pid: 0u64
-                                            status_line: "Verifying bundle & starting isolated WebAssembly host..."
+                                            reason: move why
+                                            can_reload: false
                                             last_prefer_browser: prefer_browser
                                             had_declared_media: had_media
                                         }
                                     } else {
-                                        s.wasm_ui.launch = .Failed {
-                                            app: app.clone()
-                                            reason: "Web app launch worker busy; please wait for the current session to finish."
-                                            can_reload: true
-                                            last_prefer_browser: prefer_browser
-                                            had_declared_media: had_media
+                                        match wasm_gate.with_mutex({ mut g => g.try_begin_launch(app.ant_id.clone()) }) {
+                                            .Err(why) => {
+                                                s.wasm_ui.launch = .Failed {
+                                                    app: app.clone()
+                                                    reason: move why
+                                                    can_reload: false
+                                                    last_prefer_browser: prefer_browser
+                                                    had_declared_media: had_media
+                                                }
+                                            }
+                                            .Ok(()) => {
+                                                s.wasm_ui.launch_gen += 1
+                                                let run_gen = s.wasm_ui.launch_gen
+                                                store_gen(wasm_launch_gen, run_gen)
+                                                let req = WasmLaunchRequest {
+                                                    gen: run_gen
+                                                    app: app.clone()
+                                                    live_mode: s.live_mode
+                                                    trust_complete: s.trust_complete
+                                                    current_apps: s.apps.clone()
+                                                    revoked_ids: s.revoked_ids.clone()
+                                                    ack: x0x_app_store.wasm_launch.WasmLaunchAck {
+                                                        confirmed_tone
+                                                        caution_acknowledged
+                                                        confirmed_host_mode: host_mode
+                                                    }
+                                                    options: x0x_app_store.wasm_launch.WasmLaunchOptions {
+                                                        prefer_browser
+                                                        allow_camera
+                                                        allow_microphone
+                                                        browser_isolation: s.wasm_ui.browser_isolation
+                                                        browser_bin: s.wasm_ui.probed_browser_bin.clone()
+                                                        headless_host: false
+                                                        host_timeout_ms: 0u32
+                                                    }
+                                                    had_declared_media: had_media
+                                                    gate_reserved: true
+                                                }
+                                                if wasm_launch_tx.try_send(move req).is_ok() {
+                                                    s.wasm_ui.focus_status = ""
+                                                    s.wasm_ui.launch = .Running {
+                                                        gen: run_gen
+                                                        app: app.clone()
+                                                        origin_url: ""
+                                                        bound_port: 0u16
+                                                        host_mode
+                                                        host_pid: 0u64
+                                                        status_line: "Verifying bundle & starting isolated WebAssembly host..."
+                                                        last_prefer_browser: prefer_browser
+                                                        had_declared_media: had_media
+                                                    }
+                                                } else {
+                                                    wasm_gate.with_mutex({ mut g => g.end_launch(app.ant_id.clone()) })
+                                                    s.wasm_ui.launch = .Failed {
+                                                        app: app.clone()
+                                                        reason: "Web app launch worker busy; please wait for the current session to finish."
+                                                        can_reload: true
+                                                        last_prefer_browser: prefer_browser
+                                                        had_declared_media: had_media
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1812,53 +1877,77 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                                         )
                                         s.wasm_ui.launch = move card
                                         s.wasm_ui.focus_status = ""
-                                    } else {
-                                        s.wasm_ui.launch_gen += 1
-                                        let run_gen = s.wasm_ui.launch_gen
-                                        store_gen(wasm_launch_gen, run_gen)
-                                        let caution_ack = app.wot_tone == .Caution || app.wot_tone == .Unranked
-                                        let req = WasmLaunchRequest {
-                                            gen: run_gen
-                                            app: app.clone()
-                                            live_mode: s.live_mode
-                                            trust_complete: s.trust_complete
-                                            current_apps: s.apps.clone()
-                                            revoked_ids: s.revoked_ids.clone()
-                                            ack: x0x_app_store.launch.LaunchAcknowledgement {
-                                                confirmed_tone: app.wot_tone
-                                                caution_acknowledged: caution_ack
-                                            }
-                                            options: x0x_app_store.wasm_launch.WasmLaunchOptions {
-                                                prefer_browser: pref_browser
-                                                allow_camera: false
-                                                allow_microphone: false
-                                                browser_isolation: s.wasm_ui.browser_isolation
-                                                browser_bin: s.wasm_ui.probed_browser_bin.clone()
-                                                headless_host: false
-                                                host_timeout_ms: 0u32
-                                            }
+                                    } else if x0x_app_store.view.check_wasm_launch_not_resetting(s.wasm_ui.clone(), app.ant_id.clone()) is .Err(why) {
+                                        s.wasm_ui.launch = .Failed {
+                                            app
+                                            reason: move why
+                                            can_reload: false
+                                            last_prefer_browser: pref_browser
                                             had_declared_media: false
                                         }
-                                        if wasm_launch_tx.try_send(move req).is_ok() {
-                                            s.wasm_ui.focus_status = ""
-                                            s.wasm_ui.launch = .Running {
-                                                gen: run_gen
-                                                app
-                                                origin_url: ""
-                                                bound_port: 0u16
-                                                host_mode
-                                                host_pid: 0u64
-                                                status_line: "Reloading verified WebAssembly bundle..."
-                                                last_prefer_browser: pref_browser
-                                                had_declared_media: false
+                                    } else {
+                                        match wasm_gate.with_mutex({ mut g => g.try_begin_launch(app.ant_id.clone()) }) {
+                                            .Err(why) => {
+                                                s.wasm_ui.launch = .Failed {
+                                                    app
+                                                    reason: move why
+                                                    can_reload: false
+                                                    last_prefer_browser: pref_browser
+                                                    had_declared_media: false
+                                                }
                                             }
-                                        } else {
-                                            s.wasm_ui.launch = .Failed {
-                                                app
-                                                reason: "Web app launch worker busy; please retry Reload."
-                                                can_reload: true
-                                                last_prefer_browser: pref_browser
-                                                had_declared_media: false
+                                            .Ok(()) => {
+                                                s.wasm_ui.launch_gen += 1
+                                                let run_gen = s.wasm_ui.launch_gen
+                                                store_gen(wasm_launch_gen, run_gen)
+                                                let caution_ack = app.wot_tone == .Caution || app.wot_tone == .Unranked
+                                                let req = WasmLaunchRequest {
+                                                    gen: run_gen
+                                                    app: app.clone()
+                                                    live_mode: s.live_mode
+                                                    trust_complete: s.trust_complete
+                                                    current_apps: s.apps.clone()
+                                                    revoked_ids: s.revoked_ids.clone()
+                                                    ack: x0x_app_store.wasm_launch.WasmLaunchAck {
+                                                        confirmed_tone: app.wot_tone
+                                                        caution_acknowledged: caution_ack
+                                                        confirmed_host_mode: host_mode
+                                                    }
+                                                    options: x0x_app_store.wasm_launch.WasmLaunchOptions {
+                                                        prefer_browser: pref_browser
+                                                        allow_camera: false
+                                                        allow_microphone: false
+                                                        browser_isolation: s.wasm_ui.browser_isolation
+                                                        browser_bin: s.wasm_ui.probed_browser_bin.clone()
+                                                        headless_host: false
+                                                        host_timeout_ms: 0u32
+                                                    }
+                                                    had_declared_media: false
+                                                    gate_reserved: true
+                                                }
+                                                if wasm_launch_tx.try_send(move req).is_ok() {
+                                                    s.wasm_ui.focus_status = ""
+                                                    s.wasm_ui.launch = .Running {
+                                                        gen: run_gen
+                                                        app
+                                                        origin_url: ""
+                                                        bound_port: 0u16
+                                                        host_mode
+                                                        host_pid: 0u64
+                                                        status_line: "Reloading verified WebAssembly bundle..."
+                                                        last_prefer_browser: pref_browser
+                                                        had_declared_media: false
+                                                    }
+                                                } else {
+                                                    wasm_gate.with_mutex({ mut g => g.end_launch(app.ant_id.clone()) })
+                                                    s.wasm_ui.launch = .Failed {
+                                                        app
+                                                        reason: "Web app launch worker busy; please retry Reload."
+                                                        can_reload: true
+                                                        last_prefer_browser: pref_browser
+                                                        had_declared_media: false
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1868,11 +1957,18 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                         .ConfirmResetWasmStorage => {
                             match x0x_app_store.view.take_wasm_reset_confirm_target(mut s.wasm_ui, opts.mode) {
                                 .Ready { app } => {
-                                    let target_id = x0x_base.text.clean(app.id, 64)
-                                    if wasm_ctrl_tx.try_send(.ResetStorage { app }).is_ok() {
-                                        s.wasm_ui.reset_status = "Resetting isolated web app storage for $target_id..."
-                                    } else {
-                                        s.wasm_ui.reset_status = "Control queue busy; please retry Reset App Storage."
+                                    match wasm_gate.with_mutex({ mut g => g.try_begin_reset(app.ant_id.clone()) }) {
+                                        .Err(why) => {
+                                            s.wasm_ui.reset_status = x0x_base.text.clean(why, 220)
+                                        }
+                                        .Ok(()) => {
+                                            x0x_app_store.view.begin_wasm_storage_reset(mut s.wasm_ui, app.clone())
+                                            if wasm_ctrl_tx.try_send(.ResetStorage { app: app.clone(), gate_reserved: true }).is_err() {
+                                                wasm_gate.with_mutex({ mut g => g.end_reset(app.ant_id.clone()) })
+                                                x0x_app_store.view.clear_wasm_storage_reset_in_flight(mut s.wasm_ui, app.ant_id.clone())
+                                                s.wasm_ui.reset_status = "Control queue busy; please retry Reset App Storage."
+                                            }
+                                        }
                                     }
                                 }
                                 .RunningConflict { .. } | .NoTarget => {}

@@ -5,9 +5,330 @@
 /// Shares the exact `x0x_app_store.wasm_dev_cache` fingerprint, cache-root, and lock logic read
 /// by `wasm_server_tests.blood` and `wasm_host_tests.blood` so the prebuild and test paths can
 /// never drift.
+///
+/// Windows WebView2 warm-up exit-code contract:
+/// - Warm-up deliberately navigates `--wasm-host-helper --origin <unused-port> --headless` so
+///   Chromium hits ECONNREFUSED (`COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT = 12`) after full
+///   WebView2 runtime initialization, returning `X0X_WASM_ERR_LOAD_FAILED` -> CLI exit `5`
+///   (`x0x_app_store.wasm_host.HOST_EXIT_LOAD_FAILED`).
+/// - Exit `0` in normal `--headless` mode is ONLY reached via premature stdin EOF/`WM_CLOSE`
+///   (before WebView2 finishes loading), so exit `0` MUST NOT be treated as warm-up success.
+/// - Exit `6` (`x0x_app_store.wasm_host.HOST_EXIT_TIMEOUT`) or an outer wait timeout means
+///   WebView2 cold-start timed out and MUST be retried / failed loudly rather than ignored.
 namespace x0x_app_store.wasm_prebuild_entry
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+priv const WARMUP_BASE32_LABEL: str = "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba"
+pub const WARMUP_MAX_ATTEMPTS: u64 = 3u64
+/// Uses the full `MAX_TIMEOUT_MS = 25_000` permitted by `wasm_host.blood`.
+pub const WARMUP_HELPER_TIMEOUT_MS: str = "25000"
+pub const WARMUP_OUTER_WAIT_NS: u64 = 32_000_000_000u64
+pub const WARMUP_PROBE_TIMEOUT_NS: u64 = 10_000_000_000u64
+pub const WARMUP_ORPHAN_DRAIN_MS: u32 = 3_000u32
+
+/// Returns `true` iff `status` is the expected `HOST_EXIT_LOAD_FAILED` (`code(5)`) exit produced
+/// after WebView2 initializes its runtime and hits ECONNREFUSED on the unused warmup loopback port.
+///
+/// Exit `0` (premature stdin EOF/`WM_CLOSE`), exit `6` (`HOST_EXIT_TIMEOUT`), exit `8`
+/// (`HOST_EXIT_RENDERER_CRASHED`), and all other exit statuses return `false`.
+pub fn warmup_exit_is_success(status: std.sys.Exit) -> bool {
+    status == std.sys.Exit.Code { code: x0x_app_store.wasm_host.HOST_EXIT_LOAD_FAILED }
+}
+
+/// Returns `true` iff `X0X_WEBVIEW2_LOADER_DLL` is non-empty after trimming whitespace, meaning
+/// the environment explicitly expects a working Windows WebView2 runtime and an unsupported
+/// `--probe` result must fail closed rather than skip.
+pub fn warmup_probe_requires_runtime(loader_dll_env: str) -> bool {
+    !loader_dll_env.trim().is_empty()
+}
+
+priv fn remove_tree_with_retries(
+    path: str,
+    max_tries: u64 = 5u64,
+    sleep_ms: i64 = 100i64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < max_tries {
+        match try std.sys.Fs.remove_tree(path.clone()) {
+            .Ok(_) => return
+            .Err(_) => {
+                if !(std.sys.Fs.exists(path.clone()) ?? true) {
+                    return
+                }
+            }
+        }
+        i += 1u64
+        if i < max_tries {
+            std.sys.Clock.sleep(std.time.millis(sleep_ms))
+        }
+    }
+}
+
+priv fn warm_windows_webview2_runtime(
+    host_bin: str,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Net, x0x_wasm_host.WasmHostFfi } {
+    // 1. Strict `--probe` gate before attempting cold-start warm-up.
+    let probe_out = match try std.sys.Process.run_status(std.sys.Command {
+        program: host_bin.clone()
+        args: [x0x_app_store.wasm_host.HOST_HELPER_FLAG, "--probe"]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: WARMUP_PROBE_TIMEOUT_NS
+    }) {
+        .Ok(o) => o
+        .Err(err) => {
+            std.sys.Stdio.eprintln(
+                "prebuild Windows WebView2 warmup failed: --probe spawn/wait error (${std.text.show(err.kind)})"
+            )
+            return false
+        }
+    }
+    let want_ok = std.sys.Exit.Code { code: 0u8 }
+    if probe_out.timed_out || probe_out.status != want_ok {
+        let probe_stdout = x0x_base.text.clean(probe_out.stdout.trim(), 256u64)
+        let probe_stderr = x0x_base.text.clean(probe_out.stderr.trim(), 256u64)
+        std.sys.Stdio.eprintln(
+            "prebuild Windows WebView2 warmup failed: --probe exited ${std.text.show(probe_out.status)} (timed_out=${probe_out.timed_out}, stdout='$probe_stdout', stderr='$probe_stderr')"
+        )
+        return false
+    }
+    let parsed = match x0x_app_store.wasm_host.parse_host_probe_line(probe_out.stdout.trim()) {
+        .Some(p) => p
+        .None => {
+            let probe_stdout = x0x_base.text.clean(probe_out.stdout.trim(), 256u64)
+            let probe_stderr = x0x_base.text.clean(probe_out.stderr.trim(), 256u64)
+            std.sys.Stdio.eprintln(
+                "prebuild Windows WebView2 warmup failed: --probe emitted unparseable output (stdout='$probe_stdout', stderr='$probe_stderr')"
+            )
+            return false
+        }
+    }
+    if !parsed.supported {
+        let loader_dll_env = std.sys.Env.var("X0X_WEBVIEW2_LOADER_DLL") ?? ""
+        if warmup_probe_requires_runtime(loader_dll_env) {
+            let reason_clean = x0x_base.text.clean(parsed.reason, 256u64)
+            std.sys.Stdio.eprintln(
+                "prebuild Windows WebView2 warmup failed: X0X_WEBVIEW2_LOADER_DLL is set ($loader_dll_env) but --probe reported unsupported (reason='$reason_clean')"
+            )
+            return false
+        }
+        let _ = try std.sys.Stdio.write_out("skipped Windows WebView2 warmup (${parsed.reason})\n")
+        return true
+    }
+
+    // 2. Derive the deterministic warmup store UUID and create a short throwaway root dir.
+    let ant_id = match try x0x_app_store.wasm_host.decode_ant_id_base32(WARMUP_BASE32_LABEL) {
+        .Ok(id) => id
+        .Err(err) => {
+            std.sys.Stdio.eprintln(
+                "prebuild Windows WebView2 warmup failed: invalid warmup base32 label (${std.text.show(err)})"
+            )
+            return false
+        }
+    }
+    let warmup_uuid = match try x0x_wasm_host.derive_store_uuid(ant_id) {
+        .Ok(u) => u
+        .Err(err) => {
+            std.sys.Stdio.eprintln(
+                "prebuild Windows WebView2 warmup failed: failed to derive warmup store UUID (${std.text.show(err)})"
+            )
+            return false
+        }
+    }
+
+    let cache_root = x0x_app_store.wasm_dev_cache.cache_root_path(.Windows)
+    let (pid_i, seed) = std.sys.Fs.temp_seed("wv2-warm")
+    let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+    let warm_dir = std.path.join(cache_root, "wv2-warm-$pid_u-$seed")
+    if (try std.sys.Fs.make_dir_all(warm_dir.clone())).is_err() {
+        std.sys.Stdio.eprintln(
+            "prebuild Windows WebView2 warmup failed: could not create warmup dir '$warm_dir'"
+        )
+        return false
+    }
+    defer { remove_tree_with_retries(warm_dir.clone(), 5u64, 100i64) }
+
+    // 3. Cold-load msedgewebview2.exe / msedge.dll outside Blood's 30 s per-test cap with
+    //    per-attempt isolated short directories, orphan draining, and explicit code(5) validation.
+    let last_status: str = "unstarted"
+    let last_stderr: str = ""
+    let attempt: u64 = 1u64
+    while attempt <= WARMUP_MAX_ATTEMPTS {
+        let attempt_dir = std.path.join(warm_dir.clone(), "a$attempt")
+        let fake_home = std.path.join(attempt_dir.clone(), "h")
+        let fake_local = std.path.join(attempt_dir.clone(), "la")
+        let attempt_udf = std.path.join(
+            std.path.join(std.path.join(fake_local.clone(), "x0x-app-store"), "wasm-webview2"),
+            warmup_uuid.text.clone(),
+        )
+
+        let attempt_ok = false
+        let attempt_status = "unstarted"
+        let attempt_stderr = ""
+        let attempt_stdout = ""
+        let attempt_elapsed_ms: u64 = 0u64
+
+        let dirs_ok = (try std.sys.Fs.make_dir_all(fake_home.clone())).is_ok()
+            && (try std.sys.Fs.make_dir_all(fake_local.clone())).is_ok()
+        if !dirs_ok {
+            attempt_status = "mkdir-err"
+            attempt_stderr = "failed to create isolated warmup directories"
+        } else {
+            // Reserve and immediately release an ephemeral loopback port so navigation hits
+            // ECONNREFUSED after WebView2 runtime initialization -> code(5).
+            let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1 }
+            let unused_port: u16 = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts) {
+                .Ok(probe_fd) => {
+                    let p = match try std.sys.Net.local_port(probe_fd) {
+                        .Ok(port) => port
+                        .Err(_) => 0u16
+                    }
+                    std.sys.Net.close_quiet(move probe_fd)
+                    p
+                }
+                .Err(_) => 0u16
+            }
+            if unused_port == 0u16 {
+                attempt_status = "port-err"
+                attempt_stderr = "failed to reserve ephemeral loopback port"
+            } else {
+                let origin = "http://$WARMUP_BASE32_LABEL.localhost:$unused_port/"
+
+                // Build a clean child environment inheriting Windows system vars and isolating user dirs.
+                let child_env: Vec<str> = [
+                    "LOCALAPPDATA=$fake_local",
+                    "HOME=$fake_home",
+                    "USERPROFILE=$fake_home",
+                    "APPDATA=$fake_home",
+                ]
+                for key in [
+                    "SYSTEMROOT",
+                    "WINDIR",
+                    "PATH",
+                    "COMSPEC",
+                    "TEMP",
+                    "TMP",
+                    "PATHEXT",
+                    "PROGRAMDATA",
+                    "PROGRAMFILES",
+                    "PROGRAMFILES(X86)",
+                    "COMMONPROGRAMFILES",
+                    "X0X_WEBVIEW2_LOADER_DLL",
+                ] {
+                    if std.sys.Env.var(key) is .Some(val) {
+                        child_env.push("$key=$val")
+                    }
+                }
+
+                // Keep stdin piped and open so `--headless` mode does not exit 0 early on
+                // immediate stdin EOF before WebView2 finishes loading and hits ECONNREFUSED.
+                let t0 = std.sys.Clock.now()
+                match try std.sys.spawn_io(std.sys.Command {
+                    program: host_bin.clone()
+                    args: [
+                        x0x_app_store.wasm_host.HOST_HELPER_FLAG,
+                        "--origin", origin,
+                        "--headless",
+                        "--timeout-ms", WARMUP_HELPER_TIMEOUT_MS,
+                    ]
+                    cwd: warm_dir.clone()
+                    env: .Some(move child_env)
+                    stdout: .Capture
+                    stderr: .Capture
+                    timeout_ns: 0u64
+                }, std.sys.SpawnOptions.piped()) {
+                    .Ok(host) => {
+                        match try host.wait_within(WARMUP_OUTER_WAIT_NS) {
+                            .Ok(.Some(st)) => {
+                                let err_buf = std.bytes.Bytes.with_capacity(512u64)
+                                let _ = try host.read_stderr_within(mut err_buf, 150_000_000u64)
+                                let raw_stderr = std.bytes.to_str(err_buf.view_of()) ?? ""
+                                attempt_stderr = x0x_base.text.clean(raw_stderr.trim(), 256u64)
+
+                                let out_buf = std.bytes.Bytes.with_capacity(512u64)
+                                let _ = try host.read_stdout_within(mut out_buf, 50_000_000u64)
+                                let raw_stdout = std.bytes.to_str(out_buf.view_of()) ?? ""
+                                attempt_stdout = x0x_base.text.clean(raw_stdout.trim(), 256u64)
+
+                                let _ = try host.close_exit()
+                                let t1 = std.sys.Clock.now()
+                                attempt_elapsed_ms = (if t1 > t0 { t1 - t0 } else { 0u64 }) / 1_000_000u64
+                                attempt_status = std.text.show(st)
+                                attempt_ok = warmup_exit_is_success(st)
+                            }
+                            .Ok(.None) => {
+                                let err_buf = std.bytes.Bytes.with_capacity(512u64)
+                                let _ = try host.read_stderr_within(mut err_buf, 20_000_000u64)
+                                let raw_stderr = std.bytes.to_str(err_buf.view_of()) ?? ""
+                                attempt_stderr = x0x_base.text.clean(raw_stderr.trim(), 256u64)
+                                host.abort()
+                                let t1 = std.sys.Clock.now()
+                                attempt_elapsed_ms = (if t1 > t0 { t1 - t0 } else { 0u64 }) / 1_000_000u64
+                                attempt_status = "timeout"
+                            }
+                            .Err(err) => {
+                                let err_buf = std.bytes.Bytes.with_capacity(512u64)
+                                let _ = try host.read_stderr_within(mut err_buf, 20_000_000u64)
+                                let raw_stderr = std.bytes.to_str(err_buf.view_of()) ?? ""
+                                attempt_stderr = x0x_base.text.clean(raw_stderr.trim(), 256u64)
+                                host.abort()
+                                let t1 = std.sys.Clock.now()
+                                attempt_elapsed_ms = (if t1 > t0 { t1 - t0 } else { 0u64 }) / 1_000_000u64
+                                attempt_status = "wait-err:${std.text.show(err.kind)}"
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        let t1 = std.sys.Clock.now()
+                        attempt_elapsed_ms = (if t1 > t0 { t1 - t0 } else { 0u64 }) / 1_000_000u64
+                        attempt_status = "spawn-err:${std.text.show(err.kind)}"
+                    }
+                }
+            }
+        }
+
+        // ALWAYS drain WebView2 orphans and remove the per-attempt directory before returning or retrying.
+        match try x0x_wasm_host.wait_no_windows_webview2_orphans(
+            attempt_udf.clone(),
+            warmup_uuid.text.clone(),
+            0u64,
+            WARMUP_ORPHAN_DRAIN_MS,
+        ) {
+            .Ok(_) => {}
+            .Err(err) => {
+                std.sys.Stdio.eprintln(
+                    "prebuild Windows WebView2 warmup attempt $attempt/$WARMUP_MAX_ATTEMPTS orphan drain warning: ${std.text.show(err)}"
+                )
+            }
+        }
+        remove_tree_with_retries(attempt_dir.clone(), 5u64, 100i64)
+
+        if attempt_ok {
+            let _ = try std.sys.Stdio.write_out(
+                "warmed Windows WebView2 runtime (status=code(5), attempt=$attempt/$WARMUP_MAX_ATTEMPTS, elapsed_ms=$attempt_elapsed_ms, detail=$attempt_stderr)\n"
+            )
+            return true
+        }
+
+        last_status = attempt_status.clone()
+        last_stderr = attempt_stderr.clone()
+        if attempt < WARMUP_MAX_ATTEMPTS {
+            std.sys.Stdio.eprintln(
+                "prebuild Windows WebView2 warmup attempt $attempt/$WARMUP_MAX_ATTEMPTS failed (status=$attempt_status, elapsed_ms=$attempt_elapsed_ms, stdout='$attempt_stdout', stderr='$attempt_stderr'); retrying in 250ms"
+            )
+            std.sys.Clock.sleep(std.time.millis(250i64))
+        }
+        attempt += 1u64
+    }
+
+    // 4. All attempts failed.
+    std.sys.Stdio.eprintln(
+        "prebuild Windows WebView2 warmup failed after $WARMUP_MAX_ATTEMPTS attempts (last_status=$last_status, last_stderr=$last_stderr)"
+    )
+    false
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Net } {
     let os = std.os.target()
     let budget_ns: u64 = 120_000_000_000u64
 
@@ -25,19 +346,54 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Cl
         }
     }
 
-    match x0x_app_store.wasm_dev_cache.build_dev_entry_with_budget(
+    let host_bin = match x0x_app_store.wasm_dev_cache.build_dev_entry_with_budget(
         x0x_app_store.wasm_dev_cache.HOST_ENTRY_SYM,
         x0x_app_store.wasm_dev_cache.HOST_BIN_NAME,
         true,
         os,
         budget_ns,
     ) {
-        .Ready(path) => { let _ = try std.sys.Stdio.write_out("prebuilt wasm-host: $path\n") }
+        .Ready(path) => {
+            let _ = try std.sys.Stdio.write_out("prebuilt wasm-host: $path\n")
+            path
+        }
         .Err(msg) => {
             std.sys.Stdio.eprintln("prebuild wasm-host failed: $msg")
             return 1u8
         }
     }
 
+    if os == .Windows {
+        let warmed = provide { x0x_wasm_host.WasmHostFfi } {
+            warm_windows_webview2_runtime(host_bin)
+        }
+        if !warmed {
+            return 1u8
+        }
+    }
+
     0u8
+}
+
+test "warmup_exit_is_success accepts only code(5) and rejects code(0), code(6), and other exits" {
+    assert warmup_exit_is_success(std.sys.Exit.Code { code: x0x_app_store.wasm_host.HOST_EXIT_LOAD_FAILED })
+    assert warmup_exit_is_success(std.sys.Exit.Code { code: 5u8 })
+
+    assert !warmup_exit_is_success(std.sys.Exit.Code { code: 0u8 })
+    assert !warmup_exit_is_success(std.sys.Exit.Code { code: 1u8 })
+    assert !warmup_exit_is_success(std.sys.Exit.Code { code: 2u8 })
+    assert !warmup_exit_is_success(std.sys.Exit.Code { code: x0x_app_store.wasm_host.HOST_EXIT_TIMEOUT })
+    assert !warmup_exit_is_success(std.sys.Exit.Code { code: 6u8 })
+    assert !warmup_exit_is_success(std.sys.Exit.Code { code: x0x_app_store.wasm_host.HOST_EXIT_RENDERER_CRASHED })
+    assert !warmup_exit_is_success(std.sys.Exit.Code { code: 8u8 })
+}
+
+test "warmup_probe_requires_runtime requires non-empty trimmed X0X_WEBVIEW2_LOADER_DLL" {
+    assert !warmup_probe_requires_runtime("")
+    assert !warmup_probe_requires_runtime("   ")
+    assert !warmup_probe_requires_runtime("\t\r\n ")
+
+    assert warmup_probe_requires_runtime("C:\\WebView2Loader.dll")
+    assert warmup_probe_requires_runtime("  C:\\tools\\WebView2Loader.dll  ")
+    assert warmup_probe_requires_runtime("/tmp/WebView2Loader.dll")
 }

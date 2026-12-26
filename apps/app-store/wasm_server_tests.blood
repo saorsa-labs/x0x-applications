@@ -878,3 +878,190 @@ test "test_wasm_serve_helper_archive_bound_verification_and_tamper_refusal" {
         )
     }
 }
+
+// ============================================================================
+// 4. Multiplexed concurrent client handling & idle 0-byte socket reaping
+//    (prevents Happy Eyeballs / speculative preconnect head-of-line blocking
+//    and avoids spurious 408 responses on idle 0-byte sockets)
+// ============================================================================
+
+priv fn ws_recv_all_within(
+    fd: std.os.Fd,
+    max_wait_ns: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    let deadline = std.sys.Clock.now() + max_wait_ns
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p
+        .Err(_) => return out.into_vec()
+    }
+    let reg_ok = (try std.sys.Poll.register_fd(mut poller, fd.borrow(), TOKEN_CLIENT, std.sys.Interest.of(.Readable))).is_ok()
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut out, 4096u64) {
+            .Ok(0u64) => break
+            .Ok(_) => {}
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now = std.sys.Clock.now()
+                if now >= deadline || !reg_ok { break }
+                let rem = std.num.min(deadline - now, 50_000_000u64)
+                events.clear()
+                let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(rem))
+            }
+            .Err(_) => break
+        }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    out.into_vec()
+}
+
+test "wasm_server multiplexes idle sockets without head-of-line blocking and reaps 0-byte idle sockets quietly without 408" {
+    assert CLIENT_READ_TIMEOUT_NS == 5_000_000_000u64
+    assert MAX_CONCURRENT_CLIENTS == 32u64
+    assert !should_send_timeout_408(0u64)
+    assert should_send_timeout_408(1u64)
+    assert should_send_timeout_408(16u64)
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let os = std.os.target()
+        let root = ws_temp_dir("wasm-srv-mux")?
+        defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
+
+        let bundle_dir = std.path.join(root, "bundle")
+        std.sys.Fs.make_dir_all(bundle_dir.clone())?
+        std.sys.Fs.write(std.path.join(bundle_dir, "wasm-app.json"), ws_str_bytes("{\"format_version\":1,\"entry\":\"index.html\",\"connectivity\":\"none\",\"declared_endpoints\":[],\"cross_origin_isolated\":true,\"media\":[]}"))?
+        std.sys.Fs.write(std.path.join(bundle_dir, "index.html"), ws_str_bytes("<!doctype html><p>ok</p>"))?
+
+        // Part A: An open idle 0-byte TCP socket (plus an optional idle ::1 socket simulating
+        // Happy Eyeballs) must NOT head-of-line block a concurrent GET / request.
+        let poller1 = std.sys.Poll.open()?
+        let waker1 = poller1.waker(TOKEN_WAKE)?
+        let srv1 = match try bind_and_prepare_server(HelperCliArgs {
+            bundle_dir: bundle_dir.clone()
+            ant_id: SRV_ANT_ID_A
+            requested_port: 0u16
+        }, os) {
+            .Ok(s) => s
+            .Err(err) => {
+                waker1.release()
+                let _ = try std.sys.Poll.close(mut poller1)
+                fail err
+            }
+        }
+        let port1 = srv1.bound_port
+        let ipv6_bound1 = srv1.ipv6_bound
+        let host1 = "$SRV_ANT_HOST_A:$port1"
+        let stop1 = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop1)
+
+        let mux_res = scope {
+            let cli1 = fork {
+                let stop_cli = stop1.share()
+                let waker_cli = waker1.share()
+                defer ws_signal_stop_and_release(move stop_cli, move waker_cli)
+
+                let addr4 = std.sys.SocketAddr.localhost(port1)
+                let idle_v4 = std.sys.Net.connect(addr4, .Some(std.os.Timespec { sec: 3i64, nsec: 0i64 }))?
+                let idle_v6: Option<std.os.Fd> = if ipv6_bound1 {
+                    match try std.sys.Net.connect(
+                        std.sys.SocketAddr.localhost_v6(port1),
+                        .Some(std.os.Timespec { sec: 3i64, nsec: 0i64 }),
+                    ) {
+                        .Ok(f6) => .Some(move f6)
+                        .Err(_) => .None
+                    }
+                } else {
+                    .None
+                }
+
+                // Give the server a brief slice to accept and register the idle socket(s).
+                std.sys.Clock.sleep(std.time.millis(20))
+
+                // Concurrent GET / must complete well below the 5 s idle timeout (< 2 s) with 200 OK + full security headers.
+                let t0 = std.sys.Clock.now()
+                let req_res = try ws_send_raw_http(addr4, "GET / HTTP/1.1\r\nHost: $host1\r\n\r\n")
+                let elapsed_ns = std.sys.Clock.now() - t0
+
+                // Always close idle sockets cleanly before propagating any error/assertion.
+                std.sys.Net.close_quiet(move idle_v4)
+                match move idle_v6 {
+                    .Some(f6) => std.sys.Net.close_quiet(move f6)
+                    .None => {}
+                }
+
+                let (h, b) = match req_res {
+                    .Ok(pair) => pair
+                    .Err(e) => fail e
+                }
+                assert elapsed_ns < 2_000_000_000u64
+                assert h.starts_with("HTTP/1.1 200 OK\r\n")
+                ws_assert_security_headers(h, true)
+                assert (std.bytes.to_str(b.view_of()) ?? "") == "<!doctype html><p>ok</p>"
+            }
+
+            serve_until_stopped(move srv1, os, stop1, mut poller1)
+            std.tasks.Task.join(move cli1)
+        }
+        waker1.release()
+        mux_res?
+
+        // Part B: Fast timeout test (150 ms) verifying 0-byte idle sockets close quietly
+        // without 408 while partial stalled HTTP requests still receive 408 Request Timeout.
+        let poller2 = std.sys.Poll.open()?
+        let waker2 = poller2.waker(TOKEN_WAKE)?
+        let srv2 = match try bind_and_prepare_server(HelperCliArgs {
+            bundle_dir: bundle_dir.clone()
+            ant_id: SRV_ANT_ID_A
+            requested_port: 0u16
+        }, os) {
+            .Ok(s) => s
+            .Err(err) => {
+                waker2.release()
+                let _ = try std.sys.Poll.close(mut poller2)
+                fail err
+            }
+        }
+        let port2 = srv2.bound_port
+        let stop2 = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop2)
+
+        let timeout_res = scope {
+            let cli2 = fork {
+                let stop_cli = stop2.share()
+                let waker_cli = waker2.share()
+                defer ws_signal_stop_and_release(move stop_cli, move waker_cli)
+
+                let addr4 = std.sys.SocketAddr.localhost(port2)
+                let idle_fd = std.sys.Net.connect(addr4, .Some(std.os.Timespec { sec: 3i64, nsec: 0i64 }))?
+                let partial_fd = match try std.sys.Net.connect(addr4, .Some(std.os.Timespec { sec: 3i64, nsec: 0i64 })) {
+                    .Ok(f) => f
+                    .Err(e) => {
+                        std.sys.Net.close_quiet(move idle_fd)
+                        fail e
+                    }
+                }
+                let partial_req = ws_str_bytes("GET / HTTP/1.1\r\n")
+                let _ = try std.sys.Net.send(partial_fd, partial_req.view_of())
+
+                let idle_bytes = ws_recv_all_within(idle_fd, 2_000_000_000u64)
+                std.sys.Net.close_quiet(move idle_fd)
+                let partial_bytes = ws_recv_all_within(partial_fd, 2_000_000_000u64)
+                std.sys.Net.close_quiet(move partial_fd)
+
+                // Idle 0-byte socket closed quietly with zero bytes written (no 408).
+                assert idle_bytes.is_empty()
+
+                // Partial stalled HTTP request received 408 Request Timeout + full security headers.
+                let partial_str = std.bytes.to_str(partial_bytes.view_of()) ?? ""
+                assert partial_str.starts_with("HTTP/1.1 408 Request Timeout\r\n")
+                ws_assert_security_headers(partial_str, true)
+            }
+
+            serve_until_stopped_with_timeout(move srv2, os, stop2, mut poller2, 150_000_000u64)
+            std.tasks.Task.join(move cli2)
+        }
+        waker2.release()
+        timeout_res?
+    }
+}
