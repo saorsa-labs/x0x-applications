@@ -58,7 +58,7 @@ Tight follows [`proposals/tight/DESIGN.md`](../../proposals/tight/DESIGN.md) and
 |---|---|---|
 | **Health & Identity Probes** | `GET /health`, `GET /agent` | Daemon liveness (`Health`) and local `Me` (`agent_id`, `machine_id`, `display_name`, `user_id`) via `daemon.blood` |
 | **Network & Spaces** | `GET /network/status`, `GET /groups` | Connected peer count / RTT (`NetStatus`) and Space summaries (`GroupSummary`) |
-| **Push Event Stream** | `GET /ws`, `GET /ws/direct`, SSE fallbacks | Explicit `{"type":"subscribe","topics":[...]}` for public Spaces; `group.secure_message` for MLS Spaces; `resync` / WS `1013` scoped reconciliation |
+| **Push Event Stream** | HTTP/SSE messaging (`/events`, `/direct/events`; optional `/ws` / `/ws/direct`) | HTTP/SSE messaging with no WebSocket required; optional WS subscribe + `resync` / `1013` scoped reconciliation |
 | **Messages & Threads** | `x0x.msg.v1` (`schema`, `parent_id`, plain `body`) | Versioned message envelope preserving readability in older/CLI clients |
 | **MLS Private Spaces** | `[MLS]` (`confidentiality: mls_encrypted`) | TreeKEM group encryption per A09 (`read_access: members_only`, `discoverability: hidden`) |
 | **Shared Project Canvases** | `scratch` CRDT KV store (A10) | UUID-keyed blocks capped at `32 KiB`, `400 ms` commit debounce (`SAVE_DEBOUNCE_MS`), commit on block switch, `256 KiB` `SelfKeyed` awareness |
@@ -82,8 +82,8 @@ Per **ADR A13**, voice, video, and screen-share media work is **currently parked
 
 Tight's center header bar includes a crisp **`DEMO` / `LIVE (v0.69)`** toggle pill backed by `x0x_tight.daemon`:
 
-- **`DEMO` (default):** Runs standalone with realistic offline workspace data (`model.demo()` + `canvas.CanvasDoc.demo()`), requiring zero network or running `x0xd` process.
-- **`LIVE (v0.69)`:** Switches `Workspace.data_mode` to `.Live`. When no live `x0xd` v0.69 daemon is connected, Tight never fabricates live metrics — it stays in safe local state and displays the amber **`Demo fallback — waiting on x0xd v0.69`** status pill (`probe_label` -> `"DEMO (v0.69 fallback)"`).
+- **`DEMO` (default):** Runs standalone with fictional offline workspace data (`model.demo()` + `canvas.CanvasDoc.demo()`), requiring zero network or running `x0xd` process. Demo-mode posts and replies are stamped honestly as `Unknown writer`, unsigned, and `"demo (not sent)"`.
+- **`LIVE (v0.69)`:** Switches `Workspace.data_mode` to `.Live`. When no live `x0xd` v0.69 daemon is connected, Tight never fabricates live metrics — it stays in safe local state, disables composer/reply sends, and displays the **`Demo fallback — waiting on x0xd v0.69`** banner (`probe_label` -> `"DEMO (v0.69 fallback)"`).
 - **Read-only probe seam (`daemon.blood`):** Provides `Endpoint`, `DataMode`, `ConnStatus`, `check_endpoint`, normalized URL builders (`url_health`, `url_me`, `url_network`, `url_groups`, `url_requests`, `url_harnesses`), and `@derive(std.Json)` DTO probes (`probe_health`, `probe_me`, `probe_network`, `probe_groups`) ready for full `v0.69` daemon binding.
 
 ---
@@ -103,10 +103,11 @@ Tight's center header bar includes a crisp **`DEMO` / `LIVE (v0.69)`** toggle pi
 ## Security Invariants
 
 1. **Strict Loopback Guard (`model.is_loopback` & `daemon.check_endpoint`):**
-   - Only `http://127.0.0.1` and `http://[::1]` (with optional port `1..65535` and `/path`) are permitted.
-   - Rejects `https://`, remote hosts, `0.0.0.0`, `localhost`, invalid ports, and embedded `@` userinfo (`http://127.0.0.1@evil`, `http://user:pass@127.0.0.1`) so `api-token` never leaves the local machine.
-2. **Input & Display Sanitization (`model.clean`, `model.clean_to`, `canvas.clamp_block_body`):**
-   - Strips ASCII control characters (`< 32` except tab `\t` and newline `\n`, plus `127..159`) and Unicode BiDi/BOM scalars (`U+200B..U+200F`, `U+2028..U+202E`, `U+2066..U+2069`, `U+FEFF`), trims whitespace, and caps output length (`512` scalars default; `32768` UTF-8 bytes per Canvas block).
+   - Only exact origins `http://127.0.0.1[:<port>]` and `http://[::1][:<port>]` (optional single trailing `/`, valid port `1..65535`, max 5 digits, no leading zero) are permitted.
+   - Rejects `https://`, remote hosts, `0.0.0.0`, `localhost`, paths, query strings, fragments, control chars, invalid ports, and embedded `@` userinfo (`http://127.0.0.1@evil`, `http://user:pass@127.0.0.1`) so `api-token` never leaves the local machine.
+2. **Input & Display Sanitization (`model.clean`, `model.clean_to`, `model.clean_line_to`, `canvas.clamp_block_draft`, `canvas.clamp_block_body`):**
+   - `clean` / `clean_to` strip ASCII control characters (`< 32` except tab `\t` and newline `\n`, plus `127..159`) and Unicode BiDi/BOM/ALM/invisible-operator scalars (`U+061C`, `U+200B..U+200F`, `U+2028..U+202E`, `U+2060..U+2069`, `U+FEFF`), trim whitespace, and cap output length (`512` scalars default; `32768` UTF-8 bytes per Canvas block).
+   - `clean_line_to` additionally strips tab and newline for single-line labels, names, timestamps, and emoji.
 3. **One-Way Neutral Writer Provenance (`model.WriterProvenance`):**
    - `RawProvenance.Unverified`, `.Unsigned`, and `.Invalid` all collapse identically to `WriterProvenance.Unknown`, rendering neutrally as `"Unknown writer"` — never `"tampered"` or `"forged"`.
 4. **Least-Privilege Onboarding & Prompt-Injection Boundary:**
@@ -174,7 +175,7 @@ Packaged outputs land in `dist/`:
 - **Linux:** `dist/tight-<version>-linux-<arch>.tar.gz` (bundles `libwgpu_native.so` and `.desktop` entry)
 - **Windows:** `dist/tight-<version>-windows-x64.zip`
 
-*(Once `apps/tight/smoke.py` is added, run `scripts/smoke.sh tight` to verify the packaged binary against a mock `x0xd`.)*
+`scripts/smoke.sh tight` verifies the packaged binary via `apps/tight/smoke.py`.
 
 ### Release
 
