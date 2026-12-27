@@ -29,6 +29,18 @@ Every release ships signed with **GPG** (`.asc`), post-quantum **ML-DSA-65** (`.
 
 Browse [all releases](https://github.com/saorsa-labs/x0x-applications/releases) for release notes, `SHA256SUMS.txt`, `.asc`, and `.sig` verification files.
 
+## Merry Christmas 2026 — Film Showcase
+
+A `3m 45s` (`1080p`, **Loch & Sandstone**) visual story introducing all nine sovereign apps — *"Cut the Wire — here is what we have been cooking."*
+
+<p align="center">
+  <a href="https://github.com/saorsa-labs/x0x-applications/raw/main/assets/videos/merry-xmas-2026/merry-xmas-2026.mp4">
+    <img src="https://img.shields.io/badge/Watch%20Film-Merry%20Christmas%202026%20(3%3A45%2C%201080p)-8C4E51?style=for-the-badge&logo=youtube&logoColor=white" alt="Watch Merry Christmas 2026 film" />
+  </a>
+</p>
+
+See [`assets/videos/merry-xmas-2026/README.md`](assets/videos/merry-xmas-2026/README.md) for the full scene timeline, specs, and local render instructions. (GitHub only embeds inline `<video>` players for web-uploaded attachments, so the button above opens/plays the committed MP4 directly.)
+
 ## Applications
 
 | App | Package | What it does | Status |
