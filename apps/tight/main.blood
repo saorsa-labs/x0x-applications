@@ -1,25 +1,124 @@
 /// Tight: zero-server x0x workspace — keep your community tight, no slacking.
 namespace x0x_tight
 
+enum Reading {
+    Snapshot(x0x_tight.live.Snapshot)
+    GroupMsgs { group_id: str, msgs: Vec<x0x_tight.live.GroupMessage> }
+    Offline(str)
+}
+
+priv fn poll_once(feed: std.sync.Channel<Reading>) needs { std.sys.Env, std.sys.Fs, http.Client } {
+    match x0x_tight.live.locate_daemon() {
+        .None => {
+            let _ = feed.try_send(.Offline("No local x0xd api-token found"))
+        }
+        .Some(ep) => {
+            match try x0x_tight.live.probe_snapshot(ep) {
+                .Err(x0x_tight.daemon.Trouble { why }) => {
+                    let _ = feed.try_send(.Offline(why))
+                }
+                .Ok(snap) => {
+                    let gids: Vec<str> = []
+                    for g in snap.groups {
+                        gids.push(g.group_id.clone())
+                    }
+                    let _ = feed.try_send(.Snapshot(move snap))
+                    for gid in gids {
+                        match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
+                            .Ok(msgs) => {
+                                let _ = feed.try_send(.GroupMsgs { group_id: gid.clone(), msgs: move msgs })
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn watch(feed: std.sync.Channel<Reading>, demo_env: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
+    if demo_env { return }
+    while true {
+        poll_once(feed)
+        std.sys.Clock.sleep(std.time.millis(10000))
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { ui.WindowHost, http.DnsLookup } {
-        let lifecycle = x0x_base.app_lifecycle.startup_with_version("tight", "0.1.3", 1, (std.sys.Env.var("X0X_DEMO_MODE") ?? "") == "1")
-        let r = ui.app.Runner.open<ui.app.Main, x0x_tight.view.Msg>()
-        defer r.close()
-        let s = x0x_tight.view.State.starter()
-        s.app_version = "0.1.3"
-        s.app_update = lifecycle.update
-        s.system_dark = x0x_base.palette.detect_system_dark()
-        s.theme = x0x_base.palette.resolve_pref(s.theme_pref, s.system_dark)
-        while r.next(
-            mut s,
-            { _, mut sh =>
-                sh.window(ui.app.MAIN, "Tight", 1280.0, 800.0)
-                sh.every("tick", std.time.millis(500), .Tick)
-            },
-            { _, s, mut v => x0x_tight.view.draw(s, mut v) },
-            { mut s, move msg, mut cmds => x0x_tight.view.on(mut s, move msg, mut cmds) },
-        ) {}
+    let demo_env = (std.sys.Env.var("X0X_DEMO_MODE") ?? "") == "1"
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { ui.WindowHost, http.DnsLookup, std.tasks.PoolTasks, http.ClientFetch(cfg) } {
+        let lifecycle = x0x_base.app_lifecycle.startup_with_version("tight", "0.1.3", 1, demo_env)
+        let feed = std.sync.Channel.new<Reading>(24)
+        defer std.sync.Channel.release(move feed)
+        scope {
+            let reader = fork { watch(feed, demo_env) }
+            let r = ui.app.Runner.open<ui.app.Main, x0x_tight.view.Msg>()
+            defer r.close()
+            let s = x0x_tight.view.State.starter()
+            s.app_version = "0.1.3"
+            s.app_update = lifecycle.update
+            s.system_dark = x0x_base.palette.detect_system_dark()
+            s.theme = x0x_base.palette.resolve_pref(s.theme_pref, s.system_dark)
+            while r.next(
+                mut s,
+                { _, mut sh =>
+                    sh.window(ui.app.MAIN, "Tight", 1280.0, 800.0)
+                    sh.every("tick", std.time.millis(500), .Tick)
+                },
+                { _, s, mut v => x0x_tight.view.draw(s, mut v) },
+                { mut s, move msg, mut cmds =>
+                    if msg is .Tick {
+                        while feed.try_recv() is .Ok(got) {
+                            match move got {
+                                .Snapshot(snap) => {
+                                    if s.ws.data_mode == .Live {
+                                        let groups: Vec<(str, str, str, u64)> = []
+                                        for g in snap.groups {
+                                            groups.push((
+                                                g.group_id.clone(),
+                                                (g.name ?? "").clone(),
+                                                (g.description ?? "").clone(),
+                                                g.member_count ?? 0,
+                                            ))
+                                        }
+                                        let dname = (snap.me.display_name ?? (snap.me.human_name ?? "")).clone()
+                                        let ver = (snap.health.version ?? "").clone()
+                                        s.ws.apply_live_snapshot(snap.me.agent_id, dname, snap.net.connected_peers, ver, groups)
+                                    }
+                                }
+                                .GroupMsgs { group_id, msgs } => {
+                                    if s.ws.data_mode == .Live {
+                                        let rows: Vec<(str, str, str, u64, Option<str>)> = []
+                                        for m in msgs {
+                                            let mid = match m.msg_id.clone() {
+                                                .Some(id) => id
+                                                .None => "${m.timestamp}"
+                                            }
+                                            let parent = match m.thread_parent.clone() {
+                                                .Some(p) => Option.Some(p)
+                                                .None => m.thread_root.clone()
+                                            }
+                                            rows.push((mid, m.author_agent_id.clone(), m.body.clone(), m.timestamp, parent))
+                                        }
+                                        s.ws.apply_live_messages(group_id, rows)
+                                    }
+                                }
+                                .Offline(why) => {
+                                    if s.ws.data_mode == .Live {
+                                        s.ws.conn_status = .Fallback { why: x0x_tight.model.clean_line_to(why.clone(), 80) }
+                                        s.ws.status_banner = "Demo fallback — ${x0x_tight.model.clean_line_to(why, 80)}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    x0x_tight.view.on(mut s, move msg, mut cmds)
+                },
+            ) {}
+            reader.cancel()
+        }
         0
     }
 }
