@@ -80,6 +80,8 @@ Per **ADR A13**, voice, video, and screen-share media work is **currently parked
 
 ## `Demo` vs `Live` Toggle
 
+> **Current status:** Tight is **Demo-only** for messaging today — `daemon.blood` contains loopback URL builders and read-only probe helpers, but live `x0xd` HTTP/WebSocket send and receive are not yet wired into `main.blood`. Locally typed messages are stamped `Unknown` / `signed: false` (`demo (not sent)`), and sending is disabled while in `LIVE` fallback mode.
+
 Tight's center header bar includes a crisp **`DEMO` / `LIVE (v0.69)`** toggle pill backed by `x0x_tight.daemon`:
 
 - **`DEMO` (default):** Runs standalone with realistic offline workspace data (`model.demo()` + `canvas.CanvasDoc.demo()`), requiring zero network or running `x0xd` process.
