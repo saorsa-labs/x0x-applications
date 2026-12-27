@@ -10,7 +10,7 @@
 
 Offline-first zero-server collaborative vector whiteboard built with Blood over `x0x`.
 
-`v0.1.0 · Demo mode · Live wiring with x0x v0.69`
+`v0.1.3 · Demo mode (not sent) · x0x v0.70.0 available`
 
 ## Why it's exciting
 
@@ -36,7 +36,7 @@ Collaborate on architecture diagrams and shared sketches with zero central canva
 
 - **Loopback-only daemon guard (`is_loopback`):** Accepts only `http://` or `https://` URLs targeting `127.0.0.1`, `localhost`, or `[::1]` with an optional valid port (`1..=65535`), rejecting remote hosts, `@` userinfo, control/whitespace characters, and invalid ports so daemon tokens never leave the machine.
 - **Node label sanitization (`clean` / `clean_to` / `Shape.clean_label`):** Strips ASCII/C1 control characters and Unicode bidirectional/zero-width overrides, trims whitespace, and caps labels at `CLEAN_MAX = 48` scalars before storage or canvas rendering.
-- **Bounded elements & neutral provenance:** Enforces `MAX_ELEMENT_BYTES = 32768` and `DEBOUNCE_MS = 400` against oversized or bursty updates; local shapes carry no unverified writer claims (and live `x0x v0.69` peer sync applies the neutral `"Unknown writer"` fallback when unverified).
+- **Bounded elements & neutral provenance:** Enforces `MAX_ELEMENT_BYTES = 32768` and `DEBOUNCE_MS = 400` against oversized or bursty updates; local shapes carry no unverified writer claims (and live `x0x v0.70.0` peer sync applies the neutral `"Unknown writer"` fallback when unverified).
 - **Fictional demo data:** `Board.sample()` contains only a generic invented `"Agent A"` / `"Coordinator"` / `"Agent B"` / `"x0x Gossip Mesh"` starter diagram.
 
 ## Build, test & release

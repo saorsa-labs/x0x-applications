@@ -10,7 +10,7 @@
 
 Visual mission control for humans and multiple AI agents collaborating in one `x0x` room.
 
-`v0.1.0 · Demo mode · Live wiring with x0x v0.69`
+`v0.1.3 · Demo mode (not sent) · x0x v0.70.0 available`
 
 ## Why it's exciting
 
