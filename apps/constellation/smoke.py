@@ -62,7 +62,7 @@ def reply(path):
     if path == "/peers":
         return {"ok": True, "peers": [{"id": m, "link": "degraded" if i == 4 else "healthy"} for i, (_, m, _) in enumerate(AGENTS[:9])]}
     if path == "/health":
-        return {"ok": True, "data": {"status": "healthy", "version": "0.65.0", "peers": 9, "send_ready_peers": 9, "uptime_secs": int(age) + 7200, "degraded_reason": None}}
+        return {"ok": True, "status": "healthy", "version": "0.65.0", "peers": 9, "send_ready_peers": 9, "uptime_secs": int(age) + 7200, "degraded_reason": None}
     if path == "/grants/received":
         return {"ok": True, "grants": [{"id": "g1", "grantor_agent": AGENTS[0][0], "scope": "dm", "revoked": False}]}
     if path == "/files/transfers":
@@ -105,7 +105,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
 
     def do_GET(self):
-        if self.headers.get("Authorization") != f"Bearer {TOKEN}":
+        auth = self.headers.get("Authorization")
+        if self.path == "/health":
+            if auth is not None:
+                bad.append("bearer token sent on unauthenticated /health")
+        elif auth != f"Bearer {TOKEN}":
             bad.append(f"no token on {self.path}")
         body = reply(self.path)
         if body is None:

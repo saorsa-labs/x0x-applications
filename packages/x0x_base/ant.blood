@@ -502,23 +502,146 @@ pub fn probe_program_with_env(
     }
 }
 
-/// Probes `ant` on PATH first, then falls back to `fallback_program` (e.g. `~/.local/bin/ant`)
-/// if present and `ant` on PATH is missing or not Autonomi `ant` (e.g. Apache Ant).
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_windows_os(os: std.os.Os) -> bool {
+    match os {
+        .Windows => true
+        _ => false
+    }
+}
+
+/// Returns true iff `p` is a strictly absolute path for `os`: no control bytes, no `.` or `..`
+/// components, and rooted (POSIX: leading `/`; Windows: drive root `C:\` / `C:/` or a UNC
+/// `\\server` prefix). Empty, `.`, `..`, relative, drive-relative (`C:x`), and root-relative
+/// (`\x`) paths are refused.
+pub fn is_strict_absolute_path(os: std.os.Os, p: str) -> bool {
+    let n = p.len()
+    if n == 0 { return false }
+    for i in 0..n {
+        let b = p.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 { return false }
+    }
+    let win = is_windows_os(os)
+    let rooted = if win {
+        let drive = n >= 3
+            && is_ascii_alpha(p.byte(0))
+            && p.byte(1) == ':'
+            && (p.byte(2) == '\\' || p.byte(2) == '/')
+        let unc = n >= 3
+            && p.byte(0) == '\\'
+            && p.byte(1) == '\\'
+            && p.byte(2) != '\\'
+            && p.byte(2) != '/'
+            && p.byte(2) != '?'
+            && p.byte(2) != '.'
+        drive || unc
+    } else {
+        p.byte(0) == '/'
+    }
+    if !rooted { return false }
+    let start: u64 = 0
+    for i in 0..=n {
+        let at_end = i == n
+        let sep = !at_end && (p.byte(i) == '/' || (win && p.byte(i) == '\\'))
+        if at_end || sep {
+            let seg: view str = p[start..i]
+            if seg == "." || seg == ".." { return false }
+            start = i + 1
+        }
+    }
+    true
+}
+
+/// Returns the `PATH` value from an environment snapshot (case-insensitive key, matching
+/// Windows `Path`), or `.None` when no such variable is present at all.
+pub fn path_var_from_env(env_vars: Vec<(str, str)>) -> Option<str> {
+    for pair in env_vars {
+        let (k, v) = pair
+        if eq_ascii_ci(k, "PATH") {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+priv fn contains_str(items: Vec<str>, s: str) -> bool {
+    for it in items {
+        if it == s { return true }
+    }
+    false
+}
+
+/// Ordered list of `ant` executables `probe_with_env` may spawn:
+/// 1. the pinned user-bin `fallback_program`, only when it is strictly absolute;
+/// 2. `ant` (`ant.exe` on Windows) inside each strictly absolute `PATH` directory, skipping
+///    empty, `.`, `..`, and relative entries (and dropping duplicates);
+/// 3. bare `"ant"` ONLY when `PATH` is entirely absent on a non-Windows host.
+/// Bare `"ant"` is never returned when `PATH` is present (even if empty), nor on Windows,
+/// where process creation would search the current directory first.
+pub fn candidate_programs(
+    os: std.os.Os,
+    fallback_program: str,
+    env_vars: Vec<(str, str)>,
+) -> Vec<str> {
+    let win = is_windows_os(os)
+    let flavor: std.path.PathFlavor = if win { .Windows } else { .Posix }
+    let exe = if win { "ant.exe" } else { "ant" }
+    let out: Vec<str> = []
+    if is_strict_absolute_path(os, fallback_program) {
+        out.push(fallback_program.clone())
+    }
+    match path_var_from_env(env_vars) {
+        .Some(path_val) => {
+            for dir in std.path.split_paths_in(flavor, path_val) {
+                if !is_strict_absolute_path(os, dir) { continue }
+                let cand = std.path.join_in(flavor, dir, exe)
+                if !contains_str(out.clone(), cand) {
+                    out.push(move cand)
+                }
+            }
+        }
+        .None => {
+            if !win { out.push("ant") }
+        }
+    }
+    out
+}
+
+priv fn is_existing_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind == std.sys.FileKind.File
+        .Err(_) => false
+    }
+}
+
+/// Probes Autonomi `ant` from pinned locations only (see `candidate_programs`): the absolute
+/// user-bin `fallback_program` FIRST, then each strictly absolute `PATH` directory. Absolute
+/// candidates must exist as regular files before they are spawned. Returns the first
+/// `Available` result; otherwise the first `Trouble` (e.g. Apache Ant on `PATH`), else
+/// `NotInstalled`.
 pub fn probe_with_env(
     fallback_program: str,
     env_vars: Vec<(str, str)>,
+    os: std.os.Os = std.os.target(),
 ) -> AntStatus needs { std.sys.Fs, std.sys.Process } {
-    let first = probe_program_with_env("ant", env_vars.clone())
-    if first is .Available(_) { return first }
-    if !fallback_program.is_empty() {
-        if std.sys.Fs.exists(fallback_program) ?? false {
-            let second = probe_program_with_env(fallback_program, env_vars)
-            if second is .Available(_) || first is .NotInstalled(_) {
-                return second
-            }
+    let candidates = candidate_programs(os, fallback_program, env_vars.clone())
+    let trouble: Option<AntStatus> = .None
+    for prog in candidates {
+        let bare = prog == "ant"
+        if !bare && !is_existing_file(prog) { continue }
+        let st = probe_program_with_env(prog, env_vars.clone())
+        if st is .Available(_) { return st }
+        if st is .Trouble(_) && trouble.is_none() {
+            trouble = .Some(move st)
         }
     }
-    first
+    match trouble {
+        .Some(t) => t
+        .None => AntStatus.NotInstalled("ant CLI not found in the user bin directory or PATH")
+    }
 }
 
 pub fn probe_program(program: str) -> AntStatus needs { std.sys.Env, std.sys.Process } {
@@ -535,8 +658,8 @@ pub fn default_fallback_path(os: std.os.Os, homes: x0x_base.places.Homes) -> str
     }
 }
 
-/// Probes `ant` on PATH first, then falls back to the standard user bin directory
-/// (`~/.local/bin/ant` or `%LOCALAPPDATA%\x0x\bin\ant.exe`) for GUI launches with minimal PATH.
+/// Probes the pinned standard user bin directory (`~/.local/bin/ant` or
+/// `%LOCALAPPDATA%\x0x\bin\ant.exe`) first, then strictly absolute `PATH` directories.
 pub fn probe_default() -> AntStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let fallback = default_fallback_path(std.os.target(), x0x_base.places.homes())
     probe_with_env(fallback, std.sys.Env.vars())
