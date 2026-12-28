@@ -503,6 +503,10 @@ typedef enum {
     ST_DONE
 } X0xSelfTestStage;
 
+/* Heap-allocated, refcounted handle passed to main-queue GCD callbacks instead of a raw
+ * pointer to the stack-allocated X0xHostContext (see X0xCtxSlot below). */
+typedef struct X0xCtxSlot X0xCtxSlot;
+
 typedef struct {
     char origin[128];
     char label[64];
@@ -592,9 +596,69 @@ typedef struct {
     int wake_pipe[2];
     pthread_t stdin_thread;
     int stdin_thread_started;
+
+    /* Refcounted GCD callback slot + per-run generation (main thread only). */
+    X0xCtxSlot *slot;
+    uint64_t generation;
 } X0xHostContext;
 
 static X0xHostContext *g_ctx = NULL;
+
+/* Every dispatch_after_f / dispatch_async_f onto the main queue that targets the host context
+ * carries its OWN reference to a heap X0xCtxSlot rather than `&ctx` (a stack address inside
+ * x0x_wasm_host_run). Before x0x_wasm_host_run returns it severs `slot->ctx = NULL` and drops
+ * its reference, so a timer that fires after return (or during a later run whose stack frame
+ * reuses the same address) resolves to NULL instead of a dangling or ABA-aliased context. The
+ * slot is freed only when the last pending callback releases it. `ctx` and `generation` are
+ * read and written on the main thread only; `refs` is atomic because the stdin watcher thread
+ * retains the slot when posting a stop request. */
+struct X0xCtxSlot {
+    _Atomic uint32_t refs;
+    X0xHostContext *ctx;
+    uint64_t generation;
+};
+
+/* Main thread only: monotonically increasing per-run generation counter. */
+static uint64_t g_ctx_generation = 0u;
+
+static X0xCtxSlot *ctx_slot_create(X0xHostContext *ctx, uint64_t generation)
+{
+    X0xCtxSlot *slot = (X0xCtxSlot *)calloc(1u, sizeof(X0xCtxSlot));
+    if (!slot) {
+        return NULL;
+    }
+    atomic_init(&slot->refs, 1u);
+    slot->ctx = ctx;
+    slot->generation = generation;
+    return slot;
+}
+
+static X0xCtxSlot *ctx_slot_retain(X0xCtxSlot *slot)
+{
+    atomic_fetch_add_explicit(&slot->refs, 1u, memory_order_relaxed);
+    return slot;
+}
+
+static void ctx_slot_release(X0xCtxSlot *slot)
+{
+    if (slot && atomic_fetch_sub_explicit(&slot->refs, 1u, memory_order_acq_rel) == 1u) {
+        free(slot);
+    }
+}
+
+/* Main thread only: resolves a slot to its live context, or NULL once severed / superseded. */
+static X0xHostContext *ctx_slot_resolve(X0xCtxSlot *slot)
+{
+    if (!slot) {
+        return NULL;
+    }
+    X0xHostContext *ctx = slot->ctx;
+    if (!ctx || ctx != g_ctx || ctx->slot != slot
+        || ctx->generation != slot->generation || slot->generation != g_ctx_generation) {
+        return NULL;
+    }
+    return ctx;
+}
 
 static void sanitize_token(const char *in, char *out, size_t out_cap)
 {
@@ -1293,10 +1357,34 @@ static void run_current_stage_eval(void *arg)
     }
 }
 
+/* GCD trampolines: each consumes exactly one slot reference. */
+static void run_current_stage_eval_slot(void *arg)
+{
+    X0xCtxSlot *slot = (X0xCtxSlot *)arg;
+    X0xHostContext *ctx = ctx_slot_resolve(slot);
+    if (ctx) {
+        run_current_stage_eval(ctx);
+    }
+    ctx_slot_release(slot);
+}
+
+static void stop_app_slot(void *arg)
+{
+    X0xCtxSlot *slot = (X0xCtxSlot *)arg;
+    X0xHostContext *ctx = ctx_slot_resolve(slot);
+    if (ctx) {
+        stop_app_on_main(ctx);
+    }
+    ctx_slot_release(slot);
+}
+
 static void schedule_next_eval(X0xHostContext *ctx, int delay_ms)
 {
+    if (!ctx || !ctx->slot) {
+        return;
+    }
     dispatch_time_t when = dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay_ms * NSEC_PER_MSEC);
-    dispatch_after_f(when, dispatch_get_main_queue(), ctx, run_current_stage_eval);
+    dispatch_after_f(when, dispatch_get_main_queue(), ctx_slot_retain(ctx->slot), run_current_stage_eval_slot);
 }
 
 static void timeout_fired_on_main(void *arg)
@@ -1312,6 +1400,16 @@ static void timeout_fired_on_main(void *arg)
         ctx->return_code = X0X_WASM_ERR_TIMEOUT;
         stop_app_on_main(ctx);
     }
+}
+
+static void timeout_fired_slot(void *arg)
+{
+    X0xCtxSlot *slot = (X0xCtxSlot *)arg;
+    X0xHostContext *ctx = ctx_slot_resolve(slot);
+    if (ctx) {
+        timeout_fired_on_main(ctx);
+    }
+    ctx_slot_release(slot);
 }
 
 /* ========================================================================= */
@@ -2544,7 +2642,9 @@ static void *stdin_watcher_main(void *arg)
             } while (n < 0 && errno == EINTR);
             if (n <= 0) {
                 /* Stdin EOF (parent died or closed control pipe) -> exit cleanly */
-                dispatch_async_f(dispatch_get_main_queue(), ctx, stop_app_on_main);
+                if (ctx->slot) {
+                    dispatch_async_f(dispatch_get_main_queue(), ctx_slot_retain(ctx->slot), stop_app_slot);
+                }
                 break;
             }
             for (ssize_t i = 0; i < n; ++i) {
@@ -2552,7 +2652,9 @@ static void *stdin_watcher_main(void *arg)
                 if (c == '\n' || c == '\r') {
                     line[line_len] = '\0';
                     if (strcmp(line, "QUIT") == 0 || strcmp(line, "SHUTDOWN") == 0) {
-                        dispatch_async_f(dispatch_get_main_queue(), ctx, stop_app_on_main);
+                        if (ctx->slot) {
+                            dispatch_async_f(dispatch_get_main_queue(), ctx_slot_retain(ctx->slot), stop_app_slot);
+                        }
                         return NULL;
                     }
                     line_len = 0u;
@@ -2679,6 +2781,13 @@ int32_t x0x_wasm_host_run(
     ctx.socks_wake_pipe[1] = -1;
     ctx.wake_pipe[0] = -1;
     ctx.wake_pipe[1] = -1;
+    ctx.generation = ++g_ctx_generation;
+    X0xCtxSlot *slot = ctx_slot_create(&ctx, ctx.generation);
+    if (!slot) {
+        write_buf("failed to allocate host callback slot", report_ptr, report_len, report_written_ptr, report_written_len);
+        return X0X_WASM_ERR_INTERNAL;
+    }
+    ctx.slot = slot;
 
     void *pool = objc_autoreleasePoolPush();
     g_ctx = &ctx;
@@ -3000,7 +3109,7 @@ int32_t x0x_wasm_host_run(
         }
         if (ctx.timeout_ms > 0u) {
             dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)ctx.timeout_ms * NSEC_PER_MSEC);
-            dispatch_after_f(deadline, dispatch_get_main_queue(), &ctx, timeout_fired_on_main);
+            dispatch_after_f(deadline, dispatch_get_main_queue(), ctx_slot_retain(slot), timeout_fired_slot);
         }
         /* Emit single readiness line so parent processes / tests can synchronize. */
         fprintf(stdout, "WASM_HOST_READY uuid=%s origin=%s\n", ctx.uuid_str, ctx.origin);
@@ -3008,7 +3117,7 @@ int32_t x0x_wasm_host_run(
     } else {
         /* Bounded self-test deadline (guaranteed exit well under Blood's 30 s limit). */
         dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)ctx.timeout_ms * NSEC_PER_MSEC);
-        dispatch_after_f(deadline, dispatch_get_main_queue(), &ctx, timeout_fired_on_main);
+        dispatch_after_f(deadline, dispatch_get_main_queue(), ctx_slot_retain(slot), timeout_fired_slot);
     }
 
     /* 9. Run NSApplication main loop until window closes, stdin EOF/QUIT, or self-test ends. */
@@ -3047,6 +3156,11 @@ cleanup:
     if (ctx.captured_frame) msg_void(ctx.captured_frame, sel_registerName("release"));
 
     g_ctx = NULL;
+    /* Sever the heap slot BEFORE returning: any main-queue timer or stop request still pending
+     * holds its own slot reference and will now resolve to NULL instead of this stack frame. */
+    slot->ctx = NULL;
+    ctx.slot = NULL;
+    ctx_slot_release(slot);
     objc_autoreleasePoolPop(pool);
 
     if (fail_msg != NULL) {

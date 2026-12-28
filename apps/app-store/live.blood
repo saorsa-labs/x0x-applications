@@ -9,6 +9,7 @@ pub const MAX_PARSED_KEY_ROWS: u64 = 1_000_000
 pub const MAX_TIER1_TASKS: u64 = 512
 pub const MAX_MANIFESTS_PER_PUBLISHER: u64 = 16
 pub const MAX_MANIFESTS_PER_SCAN: u64 = 256
+pub const MAX_MANIFEST_COPIES_PER_KEY: u64 = 8
 pub const MAX_LINKS_PER_PUBLISHER: u64 = 16
 pub const MAX_LINKS_PER_SCAN: u64 = 128
 pub const MAX_LINK_COPIES_PER_KEY: u64 = 8
@@ -529,6 +530,205 @@ priv struct Tier2ManifestTask {
     target: str
 }
 
+priv struct ManifestKeyGroup {
+    store_key: str
+    agent: str
+    self_keyed_tasks: Vec<Tier2ManifestTask>
+    other_tasks: Vec<Tier2ManifestTask>
+}
+
+priv fn has_topic_in_manifest_tasks(tasks: Vec<Tier2ManifestTask>, topic: str) -> bool {
+    for t in tasks {
+        if t.topic == topic {
+            return true
+        }
+    }
+    false
+}
+
+/// Budgets Tier-2 manifest GETs by DISTINCT `(agent, app_id, target)` store keys rather than
+/// per-store rows, so one store key mirrored across several joined stores consumes exactly one
+/// slot of the publisher's MAX_MANIFESTS_PER_PUBLISHER quota and every copy of a selected key
+/// (up to MAX_MANIFEST_COPIES_PER_KEY, `self_keyed` copies first) is fetched for cross-store
+/// highest-`seq` deduplication. Keys present in at least one `self_keyed` store are reserved
+/// ahead of non-`self_keyed`-only keys; remaining slots round-robin across non-`self_keyed`
+/// stores so a junk store sorted first cannot exhaust the quota. Each publisher's queue is
+/// copy-major (all primary copies before any mirror copy) and publishers are round-robined
+/// trusted-first within MAX_MANIFESTS_PER_SCAN. Returns `(selected, truncated)`.
+priv fn select_manifest_scan_tasks(
+    discovered: Vec<Tier2ManifestTask>,
+    trusted_set: std.BTreeSet<str>,
+) -> (Vec<Tier2ManifestTask>, bool) {
+    let truncated = false
+    let groups_by_key = std.BTreeMap.new<str, ManifestKeyGroup>()
+    for task in discovered {
+        let grp = match groups_by_key.get_cloned(task.key) {
+            .Some(g) => g
+            .None => ManifestKeyGroup {
+                store_key: task.key.clone()
+                agent: task.agent.clone()
+                self_keyed_tasks: []
+                other_tasks: []
+            }
+        }
+        if has_topic_in_manifest_tasks(grp.self_keyed_tasks, task.topic)
+            || has_topic_in_manifest_tasks(grp.other_tasks, task.topic)
+        {
+            continue
+        }
+        if task.is_self_keyed {
+            grp.self_keyed_tasks.push(task.clone())
+        } else {
+            grp.other_tasks.push(task.clone())
+        }
+        groups_by_key.insert(task.key.clone(), move grp)
+    }
+
+    let sk_by_pub = std.BTreeMap.new<str, Vec<str>>()
+    let ns_stores_by_pub = std.BTreeMap.new<str, std.BTreeMap<str, Vec<str>>>()
+    let all_pubs = std.BTreeSet.new<str>()
+    for pair in groups_by_key.entries_cloned() {
+        let (store_key, grp) = pair
+        let _ = all_pubs.insert(grp.agent.clone())
+        if !grp.self_keyed_tasks.is_empty() {
+            let list = sk_by_pub.remove(grp.agent) ?? []
+            list.push(store_key.clone())
+            sk_by_pub.insert(grp.agent.clone(), move list)
+        } else {
+            let store_map = ns_stores_by_pub.remove(grp.agent) ?? std.BTreeMap.new<str, Vec<str>>()
+            for ot in grp.other_tasks {
+                let bucket = store_map.remove(ot.topic) ?? []
+                bucket.push(store_key.clone())
+                store_map.insert(ot.topic.clone(), move bucket)
+            }
+            ns_stores_by_pub.insert(grp.agent.clone(), move store_map)
+        }
+    }
+
+    let queues = std.BTreeMap.new<str, Vec<Tier2ManifestTask>>()
+    let sorted_pubs = all_pubs.to_vec_cloned()
+    for pub_id in sorted_pubs.clone() {
+        let picked_keys: Vec<str> = []
+        let sk_keys = sk_by_pub.remove(pub_id) ?? []
+        for k in sk_keys {
+            if picked_keys.len() >= MAX_MANIFESTS_PER_PUBLISHER {
+                truncated = true
+                break
+            }
+            picked_keys.push(k.clone())
+        }
+
+        if ns_stores_by_pub.remove(pub_id) is .Some(store_map) {
+            let buckets: Vec<Vec<str>> = []
+            let cursors: Vec<u64> = []
+            for pair in store_map.entries_cloned() {
+                let (_, keys_in_store) = pair
+                buckets.push(keys_in_store.clone())
+                cursors.push(0u64)
+            }
+            let picked_ns = std.BTreeSet.new<str>()
+            let progressed = true
+            while progressed && picked_keys.len() < MAX_MANIFESTS_PER_PUBLISHER {
+                progressed = false
+                for s_idx in 0..buckets.len() {
+                    if picked_keys.len() >= MAX_MANIFESTS_PER_PUBLISHER {
+                        break
+                    }
+                    let cursor = cursors[s_idx]
+                    let bucket_len = buckets[s_idx].len()
+                    while cursor < bucket_len {
+                        let cand_key = buckets[s_idx][cursor].clone()
+                        cursor += 1
+                        if !picked_ns.contains(cand_key) {
+                            let _ = picked_ns.insert(cand_key.clone())
+                            picked_keys.push(move cand_key)
+                            progressed = true
+                            break
+                        }
+                    }
+                    cursors[s_idx] = cursor
+                }
+            }
+            for b in buckets {
+                for k in b {
+                    if !picked_ns.contains(k) {
+                        truncated = true
+                    }
+                }
+            }
+        }
+
+        let copy_lists: Vec<Vec<Tier2ManifestTask>> = []
+        for k in picked_keys {
+            if groups_by_key.get_cloned(k) is .Some(g) {
+                let copies: Vec<Tier2ManifestTask> = []
+                for t in g.self_keyed_tasks { copies.push(t.clone()) }
+                for t in g.other_tasks { copies.push(t.clone()) }
+                if copies.len() > MAX_MANIFEST_COPIES_PER_KEY {
+                    truncated = true
+                }
+                copy_lists.push(move copies)
+            }
+        }
+        let queue: Vec<Tier2ManifestTask> = []
+        let copy_idx: u64 = 0
+        while copy_idx < MAX_MANIFEST_COPIES_PER_KEY {
+            let any_at_copy = false
+            for i in 0..copy_lists.len() {
+                if copy_idx < copy_lists[i].len() {
+                    queue.push(copy_lists[i][copy_idx].clone())
+                    any_at_copy = true
+                }
+            }
+            if !any_at_copy {
+                break
+            }
+            copy_idx += 1
+        }
+        queues.insert(pub_id.clone(), move queue)
+    }
+
+    // Trusted publishers first, then non-contact publishers (each in sorted order).
+    let ordered_queues: Vec<Vec<Tier2ManifestTask>> = []
+    for p in sorted_pubs.clone() {
+        if trusted_set.contains(p) {
+            ordered_queues.push(queues.get_cloned(p) ?? [])
+        }
+    }
+    for p in sorted_pubs {
+        if !trusted_set.contains(p) {
+            ordered_queues.push(queues.get_cloned(p) ?? [])
+        }
+    }
+    let total_available: u64 = 0
+    let max_queue_len: u64 = 0
+    for i in 0..ordered_queues.len() {
+        let qlen = ordered_queues[i].len()
+        total_available += qlen
+        if qlen > max_queue_len {
+            max_queue_len = qlen
+        }
+    }
+
+    let selected: Vec<Tier2ManifestTask> = []
+    let round: u64 = 0
+    while round < max_queue_len && selected.len() < MAX_MANIFESTS_PER_SCAN {
+        for i in 0..ordered_queues.len() {
+            if selected.len() >= MAX_MANIFESTS_PER_SCAN {
+                break
+            }
+            if round < ordered_queues[i].len() {
+                selected.push(ordered_queues[i][round].clone())
+            }
+        }
+        round += 1
+    }
+    if total_available > selected.len() {
+        truncated = true
+    }
+    (move selected, truncated)
+}
+
 priv struct LinkScanTask {
     topic: str
     policy: str
@@ -933,7 +1133,7 @@ pub fn load_live_catalog_cached(
     }
 
     let tier1_tasks: Vec<Tier1KeyTask> = []
-    let tier2_by_pub = std.BTreeMap.new<str, Vec<Tier2ManifestTask>>()
+    let discovered_t2: Vec<Tier2ManifestTask> = []
     let discovered_link_tasks: Vec<LinkScanTask> = []
     let catalog_truncated = false
     let scanned: u64 = 0
@@ -1020,23 +1220,18 @@ pub fn load_live_catalog_cached(
                     if km.size > MAX_SIGNED_ENVELOPE_BYTES { continue }
                     if revoked_set.contains(agent) { continue }
                     if !manifest_target_admitted(target, host_target) { continue }
-                    let list = tier2_by_pub.get_cloned(agent) ?? []
-                    if list.len() >= MAX_MANIFESTS_PER_PUBLISHER {
-                        catalog_truncated = true
-                        continue
-                    }
-                    let task = Tier2ManifestTask {
+                    // Per-publisher budgeting happens after the full key scan, by DISTINCT
+                    // store key across all joined stores (see `select_manifest_scan_tasks`).
+                    discovered_t2.push(Tier2ManifestTask {
                         topic: st.topic.clone()
                         policy: st.policy.clone()
                         is_self_keyed
                         key: km.key.clone()
                         content_hash: km.content_hash.clone()
-                        agent: agent.clone()
+                        agent: move agent
                         app_id: move app_id
                         target: move target
-                    }
-                    list.push(move task)
-                    tier2_by_pub.insert(move agent, move list)
+                    })
                 }
             }
         }
@@ -1049,7 +1244,10 @@ pub fn load_live_catalog_cached(
     // Only content rejections (not writer-state rejections) are negative-cached so a valid
     // Scam/Caution vote arriving later under the same content_hash is never hidden.
     let attestations: Vec<x0x_base.wot.Attestation> = []
-    let reviewer_heartbeats = std.BTreeMap.new<str, u64>()
+    // Highest RAW authentic heartbeat per trusted reviewer aggregated across ALL joined stores
+    // BEFORE the future-skew check, so a reviewer whose newest heartbeat is future-skewed cannot
+    // fall back to an older in-window heartbeat from another store.
+    let raw_reviewer_heartbeats = std.BTreeMap.new<str, u64>()
     let t1_network_gets: u64 = 0
 
     for t1 in tier1_tasks {
@@ -1131,12 +1329,12 @@ pub fn load_live_catalog_cached(
             }
             if revocations_ok && contacts_ok {
                 if parsed_hb is .Some((agent, ts)) {
-                    if trusted_set.contains(agent) && !revoked_set.contains(agent) && !is_future_skewed(ts, now_secs) {
-                        let next_ts = match reviewer_heartbeats.get_cloned(agent) {
+                    if trusted_set.contains(agent) && !revoked_set.contains(agent) {
+                        let next_ts = match raw_reviewer_heartbeats.get_cloned(agent) {
                             .None => ts
                             .Some(prev) => if ts > prev { ts } else { prev }
                         }
-                        reviewer_heartbeats.insert(move agent, next_ts)
+                        raw_reviewer_heartbeats.insert(move agent, next_ts)
                     }
                 }
             }
@@ -1213,52 +1411,20 @@ pub fn load_live_catalog_cached(
         }
     }
 
-    // Tier 2 (discovery): round-robin across publishers (trusted publishers first),
-    // bounded per publisher (<= 16) and per scan (<= 256). Truncation never poisons WoT.
-    let trusted_pubs: Vec<str> = []
-    let other_pubs: Vec<str> = []
-    for pair in tier2_by_pub.entries_cloned() {
-        let (pub_id, _) = pair
-        if trusted_set.contains(pub_id) {
-            trusted_pubs.push(pub_id.clone())
-        } else {
-            other_pubs.push(pub_id.clone())
+    let reviewer_heartbeats = std.BTreeMap.new<str, u64>()
+    for pair in raw_reviewer_heartbeats.entries_cloned() {
+        let (agent, ts) = pair
+        if !is_future_skewed(ts, now_secs) {
+            reviewer_heartbeats.insert(agent.clone(), ts)
         }
     }
-    let ordered_pubs: Vec<str> = []
-    for p in trusted_pubs { ordered_pubs.push(p.clone()) }
-    for p in other_pubs { ordered_pubs.push(p.clone()) }
 
-    let selected_t2: Vec<Tier2ManifestTask> = []
-    let round: u64 = 0
-    while round < MAX_MANIFESTS_PER_PUBLISHER {
-        let any_in_round = false
-        for pub_id in ordered_pubs.clone() {
-            let queue = tier2_by_pub.get_cloned(pub_id) ?? []
-            if round < queue.len() {
-                any_in_round = true
-                if selected_t2.len() >= MAX_MANIFESTS_PER_SCAN {
-                    catalog_truncated = true
-                    break
-                }
-                selected_t2.push(queue[round].clone())
-            }
-        }
-        if !any_in_round || selected_t2.len() >= MAX_MANIFESTS_PER_SCAN {
-            break
-        }
-        round += 1
-    }
-    // Check if any publisher had keys beyond MAX_MANIFESTS_PER_PUBLISHER or remaining past scan cap.
-    let total_t2_available: u64 = 0
-    for pair in tier2_by_pub.entries_cloned() {
-        let (_, queue) = pair
-        if queue.len() > MAX_MANIFESTS_PER_PUBLISHER {
-            catalog_truncated = true
-        }
-        total_t2_available += queue.len()
-    }
-    if total_t2_available > selected_t2.len() {
+    // Tier 2 (discovery): budget DISTINCT (agent, app_id, target) keys per publisher (<= 16,
+    // `self_keyed` keys first), fetch every copy of each selected key across joined stores
+    // (<= MAX_MANIFEST_COPIES_PER_KEY), round-robin across publishers (trusted first), bounded
+    // per scan (<= 256). Truncation never poisons WoT.
+    let (selected_t2, t2_truncated) = select_manifest_scan_tasks(discovered_t2, trusted_set.clone())
+    if t2_truncated {
         catalog_truncated = true
     }
 
@@ -1325,8 +1491,10 @@ pub fn load_live_catalog_cached(
             }
         }
         if verified_opt is .Some(cand) {
+            // Expiry is intentionally NOT checked here: an authentic expired higher-`seq`
+            // revision must take part in deduplication so it blocks (rather than lets
+            // resurrect) older non-expired revisions mirrored in other stores.
             if !revoked_set.contains(cand.manifest.dev_agent_id)
-                && cand.manifest.expiry > now_secs
                 && manifest_target_admitted(cand.manifest.target, host_target)
                 && x0x_app_store.manifest.decide_install(cand.manifest.clone(), host_target).allows_install()
             {
@@ -1336,7 +1504,8 @@ pub fn load_live_catalog_cached(
     }
 
     // Deduplicate by (app_id, dev_agent_id, target) so one developer cannot displace another's app_id.
-    // On equal seq across multiple joined stores, prefer `self_keyed` over non-`self_keyed`.
+    // Keep the highest authentic `seq` BEFORE filtering by expiry (see above); on equal seq across
+    // multiple joined stores, prefer `self_keyed` over non-`self_keyed`.
     let best_by_key = std.BTreeMap.new<str, VerifiedListingCandidate>()
     for cand in candidates {
         let dedup_key = "${cand.manifest.app_id}/${cand.manifest.dev_agent_id}/${cand.manifest.target}"
@@ -1354,6 +1523,9 @@ pub fn load_live_catalog_cached(
     let entries = best_by_key.entries_cloned()
     for pair in entries {
         let (_, cand) = pair
+        if cand.manifest.expiry <= now_secs {
+            continue
+        }
         let m = cand.manifest
         let eval = evaluate_listing_wot(
             m.ant_id,
