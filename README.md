@@ -5,7 +5,7 @@
 <h1 align="center">x0x applications</h1>
 
 <p align="center">
-  Sovereign, zero-server desktop apps for <a href="https://github.com/saorsa-labs/x0x">x0x</a>, written natively in <a href="https://github.com/anomalyco/blood">Blood</a> (<code>0.0.23</code>).
+  Sovereign, zero-server desktop apps for <a href="https://github.com/saorsa-labs/x0x">x0x</a>, written natively in <a href="https://github.com/anomalyco/blood">Blood</a> (<code>0.0.26</code>).
 </p>
 
 
@@ -109,7 +109,7 @@ offline) and waiting only on the real launch release-key pin for unattended appl
 
 ## Build, Test & Package
 
-You need [Blood](https://github.com/anomalyco/blood) `0.0.23` (pinned in `workspace.blood` and `scripts/toolchain.env`), and Xcode Command Line Tools `16.3` or newer on macOS. `scripts/setup-ci.sh` installs the toolchain on CI runners.
+You need [Blood](https://github.com/anomalyco/blood) `0.0.26` (pinned in `workspace.blood` and `scripts/toolchain.env`), and Xcode Command Line Tools `16.3` or newer on macOS. `scripts/setup-ci.sh` installs the toolchain on CI runners.
 
 After cloning, fetch the workspace dependencies once:
 
