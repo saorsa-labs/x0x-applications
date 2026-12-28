@@ -381,3 +381,240 @@ test "extract_archive_unwrap_root_bytes unwraps single top-level folder for usta
         assert (try extract_archive_unwrap_root_bytes(.TarGz, bare.view_of(), "/stage/bare")) is .Err(ArchiveError.MalformedArchive)
     }
 }
+
+// ---------------------------------------------------------------------------
+// s3nomi B3 / B4: ZIP + TAR parser-differential hardening
+// ---------------------------------------------------------------------------
+
+priv fn t_copy(data: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(data.len)
+    b.push_bytes(data)
+    b
+}
+
+priv fn t_rd32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8u32)
+        | (data[at + 2].to_u32() << 16u32)
+        | (data[at + 3].to_u32() << 24u32)
+}
+
+priv fn t_wr16(mut b: std.bytes.Bytes, at: u64, v: u16) {
+    b.set(at, (v & 0xFFu16).to_u8())
+    b.set(at + 1, ((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn t_wr32(mut b: std.bytes.Bytes, at: u64, v: u32) {
+    b.set(at, (v & 0xFFu32).to_u8())
+    b.set(at + 1, ((v >> 8u32) & 0xFFu32).to_u8())
+    b.set(at + 2, ((v >> 16u32) & 0xFFu32).to_u8())
+    b.set(at + 3, ((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Central Directory offset of a comment-free zip (EOCD is the trailing 22 bytes).
+priv fn t_cd_offset(data: [u8]) -> u64 {
+    t_rd32(data, data.len - 6).to_u64()
+}
+
+priv fn t_one_file_zip() -> Vec<u8> {
+    build_zip([
+        (ArchiveEntry { path: "a.txt", kind: .RegularFile, mode: 0x01A4u32, size: 5 }, str_bytes("hello"))
+    ], false)
+}
+
+test "B3: zip Darwin creator and S_IFMT bits are interpreted as Unix modes so symlinks cannot hide" {
+    let sym = build_zip([
+        (ArchiveEntry { path: "link", kind: .Symlink, mode: 0x01FFu32, size: 0 }, [])
+    ], false)
+    let cd = t_cd_offset(sym.view_of())
+
+    // Darwin / OS X creator host (19) with S_IFLNK => refused as a symlink.
+    let darwin = t_copy(sym.view_of())
+    darwin.set(cd + 5, 19u8)
+    assert (try inspect_archive_bytes(.Zip, darwin.view_of())) is .Err(ArchiveError.SpecialEntryKind)
+
+    // MS-DOS creator host (0) but S_IFLNK set in the high attribute word => still a symlink.
+    let dos = t_copy(sym.view_of())
+    dos.set(cd + 5, 0u8)
+    assert (try inspect_archive_bytes(.Zip, dos.view_of())) is .Err(ArchiveError.SpecialEntryKind)
+
+    // Darwin creator with a regular-file mode still extracts, preserving the exec bit.
+    let exe = build_zip([
+        (ArchiveEntry { path: "tool", kind: .RegularFile, mode: 0x01EDu32, size: 3 }, str_bytes("bin"))
+    ], true)
+    let exe_m = t_copy(exe.view_of())
+    exe_m.set(t_cd_offset(exe.view_of()) + 5, 19u8)
+    let ents = inspect_archive_bytes(.Zip, exe_m.view_of())?
+    assert ents.len() == 1
+    assert ents[0].kind == .RegularFile
+    assert (ents[0].mode & 0x0FFFu32) == 0x01EDu32
+}
+
+test "B3: zip refuses streaming data descriptors and any LFH/CD flags, CRC, or size mismatch" {
+    let base = t_one_file_zip()
+    let cd = t_cd_offset(base.view_of())
+    assert inspect_archive_bytes(.Zip, base.view_of())?.len() == 1
+
+    // Data-descriptor flag (bit 3) in both LFH and CD.
+    let dd = t_copy(base.view_of())
+    t_wr16(mut dd, 6, 0x0008u16)
+    t_wr16(mut dd, cd + 8, 0x0008u16)
+    assert (try inspect_archive_bytes(.Zip, dd.view_of())) is .Err(ArchiveError.MalformedArchive)
+
+    // Data-descriptor flag in the CD only.
+    let dd_cd = t_copy(base.view_of())
+    t_wr16(mut dd_cd, cd + 8, 0x0008u16)
+    assert (try inspect_archive_bytes(.Zip, dd_cd.view_of())) is .Err(ArchiveError.MalformedArchive)
+
+    // LFH flags differ from CD (UTF-8 bit only in LFH).
+    let fl = t_copy(base.view_of())
+    t_wr16(mut fl, 6, 0x0800u16)
+    assert (try inspect_archive_bytes(.Zip, fl.view_of())) is .Err(ArchiveError.MalformedArchive)
+
+    // LFH CRC-32 differs from CD (payload and CD CRC untouched).
+    let crc = t_copy(base.view_of())
+    crc.set(14, crc.byte(14) ^ 0xFFu8)
+    assert (try inspect_archive_bytes(.Zip, crc.view_of())) is .Err(ArchiveError.MalformedArchive)
+
+    // LFH compressed size differs from CD.
+    let cs = t_copy(base.view_of())
+    t_wr32(mut cs, 18, 4u32)
+    assert (try inspect_archive_bytes(.Zip, cs.view_of())) is .Err(ArchiveError.MalformedArchive)
+
+    // LFH uncompressed size differs from CD.
+    let us = t_copy(base.view_of())
+    t_wr32(mut us, 22, 6u32)
+    assert (try inspect_archive_bytes(.Zip, us.view_of())) is .Err(ArchiveError.MalformedArchive)
+
+    // LFH filename differs from CD (same length).
+    let nm = t_copy(base.view_of())
+    nm.set(30, 'b')
+    assert (try inspect_archive_bytes(.Zip, nm.view_of())) is .Err(ArchiveError.MalformedArchive)
+}
+
+test "B3: zip local headers must tile [0..cd_offset] and the CD must end exactly at the EOCD" {
+    let base = t_one_file_zip()
+    let v = base.view_of()
+    let cd = t_cd_offset(v)
+    let eocd = v.len - 22
+
+    // Hidden prefix bytes before the first LFH (offsets shifted consistently) => refused.
+    let pre = std.bytes.Bytes.new()
+    pre.push_str("JUNK")
+    pre.push_bytes(v)
+    t_wr32(mut pre, 4 + cd + 42, 4u32)
+    t_wr32(mut pre, 4 + eocd + 16, (cd + 4).to_u32())
+    assert (try inspect_archive_bytes(.Zip, pre.view_of())) is .Err(ArchiveError.MalformedArchive)
+
+    // Gap between the last LFH payload and the CD (CD offset moved, LFH offset unchanged) => refused.
+    let gap = std.bytes.Bytes.new()
+    let lfh_part: [u8] = v[0..cd]
+    let tail_part: [u8] = v[cd..v.len]
+    gap.push_bytes(lfh_part)
+    gap.push_str("GAP!")
+    gap.push_bytes(tail_part)
+    t_wr32(mut gap, 4 + eocd + 16, (cd + 4).to_u32())
+    assert (try inspect_archive_bytes(.Zip, gap.view_of())) is .Err(ArchiveError.MalformedArchive)
+
+    // Bytes smuggled between the CD and the EOCD => cd_end != eocd => refused.
+    let mid = std.bytes.Bytes.new()
+    let before_eocd: [u8] = v[0..eocd]
+    let eocd_part: [u8] = v[eocd..v.len]
+    mid.push_bytes(before_eocd)
+    mid.push_str("XXXX")
+    mid.push_bytes(eocd_part)
+    assert (try inspect_archive_bytes(.Zip, mid.view_of())) is .Err(ArchiveError.MalformedArchive)
+
+    // Same smuggled bytes but cd_size enlarged to cover them => CD not fully consumed => refused.
+    let fat = t_copy(mid.view_of())
+    let fat_eocd = fat.len() - 22
+    t_wr32(mut fat, fat_eocd + 12, t_rd32(fat.view_of(), fat_eocd + 12) + 4u32)
+    assert (try inspect_archive_bytes(.Zip, fat.view_of())) is .Err(ArchiveError.MalformedArchive)
+
+    // Two CD records pointing at the same LFH (overlap) => refused.
+    let two = build_zip([
+        (ArchiveEntry { path: "a.txt", kind: .RegularFile, mode: 0x01A4u32, size: 1 }, str_bytes("a"))
+        (ArchiveEntry { path: "b.txt", kind: .RegularFile, mode: 0x01A4u32, size: 1 }, str_bytes("b"))
+    ], false)
+    assert inspect_archive_bytes(.Zip, two.view_of())?.len() == 2
+    let ov = t_copy(two.view_of())
+    let second_cd = t_cd_offset(two.view_of()) + 46 + 5
+    t_wr32(mut ov, second_cd + 42, 0u32)
+    assert (try inspect_archive_bytes(.Zip, ov.view_of())) is .Err(ArchiveError.MalformedArchive)
+}
+
+test "B3: try_build_zip refuses more than 65535 entries and build_zip never emits a corrupt archive" {
+    let many: Vec<(ArchiveEntry, Vec<u8>)> = []
+    for _ in 0..65_536u64 {
+        many.push((ArchiveEntry { path: "d/", kind: .Directory, mode: SAFE_DIR_MODE, size: 0 }, []))
+    }
+    assert (try try_build_zip(many.clone(), false)) is .Err(ArchiveError.TooManyEntries)
+    assert build_zip(many, false).len() == 0
+    assert try_build_zip([(ArchiveEntry { path: "d/", kind: .Directory, mode: SAFE_DIR_MODE, size: 0 }, [])], false)?.len() > 0
+}
+
+priv fn t_raw_tar(items: Vec<(ArchiveEntry, Vec<u8>)>) -> Vec<u8> {
+    let gz = build_ustar_gzip(items)
+    match try std.compress.gzip.decompress(gz.view_of(), 16_777_216u64) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+}
+
+priv fn t_gzip(b: std.bytes.Bytes) -> Vec<u8> {
+    std.compress.gzip.compress(b.view_of())
+}
+
+test "B4: tar requires two zero EOF blocks followed only by zero padding" {
+    let raw = t_raw_tar([
+        (ArchiveEntry { path: "a.txt", kind: .RegularFile, mode: 0x01A4u32, size: 2 }, str_bytes("hi"))
+    ])
+    let v = raw.view_of()
+    assert v.len == 2048
+    let body: [u8] = v[0..(v.len - 1024)]
+
+    // Exact two-block EOF and extra all-zero record padding are both accepted.
+    assert inspect_archive_bytes(.TarGz, t_gzip(t_copy(v)).view_of())?.len() == 1
+    let padded = t_copy(v)
+    padded.push_bytes(std.bytes.Bytes.zeroed(8192).view_of())
+    assert inspect_archive_bytes(.TarGz, t_gzip(padded).view_of())?.len() == 1
+
+    // Missing EOF entirely.
+    assert (try inspect_archive_bytes(.TarGz, t_gzip(t_copy(body)).view_of())) is .Err(ArchiveError.MalformedArchive)
+
+    // Only a single zero block.
+    let one_zero = t_copy(body)
+    one_zero.push_bytes(std.bytes.Bytes.zeroed(512).view_of())
+    assert (try inspect_archive_bytes(.TarGz, t_gzip(one_zero).view_of())) is .Err(ArchiveError.MalformedArchive)
+
+    // Non-zero bytes after the two EOF blocks.
+    let trailing = t_copy(v)
+    let junk = std.bytes.Bytes.zeroed(512)
+    junk.set(100, 1u8)
+    trailing.push_bytes(junk.view_of())
+    assert (try inspect_archive_bytes(.TarGz, t_gzip(trailing).view_of())) is .Err(ArchiveError.MalformedArchive)
+
+    // A single zero block followed by a hidden second entry (that other tar readers would extract).
+    let hidden = t_raw_tar([
+        (ArchiveEntry { path: "evil.sh", kind: .RegularFile, mode: 0x01EDu32, size: 4 }, str_bytes("boom"))
+    ])
+    let smuggle = t_copy(body)
+    smuggle.push_bytes(std.bytes.Bytes.zeroed(512).view_of())
+    smuggle.push_bytes(hidden.view_of())
+    assert (try inspect_archive_bytes(.TarGz, t_gzip(smuggle).view_of())) is .Err(ArchiveError.MalformedArchive)
+}
+
+test "B4: tar refuses header modes above 0xFFFF instead of masking them" {
+    // 0o200755 == 0x101ED used to be masked down to a clean 0o755.
+    let wide = build_ustar_gzip([
+        (ArchiveEntry { path: "tool", kind: .RegularFile, mode: 0x101EDu32, size: 3 }, str_bytes("bin"))
+    ])
+    assert (try inspect_archive_bytes(.TarGz, wide.view_of())) is .Err(ArchiveError.UnsafeModeBits)
+
+    let ok = build_ustar_gzip([
+        (ArchiveEntry { path: "tool", kind: .RegularFile, mode: MODE_TYPE_REG | 0x01EDu32, size: 3 }, str_bytes("bin"))
+    ])
+    let ents = inspect_archive_bytes(.TarGz, ok.view_of())?
+    assert ents.len() == 1
+    assert ents[0].mode == (MODE_TYPE_REG | 0x01EDu32)
+}

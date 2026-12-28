@@ -15,6 +15,11 @@ pub const HEALTH_PROBE_INTERVAL_MS: u64 = 1000
 pub const MAX_HEALTH_PROBES: u64 = 64
 priv const U64_MAX: u64 = 18446744073709551615u64
 priv const STAGING_LEAF_PREFIX: str = ".x0x-upgrade-stage-"
+/// Separates the sanitized app tag from the decimal `<seq>` token in app-scoped staging leaves.
+/// `@` is never produced by `sanitize_stage_leaf`, so `app@` can never be a prefix of `app-2@`.
+priv const STAGING_SEQ_SEP: str = "@"
+priv const STAGE_NONCE_MAX_LEN: u64 = 24
+priv const STALE_NONCE_MAX_LEN: u64 = 48
 
 pub fn accept_seq(candidate: u64, installed: u64) -> bool {
     candidate > installed
@@ -289,7 +294,17 @@ priv fn sanitize_stage_leaf(leaf: str) -> str {
 priv fn sibling_staging_leaf_prefix(live_path: str) -> str {
     let (_, leaf) = split_parent_leaf(live_path)
     let tag = sanitize_stage_leaf(leaf)
-    "$STAGING_LEAF_PREFIX$tag-"
+    "${STAGING_LEAF_PREFIX}${tag}${STAGING_SEQ_SEP}"
+}
+
+/// Pre-B16 app-scoped leaf prefix (`.x0x-upgrade-stage-<tag>-`). Still accepted by
+/// `is_valid_sibling_staging_path` so journals written by older builds stay recoverable, but
+/// never used for new staging dirs or directory-scanning cleanup because `<tag>-<seq>` is
+/// ambiguous between apps such as `app` and `app-2`.
+priv fn legacy_scoped_staging_leaf_prefix(live_path: str) -> str {
+    let (_, leaf) = split_parent_leaf(live_path)
+    let tag = sanitize_stage_leaf(leaf)
+    "${STAGING_LEAF_PREFIX}${tag}-"
 }
 
 priv fn legacy_sibling_staging_prefix(live_path: str) -> str {
@@ -329,14 +344,61 @@ priv fn sanitize_nonce(nonce: str, max_len: u64) -> str {
     out
 }
 
+/// Returns true iff `rest` is exactly `<seq>` or `<seq>-<nonce>`: `<seq>` is the FULL decimal
+/// u64 token (1..=20 ASCII digits, no overflow) and `<nonce>` is 1..=24 `[A-Za-z0-9_-]` chars.
+/// This rejects separators, `..`, control characters, and partial-digit matches like `3abc`.
+priv fn is_stage_seq_suffix(rest: str) -> bool {
+    let n = rest.len()
+    let i: u64 = 0
+    let acc: u64 = 0
+    while i < n {
+        let b = rest.byte(i)
+        if b < '0' || b > '9' { break }
+        if i >= 20 { return false }
+        let mul = match try std.u64.checked_mul(acc, 10u64) {
+            .Ok(v) => v
+            .Err(_) => return false
+        }
+        acc = match try std.u64.checked_add(mul, (b - '0').to_u64()) {
+            .Ok(v) => v
+            .Err(_) => return false
+        }
+        i += 1
+    }
+    if i == 0 { return false }
+    if i == n { return true }
+    if rest.byte(i) != '-' { return false }
+    let nonce_len = n - i - 1
+    if nonce_len == 0 || nonce_len > STAGE_NONCE_MAX_LEN { return false }
+    for j in (i + 1)..n {
+        let c = rest.byte(j)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn has_stage_seq_suffix_after(path: str, prefix: str) -> bool {
+    if !path.starts_with(prefix) || path.len() <= prefix.len() {
+        return false
+    }
+    let v: view str = path[prefix.len()..path.len()]
+    is_stage_seq_suffix("$v")
+}
+
 /// Computes an app-scoped sibling staging directory on the same filesystem as `live_path`
-/// (`.x0x-upgrade-stage-<leaf>-<seq>[-<nonce>]`) so multiple apps sharing a parent folder
-/// never collide or delete each other's staged upgrades.
+/// (`.x0x-upgrade-stage-<tag>@<seq>[-<nonce>]`) so multiple apps sharing a parent folder
+/// never collide or delete each other's staged upgrades (the `@` separator cannot appear in a
+/// sanitized tag, so `app@` is never a prefix of `app-2@`).
 /// Nonce is restricted strictly to `[A-Za-z0-9_-]` and truncated to 24 chars without ellipsis.
 pub fn sibling_staging_dir(live_path: str, seq: u64, nonce: str) -> str {
     let parent = std.path.parent(live_path) ?? ""
     let leaf_prefix = sibling_staging_leaf_prefix(live_path)
-    let clean_nonce = sanitize_nonce(nonce, 24)
+    let clean_nonce = sanitize_nonce(nonce, STAGE_NONCE_MAX_LEN)
     let leaf = if clean_nonce.is_empty() {
         "$leaf_prefix$seq"
     } else {
@@ -351,9 +413,11 @@ pub fn previous_backup_path(live_path: str) -> str {
 }
 
 /// Returns true iff `staged_path` is strictly a sibling staging directory derived from
-/// `expected_live_path` (same parent directory, starts with app-scoped
-/// `.x0x-upgrade-stage-<leaf>-<digit>` or legacy `.x0x-upgrade-stage-<digit>`,
-/// single clean path component with no separators, `..`, or control characters).
+/// `expected_live_path`: same parent directory, and the leaf is app-scoped
+/// `.x0x-upgrade-stage-<tag>@<seq>[-<nonce>]`, pre-B16 app-scoped
+/// `.x0x-upgrade-stage-<tag>-<seq>[-<nonce>]`, or legacy `.x0x-upgrade-stage-<seq>[-<nonce>]`,
+/// where `<seq>` is a full decimal u64 token and `<nonce>` is 1..=24 `[A-Za-z0-9_-]` chars
+/// (so no separators, `..`, or control characters can appear).
 pub fn is_valid_sibling_staging_path(staged_path: str, expected_live_path: str) -> bool {
     if expected_live_path.trim().is_empty() || staged_path.is_empty() {
         return false
@@ -367,30 +431,16 @@ pub fn is_valid_sibling_staging_path(staged_path: str, expected_live_path: str) 
         return false
     }
     let scoped_prefix = sibling_staging_prefix(expected_live_path)
-    let legacy_prefix = legacy_sibling_staging_prefix(expected_live_path)
-    let rest = if staged_path.starts_with(scoped_prefix) && staged_path.len() > scoped_prefix.len() {
-        let v: view str = staged_path[scoped_prefix.len()..staged_path.len()]
-        "$v"
-    } else if staged_path.starts_with(legacy_prefix) && staged_path.len() > legacy_prefix.len() {
-        let v: view str = staged_path[legacy_prefix.len()..staged_path.len()]
-        "$v"
+    let legacy_scoped_leaf = legacy_scoped_staging_leaf_prefix(expected_live_path)
+    let legacy_scoped_prefix = if expected_parent.is_empty() {
+        move legacy_scoped_leaf
     } else {
-        return false
+        std.path.join(expected_parent, legacy_scoped_leaf)
     }
-    let first = rest.byte(0)
-    if first < '0' || first > '9' {
-        return false
-    }
-    for i in 0..rest.len() {
-        let b = rest.byte(i)
-        if b == '/' || b == '\\' || b < 0x20u8 || b == 0x7Fu8 {
-            return false
-        }
-    }
-    if rest.contains("..") {
-        return false
-    }
-    true
+    let legacy_prefix = legacy_sibling_staging_prefix(expected_live_path)
+    has_stage_seq_suffix_after(staged_path, scoped_prefix)
+        || has_stage_seq_suffix_after(staged_path, legacy_scoped_prefix)
+        || has_stage_seq_suffix_after(staged_path, legacy_prefix)
 }
 
 /// Public wrapper around fail-closed journal validation against `expected_live_path`.
@@ -577,24 +627,49 @@ pub fn stage_archive(
 }
 
 priv fn restore_previous_to_live(live_path: str, previous_path: str) needs { std.sys.Fs } fails { UpgradeError } {
+    restore_previous_to_live_with_fault(live_path, previous_path, false)?
+}
+
+/// Restores `.previous -> live_path` without ever destroying the current live tree first:
+/// moves `live_path` aside to a fresh `<live>.stale-<nonce>` path, renames
+/// `.previous -> live_path`, and on failure renames the aside copy back to `live_path` so the
+/// caller is left exactly where it started. The aside copy is removed best-effort on success.
+/// `fail_restore` injects a failure into the `.previous -> live` rename for tests.
+priv fn restore_previous_to_live_with_fault(
+    live_path: str,
+    previous_path: str,
+    fail_restore: bool,
+) needs { std.sys.Fs } fails { UpgradeError } {
     let prev_exists = path_exists_lstat(previous_path)?
     if !prev_exists {
         fail UpgradeError.IoError("backup path missing for rollback: $previous_path")
     }
-    let live_exists = path_exists_lstat(live_path)?
-    if live_exists {
-        if (try remove_path_if_exists(live_path)).is_err() {
-            // On Windows, a running executable cannot be deleted directly; rename it aside instead.
-            let (pid, seed) = std.sys.Fs.temp_seed(live_path)
-            let pid_abs: u64 = if pid < 0i32 { (0i64 - pid.to_i64()).to_u64() } else { pid.to_u64() }
-            let stale = stale_aside_path(live_path, "$pid_abs-$seed")
-            try { std.sys.Fs.rename(live_path, stale)? } catch {
-                _ => fail UpgradeError.IoError("failed to clear or rename aside live path $live_path for rollback")
+    let aside: Option<str> = .None
+    if path_exists_lstat(live_path)? {
+        let nonce = fresh_stale_nonce("restore", live_path)?
+        let stale = stale_aside_path(live_path, nonce)
+        try { std.sys.Fs.rename(live_path, stale)? } catch {
+            _ => fail UpgradeError.IoError("failed to move live path $live_path aside for rollback")
+        }
+        aside = .Some(move stale)
+    }
+    let restore_res: Result<(), std.sys.IoError> = if fail_restore {
+        .Err(std.sys.io(.Denied, previous_path))
+    } else {
+        try std.sys.Fs.rename(previous_path, live_path)
+    }
+    if restore_res.is_err() {
+        if aside is .Some(stale) {
+            if (try std.sys.Fs.rename(stale, live_path)).is_err() {
+                fail UpgradeError.IoError(
+                    "failed to restore $previous_path to $live_path and failed to return $stale to $live_path"
+                )
             }
         }
+        fail UpgradeError.IoError("failed to restore $previous_path to $live_path")
     }
-    try { std.sys.Fs.rename(previous_path, live_path)? } catch {
-        _ => fail UpgradeError.IoError("failed to restore $previous_path to $live_path")
+    if aside is .Some(stale) {
+        let _ = try remove_path_if_exists(stale)
     }
 }
 
@@ -1286,8 +1361,23 @@ pub fn is_app_translocation_path(path: str) -> bool {
     lower.contains("/apptranslocation/") || lower.starts_with("apptranslocation/")
 }
 
-/// Returns true for shared system or user bin directories that MUST NEVER be swapped as a
-/// Linux package directory (e.g. `~/.local/bin`, `/usr/bin`, `/usr/local/bin`, `/tmp`, `/`).
+/// Standard per-user shared folders (lowercased) that must never be swapped as a package dir.
+priv fn is_shared_user_subdir(lower_name: str) -> bool {
+    lower_name == "desktop"
+        || lower_name == "downloads"
+        || lower_name == "documents"
+        || lower_name == "pictures"
+        || lower_name == "music"
+        || lower_name == "videos"
+        || lower_name == "movies"
+        || lower_name == "public"
+        || lower_name == "templates"
+}
+
+/// Returns true for shared system or user directories that MUST NEVER be swapped as a
+/// Linux package directory (e.g. `~/.local/bin`, `/usr/bin`, `/usr/local/bin`, `/tmp`, `/`,
+/// mount roots `/media`, `/mnt`, `/run`, home roots `/home/<user>`, `/Users/<user>`,
+/// `/var/home/<user>`, and their standard shared folders such as `~/Downloads`).
 pub fn is_forbidden_shared_dir(dir: str) -> bool {
     let clean = strip_trailing_seps(dir)
     if clean.is_empty() || clean == "/" || clean == "\\" || clean == "." {
@@ -1311,10 +1401,14 @@ pub fn is_forbidden_shared_dir(dir: str) -> bool {
         || lower == "/tmp"
         || lower == "/var"
         || lower == "/var/tmp"
+        || lower == "/var/home"
         || lower == "/home"
         || lower == "/root"
         || lower == "/users"
         || lower == "/applications"
+        || lower == "/media"
+        || lower == "/mnt"
+        || lower == "/run"
     {
         return true
     }
@@ -1325,10 +1419,27 @@ pub fn is_forbidden_shared_dir(dir: str) -> bool {
     {
         return true
     }
-    // Reject direct top-level home directory like /home/alice or /Users/alice
+    // Reject home directories (/home/<user>, /Users/<user>, /var/home/<user>) and their
+    // standard shared folders (Desktop, Downloads, Documents, ...).
     let parts = lower.split("/")
-    if parts.len() == 3 && parts[0].is_empty() && (parts[1] == "home" || parts[1] == "users") {
-        return true
+    if parts.len() >= 3 && parts[0].is_empty() {
+        let is_home_root = parts[1] == "home" || parts[1] == "users"
+        let is_var_home = parts.len() >= 4 && parts[1] == "var" && parts[2] == "home"
+        if parts.len() == 3 && is_home_root {
+            return true
+        }
+        if parts.len() == 4 && is_var_home {
+            return true
+        }
+        if parts.len() == 4 && is_home_root && is_shared_user_subdir("${parts[3]}") {
+            return true
+        }
+        if parts.len() == 3 && parts[1] == "root" && is_shared_user_subdir("${parts[2]}") {
+            return true
+        }
+        if parts.len() == 5 && is_var_home && is_shared_user_subdir("${parts[4]}") {
+            return true
+        }
     }
     false
 }
@@ -1353,11 +1464,61 @@ priv fn is_allowed_linux_package_entry(
     if kind != std.sys.FileKind.File {
         return false
     }
+    // Desktop entry and icon must be stem-matched to the executable (`<exe>.desktop`,
+    // `<exe>.png`), exactly as `scripts/package.sh` emits them.
     name == "LICENSE-MIT"
         || name == "LICENSE-APACHE"
         || name == "README.md"
-        || (name.ends_with(".desktop") && name.len() > 8)
-        || (name.ends_with(".png") && name.len() > 4)
+        || name == "$exe_name.desktop"
+        || name == "$exe_name.png"
+}
+
+/// Accepts only the bundled wgpu-native license files (`LICENSE`, `LICENSE.MIT`,
+/// `LICENSE-APACHE`, ...) alongside `libwgpu_native.so` inside a package `lib/` dir.
+priv fn is_allowed_linux_lib_license_name(name: str) -> bool {
+    if !name.starts_with("LICENSE") || name.len() > 64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates a Linux package `lib/` directory: exactly a regular `libwgpu_native.so` plus
+/// optional regular wgpu-native license files; no symlinks, subdirectories, or other files.
+priv fn is_exact_linux_package_lib_dir(lib_dir: str) -> bool needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(lib_dir.clone()) {
+        .Ok(list) => list
+        .Err(_) => return false
+    }
+    let saw_wgpu = false
+    for de in entries {
+        if de.name == "." || de.name == ".." {
+            continue
+        }
+        let full = std.path.join(lib_dir.clone(), de.name.clone())
+        let kind = match try std.sys.Fs.lstat(full) {
+            .Ok(st) => st.kind
+            .Err(_) => return false
+        }
+        if kind != std.sys.FileKind.File {
+            return false
+        }
+        if de.name == "libwgpu_native.so" {
+            saw_wgpu = true
+        } else if !is_allowed_linux_lib_license_name(de.name.clone()) {
+            return false
+        }
+    }
+    saw_wgpu
 }
 
 priv fn is_exact_linux_package_dir(exe_dir: str, exe_name: str) -> bool needs { std.sys.Fs } {
@@ -1370,6 +1531,8 @@ priv fn is_exact_linux_package_dir(exe_dir: str, exe_name: str) -> bool needs { 
     }
     let saw_exe = false
     let saw_lib = false
+    let desktop_count: u64 = 0
+    let png_count: u64 = 0
     for de in entries {
         let full = std.path.join(exe_dir.clone(), de.name.clone())
         let kind = match try std.sys.Fs.lstat(full) {
@@ -1383,18 +1546,26 @@ priv fn is_exact_linux_package_dir(exe_dir: str, exe_name: str) -> bool needs { 
             saw_exe = true
         } else if de.name == "lib" {
             saw_lib = true
+        } else if de.name.ends_with(".desktop") {
+            desktop_count += 1
+        } else if de.name.ends_with(".png") {
+            png_count += 1
         }
     }
-    saw_exe && saw_lib
+    if desktop_count > 1 || png_count > 1 {
+        return false
+    }
+    saw_exe && saw_lib && is_exact_linux_package_lib_dir(std.path.join(exe_dir.clone(), "lib"))
 }
 
 /// Resolves the atomic swap unit from the running executable path (`self_path`) and OS:
 /// - macOS: refuses App Translocation paths; resolves `<Name>.app/Contents/MacOS/<exe>` to
 ///   the whole `.app` bundle (`MacAppBundle`), else falls back to `SingleBinary`.
 /// - Linux: resolves to `LinuxPackageDir` ONLY when the parent directory is NOT a shared
-///   directory (e.g. `~/.local/bin`, `/usr/local/bin`), contains `lib/libwgpu_native.so`,
-///   AND its directory entries are strictly a subset of the packaged set (`<exe>`, `lib/`,
-///   optional `.desktop`, `.png`, `LICENSE-MIT`, `LICENSE-APACHE`, `README.md`);
+///   directory (e.g. `~/.local/bin`, `/usr/local/bin`, `~/Downloads`), contains
+///   `lib/libwgpu_native.so`, AND its directory entries are strictly a subset of the packaged
+///   set (`<exe>`, `lib/` holding only `libwgpu_native.so` + wgpu license files, optional
+///   `<exe>.desktop`, `<exe>.png`, `LICENSE-MIT`, `LICENSE-APACHE`, `README.md`);
 ///   otherwise falls back to `SingleBinary`.
 /// - Windows: resolves to `SingleBinary` (the `.exe` itself).
 pub fn resolve_swap_unit_for_os(
@@ -1635,9 +1806,35 @@ pub fn verify_macos_codesign(bundle_path: str) needs { std.sys.Process } fails {
 /// Computes a sibling `.stale-<nonce>` aside path in the same parent directory as `live_path`
 /// (used on Windows when rolling back while the failed v2 executable may still hold its file handle).
 pub fn stale_aside_path(live_path: str, nonce: str) -> str {
-    let clean = sanitize_nonce(nonce, 24)
+    let clean = sanitize_nonce(nonce, STALE_NONCE_MAX_LEN)
     let suffix = if clean.is_empty() { "1" } else { move clean }
     "$live_path.stale-$suffix"
+}
+
+/// Returns a stale-aside nonce `<base>-<pid>-<seed>-<attempt>` (base sanitized to at most 12
+/// chars) whose `stale_aside_path(live_path, nonce)` does not currently exist, so a rollback
+/// never collides with a leftover (possibly still-locked) `.stale-*` from an earlier attempt.
+priv fn fresh_stale_nonce(base: str, live_path: str) -> str needs { std.sys.Fs } fails { UpgradeError } {
+    let clean_base = sanitize_nonce(base, 12)
+    for attempt in 0..16u64 {
+        let (pid, seed) = std.sys.Fs.temp_seed(live_path)
+        let pid_abs: u64 = if pid < 0i32 { (0i64 - pid.to_i64()).to_u64() } else { pid.to_u64() }
+        let nonce = if clean_base.is_empty() {
+            "$pid_abs-$seed-$attempt"
+        } else {
+            "$clean_base-$pid_abs-$seed-$attempt"
+        }
+        if !path_exists_lstat(stale_aside_path(live_path, nonce.clone()))? {
+            return nonce
+        }
+    }
+    fail UpgradeError.IoError("could not allocate a unique stale aside path for $live_path")
+}
+
+/// Derives a unique per-attempt watchdog rollback nonce from the caller's `base` (e.g.
+/// `rb-<seq>`), so repeated rollbacks of the same seq never reuse a `.stale-<nonce>` path.
+pub fn watchdog_rollback_nonce(base: str, live_path: str) -> str needs { std.sys.Fs } fails { UpgradeError } {
+    fresh_stale_nonce(base, live_path)?
 }
 
 /// Best-effort cleanup of leftover `<live_leaf>.stale-*` files in `live_path`'s parent directory.
@@ -1667,9 +1864,11 @@ pub fn cleanup_stale_files(live_path: str) needs { std.sys.Fs } {
     }
 }
 
-/// Best-effort cleanup of superseded app-scoped `.x0x-upgrade-stage-<leaf>-*` sibling
-/// entries in `live_path`'s parent directory, preserving `keep_staged_path` if non-empty
-/// and leaving other apps' stage dirs in the same parent folder untouched.
+/// Best-effort cleanup of superseded app-scoped `.x0x-upgrade-stage-<tag>@<seq>[-<nonce>]`
+/// sibling entries in `live_path`'s parent directory, preserving `keep_staged_path` if
+/// non-empty and leaving other apps' stage dirs in the same parent folder untouched (the
+/// remainder after `<tag>@` must be a full decimal seq token plus optional strict nonce).
+/// Ambiguous pre-B16 `<tag>-<seq>` leaves are never scanned for deletion.
 /// Skips symlinks and never fails the caller.
 pub fn cleanup_superseded_stage_dirs(live_path: str, keep_staged_path: str = "") needs { std.sys.Fs } {
     let (parent, _) = split_parent_leaf(live_path)
@@ -1680,11 +1879,7 @@ pub fn cleanup_superseded_stage_dirs(live_path: str, keep_staged_path: str = "")
         .Err(_) => return
     }
     for de in entries {
-        if de.name.starts_with(leaf_prefix) && de.name.len() > leaf_prefix.len() {
-            let next_b = de.name.byte(leaf_prefix.len())
-            if next_b < '0' || next_b > '9' {
-                continue
-            }
+        if has_stage_seq_suffix_after(de.name.clone(), leaf_prefix.clone()) {
             let full = std.path.join(parent.clone(), de.name)
             if !keep_staged_path.is_empty() && full == keep_staged_path {
                 continue
@@ -2131,7 +2326,13 @@ priv fn rollback_or_confirm_race(
     child_pid: u32,
     relaunch_v2_if_applied: bool,
 ) -> WatchdogOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { UpgradeError } {
-    match try rollback_pending_restart(journal_path.clone(), expected_live_path, os, reason.clone(), rollback_nonce) {
+    // Unique per attempt so a leftover (possibly still-locked) `.stale-<base>` from an earlier
+    // rollback of the same seq can never block or be confused with this rollback.
+    let unique_nonce = match try watchdog_rollback_nonce(rollback_nonce.clone(), expected_live_path.clone()) {
+        .Ok(n) => n
+        .Err(_) => rollback_nonce.clone()
+    }
+    match try rollback_pending_restart(journal_path.clone(), expected_live_path, os, reason.clone(), unique_nonce) {
         .Ok(_) => {
             let pid_opt = try_relaunch_detached(relaunch_v1_cmd)
             WatchdogOutcome.RolledBack {

@@ -50,7 +50,7 @@
       3309 B ML-DSA-65 verification + local `agent_id` derivation + complete revocation check,
       Scam veto on exact `(ant_id, sha256)` from joined `self_keyed` `x0x/app-store/*` stores
       (matching `live.blood`), 24 h local `first_seen_at` soak, plain-ustar single-root `.tar.gz`/`.zip`
-      unwrap into an app-scoped sibling staging directory (`.x0x-upgrade-stage-<leaf>-<seq>-<nonce>`),
+      unwrap into an app-scoped sibling staging directory (`.x0x-upgrade-stage-<leaf>@<seq>-<nonce>`),
       macOS `codesign --verify --strict`, parent writability preflight (never elevates),
       exclusive non-blocking `<data_dir>/app-store/self-upgrade.lock`, pre-quit and post-close
       discovery and trust re-verification, `swap_staged_for_restart` (Windows running-`.exe` rename

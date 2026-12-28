@@ -31,6 +31,14 @@ pub const DEFAULT_MAX_ENTRIES: u64 = 4096
 pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 268_435_456   // 256 MiB
 pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 536_870_912   // 512 MiB
 
+/// Classic (non-ZIP64) ZIP entry-count ceiling: the EOCD record stores counts as u16.
+pub const ZIP_MAX_ENTRIES: u64 = 65_535
+/// ZIP general-purpose flag bit 3: CRC-32 and sizes follow the data in a streaming data descriptor.
+priv const ZIP_FLAG_DATA_DESCRIPTOR: u16 = 0x0008u16
+/// ZIP `version made by` host bytes whose high external-attribute word carries a Unix mode.
+priv const ZIP_HOST_UNIX: u16 = 3u16
+priv const ZIP_HOST_DARWIN: u16 = 19u16
+
 @derive(Copy, Eq, Show)
 pub struct ArchiveLimits {
     pub max_entries: u64 = DEFAULT_MAX_ENTRIES
@@ -493,8 +501,21 @@ priv fn parse_tar_gz(archive_bytes: [u8], limits: ArchiveLimits) -> (Vec<u8>, Ve
     let spans: Vec<TarSpan> = []
     let entries: Vec<ArchiveEntry> = []
     let pos: u64 = 0
+    let saw_eof = false
     while pos + 512 <= data.len {
         if is_zero_block(data, pos) {
+            // End of archive is exactly two consecutive zero blocks followed only by zero
+            // record padding; a lone zero block or trailing non-zero bytes would let a second
+            // parser see entries this one skipped.
+            if pos + 1024 > data.len || !is_zero_block(data, pos + 512) {
+                fail ArchiveError.MalformedArchive
+            }
+            for i in (pos + 1024)..data.len {
+                if data[i] != 0u8 {
+                    fail ArchiveError.MalformedArchive
+                }
+            }
+            saw_eof = true
             break
         }
         if !verify_tar_checksum(data, pos) {
@@ -502,6 +523,10 @@ priv fn parse_tar_gz(archive_bytes: [u8], limits: ArchiveLimits) -> (Vec<u8>, Ve
         }
         let name = parse_nul_string(data, pos, 100)?
         let mode_u64 = parse_octal_u64(data, pos + 100, 8)?
+        // Refuse out-of-range modes instead of masking them into a plausible-looking 16-bit mode.
+        if mode_u64 > 0xFFFFu64 {
+            fail ArchiveError.UnsafeModeBits
+        }
         let size = parse_octal_u64(data, pos + 124, 12)?
         let typeflag = data[pos + 156]
         let magic = parse_nul_string(data, pos + 257, 6) ?? ""
@@ -532,7 +557,7 @@ priv fn parse_tar_gz(archive_bytes: [u8], limits: ArchiveLimits) -> (Vec<u8>, Ve
         let entry = ArchiveEntry {
             path: move full_path
             kind
-            mode: (mode_u64 & 0xFFFFu64).to_u32()
+            mode: mode_u64.to_u32()
             size
         }
         let data_offset = pos + 512
@@ -557,6 +582,9 @@ priv fn parse_tar_gz(archive_bytes: [u8], limits: ArchiveLimits) -> (Vec<u8>, Ve
             data_len: size
         })
         pos = next_pos
+    }
+    if !saw_eof {
+        fail ArchiveError.MalformedArchive
     }
     let _ = validate_archive_with_limits(entries, limits)?
     (move raw, move spans)
@@ -617,6 +645,8 @@ priv fn parse_zip_records(data: [u8], limits: ArchiveLimits) -> Vec<ZipRecord> f
     let records: Vec<ZipRecord> = []
     let entries: Vec<ArchiveEntry> = []
     let pos = cd_offset
+    // Local headers must tile [0..cd_offset] contiguously in Central Directory order.
+    let expected_local: u64 = 0
     for _ in 0..total_entries {
         if pos + 46 > cd_end || read_u32_le(data, pos) != 0x02014B50u32 {
             fail ArchiveError.MalformedArchive
@@ -633,8 +663,12 @@ priv fn parse_zip_records(data: [u8], limits: ArchiveLimits) -> Vec<ZipRecord> f
         let ext_attrs = read_u32_le(data, pos + 38)
         let local_offset = read_u32_le(data, pos + 42).to_u64()
 
-        // Refuse encrypted entries, unsupported methods, and ZIP64 0xFFFFFFFF sentinels.
+        // Refuse encrypted entries, streaming data descriptors, unsupported methods, and
+        // ZIP64 0xFFFFFFFF sentinels.
         if (flags & 0x0001u16) != 0u16 {
+            fail ArchiveError.MalformedArchive
+        }
+        if (flags & ZIP_FLAG_DATA_DESCRIPTOR) != 0u16 {
             fail ArchiveError.MalformedArchive
         }
         if method != 0u16 && method != 8u16 {
@@ -655,14 +689,28 @@ priv fn parse_zip_records(data: [u8], limits: ArchiveLimits) -> Vec<ZipRecord> f
             _ => fail ArchiveError.MalformedArchive
         }
 
-        // Cross-check Local File Header against Central Directory to defeat parser differentials.
+        // Cross-check Local File Header against Central Directory to defeat parser differentials:
+        // no gaps, overlaps, or hidden prefix bytes, and identical flags/method/CRC/sizes/name.
+        if local_offset != expected_local {
+            fail ArchiveError.MalformedArchive
+        }
         if local_offset + 30 > cd_offset || read_u32_le(data, local_offset) != 0x04034B50u32 {
             fail ArchiveError.MalformedArchive
         }
+        let lfh_flags = read_u16_le(data, local_offset + 6)
         let lfh_method = read_u16_le(data, local_offset + 8)
+        let lfh_crc32 = read_u32_le(data, local_offset + 14)
+        let lfh_comp_u32 = read_u32_le(data, local_offset + 18)
+        let lfh_uncomp_u32 = read_u32_le(data, local_offset + 22)
         let lfh_name_len = read_u16_le(data, local_offset + 26).to_u64()
         let lfh_extra_len = read_u16_le(data, local_offset + 28).to_u64()
-        if lfh_method != method || lfh_name_len != name_len {
+        if lfh_flags != flags
+            || lfh_method != method
+            || lfh_crc32 != crc32
+            || lfh_comp_u32 != comp_u32
+            || lfh_uncomp_u32 != uncomp_u32
+            || lfh_name_len != name_len
+        {
             fail ArchiveError.MalformedArchive
         }
         let data_offset = local_offset + 30 + lfh_name_len + lfh_extra_len
@@ -678,9 +726,16 @@ priv fn parse_zip_records(data: [u8], limits: ArchiveLimits) -> Vec<ZipRecord> f
                 fail ArchiveError.MalformedArchive
             }
         }
+        expected_local = data_end
 
-        let is_unix = (version_made_by >> 8u16) == 3u16
+        // Interpret the high external-attribute word as a Unix mode for Unix (3) and Darwin (19)
+        // creators, and for ANY creator that set S_IFMT bits, so symlinks and devices cannot hide
+        // behind a non-Unix `version made by` host byte.
+        let creator_os = version_made_by >> 8u16
         let unix_mode = ext_attrs >> 16u32
+        let is_unix = creator_os == ZIP_HOST_UNIX
+            || creator_os == ZIP_HOST_DARWIN
+            || (unix_mode & MODE_FILE_TYPE_MASK) != 0u32
         let has_trailing_slash = !path.is_empty() && path.byte(path.len() - 1) == '/'
         let (kind, mode) = if is_unix && unix_mode != 0u32 {
             let ftype = unix_mode & MODE_FILE_TYPE_MASK
@@ -725,6 +780,11 @@ priv fn parse_zip_records(data: [u8], limits: ArchiveLimits) -> Vec<ZipRecord> f
             data_offset
         })
         pos = header_end
+    }
+    // The local headers must end exactly at the Central Directory, the Central Directory must
+    // be fully consumed by its declared entries, and the EOCD must follow it immediately.
+    if expected_local != cd_offset || pos != cd_end || cd_end != eocd {
+        fail ArchiveError.MalformedArchive
     }
     let _ = validate_archive_with_limits(entries, limits)?
     move records
@@ -1192,7 +1252,27 @@ pub fn build_ustar_gzip(items: Vec<(ArchiveEntry, Vec<u8>)>) -> Vec<u8> {
 
 /// Builds a `.zip` archive in pure Blood (Stored or Deflated, with Unix external_attrs so
 /// symlinks, modes, and directories can be tested faithfully offline).
+/// Returns an empty (unparseable) buffer instead of a corrupt archive when `try_build_zip`
+/// refuses the input (more than `ZIP_MAX_ENTRIES` entries or an over-long path).
 pub fn build_zip(items: Vec<(ArchiveEntry, Vec<u8>)>, deflate: bool = true) -> Vec<u8> {
+    match try try_build_zip(items, deflate) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+}
+
+/// Fallible `.zip` builder: refuses more than `ZIP_MAX_ENTRIES` (65535) entries, which the
+/// classic u16 EOCD counts cannot represent, and paths longer than a u16 name length.
+pub fn try_build_zip(items: Vec<(ArchiveEntry, Vec<u8>)>, deflate: bool = true) -> Vec<u8> fails { ArchiveError } {
+    if items.len() > ZIP_MAX_ENTRIES {
+        fail ArchiveError.TooManyEntries
+    }
+    for pair in items.clone() {
+        let (entry, _) = pair
+        if entry.path.len() > 65_535u64 {
+            fail ArchiveError.MalformedArchive
+        }
+    }
     let out = std.bytes.Bytes.new()
     let cd = std.bytes.Bytes.new()
     let count: u16 = 0u16
