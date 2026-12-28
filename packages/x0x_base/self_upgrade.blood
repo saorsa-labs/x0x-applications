@@ -12,9 +12,16 @@ namespace x0x_base.self_upgrade
 
 pub const REPO_SLUG: str = "saorsa-labs/x0x-applications"
 pub const GITHUB_RELEASES_API_URL: str = "https://api.github.com/repos/saorsa-labs/x0x-applications/releases?per_page=100"
+pub const GITHUB_MATCHING_REFS_API_BASE: str = "https://api.github.com/repos/saorsa-labs/x0x-applications/git/matching-refs/tags"
+pub const GITHUB_RELEASE_BY_TAG_API_BASE: str = "https://api.github.com/repos/saorsa-labs/x0x-applications/releases/tags"
 pub const MAX_RELEASES_RESPONSE_BYTES: u64 = 1_048_576  // 1 MiB
 pub const SIGN_CONTEXT: str = "x0x-applications-v1"
 pub const PRE_ALPHA_AUTO_APPLY_NOTE: str = "Auto-apply inactive until release key is pinned"
+
+@derive(std.Json, Eq, Show)
+pub struct GitRefEntry {
+    pub ref: str
+}
 
 /// Compiled-in release key pin for unattended/verified self-upgrade apply.
 @derive(Eq, Show)
@@ -271,7 +278,164 @@ pub fn update_banner_text(status: UpdateAvailability) -> str {
     }
 }
 
+/// Returns `true` iff `url` is a clean single-line HTTPS release URL in this repository.
+pub fn is_safe_release_url(url: str) -> bool {
+    let prefix = "https://github.com/$REPO_SLUG/releases/tag/"
+    if !url.starts_with(prefix) { return false }
+    if url.len() <= prefix.len() || url.len() > 256 { return false }
+    for i in prefix.len()..url.len() {
+        let b = url.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Opens a validated `saorsa-labs/x0x-applications` release page in the OS default browser.
+/// Fails closed on any non-matching or malformed URL and never invokes a shell.
+pub fn open_release_url(url: str) -> bool needs { std.sys.Process } {
+    if !is_safe_release_url(url) { return false }
+    let os = std.os.target()
+    let (program, args): (str, Vec<str>) = match os {
+        .MacOs => ("/usr/bin/open", [url.clone()])
+        .Linux => ("xdg-open", [url.clone()])
+        .Windows => ("C:\\Windows\\System32\\rundll32.exe", ["url.dll,FileProtocolHandler", url.clone()])
+        .Wasm => return false
+    }
+    let cmd = std.sys.Command {
+        program: move program
+        args: move args
+        cwd: ""
+        env: .None
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 0u64
+        raw_win_args: .None
+    }
+    match try x0x_base.upgrade.spawn_detached(cmd) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Evaluates a GitHub `git/matching-refs/tags/<app_slug>-v` JSON array and returns candidate
+/// tags strictly newer than `current_version`, sorted highest semver first.
+pub fn candidate_tags_from_refs_json(
+    json_body: str,
+    app_slug: str,
+    current_version: str,
+) -> Vec<(str, SemVer)> {
+    let installed = match parse_semver(current_version) {
+        .Some(v) => v
+        .None => return []
+    }
+    let refs: Vec<GitRefEntry> = try {
+        std.json.decode<Vec<GitRefEntry>>(json_body)?
+    } catch {
+        _ => return []
+    }
+    let ref_prefix = "refs/tags/"
+    let out: Vec<(str, SemVer)> = []
+    for r in refs {
+        if !r.ref.starts_with(ref_prefix) { continue }
+        let tag = str_from(r.ref, ref_prefix.len())
+        match parse_app_release_tag(tag.clone(), app_slug) {
+            .None => continue
+            .Some(v) => {
+                if semver_gt(v, installed) {
+                    out.push((tag, v))
+                }
+            }
+        }
+    }
+    // Simple insertion sort descending by semver (per-app tag count is small).
+    let n = out.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 {
+            let (_, prev_v) = out[j - 1]
+            let (_, cur_v) = out[j]
+            if semver_gt(cur_v, prev_v) {
+                let tmp = out[j - 1].clone()
+                out[j - 1] = out[j].clone()
+                out[j] = tmp
+                j -= 1
+            } else {
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Evaluates a single-release GitHub API JSON object (`GET /releases/tags/<tag>`).
+pub fn evaluate_single_release_json(
+    json_body: str,
+    app_slug: str,
+    current_version: str,
+    os: std.os.Os,
+    arch: x0x_base.bootstrap.Arch,
+    pin: ReleaseKeyPin,
+) -> Option<UpdateAvailability> {
+    let installed = parse_semver(current_version)?
+    let e: ReleaseEntry = try {
+        std.json.decode<ReleaseEntry>(json_body)?
+    } catch {
+        _ => return .None
+    }
+    if e.draft || e.prerelease { return .None }
+    let latest = parse_app_release_tag(e.tag_name.clone(), app_slug)?
+    if !semver_gt(latest, installed) { return .None }
+    let latest_str = format_semver(latest)
+    let fallback_url = "https://github.com/$REPO_SLUG/releases/tag/${e.tag_name}"
+    let url = if is_safe_release_url(e.html_url.clone()) { e.html_url.clone() } else { fallback_url }
+    let asset = expected_asset_name(app_slug, latest_str.clone(), os, arch)
+    .Some(.UpdateAvailable {
+        app_slug: app_slug.clone()
+        current_version: current_version.clone()
+        latest_version: latest_str
+        tag: e.tag_name.clone()
+        release_url: url
+        asset_name: asset
+        auto_apply_enabled: auto_apply_enabled(pin)
+    })
+}
+
+priv fn fetch_github_json(url: str, app_slug: str) -> Result<str, str> needs { http.Client } {
+    let rcfg = http.RedirectConfig {
+        max_redirects: 3u32
+        strip_sensitive_cross_origin: true
+        allow_https_downgrade: false
+    }
+    let resp = try {
+        let req = http.ClientRequest.get(url)
+            .with_header("Accept", "application/vnd.github+json")?
+            .with_header("User-Agent", "x0x-applications/$app_slug")?
+            .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 })
+            .with_max_response_bytes(MAX_RELEASES_RESPONSE_BYTES)
+        http.execute_with_redirects(req, rcfg)?
+    } catch {
+        _ => return .Err("network unavailable")
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err("HTTP ${resp.status}")
+    }
+    if resp.body.len() > MAX_RELEASES_RESPONSE_BYTES {
+        return .Err("response too large")
+    }
+    let body = try {
+        std.text.from_utf8(resp.body)?
+    } catch {
+        _ => return .Err("unreadable response")
+    }
+    .Ok(body)
+}
+
 /// Checks GitHub Releases over strict HTTPS (`allow_http: false, allow_private_ips: false`).
+/// Uses the tiny per-app tag-ref endpoint (`~2.5 KB` instead of the `>1.7 MiB` full releases
+/// listing) and verifies the highest matching tag via `/releases/tags/<tag>`.
 /// Performs zero network calls when `passive == true`.
 pub fn check_latest_release(
     app_slug: str,
@@ -286,31 +450,30 @@ pub fn check_latest_release(
         .Some(a) => a
         .None => return .CheckFailed { why: "unsupported architecture" }
     }
-    let rcfg = http.RedirectConfig {
-        max_redirects: 3u32
-        strip_sensitive_cross_origin: true
-        allow_https_downgrade: false
+    let refs_url = "$GITHUB_MATCHING_REFS_API_BASE/$app_slug-v"
+    let refs_body = match fetch_github_json(refs_url, app_slug.clone()) {
+        .Ok(b) => b
+        .Err(why) => return .CheckFailed { why }
     }
-    let resp = try {
-        let req = http.ClientRequest.get(GITHUB_RELEASES_API_URL)
-            .with_header("Accept", "application/vnd.github+json")?
-            .with_header("User-Agent", "x0x-applications/$app_slug")?
-            .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 })
-            .with_max_response_bytes(MAX_RELEASES_RESPONSE_BYTES)
-        http.execute_with_redirects(req, rcfg)?
-    } catch {
-        _ => return .CheckFailed { why: "network unavailable" }
+    let candidates = candidate_tags_from_refs_json(refs_body, app_slug.clone(), current_version.clone())
+    if candidates.len() == 0 {
+        return .UpToDate { version: current_version.clone() }
     }
-    if resp.status < 200u16 || resp.status >= 300u16 {
-        return .CheckFailed { why: "HTTP ${resp.status}" }
+    let checked: u64 = 0
+    for pair in candidates {
+        if checked >= 5 { break }
+        let (tag, _) = pair
+        checked += 1
+        let rel_url = "$GITHUB_RELEASE_BY_TAG_API_BASE/$tag"
+        match fetch_github_json(rel_url, app_slug.clone()) {
+            .Ok(rel_body) => {
+                match evaluate_single_release_json(rel_body, app_slug.clone(), current_version.clone(), os, arch, PRODUCTION_RELEASE_KEY_PIN) {
+                    .Some(avail) => return avail
+                    .None => continue
+                }
+            }
+            .Err(_) => continue
+        }
     }
-    if resp.body.len() > MAX_RELEASES_RESPONSE_BYTES {
-        return .CheckFailed { why: "response too large" }
-    }
-    let body = try {
-        std.text.from_utf8(resp.body)?
-    } catch {
-        _ => return .CheckFailed { why: "unreadable response" }
-    }
-    evaluate_releases_json(body, app_slug, current_version, os, arch, PRODUCTION_RELEASE_KEY_PIN)
+    .UpToDate { version: current_version.clone() }
 }
