@@ -28,7 +28,7 @@ notarize() {
   return 1
 }
 
-if [[ "$APP" == "app-store" ]]; then
+if [[ "$APP" == "app-store" || "$APP" == "tight" ]]; then
   ENTITLEMENTS_DIR="$(mktemp -d)"
   ENTITLEMENTS_PLIST="$ENTITLEMENTS_DIR/entitlements.plist"
   cat > "$ENTITLEMENTS_PLIST" <<'ENTITLEMENTS'

@@ -1,0 +1,244 @@
+/// Pictures to H.264 and back, for video calls, and where they come from: the camera, and what somebody shares of their
+/// screen. Only `open` opens either.
+///
+/// Encoded, one picture is one message: Annex B with start codes of 4 bytes, Constrained Baseline, no
+/// B-frames, and what a decoder has to know inside every keyframe. It is at most `ENCODED_MOST` bytes long.
+///
+/// Call it from a worker. All calls for one encoder or decoder come from one thread at a time; different
+/// ones may be used at once. A closed one is safe everywhere and does nothing.
+namespace picture_box
+
+/// The largest encoded picture that comes out. What would be larger is dropped, and the next is a keyframe.
+pub const ENCODED_MOST: u64 = 900000
+/// The largest message that a decoder looks at.
+pub const DECODED_MOST: u64 = 1048576
+
+@repr(C) @derive(Copy)
+pub struct NextEncoded { len: u64, at_ms: u64, key: u64 }
+
+@repr(C) @derive(Copy)
+pub struct NextPicture { w: u32, h: u32 }
+
+pub shareable extern service Native {
+    fn can() -> u32 = "picture_box_can"
+    fn open_encoder(w: u32, h: u32, fps: u32, kbit: u32) -> i32 = "picture_box_open_encoder"
+    fn encode(handle: i32, pixels: [u8], at_ms: u64, key: u32) -> u32 = "picture_box_encode"
+    fn next_encoded(handle: i32, mut about: NextEncoded) -> u32 = "picture_box_next_encoded"
+    fn take_encoded(handle: i32, mut bytes: [u8]) -> u32 = "picture_box_take_encoded"
+    fn set_rate(handle: i32, kbit: u32) -> u32 = "picture_box_set_rate"
+    fn close_encoder(handle: i32) -> () = "picture_box_close_encoder"
+    fn open_decoder() -> i32 = "picture_box_open_decoder"
+    fn decode(handle: i32, bytes: [u8]) -> i32 = "picture_box_decode"
+    fn next_picture(handle: i32, mut size: NextPicture) -> u32 = "picture_box_next_picture"
+    fn take_picture(handle: i32, mut pixels: [u8]) -> u32 = "picture_box_take_picture"
+    fn close_decoder(handle: i32) -> () = "picture_box_close_decoder"
+    fn pattern(w: u32, h: u32, n: u64, mut pixels: [u8]) -> () = "picture_box_pattern"
+    fn pattern_number(w: u32, h: u32, pixels: [u8]) -> i32 = "picture_box_pattern_number"
+    fn here(source: u32) -> u32 = "picture_box_source_here"
+    fn open(source: u32, pretend: u32) -> () = "picture_box_source_open"
+    fn next(source: u32, mut about: NextEncoded, key: u32) -> i32 = "picture_box_source_next"
+    fn take(source: u32, mut bytes: [u8]) -> u32 = "picture_box_source_take"
+    fn end(source: u32) -> () = "picture_box_source_end"
+    fn close(source: u32) -> () = "picture_box_source_close"
+    fn why(source: u32, mut text: [u8]) -> u64 = "picture_box_source_why"
+    fn pretend(source: u32, w: u32, h: u32, pixels: [u8]) -> u32 = "picture_box_source_pretend"
+    fn mirror(mut size: NextPicture) -> u32 = "picture_box_camera_mirror"
+    fn take_mirror(mut pixels: [u8]) -> u32 = "picture_box_camera_take_mirror"
+    fn whole() -> u32 = "picture_box_screen_whole"
+}
+
+@derive(Eq, Show)
+pub struct Refused { pub why: str }
+
+@derive(Copy, Eq, Show)
+pub struct Encoder { priv handle: i32 }
+
+@derive(Copy, Eq, Show)
+pub struct Decoder { priv handle: i32 }
+
+/// `at_ms` is what `encode` was told.
+@derive(Eq, Show)
+pub struct Encoded { pub key: bool, pub at_ms: u64, pub bytes: Vec<u8> }
+
+@derive(Copy, Eq, Show)
+pub enum Decoded {
+    /// There is a new one. `picture` gives it.
+    Picture
+    /// It was fine, and there is nothing to show for it.
+    Waits
+    /// Nothing can be shown before the next keyframe: a picture is missing, this is the start, or the
+    /// decoder could not read it. Also when the size changes more than four times a second.
+    NeedsKey
+    /// Not what was agreed, so it was not looked at any further. After it only a keyframe helps.
+    Bad
+}
+
+/// RGBA, row by row from the top, with nothing see-through. Whoever sent it, it is at most 1920 wide and 1088 high.
+@derive(Eq, Show)
+pub struct Picture { pub w: u64, pub h: u64, pub pixels: Vec<u8> }
+
+/// Whether this system can do both. Where it cannot, everything here is safe to call and does nothing.
+/// The first call tries it and takes about a tenth of a second.
+pub fn can() -> bool needs { Native } { Native.can() != 0 }
+
+/// At most four are open at once. Both sides are even, from 16 to 1920 wide and to 1088 high; `fps` is what
+/// to expect, up to 60, and `kbit` is from 50 to 20000 a second. For another size, close it and open one.
+pub fn open_encoder(w: u64, h: u64, fps: u64, kbit: u64) -> Encoder needs { Native } fails { Refused } {
+    let handle = Native.open_encoder(small(w), small(h), small(fps), small(kbit))
+    if handle <= 0 { fail Refused { why: refusal(handle) } }
+    Encoder { handle: handle }
+}
+
+/// Gives it a picture: RGBA, row by row, `w * h * 4` bytes. With `key` it becomes a keyframe. No keyframe
+/// comes by itself except the first, every 10 seconds, and after one that was dropped.
+///
+/// `false` means that this picture was not taken: three are waiting already, `at_ms` is not later than the
+/// last, the rate allows no more for now, or the length is wrong. Go on with the next one. A keyframe that was
+/// asked for is not forgotten.
+pub fn encode(encoder: Encoder, pixels: [u8], at_ms: u64, key: bool) -> bool needs { Native } {
+    Native.encode(encoder.handle, pixels, at_ms, if key { 1 } else { 0 }) != 0
+}
+
+/// The next one, in order. It is there some ms after `encode`, so ask until it says `.None`, and again later.
+pub fn take_encoded(encoder: Encoder) -> Option<Encoded> needs { Native } {
+    let next = NextEncoded { len: 0, at_ms: 0, key: 0 }
+    if Native.next_encoded(encoder.handle, mut next) == 0 { return .None }
+    let bytes = std.bytes.Bytes.zeroed(next.len).into_vec()
+    if Native.take_encoded(encoder.handle, mut bytes[0..next.len]) == 0 { return .None }
+    .Some(Encoded { key: next.key != 0, at_ms: next.at_ms, bytes: move bytes })
+}
+
+/// `false` when that is not a rate from 50 to 20000, or the encoder is closed.
+pub fn set_rate(encoder: Encoder, kbit: u64) -> bool needs { Native } { Native.set_rate(encoder.handle, small(kbit)) != 0 }
+
+/// What was not taken yet is gone.
+pub fn close_encoder(encoder: Encoder) needs { Native } { Native.close_encoder(encoder.handle) }
+
+/// At most four are open at once.
+pub fn open_decoder() -> Decoder needs { Native } fails { Refused } {
+    let handle = Native.open_decoder()
+    if handle <= 0 { fail Refused { why: refusal(handle) } }
+    Decoder { handle: handle }
+}
+
+/// Takes one message, from anybody. It waits for the decoder, some ms at most in a call. A closed decoder says `.Bad`.
+pub fn decode(decoder: Decoder, bytes: [u8]) -> Decoded needs { Native } {
+    match Native.decode(decoder.handle, bytes) {
+        3 => .Picture
+        2 => .Waits
+        1 => .NeedsKey
+        _ => .Bad
+    }
+}
+
+/// The newest picture, once. The ones before it are gone.
+pub fn picture(decoder: Decoder) -> Option<Picture> needs { Native } {
+    let next = NextPicture { w: 0, h: 0 }
+    if Native.next_picture(decoder.handle, mut next) == 0 { return .None }
+    let w = next.w.to_u64()
+    let h = next.h.to_u64()
+    let pixels = std.bytes.Bytes.zeroed(w * h * 4).into_vec()
+    if Native.take_picture(decoder.handle, mut pixels[0..w * h * 4]) == 0 { return .None }
+    .Some(Picture { w: w, h: h, pixels: move pixels })
+}
+
+pub fn close_decoder(decoder: Decoder) needs { Native } { Native.close_decoder(decoder.handle) }
+
+/// A made-up moving picture, for tests and demos, on every system. Both sides are from 16 to 4096.
+pub fn pattern(w: u64, h: u64, n: u64) -> Vec<u8> needs { Native } requires w >= 16 && h >= 16 && w <= 4096 && h <= 4096 {
+    let pixels = std.bytes.Bytes.zeroed(w * h * 4).into_vec()
+    Native.pattern(w.to_u32(), h.to_u32(), n, mut pixels[0..w * h * 4])
+    move pixels
+}
+
+/// Which `pattern` this is, up to 4095 and then from 0 again, read from its pixels. It survives being encoded.
+pub fn pattern_number(w: u64, h: u64, pixels: [u8]) -> Option<u64> needs { Native } {
+    let n = Native.pattern_number(small(w), small(h), pixels)
+    if n < 0 { .None } else { .Some(n.to_u64()) }
+}
+
+/// Where pictures come from. There is one of each in a program, and neither knows of the other.
+@derive(Copy, Eq, Show)
+pub enum Source { Camera, Screen }
+
+priv fn number(of: Source) -> u32 { match of { .Camera => 0, .Screen => 1 } }
+
+@derive(Eq, Show)
+pub enum Seen {
+    Picture(Encoded)
+    NotYet
+    /// `why` says why, unless `close` was called.
+    Closed
+}
+
+/// Whether there is one. Never opens it, and never makes the system ask.
+pub fn here(of: Source) -> bool needs { Native } { Native.here(number(of)) != 0 }
+
+/// Begins to open it, and does not wait. Until there is an answer from this person `take` says `.NotYet`.
+///
+/// The camera is the one that the system uses, and the system asks for permission if nobody was asked yet. For the
+/// screen the system asks each time what is to be shared, a window or a whole screen, in a window of its own. That
+/// needs a main thread that runs a loop, and nobody here learns what else there was to choose from.
+///
+/// It closes itself, and `why` says why, when nobody has called `take` for 2 seconds, when it does not work any more,
+/// when the computer goes to sleep, and when its screen is locked or off. When this person chose nothing, or ended it in
+/// the system's own menu, it closes, too, and `why` is `""`. Nothing but another `open` opens it again.
+///
+/// With `pretended` no device is touched and nobody is asked, and `pretend` gives it its pictures.
+pub fn open(of: Source, pretended: bool) needs { Native } { Native.open(number(of), if pretended { 1 } else { 0 }) }
+
+/// The next picture, encoded and in order. With `key` a keyframe comes soon. Call it often: it keeps the source open.
+/// A screen on which nothing changes gives the same one again about once a second.
+pub fn take(of: Source, key: bool) -> Seen needs { Native } {
+    let next = NextEncoded { len: 0, at_ms: 0, key: 0 }
+    let any = Native.next(number(of), mut next, if key { 1 } else { 0 })
+    if any < 0 { return .Closed }
+    if any == 0 { return .NotYet }
+    let bytes = std.bytes.Bytes.zeroed(next.len).into_vec()
+    if Native.take(number(of), mut bytes[0..next.len]) == 0 { return .NotYet }
+    .Picture(Encoded { key: next.key != 0, at_ms: next.at_ms, bytes: move bytes })
+}
+
+/// Ends it and does not wait for the system, which can take seconds. From now on no picture of it is let in, and none comes
+/// out. The device is closed right after, and may be opened again before that. Safe at any time and from anywhere.
+pub fn end(of: Source) needs { Native } { Native.end(number(of)) }
+
+/// Safe at any time and from anywhere. Once it returns it is closed, and no picture of it is left here.
+pub fn close(of: Source) needs { Native } { Native.close(number(of)) }
+
+/// Why it closed itself or did not open, in words for the person, or `""`.
+pub fn why(of: Source) -> str needs { Native } {
+    let text = std.bytes.Bytes.zeroed(256).into_vec()
+    let len = Native.why(number(of), mut text[0..256])
+    std.bytes.to_str(text[0..std.num.min(len, 256)]) ?? ""
+}
+
+/// One RGBA picture of the pretended one. `false` when that is not open yet. Does nothing to a real one.
+pub fn pretend(of: Source, w: u64, h: u64, pixels: [u8]) -> bool needs { Native } { Native.pretend(number(of), small(w), small(h), pixels) != 0 }
+
+/// The newest picture of the camera, once, the way round that a mirror shows it.
+pub fn mirror() -> Option<Picture> needs { Native } {
+    let next = NextPicture { w: 0, h: 0 }
+    if Native.mirror(mut next) == 0 { return .None }
+    let w = next.w.to_u64()
+    let h = next.h.to_u64()
+    let pixels = std.bytes.Bytes.zeroed(w * h * 4).into_vec()
+    if Native.take_mirror(mut pixels[0..w * h * 4]) == 0 { return .None }
+    .Some(Picture { w: w, h: h, pixels: move pixels })
+}
+
+/// Whether what is shared is a whole screen, with all that appears on it, and not one window.
+pub fn whole() -> bool needs { Native } { Native.whole() != 0 }
+
+/// What is too large for C is too large for all that asks, and must not become small.
+priv fn small(n: u64) -> u32 { std.num.min(n, 4294967295).to_u32() }
+
+priv fn refusal(code: i32) -> str {
+    match code {
+        0 => "Video is not possible on this system yet."
+        -1 => "Pictures of this size cannot be sent."
+        -2 => "Pictures cannot be sent at this rate."
+        -3 => "Too many videos are open at once."
+        _ => "The system's video encoder could not be started."
+    }
+}

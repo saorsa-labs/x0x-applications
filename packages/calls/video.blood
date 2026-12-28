@@ -1,0 +1,198 @@
+/// The pictures of a call as they go through x0x, and the requests to begin anew with a whole one. Pure.
+///
+/// x0x has no codec and says nothing of what it drops, so the one who watches has to notice and ask.
+namespace calls.video
+
+/// What both sides have to name before a picture goes out: H.264 as Annex B, Constrained Baseline, with SPS and PPS in
+/// every keyframe.
+pub const CODEC: str = "h264"
+
+const VERSION: u8 = 1
+const HEAD: u64 = 12
+/// This picture can be read without any before it. The other bits stay 0.
+const KEY: u8 = 0b10
+/// x0x closes the socket (1009) for a message over 1 MiB, head and all.
+const MOST: u64 = 1_048_576
+/// What we send stays well below it.
+pub const MOST_SENT: u64 = 900_000
+
+@derive(Eq, Show)
+pub struct Frame {
+    pub seq: u32
+    /// Milliseconds since the first picture of the call, never a time that says something of the computer.
+    pub at_ms: u64 = 0
+    pub key: bool = false
+    pub h264: Vec<u8>
+}
+
+/// The bytes for x0x, or nothing when there is no picture in it or it is too large.
+pub fn encode(f: Frame) -> Option<Vec<u8>> {
+    if f.h264.is_empty() || f.h264.len() > MOST_SENT { return .None }
+    let out = std.bytes.Bytes.with_capacity(HEAD + f.h264.len())
+    out.push_byte(VERSION)
+    out.push_byte(if f.key { KEY } else { 0 })
+    out.push_u32_be(f.seq)
+    out.push_u16_be((f.at_ms >> 32).to_u16())
+    out.push_u32_be(f.at_ms.to_u32())
+    out.push_bytes(f.h264)
+    .Some(out.into_vec())
+}
+
+/// What came from the other side. x0x does not look into it, so everything odd is dropped here.
+pub fn decode(raw: [u8]) -> Option<Frame> {
+    if raw.len() <= HEAD || raw.len() > MOST { return .None }
+    let r = std.bytes.Reader.new(raw)
+    if r.u8()? != VERSION { return .None }
+    let flags = r.u8()?
+    let seq = r.u32_be()?
+    let high = r.u16_be()?.to_u64()
+    let at_ms = (high << 32) | r.u32_be()?.to_u64()
+    .Some(Frame { seq, at_ms, key: (flags & KEY) != 0, h264: raw[HEAD..].to_vec() })
+}
+
+// ---- Asking for a whole picture
+
+/// What a request is about.
+@derive(Copy, Eq, Show)
+pub enum Source { Camera, Screen }
+pub const BOTH: [Source; 2] = [.Camera, .Screen]
+
+/// Every MootStone uses the same numbers, because x0x names no call and no source in what it carries.
+fn ssrc(s: Source) -> u32 { match s { .Camera => 0x4d53_0001, .Screen => 0x4d53_0002 } }
+
+const PSFB: u8 = 206
+const PLI: u8 = 1
+const FIR: u8 = 4
+/// A request is a few bytes. This is room for whatever another program puts beside it.
+const MOST_ASKED: u64 = 1_500
+
+/// "Send me a whole picture of this": RTCP PLI, as RFC 4585 has it.
+pub fn ask(of: Source) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12)
+    out.push_byte(0x80 | PLI)
+    out.push_byte(PSFB)
+    out.push_u16_be(2)
+    out.push_u32_be(ssrc(of))
+    out.push_u32_be(ssrc(of))
+    out.into_vec()
+}
+
+/// Whether the other side asks for a whole picture of `of`. A number that is not ours means both, because another program
+/// may have its own.
+pub fn asks(raw: [u8], of: Source) -> bool {
+    if raw.len() > MOST_ASKED { return false }
+    let at: u64 = 0
+    // Several packets can stand behind each other.
+    while at + 4 <= raw.len() {
+        if raw[at] >> 6 != 2 { return false }
+        let len = 4 * (((raw[at + 2].to_u64()) << 8 | raw[at + 3].to_u64()) + 1)
+        if at + len > raw.len() { return false }
+        let body = raw[at..at + len]
+        if body[1] == PSFB {
+            if body[0] & 0x1f == PLI && len >= 12 && fits(number(body, 8), of) { return true }
+            // FIR names the source in each of its entries.
+            if body[0] & 0x1f == FIR { let i: u64 = 12; while i + 8 <= len { if fits(number(body, i), of) { return true }; i += 8 } }
+        }
+        at += len
+    }
+    false
+}
+
+fn number(raw: [u8], at: u64) -> u32 { (raw[at].to_u32() << 24) | (raw[at + 1].to_u32() << 16) | (raw[at + 2].to_u32() << 8) | raw[at + 3].to_u32() }
+fn fits(n: u32, of: Source) -> bool { n != ssrc(if of is .Camera { .Screen } else { .Camera }) }
+
+// ---- The one who watches
+
+/// After this without a picture the last one is not shown any more: x0x does not say that a camera was closed.
+const STALE_MS: u64 = 3_000
+const SOON_MS: u64 = 1_000
+/// Somebody whose camera is off is asked no more often than this.
+const SELDOM_MS: u64 = 10_000
+
+@derive(Eq, Show)
+pub struct Watch {
+    /// The number that has to come next. Without one only a keyframe can be read.
+    priv next: Option<u32> = .None
+    /// When the last picture was good.
+    priv good: Option<u64> = .None
+    priv asked: Option<u64> = .None
+    priv pause: u64 = SOON_MS
+}
+
+pub fn watch() -> Watch { Watch {} }
+
+/// Whether this one can be given to the decoder.
+pub fn Watch.takes(mut w: Watch, f: Frame) -> bool {
+    if !f.key && w.next != .Some(f.seq) {
+        // One that was seen already changes nothing.
+        if w.next is .Some(n) && n.wrapping_sub(f.seq) < 0x8000_0000 { return false }
+        w.next = .None
+        // They show something now, so however seldom they were asked before, that is over.
+        w.pause = SOON_MS
+        return false
+    }
+    w.next = .Some(f.seq.wrapping_add(1))
+    true
+}
+
+/// The decoder made a picture of it.
+pub fn Watch.saw(mut w: Watch, now: u64) { w.good = .Some(now); w.asked = .None; w.pause = SOON_MS }
+
+/// The decoder cannot go on.
+pub fn Watch.lost(mut w: Watch) { w.next = .None }
+
+/// The way was opened anew. What came before is no beginning for what comes now.
+pub fn Watch.anew(mut w: Watch) { w.next = .None; w.asked = .None; w.pause = SOON_MS }
+
+/// Whether a picture of theirs is there to be shown.
+pub fn Watch.shows(w: Watch, now: u64) -> bool { if w.good is .Some(t) { now < t + STALE_MS } else { false } }
+
+/// Whether it is time to ask for a whole picture. Asks at once, and then less and less often.
+pub fn Watch.wants(mut w: Watch, now: u64) -> bool {
+    // They were seen, and are not any more.
+    let stale = w.good.is_some() && !w.shows(now)
+    if w.next.is_some() && !stale { return false }
+    if w.asked is .Some(t) {
+        if now < t + w.pause { return false }
+        w.pause = std.num.min(w.pause * 2, SELDOM_MS)
+    }
+    w.asked = .Some(now)
+    true
+}
+
+// ---- The one who shows
+
+/// Numbers what goes out, and says when it has to be a whole picture.
+@derive(Eq, Show)
+pub struct Sender {
+    priv seq: u32 = 0
+    priv wants: bool = true
+    priv keyed: Option<u64> = .None
+    /// When the first one was taken.
+    priv first: Option<u64> = .None
+}
+
+pub fn sender() -> Sender { Sender {} }
+
+/// They asked, or the way was opened anew.
+pub fn Sender.anew(mut s: Sender) { s.wants = true }
+
+/// One did not go out. It takes its number along, so that they see that one is missing, because a whole one may have to wait.
+pub fn Sender.dropped(mut s: Sender) { s.wants = true; s.seq = s.seq.wrapping_add(1) }
+
+/// Whether the next picture has to be a whole one. However often they ask, there is no more than one a second.
+pub fn Sender.key(s: Sender, now: u64) -> bool { s.wants && (if s.keyed is .Some(t) { now >= t + SOON_MS } else { true }) }
+
+/// The next one, ready to go. Nothing when it cannot go out, and then the next has to be a whole one.
+/// `at_ms` is by any clock that only goes forward. They are told no more of it than the time between the pictures.
+pub fn Sender.next(mut s: Sender, key: bool, at_ms: u64, move h264: Vec<u8>, now: u64) -> Option<Vec<u8>> {
+    // Without the beginning they cannot read it.
+    if s.keyed.is_none() && !key { return .None }
+    let first = s.first ?? at_ms
+    s.first = .Some(first)
+    let out = encode(Frame { seq: s.seq, at_ms: std.num.max(at_ms, first) - first, key, h264: move h264 })
+    if out.is_none() { s.dropped(); return .None }
+    s.seq = s.seq.wrapping_add(1)
+    if key { s.wants = false; s.keyed = .Some(now) }
+    out
+}
