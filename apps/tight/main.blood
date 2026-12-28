@@ -4,29 +4,35 @@ namespace x0x_tight
 enum Reading {
     Snapshot(x0x_tight.live.Snapshot)
     GroupMsgs { group_id: str, msgs: Vec<x0x_tight.live.GroupMessage> }
+    DirectMsgs { peer: str, lines: Vec<x0x_tight.live.DirectLine> }
     SendDone { ok: bool, note: str, refresh_group: Option<str> }
     Offline(str)
 }
 
-priv fn poll_once(ep_opt: Option<x0x_base.daemon.Endpoint>, feed: std.sync.Channel<Reading>) needs { http.Client, std.tasks.Tasks } {
+/// Returns the agent id of this computer's `x0xd` once it has answered, and `""` before.
+priv fn poll_once(ep_opt: Option<x0x_base.daemon.Endpoint>, feed: std.sync.Channel<Reading>) -> str needs { http.Client, std.tasks.Tasks } {
     match ep_opt {
         .None => {
             let _ = feed.try_send(.Offline("No local x0xd api-token found"))
+            ""
         }
         .Some(ep) => {
             match try x0x_tight.live.probe_snapshot(ep) {
                 .Err(x0x_tight.daemon.Trouble { why }) => {
                     let _ = feed.try_send(.Offline(why))
+                    ""
                 }
                 .Ok(snap) => {
                     let gids: Vec<str> = []
                     for g in snap.groups {
                         gids.push(g.group_id.clone())
                     }
+                    let me = snap.me.agent_id.clone()
+                    let contacts = snap.contacts.clone()
                     let _ = feed.try_send(.Snapshot(move snap))
                     for gid in gids {
                         let stop = try { std.tasks.sleep(std.time.millis(0))?; false } catch { std.tasks.Cancelled {} => true }
-                        if stop { return }
+                        if stop { return me }
                         match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
                             .Ok(msgs) => {
                                 let _ = feed.try_send(.GroupMsgs { group_id: gid.clone(), msgs: move msgs })
@@ -34,18 +40,39 @@ priv fn poll_once(ep_opt: Option<x0x_base.daemon.Endpoint>, feed: std.sync.Chann
                             .Err(_) => {}
                         }
                     }
+                    if (try std.tasks.sleep(std.time.millis(0))).is_err() { return me }
+                    let peers = match try x0x_tight.live.fetch_direct_peers(ep, contacts) { .Ok(p) => move p, .Err(_) => [] }
+                    for peer in peers {
+                        let stop = try { std.tasks.sleep(std.time.millis(0))?; false } catch { std.tasks.Cancelled {} => true }
+                        if stop { return me }
+                        read_direct(ep, me, peer, feed)
+                    }
+                    me
                 }
             }
         }
     }
 }
 
-priv fn watch(ep_opt: Option<x0x_base.daemon.Endpoint>, feed: std.sync.Channel<Reading>, demo_env: bool) needs { http.Client, std.tasks.Tasks } {
+priv fn read_direct(ep: x0x_base.daemon.Endpoint, me: str, peer: str, feed: std.sync.Channel<Reading>) needs { http.Client } {
+    match try x0x_tight.live.fetch_direct_messages(ep, me, peer) {
+        .Ok(lines) => { let _ = feed.try_send(.DirectMsgs { peer: peer.clone(), lines: move lines }) }
+        .Err(_) => {}
+    }
+}
+
+/// Reads everything every 5 seconds, and a conversation in between when something was `sent` in it.
+priv fn watch(ep_opt: Option<x0x_base.daemon.Endpoint>, feed: std.sync.Channel<Reading>, sent: std.sync.Channel<str>, demo_env: bool) needs { http.Client, std.tasks.Tasks } {
     if demo_env { return }
     loop {
-        poll_once(ep_opt.clone(), feed)
-        let done = try { std.tasks.sleep(std.time.millis(5000))?; false } catch { std.tasks.Cancelled {} => true }
-        if done { break }
+        let me = poll_once(ep_opt.clone(), feed)
+        for _ in 0..20 {
+            let done = try { std.tasks.sleep(std.time.millis(250))?; false } catch { std.tasks.Cancelled {} => true }
+            if done { return }
+            while sent.try_recv() is .Ok(peer) {
+                if ep_opt.clone() is .Some(ep) { read_direct(ep, me, peer, feed) }
+            }
+        }
     }
 }
 
@@ -81,10 +108,12 @@ pub fn main() -> u8 needs { std.sys.Host } {
     provide { ui.WindowHost, http.DnsLookup, std.tasks.PoolTasks, http.ClientFetch(cfg) } {
         let lifecycle = x0x_base.app_lifecycle.startup_with_version("tight", "0.1.5", 1, demo_env)
         let ep_opt: Option<x0x_base.daemon.Endpoint> = if demo_env { .None } else { x0x_tight.live.locate_daemon() }
-        let feed = std.sync.Channel.new<Reading>(32)
+        let feed = std.sync.Channel.new<Reading>(128)
         defer std.sync.Channel.release(move feed)
+        let sent = std.sync.Channel.new<str>(8)
+        defer std.sync.Channel.release(move sent)
         scope {
-            let reader = fork { watch(ep_opt.clone(), feed, demo_env) }
+            let reader = fork { watch(ep_opt.clone(), feed, sent, demo_env) }
             let r = ui.app.Runner.open<ui.app.Main, x0x_tight.view.Msg>()
             defer r.close()
             let s = if demo_env { x0x_tight.view.State.starter() } else { x0x_tight.view.State.live() }
@@ -145,6 +174,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
                                         s.ws.apply_live_messages(group_id, rows)
                                     }
                                 }
+                                .DirectMsgs { peer, lines } => {
+                                    if s.ws.data_mode == .Live {
+                                        s.ws.apply_live_direct(peer, lines)
+                                    }
+                                }
                                 .SendDone { ok, note, .. } => {
                                     s.ws.status_banner = x0x_tight.model.clean_line_to(note, 100)
                                     let _ = ok
@@ -164,7 +198,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 if s.pending_send.clone() is .Some(job) {
                     s.pending_send = .None
                     let (is_dir, target, body, tr, tp) = job
-                    let res = run_send(ep_opt.clone(), is_dir, target, body, tr, tp)
+                    let res = run_send(ep_opt.clone(), is_dir, target.clone(), body, tr, tp)
                     if res.clone() is .SendDone { refresh_group: .Some(gid), .. } {
                         if ep_opt.clone() is .Some(ep) {
                             match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
@@ -175,6 +209,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                             }
                         }
                     }
+                    if is_dir && res.clone() is .SendDone { ok: true, .. } { let _ = sent.try_send(target) }
                     let _ = feed.try_send(move res)
                 }
             }

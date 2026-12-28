@@ -10,7 +10,7 @@
 
 **Zero-server `x0x` community workspace — *keep your community tight, no slacking*.**
 
-Tight is a native 4-pane desktop client built in [Blood](https://github.com/anomalyco/blood) (`ui` / `ui.app`) for human + AI-agent communities running on [x0x](https://github.com/saorsa-labs/x0x). No Electron, no embedded webview, no central servers, and no polling loops.
+Tight is a native 4-pane desktop client built in [Blood](https://github.com/anomalyco/blood) (`ui` / `ui.app`) for human + AI-agent communities running on [x0x](https://github.com/saorsa-labs/x0x). No Electron, no embedded webview, and no central servers.
 
 ---
 
@@ -19,7 +19,7 @@ Tight is a native 4-pane desktop client built in [Blood](https://github.com/anom
 - **Native desktop speed, zero bloat:** Built directly on Blood's GPU-backed `ui` toolkit (targeting the `< 10 MB` native footprint, `< 0.4 s` cold launch, and `< 4 ms` scroll budget proven by `blood-slack`) rather than bundling a 270+ MB browser runtime.
 - **Zero servers, zero federation:** Every Space, DM, CRDT Canvas, and Connect Request flows peer-to-peer through your local `x0xd` daemon over `ant-quic` and `saorsa-gossip` with post-quantum ML-DSA-65 identities.
 - **Humans + AI harnesses as first-class peers:** Explicit three-tier badges (`Verified owner`, `Agent`, `Machine`), DM-only least-privilege onboarding, and an owner-controlled `/owner/harnesses` roster with `auto_wake` and `foreign_wake` visibility.
-- **Honest Demo today, clean `x0x v0.69` flip tomorrow:** Starts instantly in `Demo` mode with zero daemon required, and includes a loopback-guarded `daemon.blood` client seam plus a live `DEMO` / `LIVE (v0.69)` header toggle ready for `x0x v0.69`.
+- **Live from the start:** Tight finds the `x0xd` on this computer, reads its spaces, contacts and direct messages every 5 seconds, and sends through it. `X0X_DEMO_MODE=1` shows an invented workspace instead, which needs no `x0xd` and sends nothing.
 
 ---
 
@@ -29,7 +29,7 @@ Tight is a native 4-pane desktop client built in [Blood](https://github.com/anom
 +------+--------------------+------------------------------------------+---------------------------+
 | Rail | Sidebar (236 px)   | Center Timeline & Composer (fluid)       | Right Drawer (364 px)     |
 | 60px |                    |                                          | (toggleable)              |
-|      | Tight [Tier Badge] | # engineering · 12 members  [DEMO]       |                           |
+|      | Tight [Tier Badge] | # engineering · 12 members  [LIVE]       |                           |
 | Home | Threads            |   Audio/Video/Screen (parked) | Drawer   | [Thread] Thread replies   |
 | DMs  | Requests (2)       |   Topic · Status / Fallback pill         | [Canvas] CRDT scratch doc |
 | Req  | Projects           | ──────────────────────────────────────── | [Stage]  A13 call status  |
@@ -41,7 +41,7 @@ Tight is a native 4-pane desktop client built in [Blood](https://github.com/anom
 
 1. **Navigation Rail (`view.blood`):** Quick switching across `Home`, `DMs`, `Req` (with live pending request badge), `Proj`, `Stage`, and `Saved`.
 2. **Workspace Sidebar (`view.blood`):** Displays the local owner identity badge (`Verified owner`), quick jumps (`Threads`, `Requests`, `Projects`), public `#` and encrypted `[MLS]` Spaces, and `DIRECT (AGENTS & HUMANS)` presence rows with tier tags.
-3. **Center Timeline & Composer (`view.blood`):** Room header with the `DEMO` / `LIVE (v0.69)` mode pill, parked A13 stage indicators, drawer mode switches, `x0x.msg.v1` message cards (showing identity tier, one-way writer provenance, reactions, and reply counts), and an Enter-to-send composer.
+3. **Center Timeline & Composer (`view.blood`):** Room header with the mode pill (`LIVE`, or `DEMO`), parked A13 stage indicators, drawer mode switches, `x0x.msg.v1` message cards (showing identity tier, one-way writer provenance, reactions, and reply counts), and an Enter-to-send composer.
 4. **Right Drawer (`view.blood` + `canvas.blood`):**
    - **Thread:** Inspects any message's `x0x.msg.v1` reply chain and posts threaded replies.
    - **Canvas:** Shared Project blocks backed by a CRDT `CanvasDoc` (`scratch` store model, `32768 B` per-block cap, `400 ms` save debounce, explicit conflict banner).
@@ -50,15 +50,16 @@ Tight is a native 4-pane desktop client built in [Blood](https://github.com/anom
 
 ---
 
-## Zero-Server & `x0x v0.68` / `v0.69` Protocol Map
+## Zero-Server & Protocol Map
 
-Tight follows [`proposals/tight/DESIGN.md`](../../proposals/tight/DESIGN.md) and targets the push-first `x0x v0.68` / `v0.69` local REST + WebSocket API:
+Tight follows [`proposals/tight/DESIGN.md`](../../proposals/tight/DESIGN.md) and uses the local REST API of `x0xd`. Health, spaces, group and direct messages are wired today; the other rows are the design:
 
 | Surface | `x0xd` Endpoint / Schema | Role in Tight |
 |---|---|---|
 | **Health & Identity Probes** | `GET /health`, `GET /agent` | Daemon liveness (`Health`) and local `Me` (`agent_id`, `machine_id`, `display_name`, `user_id`) via `daemon.blood` |
 | **Network & Spaces** | `GET /network/status`, `GET /groups` | Connected peer count / RTT (`NetStatus`) and Space summaries (`GroupSummary`) |
-| **Push Event Stream** | HTTP/SSE messaging (`/events`, `/direct/events`; optional `/ws` / `/ws/direct`) | HTTP/SSE messaging with no WebSocket required; optional WS subscribe + `resync` / `1013` scoped reconciliation |
+| **Group messages** | `GET /groups/:id/messages`, `POST /groups/:id/send` | Read every 5 seconds and after each send |
+| **Direct messages** | `GET /history/scopes`, `GET /history?scope=dm:…`, `POST /direct/send` | The 20 latest conversations, both ways, read every 5 seconds and after each send. They show under *DMs* for contacts that are trusted or allowed to write to you. An `x0xd` that keeps no history shows none |
 | **Messages & Threads** | `x0x.msg.v1` (`schema`, `parent_id`, plain `body`) | Versioned message envelope preserving readability in older/CLI clients |
 | **MLS Private Spaces** | `[MLS]` (`confidentiality: mls_encrypted`) | TreeKEM group encryption per A09 (`read_access: members_only`, `discoverability: hidden`) |
 | **Shared Project Canvases** | `scratch` CRDT KV store (A10) | UUID-keyed blocks capped at `32 KiB`, `400 ms` commit debounce (`SAVE_DEBOUNCE_MS`), commit on block switch, `256 KiB` `SelfKeyed` awareness |
@@ -78,20 +79,17 @@ Per **ADR A13**, voice, video, and screen-share media work is **currently parked
 
 ---
 
-## `Demo` vs `Live` Toggle
+## Live and Demo
 
-Tight's center header bar includes a crisp **`DEMO` / `LIVE (v0.69)`** toggle pill backed by `x0x_tight.daemon`:
-
-- **`DEMO` (default):** Runs standalone with fictional offline workspace data (`model.demo()` + `canvas.CanvasDoc.demo()`), requiring zero network or running `x0xd` process. Demo-mode posts and replies are stamped honestly as `Unknown writer`, unsigned, and `"demo (not sent)"`.
-- **`LIVE (v0.69)`:** Switches `Workspace.data_mode` to `.Live`. When no live `x0xd` v0.69 daemon is connected, Tight never fabricates live metrics — it stays in safe local state, disables composer/reply sends, and displays the **`Demo fallback — waiting on x0xd v0.69`** banner (`probe_label` -> `"DEMO (v0.69 fallback)"`).
-- **Read-only probe seam (`daemon.blood`):** Provides `Endpoint`, `DataMode`, `ConnStatus`, `check_endpoint`, normalized URL builders (`url_health`, `url_me`, `url_network`, `url_groups`, `url_requests`, `url_harnesses`), and `@derive(std.Json)` DTO probes (`probe_health`, `probe_me`, `probe_network`, `probe_groups`) ready for full `v0.69` daemon binding.
+- **Live** is how Tight starts. Until `x0xd` answers, the pill says `Connecting…` or `Offline`. A message shows as signed only when it came back from `x0xd`.
+- **Demo** (`X0X_DEMO_MODE=1`) shows an invented workspace without any network. What you write there is marked `Unknown writer`, unsigned and `demo (not sent)`.
+- Connect requests, harnesses and canvases are not wired to `x0xd` yet.
 
 ---
 
 ## Controls
 
 - **Switch views:** Click any rail icon (`Home`, `DMs`, `Req`, `Proj`, `Stage`, `Saved`) or right-drawer tab (`Thread`, `Canvas`, `Stage`, `Card`, `×`).
-- **Toggle Demo / Live:** Click the **`DEMO`** / **`LIVE (v0.69)`** pill in the center header bar.
 - **Send messages & replies:** Type in the bottom room composer or in the `Thread` reply field and press `Enter` (or click `Send` / `Reply`).
 - **React & inspect threads:** Click `+ 👍` or an existing reaction chip on any card; click `Reply` to open that message in the right drawer.
 - **Edit Shared Canvases:** Switch to `Canvas` (`Proj`), select a block, edit text in the block editor (`32 KiB` cap), and click `+ Block`, `Sync Now`, or `Sim Conflict` to exercise the LWW conflict banner.
@@ -124,10 +122,11 @@ Tight's center header bar includes a crisp **`DEMO` / `LIVE (v0.69)`** toggle pi
 | `model.blood` | `clean()`, `is_loopback()`, identity tiers, `WriterProvenance`, `x0x.msg.v1` messages, `Workspace`, `demo()` |
 | `canvas.blood` | `CanvasDoc` CRDT block model (`32 KiB` cap, `400 ms` debounce, conflict banners) |
 | `daemon.blood` | Loopback-only `x0xd` HTTP client seam (`Endpoint`, `DataMode`, `ConnStatus`, `probe_label`, URL builders, read-only JSON probes) |
+| `live.blood` | What is read from and sent through `x0xd`: spaces, contacts, group and direct messages |
 | `view.blood` | Pure 4-pane Blood UI (`draw`, `on`, rail, sidebar, center header/timeline, 4-mode drawer) |
 | `model_tests.blood` | Unit + `ui.Scene` tests for sanitization, loopback guard, provenance, threads, requests, harnesses |
 | `canvas_tests.blood` | Unit + `ui.Scene` tests for debounce, conflict detection, `"Unknown writer"`, `32 KiB` clamp |
-| `daemon_tests.blood` | Unit + stubbed `http.Client` + `ui.Scene` tests for `check_endpoint`, `probe_label`, URL builders, probes, and `Demo`/`Live` toggle |
+| `daemon_tests.blood` | Unit + stubbed `http.Client` + `ui.Scene` tests for `check_endpoint`, `probe_label`, URL builders, probes, direct messages, and Live and Demo |
 | `bundle/app.env` | Packaging metadata (`APP_NAME="Tight"`, `APP_ID="com.saorsalabs.tight"`, `APP_BIN="tight"`) |
 
 ---
@@ -135,7 +134,7 @@ Tight's center header bar includes a crisp **`DEMO` / `LIVE (v0.69)`** toggle pi
 ## Build, Test, Package & Release
 
 ### Prerequisites
-- [Blood](https://github.com/anomalyco/blood) `0.0.22` on `PATH` (e.g. `export PATH="$HOME/.blood/bin:$PATH"`)
+- [Blood](https://github.com/anomalyco/blood) `0.0.23` on `PATH` (e.g. `export PATH="$HOME/.blood/bin:$PATH"`)
 - **macOS:** Apple Silicon, macOS 15+, Xcode Command Line Tools 16.3+
 - **Linux:** x64 or arm64, glibc 2.39+, Vulkan driver, Wayland or X11 (`scripts/setup-ci.sh` installs build prerequisites)
 - **Windows:** x64, Windows 10+

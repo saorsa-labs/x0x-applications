@@ -70,6 +70,38 @@ struct SendDirectReq {
     pub payload: str
 }
 
+@derive(std.Json)
+struct HistoryScope {
+    pub scope: str = ""
+    pub newest_seen_at_ms: Option<u64> = .None
+}
+
+@derive(std.Json)
+struct HistoryScopes {
+    pub scopes: Vec<HistoryScope> = []
+}
+
+/// One line of a direct conversation, as the local `x0xd` keeps it.
+@derive(Eq, Show)
+pub struct DirectLine {
+    pub id: str
+    /// Who wrote it as `x0xd` recorded it, or `""` when it does not say, or names somebody who is not in this conversation.
+    pub author: str
+    pub body: str
+    pub sent_at_ms: u64
+    /// What became of one that you sent, when it is not known to have arrived. Otherwise `""`.
+    pub note: str
+}
+
+/// What `x0xd` says of a message that has not, or not for sure, arrived.
+pub fn delivery_note(state: str) -> str {
+    match state {
+        "failed" | "expired" | "cancelled" => "not delivered"
+        "ack_unknown" => "sent, not confirmed"
+        _ => if state.starts_with("pending") || state == "queued" { "waiting to be sent" } else { "" }
+    }
+}
+
 /// Response summary returned by `POST /direct/send`.
 @derive(std.Json, Eq, Show)
 struct SendDirectResp {
@@ -182,6 +214,68 @@ pub fn fetch_group_messages(
     }
     let env = get_auth_json<GroupMessagesEnvelope>(ep, "/groups/$group_id/messages?limit=100")?
     move env.messages
+}
+
+/// How many conversations are read at each poll, newest first.
+pub const MAX_DIRECT_PEERS: u64 = 20
+
+/// Who has a conversation of their own in the list: trusted, or allowed to write.
+pub fn may_talk(c: ContactSummary) -> bool { c.trust_level == .Some("trusted") || c.dm_allowed == .Some(true) }
+
+/// Which of `contacts` the local `x0xd` keeps a conversation with (`GET /history/scopes`), newest first, at most `MAX_DIRECT_PEERS`.
+/// Direct messages come before groups there, and the first page holds at least a hundred.
+pub fn fetch_direct_peers(ep: x0x_base.daemon.Endpoint, contacts: Vec<ContactSummary>) -> Vec<str> needs { http.Client } fails { x0x_tight.daemon.Trouble } {
+    let env = get_auth_json<HistoryScopes>(ep, "/history/scopes")?
+    let found: Vec<(u64, str)> = []
+    for s in env.scopes {
+        if !s.scope.starts_with("dm:") { continue }
+        let who = s.scope[3..].clone()
+        if x0x_base.dm.is_64_lower_hex(who) && contacts.any({ c => c.agent_id == who && may_talk(c) }) { found.push((s.newest_seen_at_ms ?? 0, who)) }
+    }
+    found.sort_by({ a, b => b.0.cmp(a.0) })
+    let out: Vec<str> = []
+    for i in 0..std.num.min(found.len(), MAX_DIRECT_PEERS) { out.push(found[i].1.clone()) }
+    out
+}
+
+/// The latest direct messages between `agent_id` and `me`, both ways, oldest first (`GET /history?scope=dm:<agent_id>`).
+/// Leaves out what is not text, and what programs tell each other. Empty when `x0xd` keeps no history.
+pub fn fetch_direct_messages(
+    ep: x0x_base.daemon.Endpoint,
+    me: str,
+    agent_id: str,
+) -> Vec<DirectLine> needs { http.Client } fails { x0x_tight.daemon.Trouble } {
+    if !x0x_base.dm.is_64_lower_hex(agent_id) {
+        fail x0x_tight.daemon.Trouble { why: "invalid agent_id: 64 lowercase hex characters required" }
+    }
+    let req = try { x0x_base.dm.build_dm_history_request(ep, agent_id)? } catch {
+        _ => fail x0x_tight.daemon.Trouble { why: "x0xd cannot be asked for the direct messages" }
+    }
+    // What it answers with counts here too, because 503 only says that no history is kept.
+    let (status, text) = try {
+        let resp = http.Client.execute((move req).with_timeout(default_timeouts()))?
+        let status = resp.status
+        (status, resp.text()?)
+    } catch {
+        _ => fail x0x_tight.daemon.Trouble { why: "x0xd is not answering" }
+    }
+    let got = try { x0x_base.dm.parse_dm_history_response(status, text, agent_id)? } catch {
+        _ => fail x0x_tight.daemon.Trouble { why: "x0xd did not give the direct messages" }
+    }
+    let out: Vec<DirectLine> = []
+    match got {
+        .Disabled(_) => {}
+        .Records { messages, .. } => for m in messages {
+            let body = (m.payload_text ?? "").clone()
+            // What programs tell each other is not for reading.
+            if body.trim().is_empty() || m.content_type.contains("x0x") { continue }
+            let named = (m.author_agent ?? "").clone()
+            let author = if named == (if m.direction == .Outbound { me } else { agent_id }) { named } else { "" }
+            out.push(DirectLine { id: "dm-${m.id}", author, body, sent_at_ms: std.num.max(m.sent_at_ms, 0).to_u64(), note: if m.direction == .Outbound { delivery_note(m.delivery_state ?? "") } else { "" } })
+        }
+    }
+    out.sort_by({ a, b => a.sent_at_ms.cmp(b.sent_at_ms) })
+    out
 }
 
 /// Publishes a signed message to a public group (`POST /groups/:id/send`).
