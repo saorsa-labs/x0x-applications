@@ -3,14 +3,29 @@ namespace x0x_tight
 
 enum Reading {
     Snapshot(x0x_tight.live.Snapshot)
+    ActivityScopes(Vec<(str, u64)>)
+    Persons(Vec<x0x_tight.identity.PersonNode>)
+    GroupMembers { group_id: str, members: Vec<x0x_tight.live_v2.GroupMember> }
+    CallProbe(x0x_tight.live_v2.CallProbeResult)
+    DocsLoaded { topic: str, docs: Vec<x0x_tight.model.DocItem> }
+    KanbanCard(x0x_tight.kanban.BoardCard)
     GroupMsgs { group_id: str, msgs: Vec<x0x_tight.live.GroupMessage> }
     DirectMsgs { peer: str, lines: Vec<x0x_tight.live.DirectLine> }
     SendDone { ok: bool, note: str, refresh_group: Option<str> }
     Offline(str)
 }
 
-/// Returns the agent id of this computer's `x0xd` once it has answered, and `""` before.
-priv fn poll_once(ep_opt: Option<x0x_base.daemon.Endpoint>, feed: std.sync.Channel<Reading>) -> str needs { http.Client, std.tasks.Tasks } {
+@derive(std.Json)
+struct StoredDoc {
+    pub id: str = ""
+    pub title: str = ""
+    pub body: str = ""
+}
+
+priv fn poll_once(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    feed: std.sync.Channel<Reading>,
+) -> str needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
     match ep_opt {
         .None => {
             let _ = feed.try_send(.Offline("No local x0xd api-token found"))
@@ -30,6 +45,63 @@ priv fn poll_once(ep_opt: Option<x0x_base.daemon.Endpoint>, feed: std.sync.Chann
                     let me = snap.me.agent_id.clone()
                     let contacts = snap.contacts.clone()
                     let _ = feed.try_send(.Snapshot(move snap))
+
+                    if (try std.tasks.sleep(std.time.millis(0))).is_err() { return me }
+                    let scopes = match try x0x_tight.live_v2.fetch_activity_scopes(ep) {
+                        .Ok(sc) => move sc
+                        .Err(_) => []
+                    }
+                    let _ = feed.try_send(.ActivityScopes(scopes.clone()))
+
+                    // Build Human → Machines & Agents tree from enriched contacts + discovery cache.
+                    if (try std.tasks.sleep(std.time.millis(0))).is_err() { return me }
+                    let econtacts = match try x0x_tight.live_v2.fetch_enriched_contacts(ep) { .Ok(v) => move v, .Err(_) => [] }
+                    let disc = match try x0x_tight.live_v2.fetch_discovered_agents(ep) { .Ok(v) => move v, .Err(_) => [] }
+                    let raw_peers: Vec<x0x_tight.identity.RawPeer> = []
+                    for c in econtacts {
+                        let aid = c.agent_id.clone()
+                        let uid = c.user_id.clone()
+                        let cna: Option<u64> = .None
+                        let sname = (c.self_name ?? "").clone()
+                        let mach = (c.machine_id ?? "").clone()
+                        let last_ms: u64 = 0
+                        for sc in scopes {
+                            let (sk, ts) = sc
+                            if sk == "dm:$aid" && ts > last_ms { last_ms = ts }
+                        }
+                        for d in disc {
+                            if d.agent_id == aid {
+                                if uid.is_none() { uid = d.user_id.clone() }
+                                if cna.is_none() { cna = d.cert_not_after }
+                                if sname.is_empty() { sname = (d.self_name ?? "").clone() }
+                                if mach.is_empty() { mach = (d.machine_id ?? "").clone() }
+                            }
+                        }
+                        let trust = (c.trust_level ?? "unknown").clone()
+                        let dm_ok = c.dm_allowed ?? false
+                        if trust != "trusted" && !dm_ok { continue }
+                        raw_peers.push(x0x_tight.identity.RawPeer {
+                            agent_id: aid
+                            machine_id: mach
+                            user_id: uid
+                            cert_not_after: cna
+                            manual_label: (c.label ?? "").clone()
+                            owner_label: (c.owner_label ?? "").clone()
+                            self_name: sname
+                            trust_level: trust
+                            dm_allowed: dm_ok
+                            online: false
+                            last_activity_ms: last_ms
+                        })
+                    }
+                    let now_secs = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000u64
+                    let tree = x0x_tight.identity.build_person_tree(raw_peers, now_secs)
+                    let _ = feed.try_send(.Persons(move tree))
+
+                    // Probe calling capability (maps HTTP 501 honestly to available: false).
+                    let _ = feed.try_send(.CallProbe(x0x_tight.live_v2.probe_calls(ep)))
+
+                    // Poll messages & members for each Space.
                     for gid in gids {
                         let stop = try { std.tasks.sleep(std.time.millis(0))?; false } catch { std.tasks.Cancelled {} => true }
                         if stop { return me }
@@ -39,7 +111,11 @@ priv fn poll_once(ep_opt: Option<x0x_base.daemon.Endpoint>, feed: std.sync.Chann
                             }
                             .Err(_) => {}
                         }
+                        let mems = x0x_tight.live_v2.fetch_group_members(ep, gid.clone())
+                        let _ = feed.try_send(.GroupMembers { group_id: gid.clone(), members: move mems })
                     }
+
+                    // Poll direct messages (newest first).
                     if (try std.tasks.sleep(std.time.millis(0))).is_err() { return me }
                     let peers = match try x0x_tight.live.fetch_direct_peers(ep, contacts) { .Ok(p) => move p, .Err(_) => [] }
                     for peer in peers {
@@ -61,8 +137,12 @@ priv fn read_direct(ep: x0x_base.daemon.Endpoint, me: str, peer: str, feed: std.
     }
 }
 
-/// Reads everything every 5 seconds, and a conversation in between when something was `sent` in it.
-priv fn watch(ep_opt: Option<x0x_base.daemon.Endpoint>, feed: std.sync.Channel<Reading>, sent: std.sync.Channel<str>, demo_env: bool) needs { http.Client, std.tasks.Tasks } {
+priv fn watch(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    feed: std.sync.Channel<Reading>,
+    sent: std.sync.Channel<str>,
+    demo_env: bool,
+) needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
     if demo_env { return }
     loop {
         let me = poll_once(ep_opt.clone(), feed)
@@ -73,6 +153,145 @@ priv fn watch(ep_opt: Option<x0x_base.daemon.Endpoint>, feed: std.sync.Channel<R
                 if ep_opt.clone() is .Some(ep) { read_direct(ep, me, peer, feed) }
             }
         }
+    }
+}
+
+priv fn execute_action(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    move act: x0x_tight.view.PendingAction,
+    feed: std.sync.Channel<Reading>,
+) needs { http.Client } {
+    let ep = match ep_opt {
+        .Some(e) => e
+        .None => {
+            let _ = feed.try_send(.SendDone { ok: false, note: "x0xd not found", refresh_group: .None })
+            return
+        }
+    }
+    match move act {
+        .CreateSpace { name, encrypted } => {
+            match x0x_tight.live_v2.create_space(ep, name, "", encrypted) {
+                .Ok(gid) => { let _ = feed.try_send(.SendDone { ok: true, note: "Created space ${x0x_tight.identity.short_hex(gid)}", refresh_group: .None }) }
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+            }
+        }
+        .AddMember { group_id, agent_id } => {
+            match x0x_tight.live_v2.add_group_member(ep, group_id.clone(), agent_id) {
+                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Member added", refresh_group: .Some(group_id) }) }
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+            }
+        }
+        .SetMemberRole { group_id, agent_id, role } => {
+            match x0x_tight.live_v2.set_member_role(ep, group_id.clone(), agent_id, role.clone()) {
+                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Role set to $role", refresh_group: .Some(group_id) }) }
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+            }
+        }
+        .RemoveMember { group_id, agent_id } => {
+            match x0x_tight.live_v2.remove_group_member(ep, group_id.clone(), agent_id) {
+                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Member removed", refresh_group: .Some(group_id) }) }
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+            }
+        }
+        .LeaveSpace { group_id, admin_withdraw } => {
+            match x0x_tight.live_v2.withdraw_or_leave_space(ep, group_id, admin_withdraw) {
+                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: if admin_withdraw { "Space deleted" } else { "Left space" }, refresh_group: .None }) }
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+            }
+        }
+        .SaveDoc { group_id, key, title, body } => {
+            match x0x_tight.live_v2.open_group_store(ep, group_id, "tight-docs") {
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                .Ok(topic) => {
+                    let payload = std.json.encode<StoredDoc>(StoredDoc { id: key.clone(), title, body })
+                    match x0x_tight.live_v2.put_store_value(ep, topic, key, payload) {
+                        .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Doc saved", refresh_group: .None }) }
+                        .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                    }
+                }
+            }
+        }
+        .DeleteDoc { group_id, key } => {
+            match x0x_tight.live_v2.open_group_store(ep, group_id, "tight-docs") {
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                .Ok(topic) => {
+                    match x0x_tight.live_v2.delete_store_value(ep, topic, key) {
+                        .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Doc deleted", refresh_group: .None }) }
+                        .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                    }
+                }
+            }
+        }
+        .PutCard { group_id, card } => {
+            match x0x_tight.live_v2.open_group_store(ep, group_id, x0x_tight.kanban.STORE_NAME) {
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                .Ok(topic) => {
+                    let key = x0x_tight.kanban.card_key(card.id.clone())
+                    match x0x_tight.kanban.encode_card(card) {
+                        .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                        .Ok(json) => {
+                            match x0x_tight.live_v2.put_store_value(ep, topic, key, json) {
+                                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Card synced", refresh_group: .None }) }
+                                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .DeleteCard { group_id, card } => {
+            match x0x_tight.live_v2.open_group_store(ep, group_id, x0x_tight.kanban.STORE_NAME) {
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                .Ok(topic) => {
+                    let key = x0x_tight.kanban.card_key(card.id.clone())
+                    match x0x_tight.live_v2.delete_store_value(ep, topic, key) {
+                        .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Card deleted", refresh_group: .None }) }
+                        .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                    }
+                }
+            }
+        }
+        .SetContactLabel { agent_id, label } => {
+            match x0x_tight.live_v2.set_contact_label(ep, agent_id, label) {
+                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Nickname saved", refresh_group: .None }) }
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+            }
+        }
+        .SendReaction { is_direct, target_id, parent_id, emoji } => {
+            if is_direct {
+                match x0x_tight.envelope.encode_reaction("rx-${parent_id}", parent_id, emoji, true, 0) {
+                    .Ok(env) => {
+                        match try x0x_tight.live.send_direct_message(ep, target_id, env) {
+                            .Ok(_) => {}
+                            .Err(x0x_tight.daemon.Trouble { why }) => { let _ = feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None }) }
+                        }
+                    }
+                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                }
+            }
+        }
+        .StartCall { peer_id } => {
+            match x0x_tight.live_v2.start_call(ep, peer_id) {
+                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Calling…", refresh_group: .None }) }
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+            }
+        }
+    }
+}
+
+priv fn action_worker(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    actions: std.sync.Channel<x0x_tight.view.PendingAction>,
+    feed: std.sync.Channel<Reading>,
+    demo_env: bool,
+) needs { http.Client, std.tasks.Tasks } {
+    if demo_env { return }
+    loop {
+        while actions.try_recv() is .Ok(act) {
+            execute_action(ep_opt.clone(), move act, feed)
+        }
+        let done = try { std.tasks.sleep(std.time.millis(120))?; false } catch { std.tasks.Cancelled {} => true }
+        if done { return }
     }
 }
 
@@ -112,8 +331,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
         defer std.sync.Channel.release(move feed)
         let sent = std.sync.Channel.new<str>(8)
         defer std.sync.Channel.release(move sent)
+        let actions = std.sync.Channel.new<x0x_tight.view.PendingAction>(32)
+        defer std.sync.Channel.release(move actions)
         scope {
             let reader = fork { watch(ep_opt.clone(), feed, sent, demo_env) }
+            let worker = fork { action_worker(ep_opt.clone(), actions, feed, demo_env) }
             let r = ui.app.Runner.open<ui.app.Main, x0x_tight.view.Msg>()
             defer r.close()
             let s = if demo_env { x0x_tight.view.State.starter() } else { x0x_tight.view.State.live() }
@@ -156,6 +378,33 @@ pub fn main() -> u8 needs { std.sys.Host } {
                                         let ver = (snap.health.version ?? "").clone()
                                         s.ws.apply_live_snapshot(snap.me.agent_id, dname, snap.net.connected_peers, ver, groups, contacts)
                                     }
+                                }
+                                .ActivityScopes(scopes) => {
+                                    if s.ws.data_mode == .Live {
+                                        s.ws.apply_activity_scopes(scopes)
+                                    }
+                                }
+                                .Persons(tree) => {
+                                    if s.ws.data_mode == .Live {
+                                        s.ws.persons = move tree
+                                    }
+                                }
+                                .GroupMembers { group_id, members } => {
+                                    if s.ws.current_room() is .Some(rm) && rm.id == group_id {
+                                        s.ws.group_members = move members
+                                    }
+                                }
+                                .CallProbe(cp) => {
+                                    s.ws.call_available = cp.available
+                                    s.ws.call_note = cp.note
+                                    s.ws.calls_count = cp.calls.len()
+                                }
+                                .DocsLoaded { topic, docs } => {
+                                    s.ws.docs_store_topic = topic
+                                    s.ws.docs = move docs
+                                }
+                                .KanbanCard(card) => {
+                                    let _ = s.ws.board.merge_card(card)
                                 }
                                 .GroupMsgs { group_id, msgs } => {
                                     if s.ws.data_mode == .Live {
@@ -204,6 +453,13 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         s.ws.status_banner = "Could not open release page"
                     }
                 }
+                if !s.pending_actions.is_empty() {
+                    let queued = s.pending_actions
+                    s.pending_actions = []
+                    for act in queued {
+                        let _ = actions.try_send(act.clone())
+                    }
+                }
                 if s.pending_send.clone() is .Some(job) {
                     s.pending_send = .None
                     let (is_dir, target, body, tr, tp) = job
@@ -222,6 +478,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     let _ = feed.try_send(move res)
                 }
             }
+            std.tasks.Task.cancel(move worker)
             std.tasks.Task.cancel(move reader)
         }
         0
