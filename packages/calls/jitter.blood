@@ -1,0 +1,163 @@
+/// Puts what comes from the other side back in order, and waits a little so that small delays are not heard. Pure:
+/// whoever plays the sound calls `pull` every 20 ms and says what time it is.
+namespace calls.jitter
+
+const STEP: u64 = 20
+const LEAST: u64 = 60
+const MOST: u64 = 200
+/// More than this too much is a stall that is over: what waited is old, so it goes on with the newest.
+const STALE: u64 = 200
+/// Pieces in a row that the decoder is asked to make up.
+const MADE_UP: u64 = 5
+/// How far ahead a number may be. It is also the most that is ever kept.
+const ROOM: i64 = 64
+/// After this long without a frame any number is a new beginning.
+const GAP: u64 = 1_000
+
+/// What to play for the next 20 ms.
+@derive(Eq, Show)
+pub enum Piece { Packet(calls.frame.Frame), Lost, Silence }
+
+priv struct Held { at: i64, frame: calls.frame.Frame }
+
+/// Only while filling may a frame come before the first one that is held.
+@derive(Copy, Eq)
+priv enum Phase { Unused, Filling, Playing, Paused }
+
+pub struct Jitter {
+    /// In order, each number once.
+    priv held: Vec<Held> = []
+    /// The number that is played next, counted on over the wrap at 2^32.
+    priv next: i64 = 0
+    /// Which of the 64 before that were played, so that a doubled one is not taken for a late one.
+    priv past: u64 = 0
+    priv phase: Phase = .Unused
+    priv lost: u64 = 0
+    /// Of those, the ones made up while nothing was held.
+    priv blank: u64 = 0
+    /// How long a frame should wait, and how long they do on average.
+    priv depth: u64 = LEAST
+    priv mean: f64 = 0.0
+    priv heard: u64 = 0
+    priv waits: u64 = 0
+    priv raised: u64 = 0
+    /// Frames in a row that go on from each other, but not from `next`.
+    priv apart: u64 = 0
+    priv apart_at: u32 = 0
+}
+
+pub fn Jitter.new() -> Jitter { Jitter {} }
+
+/// How long a frame waits before it is played, in milliseconds.
+pub fn Jitter.wait_ms(j: Jitter) -> u64 { j.depth }
+
+/// How far `b` is after `a`, the shorter way round.
+priv fn ahead(a: u32, b: u32) -> i64 {
+    let d = b.wrapping_sub(a).to_i64()
+    if d >= 0x8000_0000 { d - 0x1_0000_0000 } else { d }
+}
+
+pub fn Jitter.put(mut j: Jitter, move f: calls.frame.Frame, now: u64) {
+    if j.phase is .Unused || (j.held.is_empty() && now.saturating_sub(j.heard) >= GAP) { j.start(f.seq) }
+    j.heard = now
+    let d = ahead(j.next.to_u32(), f.seq)
+    // Before the first one is played, an earlier one may still come, if there is room up to the last one.
+    if j.phase is .Filling && d < 0 && d > -ROOM && (j.held.is_empty() || j.held[j.held.len() - 1].at - j.next - d < ROOM) { j.next += d; d = 0 }
+    if d < 0 || d >= ROOM {
+        let on = ahead(j.apart_at, f.seq)
+        j.apart = if j.apart > 0 && on > 0 && on <= 3 { j.apart + 1 } else { 1 }
+        j.apart_at = f.seq
+        let near = d < 0 && d >= -ROOM
+        if near && ((j.past >> (-d - 1).to_u64()) & 1) == 0 { j.deepen(now) }
+        // One far number means nothing. Some that go on from each other are a peer that began again. Near ones have to
+        // do so for longer, because after a stall many late ones come together.
+        if j.apart < (if near { 10 } else { 3 }) { return }
+        j.start(f.seq)
+        d = 0
+    }
+    j.apart = 0
+    let at = j.next + d
+    let i = j.held.len()
+    while i > 0 && j.held[i - 1].at > at { i -= 1 }
+    if i > 0 && j.held[i - 1].at == at { return }
+    if j.held.is_empty() { j.waits = now }
+    let _ = try j.held.insert(i, Held { at, frame: move f })
+}
+
+/// The next 20 ms. `quiet` says that nothing much is heard right now: then one piece more or less is not noticed.
+pub fn Jitter.pull(mut j: Jitter, now: u64, quiet: bool) -> Piece {
+    if j.depth > LEAST && now.saturating_sub(j.raised) >= 10_000 { j.depth -= STEP; j.raised = now }
+    if !(j.phase is .Playing) {
+        if j.held.is_empty() || (j.waits_ms() < j.depth && now.saturating_sub(j.waits) < j.depth) { return .Silence }
+        j.phase = .Playing
+        j.lost = 0
+        j.blank = 0
+        j.mean = j.depth.to_f64()
+        j.skip_to(j.held[0].at)
+    }
+    if j.held.is_empty() {
+        // Nobody knows yet whether it is late or lost, so its place is kept.
+        j.lost += 1
+        j.blank += 1
+        if j.lost == 1 { j.deepen(now) }
+        if j.lost > MADE_UP { j.phase = .Paused; return .Silence }
+        return .Lost
+    }
+    let level = j.waits_ms()
+    if level > j.depth + STALE {
+        j.skip_to(j.held[(level - j.depth) / STEP].at)
+        j.mean = j.depth.to_f64()
+    } else { j.mean += (level.to_f64() - j.mean) / 50.0 }
+    // The two clocks differ a little, and the depth changes: now and then a piece is left out or made up.
+    let over = j.mean - j.depth.to_f64()
+    if over > (if quiet { 30.0 } else { 80.0 }) {
+        j.skip_to(j.next + 1)
+        j.mean -= STEP.to_f64()
+    } else if over < (if quiet { -20.0 } else { -60.0 }) {
+        j.mean += STEP.to_f64()
+        return .Lost
+    }
+    if j.held.is_empty() { return .Lost }
+    // Now it is known that they were lost, and what was made up stands for them.
+    if j.blank > 0 && j.held[0].at != j.next { j.skip_to(std.num.min(j.held[0].at, j.next + j.blank.to_i64())) }
+    j.blank = 0
+    if j.held[0].at != j.next {
+        j.lost += 1
+        if j.lost <= MADE_UP { j.step(false); return .Lost }
+        j.skip_to(j.held[0].at)
+    }
+    j.lost = 0
+    let .Some(h) = j.held.try_remove(0) else { return .Lost }
+    j.step(true)
+    .Packet(move h.frame)
+}
+
+/// Milliseconds of sound that are held. Holes do not count: one number far ahead is not much sound.
+priv fn Jitter.waits_ms(j: Jitter) -> u64 { j.held.len() * STEP }
+
+priv fn Jitter.step(mut j: Jitter, played: bool) {
+    j.past = (j.past << 1) | (if played { 1 } else { 0 })
+    j.next += 1
+}
+
+priv fn Jitter.skip_to(mut j: Jitter, at: i64) {
+    j.held.retain({ h => h.at >= at })
+    let by = at - j.next
+    j.past = if by >= 64 { 0 } else { j.past << by.to_u64() }
+    j.next = at
+}
+
+priv fn Jitter.deepen(mut j: Jitter, now: u64) {
+    if j.depth < MOST && (j.raised == 0 || now.saturating_sub(j.raised) >= 100) { j.depth += STEP }
+    j.raised = now
+}
+
+/// Forgets every number. What was learned about the delay stays.
+priv fn Jitter.start(mut j: Jitter, seq: u32) {
+    j.held.clear()
+    j.next = seq.to_i64()
+    j.past = 0
+    j.phase = .Filling
+    j.lost = 0
+    j.blank = 0
+}

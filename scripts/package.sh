@@ -30,7 +30,7 @@ mac() {
     sips -z $((size * 2)) $((size * 2)) "$ICON" --out "$set/icon_${size}x${size}@2x.png" >/dev/null
   done
   iconutil -c icns "$set" -o "$app/Contents/Resources/icon.icns"
-  if [[ "$APP" == "app-store" ]]; then
+  if [[ "$APP" == "app-store" || "$APP" == "tight" ]]; then
     extra_plist='
   <key>NSAppTransportSecurity</key>
   <dict>
@@ -45,6 +45,10 @@ mac() {
   </dict>
   <key>NSCameraUsageDescription</key><string>Pre-alpha: a pinned web app you open may ask to use the camera.</string>
   <key>NSMicrophoneUsageDescription</key><string>Pre-alpha: a pinned web app you open may ask to use the microphone.</string>'
+  elif [[ "$APP" == "tight" ]]; then
+    extra_plist='
+  <key>NSCameraUsageDescription</key><string>Tight uses the camera only when you click Camera during a call.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Tight uses the microphone only when you start or answer a call.</string>'
   fi
   cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -66,7 +70,7 @@ mac() {
 </plist>
 PLIST
   plutil -lint "$app/Contents/Info.plist"
-  if [[ "$APP" == "app-store" ]]; then
+  if [[ "$APP" == "app-store" || "$APP" == "tight" ]]; then
     ENTITLEMENTS_DIR="$(mktemp -d)"
     local entitlements_plist="$ENTITLEMENTS_DIR/entitlements.plist"
     cat > "$entitlements_plist" <<'ENTITLEMENTS'
@@ -139,7 +143,7 @@ windows() {
   rm -rf "$dir"
   mkdir -p "$dir"
   cp "$DIST/$APP_BIN.exe" "$dir/"
-  if [[ "$APP" == "app-store" ]]; then
+  if [[ "$APP" == "app-store" || "$APP" == "tight" ]]; then
     if [[ "$ARCH" != "x64" ]]; then
       echo "app-store Windows packaging only supports x64 (pinned WEBVIEW2_LOADER_X64_SHA256); got ARCH=$ARCH" >&2
       exit 1

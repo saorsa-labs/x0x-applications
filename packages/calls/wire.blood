@@ -1,0 +1,174 @@
+/// Asks the local x0x about calls. Over loopback only; the key goes into the header and nowhere else.
+namespace calls.wire
+
+@derive(std.Json)
+struct Call {
+    call_id: str = "", peer: str = "", direction: str = "", state: str = "", reason: Option<str>
+    video_codecs: Vec<str> = []
+    accepted_video_codecs: Vec<str> = []
+}
+@derive(std.Json)
+struct One { call: Option<Call> }
+@derive(std.Json)
+struct All { calls: Vec<Call> = [] }
+@derive(std.Json)
+struct Said { error: Option<str> = .None, reason: Option<str> = .None }
+@derive(std.Json)
+struct Invite { agent_id: str, video: bool, @std.Json(omit_empty) video_codecs: Vec<str> = [] }
+/// What goes with an answer. It is sent only when there is something in it.
+@derive(std.Json)
+struct Kinds { video_codecs: Vec<str> }
+
+/// Whether x0x here carries the sound of a call for this app.
+@derive(Copy, Eq, Show)
+pub enum Sound { Can, Cannot, Unsure }
+
+/// Ringing, answering and hanging up all wait until the other side has it, or for 55 s.
+fn patient() -> http.ClientTimeout { http.ClientTimeout { connect_ms: 2_000, headers_ms: 60_000, total_ms: 60_000, idle_ms: 60_000 } }
+
+/// The calls that x0x knows, the newest first. It keeps the last ones that ended, too.
+pub fn list(e: x0x_base.daemon.Endpoint) -> Vec<calls.call.Told> needs { http.Client } fails { calls.call.No } {
+    let all = ask<All>(e, .Get, "/calls", .None, x0x_base.daemon.default_limits())?
+    let out: Vec<calls.call.Told> = []
+    for c in all.calls { if read(c) is .Some(t) { out.push(t) } }
+    out
+}
+
+/// Rings somebody, for sound. With `pictures` it says that this side could show some, too, which opens no camera
+/// anywhere. Can take a minute; x0x tells the id of the call long before that.
+pub fn ring(e: x0x_base.daemon.Endpoint, agent: str, pictures: bool = false) -> calls.call.Told needs { http.Client } fails { calls.call.No } {
+    if !x0x_base.dm.is_64_lower_hex(agent) { fail .Gone }
+    let body = Invite { agent_id: agent.clone(), video: false, video_codecs: kinds(e, pictures) }
+    one(e, "/calls", .Some(std.json.encode(body)))?
+}
+
+/// The kinds of picture to name. An x0x before 0.72 takes no call that names any.
+fn kinds(e: x0x_base.daemon.Endpoint, pictures: bool) -> Vec<str> needs { http.Client } {
+    if !pictures { return [] }
+    let health = try { x0x_base.daemon.health(e)? } catch { _ => return [] }
+    if at_least(health.version ?? "", 72) { [calls.video.CODEC.clone()] } else { [] }
+}
+
+/// Answers. Can take a minute, like the other two.
+pub fn accept(e: x0x_base.daemon.Endpoint, id: str, pictures: bool = false) -> calls.call.Told needs { http.Client } fails { calls.call.No } {
+    let named = kinds(e, pictures)
+    act(e, id, "accept", if named.is_empty() { .None } else { .Some(std.json.encode(Kinds { video_codecs: named })) })?
+}
+pub fn reject(e: x0x_base.daemon.Endpoint, id: str) -> calls.call.Told needs { http.Client } fails { calls.call.No } { act(e, id, "reject")? }
+pub fn hang_up(e: x0x_base.daemon.Endpoint, id: str) -> calls.call.Told needs { http.Client } fails { calls.call.No } { act(e, id, "hangup")? }
+
+/// Asks for the sound of a call that does not exist. Only an x0x with voice in it looks for the call first; one without
+/// says 501 whatever the id, and an old one does not know the path.
+pub fn sound(e: x0x_base.daemon.Endpoint) -> Sound needs { http.Client } {
+    let health = try { x0x_base.daemon.health(e)? } catch { _ => return .Unsure }
+    if !at_least(health.version ?? "", 71) { return .Cannot }
+    let got = try { http.Client.execute(x0x_base.daemon.build_auth_request(e, .Get, "/calls/00000000000000000000000000000000/media")?)? } catch { _ => return .Unsure }
+    let said = said(got.body)
+    match got.status {
+        404 => if said.error == .Some("call not found") { .Can } else { .Cannot }
+        // A key that may not do this will not be allowed to in a moment either.
+        401 | 403 | 405 | 501 => .Cannot
+        _ => .Unsure
+    }
+}
+
+/// 0.`least` or later.
+fn at_least(version: str, least: u64) -> bool {
+    let parts = version.split(".")
+    if parts.len() < 3 { return false }
+    let (major, minor) = (std.num.parse_u64(parts[0]) ?? 0, std.num.parse_u64(parts[1]) ?? 0)
+    major > 0 || minor >= least
+}
+
+fn act(e: x0x_base.daemon.Endpoint, id: str, what: str, move body: Option<str> = .None) -> calls.call.Told needs { http.Client } fails { calls.call.No } {
+    if !x0x_base.dm.is_32_lower_hex(id) { fail .Gone }
+    one(e, "/calls/$id/$what", move body)?
+}
+
+fn one(e: x0x_base.daemon.Endpoint, path: str, move body: Option<str>) -> calls.call.Told needs { http.Client } fails { calls.call.No } {
+    let got = ask<One>(e, .Post, path, move body, patient())?
+    let c = got.call ?? fail .Silent
+    read(c) ?? fail .Silent
+}
+
+fn ask<T: std.Json>(e: x0x_base.daemon.Endpoint, method: http.Method, path: str, move body: Option<str>, limits: http.ClientTimeout) -> T needs { http.Client } fails { calls.call.No } {
+    // Whoever took x0x's old port is not given the key.
+    if (try x0x_base.daemon.health(e)) is .Err { .. } { fail .Silent }
+    let bare = try { x0x_base.daemon.build_auth_request(e, method, path)? } catch { _ => fail .Key }
+    let full = if (move body) is .Some(b) { (move bare).with_json_body(b) } else { move bare }
+    let got = try { http.Client.execute((move full).with_timeout(limits))? } catch { _ => fail .Silent }
+    if !got.is_ok() { fail refusal(got.status, got.body) }
+    try { got.json<T>()? } catch { _ => fail .Silent }
+}
+
+/// What x0x means when it does not do what was asked.
+pub fn refusal(status: u16, body: [u8]) -> calls.call.No {
+    let why = said(body).reason ?? ""
+    match status {
+        401 => .Key
+        403 => match why {
+            "revoked" => .Refused(.Revoked)
+            "not_verified" => .Refused(.NotVerified)
+            "untrusted" => .Refused(.Untrusted)
+            "not_in_connect_acl" => .Refused(.NotInConnectList)
+            // The key is not the durable one.
+            "" | "origin_not_allowed" => .Key
+            _ => .Refused(.Unsaid)
+        }
+        404 | 405 => .Gone
+        409 => if why == "media_busy" { .Busy } else { .NotNow }
+        429 => .Full
+        501 => .NoSound
+        502 => .Undelivered
+        _ => .Silent
+    }
+}
+
+fn said(body: [u8]) -> Said {
+    let text = try { std.text.from_utf8_slice(body)? } catch { _ => return Said {} }
+    std.json.decode<Said>(text) ?? Said {}
+}
+
+/// News about a call from the socket for news, or `.None` when it is about something else.
+@derive(std.Json)
+struct News { r#type: str = "", call: Option<Call> }
+
+/// What one line of news says.
+@derive(Eq, Show)
+pub enum Heard {
+    Call(calls.call.Told)
+    /// Some news was lost, so the list has to be asked for.
+    Lost
+    Other
+}
+
+pub fn news(text: str) -> Heard {
+    let n = std.json.decode<News>(text) ?? return .Other
+    match n.r#type {
+        "call.incoming" | "call.state" => { let c = n.call ?? return .Other; .Call(read(c) ?? return .Other) }
+        "resync" => .Lost
+        _ => .Other
+    }
+}
+
+fn read(c: Call) -> Option<calls.call.Told> {
+    if !x0x_base.dm.is_32_lower_hex(c.call_id) || !x0x_base.dm.is_64_lower_hex(c.peer) { return .None }
+    let incoming = match c.direction { "incoming" => true, "outgoing" => false, _ => return .None }
+    let stage: calls.call.Stage = match c.state {
+        "ringing" => .Ringing
+        "connecting" | "active" => .Accepted
+        "ended" => .Ended(match c.reason ?? "" {
+            "hangup" => .HungUp
+            "remote_hangup" => .TheyHungUp
+            "rejected" => .Rejected
+            "remote_rejected" => .TheyRejected
+            "missed" => .Missed
+            "refused" => .Refused
+            "failed" => .Failed
+            _ => .Unsaid
+        })
+        _ => return .None
+    }
+    let pictures = c.video_codecs.contains(calls.video.CODEC) && c.accepted_video_codecs.contains(calls.video.CODEC)
+    .Some(calls.call.Told { id: c.call_id.clone(), agent: c.peer.clone(), incoming, stage, pictures })
+}

@@ -1,0 +1,147 @@
+/// An open socket to the local x0x: those for the sound and the pictures of a call, or the one for its news.
+namespace calls.line
+
+/// Unlike `http.WsConn` this keeps what x0x answers when it will not open the socket, because that says why.
+pub struct Line {
+    priv sock: http.Socket
+    priv ws: http.WsClient
+    priv came: Vec<http.WsEvent>
+    priv code: u16
+    /// Nothing can be sent any more. What x0x said last can still be read, and only that tells whether it was 1008.
+    /// Until when that is waited for, however much else still comes.
+    priv broken: Option<u64>
+}
+
+@derive(Eq, Show)
+pub enum Came {
+    Frame(Vec<u8>)
+    Text(str)
+    /// It is closed, and x0x gave this code; 1006 when it gave none.
+    Closed(u16)
+    /// Nothing until now.
+    Nothing
+}
+
+const PATIENCE_NS: u64 = 5_000_000_000
+/// How long x0x has for the reason, and how long that can be, once it has said no.
+const REASON_NS: u64 = 500_000_000
+const REASON_MOST: u64 = 16_384
+
+/// Opens the socket for the sound of an accepted call.
+pub fn sound(e: x0x_base.daemon.Endpoint, id: str) -> Line needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { calls.call.No } { media(e, id, "audio")? }
+
+/// Opens one for something else of it: `video` for its pictures, `rtcp` for what both sides ask of them.
+pub fn media(e: x0x_base.daemon.Endpoint, id: str, what: str) -> Line needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { calls.call.No } {
+    if !x0x_base.dm.is_32_lower_hex(id) { fail .Gone }
+    dial(e, "/calls/$id/media?type=$what")?
+}
+
+/// Opens the socket for news. Ask for the list after it is open, or a call in between is missed.
+pub fn news(e: x0x_base.daemon.Endpoint) -> Line needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { calls.call.No } {
+    dial(e, "/ws")?
+}
+
+fn dial(e: x0x_base.daemon.Endpoint, path: str) -> Line needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { calls.call.No } {
+    if (try x0x_base.daemon.health(e)) is .Err { .. } { fail .Silent }
+    // `health` has refused every address that is not on this machine.
+    let host = e.base.replace("http://", "")
+    let at = std.sys.SocketAddr.parse(host) ?? fail .Silent
+    if !x0x_base.daemon.is_valid_token(e.token) { fail .Key }
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    let nonce: [u8; 16] = [0u8; 16]
+    let random = std.sys.Random.bytes(16) ?? fail .Silent
+    for i in 0..16 { nonce[i] = random[i] }
+    let ws = http.WsClient.connect(host, path, nonce, [("Authorization", "Bearer ${e.token}")], .None, http.WsClientConfig { max_frame_bytes: 4_194_304 }) ?? fail .Key
+    let fd = std.sys.Net.connect(at, .Some(std.os.Timespec { sec: 2, nsec: 0 })) ?? fail .Silent
+    let sock = http.Socket.from_fd(move fd) ?? fail .Silent
+    let l = Line { sock: move sock, ws: move ws, came: [], code: 0, broken: .None }
+    let why = open(mut l, until)
+    if why is .Some(no) { l.abandon(); fail no }
+    l
+}
+
+/// Waits for x0x to agree. Gives why it did not.
+fn open(mut l: Line, until: u64) -> Option<calls.call.No> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !flush(mut l, until) { return .Some(.Silent) }
+    let all = std.bytes.Bytes.new()
+    let status: u16 = 0
+    let last = until
+    loop {
+        let before = all.len()
+        if (l.sock.read(mut all, 65_536, last) ?? 0) == 0 { break }
+        if status == 0 {
+            match try l.ws.receive(all.view_of()[before..], mut l.came) {
+                .Ok(_) => { if l.ws.phase() is .Handshaking { continue }; return .None }
+                .Err(.BadUpgrade { status: s, .. }) if s >= 400 => { status = s; last = std.sys.Clock.now() + REASON_NS }
+                .Err(_) => return .Some(.Silent)
+            }
+        }
+        // The reason stands in the body, which ends with the JSON.
+        if all.view_of()[all.len() - 1] == '}' || all.len() > REASON_MOST { break }
+    }
+    if status == 0 { return .Some(.Silent) }
+    let raw = all.view_of()
+    .Some(calls.wire.refusal(status, raw[std.bytes.find_byte(raw, 0, raw.len(), '{')..]))
+}
+
+/// What comes next, or `.Nothing` when `until` (on `std.sys.Clock`) is reached first.
+pub fn Line.next(mut l: Line, until: u64) -> Came needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    loop {
+        while l.came.try_remove(0) is .Some(x) {
+            match move x {
+                .Message(.Binary(b)) => return .Frame(b)
+                .Message(.Text(t)) => return .Text(t)
+                .Closed(.Clean(.Status { code, .. })) if l.code == 0 => l.code = code
+                .Closed(_) if l.code == 0 => l.code = 1006
+                _ => {}
+            }
+        }
+        if l.code != 0 { return .Closed(l.code) }
+        if l.broken is .Some(end) && std.sys.Clock.now() >= end { l.came.push(.Closed(.Abnormal)); continue }
+        let raw = std.bytes.Bytes.new()
+        let n = try { l.sock.read(mut raw, 65_536, l.broken ?? until)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } if l.broken.is_none() => return .Nothing
+            _ => { l.came.push(.Closed(.Abnormal)); continue }
+        }
+        if n == 0 { l.ws.on_eof(mut l.came); continue }
+        let odd = (try l.ws.receive(raw.view_of(), mut l.came)).is_err()
+        // A ping, or the end, wants an answer.
+        while l.ws.has_pending_reply() { let _ = l.ws.encode_next_reply(mask() ?? [0u8; 4]) }
+        if odd { l.came.push(.Closed(.Abnormal)) }
+        let _ = flush(mut l, std.sys.Clock.now() + PATIENCE_NS)
+    }
+}
+
+/// Sends one frame. `false` when it could not go out; then `next` says why.
+pub fn Line.send(mut l: Line, frame: [u8], until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if l.broken.is_some() { return false }
+    let m = mask() ?? return false
+    (try l.ws.send_binary(frame, m)).is_ok() && flush(mut l, until)
+}
+
+/// Says goodbye and closes. Does not end the call.
+pub fn Line.close(move l: Line) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let until = std.sys.Clock.now() + 200_000_000
+    if (try l.ws.close(.normal(), mask() ?? [0u8; 4])).is_ok() { let _ = flush(mut l, until) }
+    l.abandon()
+}
+
+priv fn Line.abandon(move l: Line) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Line { sock, .. } = move l
+    sock.close_before(0)
+}
+
+fn flush(mut l: Line, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let n = l.ws.tx_view().len()
+    if n == 0 { return true }
+    let ok = try { l.sock.write_all(l.ws.tx_view(), until)?; true } catch { _ => false }
+    l.ws.consume_tx(n)
+    if !ok && l.broken.is_none() { l.broken = .Some(std.sys.Clock.now() + 100_000_000) }
+    ok
+}
+
+/// The protocol wants every message of a client mixed with four random bytes.
+fn mask() -> Option<[u8; 4]> needs { std.sys.Random } {
+    let r = std.sys.Random.bytes(4) ?? return .None
+    .Some([r[0], r[1], r[2], r[3]])
+}
