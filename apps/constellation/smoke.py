@@ -105,7 +105,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
 
     def do_GET(self):
-        if self.headers.get("Authorization") != f"Bearer {TOKEN}":
+        auth = self.headers.get("Authorization")
+        if self.path == "/health":
+            if auth is not None:
+                bad.append("bearer token sent on unauthenticated /health")
+        elif auth != f"Bearer {TOKEN}":
             bad.append(f"no token on {self.path}")
         body = reply(self.path)
         if body is None:
