@@ -457,7 +457,10 @@ static bool is_reserved_dos_segment_w(const WCHAR *seg, size_t len)
     }
     if (stem_len == 4u) {
         WCHAR d = seg[3];
-        if (d >= L'1' && d <= L'9') {
+        /* Win32 also reserves COM/LPT followed by the superscript digits
+         * U+00B9 (SUPERSCRIPT ONE), U+00B2 (SUPERSCRIPT TWO), and U+00B3 (SUPERSCRIPT THREE). */
+        if ((d >= L'1' && d <= L'9') ||
+            d == (WCHAR)0x00B9u || d == (WCHAR)0x00B2u || d == (WCHAR)0x00B3u) {
             if ((ascii_lower_w(seg[0]) == L'c' && ascii_lower_w(seg[1]) == L'o' && ascii_lower_w(seg[2]) == L'm') ||
                 (ascii_lower_w(seg[0]) == L'l' && ascii_lower_w(seg[1]) == L'p' && ascii_lower_w(seg[2]) == L't')) {
                 return true;
@@ -659,6 +662,22 @@ static const WCHAR *select_win_api_path_w(
     return ext_buf;
 }
 
+/* NTFS-style case-insensitive equality of the first `n` WCHARs of `a` and `b`.
+ * CompareStringOrdinal(..., bIgnoreCase = TRUE) folds case with the OS uppercase table, matching
+ * how NTFS resolves non-ASCII names (e.g. U+00C9 vs U+00E9 name the same directory). ASCII-only
+ * folding would let two spellings of one NTFS directory evade the app/data overlap and final-path
+ * containment checks. */
+static bool wcs_ntfs_ieq_n(const WCHAR *a, const WCHAR *b, size_t n)
+{
+    if (n == 0u) {
+        return true;
+    }
+    if (n > (size_t)INT_MAX) {
+        return false;
+    }
+    return CompareStringOrdinal(a, (int)n, b, (int)n, TRUE) == CSTR_EQUAL;
+}
+
 static bool path_is_equal_or_under_ci_w(const WCHAR *child, const WCHAR *root)
 {
     size_t rlen = wcslen(root);
@@ -666,10 +685,8 @@ static bool path_is_equal_or_under_ci_w(const WCHAR *child, const WCHAR *root)
     if (clen < rlen) {
         return false;
     }
-    for (size_t i = 0u; i < rlen; ++i) {
-        if (ascii_lower_w(child[i]) != ascii_lower_w(root[i])) {
-            return false;
-        }
+    if (!wcs_ntfs_ieq_n(child, root, rlen)) {
+        return false;
     }
     return (clen == rlen) || (child[rlen] == L'\\');
 }
@@ -2611,12 +2628,7 @@ static bool path_is_equal_ci_w(const WCHAR *a, const WCHAR *b)
     if (alen != blen) {
         return false;
     }
-    for (size_t i = 0u; i < alen; ++i) {
-        if (ascii_lower_w(a[i]) != ascii_lower_w(b[i])) {
-            return false;
-        }
-    }
-    return true;
+    return wcs_ntfs_ieq_n(a, b, alen);
 }
 
 /* Proves from the host process before launching findstr.exe that `<data_dir_final>\<rel_path>`

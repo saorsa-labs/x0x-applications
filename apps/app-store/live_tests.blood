@@ -2913,3 +2913,226 @@ test "mirrored link keys across stores share distinct-key quota so newer and exp
         assert !saw_k01
     }
 }
+
+// ============================================================================
+// s3nomi B9 / B13: cross-store manifest dedup before expiry, distinct-key manifest
+// quota, and cross-store heartbeat aggregation before future-skew rejection.
+// ============================================================================
+
+priv fn raw_manifest_json(app_id: str, version: str, seq: u64, expiry: u64) -> str {
+    "{\"app_id\":\"$app_id\",\"dev_agent_id\":\"$DEV_AGENT\",\"version\":\"$version\",\"seq\":$seq,\"target\":\"$HOST_MAC\",\"ant_id\":\"$ANT_HEX\",\"sha256\":\"$SHA_HEX\",\"byte_size\":4096,\"expiry\":$expiry}"
+}
+
+priv fn verified_entry_reply(key: str, json: str, agent: str) -> str {
+    "{\"ok\":true,\"key\":\"$key\",\"value\":\"${b64_str(json)}\",\"writer\":{\"verified\":true,\"agent\":\"$agent\"}}"
+}
+
+test "B9: authentic expired higher-seq manifest in one store blocks older non-expired revision mirrored in another store on cached and uncached scans" {
+    let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: "live-tok" }
+    let k = manifest_key(DEV_AGENT, "mirror.app", HOST_MAC)
+    let m_old = raw_manifest_json("mirror.app", "1.0.0", 1u64, NOW + 3600u64)
+    let m_new_expired = raw_manifest_json("mirror.app", "2.0.0", 2u64, NOW - 10u64)
+    let m_new_live = raw_manifest_json("mirror.app", "2.0.0", 2u64, NOW + 3600u64)
+    let enc_a = enc_key("x0x/app-store/a-one")
+    let enc_b = enc_key("x0x/app-store/b-two")
+    let stores_json = r#"{"ok":true,"stores":[{"id":"x0x/app-store/a-one","topic":"x0x/app-store/a-one","owner":null,"policy":"self_keyed","version":1,"policy_version":1},{"id":"x0x/app-store/b-two","topic":"x0x/app-store/b-two","owner":null,"policy":"self_keyed","version":1,"policy_version":1}]}"#
+
+    // Older non-expired seq 1 in a-one; authentic expired seq 2 in b-two => nothing surfaces.
+    let cache = CatalogCache.new()
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/stores", 200, stores_json)
+        http.ClientStubCtrl.on_get("/contacts", 200, r#"{"ok":true,"contacts":[]}"#)
+        http.ClientStubCtrl.on_get("/identity/revocations", 200, r#"{"revocations":[],"unsendable_records":0}"#)
+        http.ClientStubCtrl.on_get("/stores/$enc_a/keys", 200, "{\"ok\":true,\"keys\":[{\"key\":\"$k\",\"content_hash\":\"h-old\",\"size\":${m_old.len()},\"updated_at\":100}]}")
+        http.ClientStubCtrl.on_get("/stores/$enc_b/keys", 200, "{\"ok\":true,\"keys\":[{\"key\":\"$k\",\"content_hash\":\"h-new\",\"size\":${m_new_expired.len()},\"updated_at\":100}]}")
+        http.ClientStubCtrl.on_get("/stores/$enc_a/${enc_key(k)}", 200, verified_entry_reply(k, m_old, DEV_AGENT))
+        http.ClientStubCtrl.on_get("/stores/$enc_b/${enc_key(k)}", 200, verified_entry_reply(k, m_new_expired, DEV_AGENT))
+
+        let r1 = load_live_catalog_cached(ep.clone(), NOW, HOST_MAC, mut cache)
+        assert r1.apps.is_empty()
+        assert !r1.live_mode
+        assert !r1.catalog_truncated
+        // Both copies were fetched and verified (so the expired revision took part in dedup).
+        let value_gets: u64 = 0
+        for req in http.ClientStubCtrl.requests() {
+            if req.url.contains(enc_key(k)) { value_gets += 1 }
+        }
+        assert value_gets == 2u64
+
+        // Cached rescan: still blocked.
+        let r2 = load_live_catalog_cached(ep.clone(), NOW, HOST_MAC, mut cache)
+        assert r2.apps.is_empty()
+        assert !r2.live_mode
+    }
+
+    // Control: the same higher seq while still in its expiry window wins over seq 1.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/stores", 200, stores_json)
+        http.ClientStubCtrl.on_get("/contacts", 200, r#"{"ok":true,"contacts":[]}"#)
+        http.ClientStubCtrl.on_get("/identity/revocations", 200, r#"{"revocations":[],"unsendable_records":0}"#)
+        http.ClientStubCtrl.on_get("/stores/$enc_a/keys", 200, "{\"ok\":true,\"keys\":[{\"key\":\"$k\",\"size\":${m_old.len()},\"updated_at\":100}]}")
+        http.ClientStubCtrl.on_get("/stores/$enc_b/keys", 200, "{\"ok\":true,\"keys\":[{\"key\":\"$k\",\"size\":${m_new_live.len()},\"updated_at\":100}]}")
+        http.ClientStubCtrl.on_get("/stores/$enc_a/${enc_key(k)}", 200, verified_entry_reply(k, m_old, DEV_AGENT))
+        http.ClientStubCtrl.on_get("/stores/$enc_b/${enc_key(k)}", 200, verified_entry_reply(k, m_new_live, DEV_AGENT))
+
+        let res = load_live_catalog(ep, NOW, HOST_MAC)
+        assert res.live_mode
+        assert res.apps.len() == 1
+        assert res.apps[0].seq == 2u64
+        assert res.apps[0].version == "2.0.0"
+        assert res.apps[0].source_topic == "x0x/app-store/b-two"
+    }
+}
+
+test "B9: MAX_MANIFESTS_PER_PUBLISHER budgets distinct keys across mirrored stores and reserves self_keyed keys ahead of junk non-self_keyed keys" {
+    let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: "live-tok" }
+
+    // Part A: 16 distinct keys mirrored across two self_keyed stores consume 16 (not 32) quota
+    // slots, so the newer seq 2 revision of app00 that only lives in the second store wins.
+    let enc_m1 = enc_key("x0x/app-store/a-mirror-1")
+    let enc_m2 = enc_key("x0x/app-store/b-mirror-2")
+    let stores_mirror_json = r#"{"ok":true,"stores":[{"id":"x0x/app-store/a-mirror-1","topic":"x0x/app-store/a-mirror-1","owner":null,"policy":"self_keyed","version":1,"policy_version":1},{"id":"x0x/app-store/b-mirror-2","topic":"x0x/app-store/b-mirror-2","owner":null,"policy":"self_keyed","version":1,"policy_version":1}]}"#
+    let keys16_buf = std.bytes.Bytes.new()
+    keys16_buf.push_str("{\"ok\":true,\"keys\":[")
+    for i in 0..16u64 {
+        if i > 0u64 { keys16_buf.push_str(",") }
+        let mk = manifest_key(DEV_AGENT, "app${two_digit(i)}", HOST_MAC)
+        keys16_buf.push_str("{\"key\":\"$mk\",\"size\":300,\"updated_at\":100}")
+    }
+    keys16_buf.push_str("]}")
+    let keys16_json = keys16_buf.to_str()?
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/stores", 200, stores_mirror_json)
+        http.ClientStubCtrl.on_get("/contacts", 200, r#"{"ok":true,"contacts":[]}"#)
+        http.ClientStubCtrl.on_get("/identity/revocations", 200, r#"{"revocations":[],"unsendable_records":0}"#)
+        http.ClientStubCtrl.on_get("/stores/$enc_m1/keys", 200, keys16_json.clone())
+        http.ClientStubCtrl.on_get("/stores/$enc_m2/keys", 200, keys16_json)
+        for i in 0..16u64 {
+            let app_id = "app${two_digit(i)}"
+            let mk = manifest_key(DEV_AGENT, app_id, HOST_MAC)
+            let m1 = raw_manifest_json(app_id, "1.0.0", 1u64, NOW + 3600u64)
+            let m2 = if i == 0u64 {
+                raw_manifest_json(app_id, "2.0.0", 2u64, NOW + 3600u64)
+            } else {
+                raw_manifest_json(app_id, "1.0.0", 1u64, NOW + 3600u64)
+            }
+            http.ClientStubCtrl.on_get("/stores/$enc_m1/${enc_key(mk)}", 200, verified_entry_reply(mk, m1, DEV_AGENT))
+            http.ClientStubCtrl.on_get("/stores/$enc_m2/${enc_key(mk)}", 200, verified_entry_reply(mk, m2, DEV_AGENT))
+        }
+
+        let res = load_live_catalog(ep.clone(), NOW, HOST_MAC)
+        assert res.live_mode
+        assert !res.catalog_truncated
+        assert res.apps.len() == MAX_MANIFESTS_PER_PUBLISHER
+        let saw_app00 = false
+        for app in res.apps {
+            if app.id == "app00" {
+                saw_app00 = true
+                assert app.seq == 2u64
+                assert app.version == "2.0.0"
+            }
+        }
+        assert saw_app00
+    }
+
+    // Part B: 16 junk keys under the publisher's prefix in a non-self_keyed store sorted
+    // first cannot exhaust the quota ahead of the genuine key in a later self_keyed store.
+    let enc_open = enc_key("x0x/app-store/a-open")
+    let enc_self = enc_key("x0x/app-store/b-self")
+    let stores_mixed_json = r#"{"ok":true,"stores":[{"id":"x0x/app-store/a-open","topic":"x0x/app-store/a-open","owner":null,"policy":"signed","version":1,"policy_version":1},{"id":"x0x/app-store/b-self","topic":"x0x/app-store/b-self","owner":null,"policy":"self_keyed","version":1,"policy_version":1}]}"#
+    let junk_buf = std.bytes.Bytes.new()
+    junk_buf.push_str("{\"ok\":true,\"keys\":[")
+    for i in 0..16u64 {
+        if i > 0u64 { junk_buf.push_str(",") }
+        let jk = manifest_key(DEV_AGENT, "aaa${two_digit(i)}", HOST_MAC)
+        junk_buf.push_str("{\"key\":\"$jk\",\"size\":300,\"updated_at\":100}")
+    }
+    junk_buf.push_str("]}")
+    let junk_json = junk_buf.to_str()?
+    let gk = manifest_key(DEV_AGENT, "genuine.app", HOST_MAC)
+    let gm = raw_manifest_json("genuine.app", "1.0.0", 1u64, NOW + 3600u64)
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/stores", 200, stores_mixed_json)
+        http.ClientStubCtrl.on_get("/contacts", 200, r#"{"ok":true,"contacts":[]}"#)
+        http.ClientStubCtrl.on_get("/identity/revocations", 200, r#"{"revocations":[],"unsendable_records":0}"#)
+        http.ClientStubCtrl.on_get("/stores/$enc_open/keys", 200, junk_json)
+        http.ClientStubCtrl.on_get("/stores/$enc_self/keys", 200, "{\"ok\":true,\"keys\":[{\"key\":\"$gk\",\"size\":${gm.len()},\"updated_at\":100}]}")
+        for i in 0..16u64 {
+            let app_id = "aaa${two_digit(i)}"
+            let jk = manifest_key(DEV_AGENT, app_id, HOST_MAC)
+            let jm = raw_manifest_json(app_id, "6.6.6", 66u64, NOW + 3600u64)
+            http.ClientStubCtrl.on_get(
+                "/stores/$enc_open/${enc_key(jk)}",
+                200,
+                "{\"ok\":true,\"key\":\"$jk\",\"value\":\"${b64_str(jm)}\",\"writer\":{\"verified\":false}}",
+            )
+        }
+        http.ClientStubCtrl.on_get("/stores/$enc_self/${enc_key(gk)}", 200, verified_entry_reply(gk, gm, DEV_AGENT))
+
+        let res = load_live_catalog(ep, NOW, HOST_MAC)
+        assert res.live_mode
+        assert res.catalog_truncated
+        assert res.apps.len() == 1
+        assert res.apps[0].id == "genuine.app"
+        assert res.apps[0].source_topic == "x0x/app-store/b-self"
+    }
+}
+
+test "B13: highest raw heartbeat per reviewer is aggregated across stores before future-skew rejection" {
+    let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: "live-tok" }
+    let k_m = manifest_key(DEV_AGENT, "hb.app", HOST_MAC)
+    let k_att = att_key(FRIEND_AGENT, ANT_HEX, SHA_HEX)
+    let k_hb = hb_key(FRIEND_AGENT)
+    let m = raw_manifest_json("hb.app", "1.0.0", 1u64, NOW + 3600u64)
+    let att_json = "{\"ant_id\":\"$ANT_HEX\",\"sha256\":\"$SHA_HEX\",\"rating\":\"good\",\"funded_by\":\"independent\",\"created_at\":${NOW - 100u64}}"
+    let fresh_hb = "{\"heartbeat_at\":${NOW - 30u64}}"
+    let other_fresh_hb = "{\"heartbeat_at\":${NOW - 60u64}}"
+    let skewed_hb = "{\"heartbeat_at\":${NOW + x0x_base.upgrade.MAX_FUTURE_SKEW_SECS + 86400u64}}"
+    let enc_a = enc_key("x0x/app-store/a-one")
+    let enc_b = enc_key("x0x/app-store/b-two")
+    let stores_json = r#"{"ok":true,"stores":[{"id":"x0x/app-store/a-one","topic":"x0x/app-store/a-one","owner":null,"policy":"self_keyed","version":1,"policy_version":1},{"id":"x0x/app-store/b-two","topic":"x0x/app-store/b-two","owner":null,"policy":"self_keyed","version":1,"policy_version":1}]}"#
+    let contacts_json = "{\"ok\":true,\"contacts\":[{\"agent_id\":\"$FRIEND_AGENT\",\"trust_level\":\"trusted\"}]}"
+    let keys_a = "{\"ok\":true,\"keys\":[{\"key\":\"$k_m\",\"size\":${m.len()},\"updated_at\":100},{\"key\":\"$k_att\",\"size\":${att_json.len()},\"updated_at\":100},{\"key\":\"$k_hb\",\"size\":${fresh_hb.len()},\"updated_at\":100}]}"
+    let keys_b = "{\"ok\":true,\"keys\":[{\"key\":\"$k_hb\",\"size\":${skewed_hb.len()},\"updated_at\":100}]}"
+
+    // Fresh heartbeat in a-one, future-skewed heartbeat in b-two: the newest raw heartbeat is
+    // skewed, so the reviewer has no usable heartbeat and cannot unlock Good / auto-apply.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/stores", 200, stores_json)
+        http.ClientStubCtrl.on_get("/contacts", 200, contacts_json)
+        http.ClientStubCtrl.on_get("/identity/revocations", 200, r#"{"revocations":[],"unsendable_records":0}"#)
+        http.ClientStubCtrl.on_get("/stores/$enc_a/keys", 200, keys_a)
+        http.ClientStubCtrl.on_get("/stores/$enc_b/keys", 200, keys_b)
+        http.ClientStubCtrl.on_get("/stores/$enc_a/${enc_key(k_m)}", 200, verified_entry_reply(k_m, m, DEV_AGENT))
+        http.ClientStubCtrl.on_get("/stores/$enc_a/${enc_key(k_att)}", 200, verified_entry_reply(k_att, att_json, FRIEND_AGENT))
+        http.ClientStubCtrl.on_get("/stores/$enc_a/${enc_key(k_hb)}", 200, verified_entry_reply(k_hb, fresh_hb, FRIEND_AGENT))
+        http.ClientStubCtrl.on_get("/stores/$enc_b/${enc_key(k_hb)}", 200, verified_entry_reply(k_hb, skewed_hb, FRIEND_AGENT))
+
+        let res = load_live_catalog(ep.clone(), NOW, HOST_MAC)
+        assert res.live_mode && res.trust_complete
+        assert res.apps.len() == 1
+        assert res.apps[0].wot_tone != .Good
+        assert !res.apps[0].auto_apply_eligible
+    }
+
+    // Control: two in-window heartbeats across stores => highest wins and the vote counts.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/stores", 200, stores_json)
+        http.ClientStubCtrl.on_get("/contacts", 200, contacts_json)
+        http.ClientStubCtrl.on_get("/identity/revocations", 200, r#"{"revocations":[],"unsendable_records":0}"#)
+        http.ClientStubCtrl.on_get("/stores/$enc_a/keys", 200, keys_a)
+        http.ClientStubCtrl.on_get("/stores/$enc_b/keys", 200, "{\"ok\":true,\"keys\":[{\"key\":\"$k_hb\",\"size\":${other_fresh_hb.len()},\"updated_at\":100}]}")
+        http.ClientStubCtrl.on_get("/stores/$enc_a/${enc_key(k_m)}", 200, verified_entry_reply(k_m, m, DEV_AGENT))
+        http.ClientStubCtrl.on_get("/stores/$enc_a/${enc_key(k_att)}", 200, verified_entry_reply(k_att, att_json, FRIEND_AGENT))
+        http.ClientStubCtrl.on_get("/stores/$enc_a/${enc_key(k_hb)}", 200, verified_entry_reply(k_hb, fresh_hb, FRIEND_AGENT))
+        http.ClientStubCtrl.on_get("/stores/$enc_b/${enc_key(k_hb)}", 200, verified_entry_reply(k_hb, other_fresh_hb, FRIEND_AGENT))
+
+        let res = load_live_catalog(ep, NOW, HOST_MAC)
+        assert res.live_mode && res.trust_complete
+        assert res.apps.len() == 1
+        assert res.apps[0].wot_tone == .Good
+        assert res.apps[0].auto_apply_eligible
+    }
+}

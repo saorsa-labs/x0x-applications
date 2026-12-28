@@ -1,4 +1,8 @@
 /// Read-only client for the local `x0xd` REST API. Every request here is a GET.
+/// Before any request carries `Authorization: Bearer`, an unauthenticated `GET /health`
+/// (`x0x_base.daemon.build_health_request`) must return a reply that passes
+/// `x0x_base.daemon.looks_like_x0xd_health`, so a stale `api.port` owned by another listener
+/// never receives the token.
 namespace x0x_constellation.daemon
 
 /// Where the daemon listens and the token that opens it.
@@ -237,7 +241,8 @@ priv fn valid_port(port: view str) -> bool {
 }
 
 /// Accepts only local `http://` loopback URLs (`127.0.0.1`, `localhost`, `[::1]`),
-/// rejecting `@`, `?`, `#`, control characters, and whitespace before the path.
+/// rejecting `@` in the authority and `\`, `?`, `#`, control characters, and whitespace
+/// anywhere in the URL.
 pub fn is_loopback_url(base: str) -> bool {
     let prefix = "http://"
     if !base.starts_with(prefix) { return false }
@@ -250,7 +255,7 @@ pub fn is_loopback_url(base: str) -> bool {
             end = i
             break
         }
-        if b == '@' || b == '?' || b == '#' || b <= 32u8 || b >= 127u8 {
+        if b == '@' || b == '\\' || b == '?' || b == '#' || b <= 32u8 || b >= 127u8 {
             return false
         }
     }
@@ -260,7 +265,7 @@ pub fn is_loopback_url(base: str) -> bool {
         let path_part: view str = rest[end..rest.len()]
         for i in 0..path_part.len() {
             let b = path_part.byte(i)
-            if b <= 32u8 || b >= 127u8 { return false }
+            if b == '\\' || b == '?' || b == '#' || b <= 32u8 || b >= 127u8 { return false }
         }
     }
     if auth == "127.0.0.1" || auth == "localhost" || auth == "[::1]" { return true }
@@ -292,9 +297,71 @@ pub fn locate(dir: str) -> Endpoint needs { std.sys.Fs } fails { Trouble } {
     Endpoint { base: loopback_base(addr)?, token: token.trim() }
 }
 
-priv fn get<T: std.Json>(e: Endpoint, path: str) -> T needs { http.Client } fails { Trouble } {
+/// Joins a loopback `base` with an absolute API `path`. `path` MUST start with exactly one `/`
+/// and contain no `\`, `?`, `#`, whitespace, or control bytes, so it can never rewrite the
+/// authority (e.g. `":1@evil"` or `"evil.example"` glued onto the port). A trailing `/` on
+/// `base` is dropped.
+pub fn endpoint_url(base: str, path: str) -> str fails { Trouble } {
+    if path.is_empty() || path.byte(0) != '/' {
+        fail Trouble { why: "x0xd request path must start with '/'" }
+    }
+    if path.len() > 1 && path.byte(1) == '/' {
+        fail Trouble { why: "x0xd request path must not start with '//'" }
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '\\' || b == '?' || b == '#' || b <= 32u8 || b >= 127u8 {
+            fail Trouble { why: "x0xd request path is malformed" }
+        }
+    }
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let trimmed: view str = base[0..end]
+    "$trimmed$path"
+}
+
+/// Proof that `base` answered an unauthenticated `GET /health` like a real `x0xd`.
+/// Only `preflight` builds one, and every authenticated helper requires it, so the bearer
+/// token is never sent before the health check passes.
+priv struct Verified {
+    base: str
+    token: str
+    health: Option<Health>
+}
+
+/// Runs the unauthenticated `x0x_base.daemon` `/health` preflight (NO `Authorization` header)
+/// and requires `x0x_base.daemon.looks_like_x0xd_health` before returning a `Verified` endpoint.
+priv fn preflight(e: Endpoint) -> Verified needs { http.Client } fails { Trouble } {
     if !is_loopback_url(e.base) { fail Trouble { why: "x0xd address is not loopback" } }
-    let signed = try { http.ClientRequest.get("${e.base}$path").with_bearer(e.token)? } catch {
+    let req = try { x0x_base.daemon.build_health_request(e.base)? } catch {
+        x0x_base.daemon.Trouble { why } => fail Trouble { why }
+    }
+    let body = try {
+        let resp = http.Client.execute(req)?.filter_status_ok()?
+        resp.text()?
+    } catch {
+        http.ClientError.Request { .. } => fail Trouble { why: "x0xd is not answering" }
+        http.ClientError.Response { status, .. } => fail Trouble { why: "x0xd answered /health with an unexpected reply ($status)" }
+    }
+    let probe = match try std.json.decode<x0x_base.daemon.Health>(body) {
+        .Ok(h) => h
+        .Err(_) => fail Trouble { why: "listener did not return a valid x0xd /health reply" }
+    }
+    if !x0x_base.daemon.looks_like_x0xd_health(probe) {
+        fail Trouble { why: "listener did not return a valid x0xd /health reply" }
+    }
+    let details: Option<Health> = match try std.json.decode<HealthReply>(body) {
+        .Ok(h) => .Some(move h.data)
+        .Err(_) => .None
+    }
+    Verified { base: e.base.clone(), token: e.token.clone(), health: move details }
+}
+
+priv fn get<T: std.Json>(v: Verified, path: str) -> T needs { http.Client } fails { Trouble } {
+    let url = endpoint_url(v.base, path)?
+    let signed = try { http.ClientRequest.get(url).with_bearer(v.token)? } catch {
         _ => fail Trouble { why: "the api-token file is malformed" }
     }
     let limits = http.ClientTimeout { connect_ms: 2000, headers_ms: 4000, total_ms: 5000, idle_ms: 4000 }
@@ -307,22 +374,20 @@ priv fn get<T: std.Json>(e: Endpoint, path: str) -> T needs { http.Client } fail
     }
 }
 
-/// Reads everything the map shows.
+/// Reads everything the map shows. Health details come from the unauthenticated preflight.
 pub fn read(e: Endpoint) -> Snapshot needs { http.Client } fails { Trouble } {
-    let me = get<Me>(e, "/agent")?
-    let agents = get<Agents>(e, "/agents/discovered")?
-    let contacts = get<Contacts>(e, "/contacts")?
-    let links = get<Links>(e, "/direct/connections")?
-    let machines = get<Machines>(e, "/machines/discovered")?
-    let network = get<Network>(e, "/network/status")?
+    let v = preflight(e)?
+    let me = get<Me>(v, "/agent")?
+    let agents = get<Agents>(v, "/agents/discovered")?
+    let contacts = get<Contacts>(v, "/contacts")?
+    let links = get<Links>(v, "/direct/connections")?
+    let machines = get<Machines>(v, "/machines/discovered")?
+    let network = get<Network>(v, "/network/status")?
     // A daemon with no owner key refuses these two; the map still works without them.
-    let owned = get<OwnedAgents>(e, "/owner/agents") ?? OwnedAgents { agents: [] }
-    let enrolled = get<EnrolledMachines>(e, "/owner/machines") ?? EnrolledMachines { machines: [] }
-    let peer_links = get<PeersReply>(e, "/peers") ?? PeersReply { peers: [] }
-    let health_got: Option<Health> = match try get<HealthReply>(e, "/health") {
-        .Ok(h) => .Some(move h.data)
-        .Err(_) => .None
-    }
+    let owned = get<OwnedAgents>(v, "/owner/agents") ?? OwnedAgents { agents: [] }
+    let enrolled = get<EnrolledMachines>(v, "/owner/machines") ?? EnrolledMachines { machines: [] }
+    let peer_links = get<PeersReply>(v, "/peers") ?? PeersReply { peers: [] }
+    let health_got: Option<Health> = move v.health
     Snapshot {
         me: move me, agents: move agents.agents, contacts: move contacts.contacts
         links: move links.connections, machines: move machines.machines, network: move network
@@ -333,17 +398,29 @@ pub fn read(e: Endpoint) -> Snapshot needs { http.Client } fails { Trouble } {
 
 /// Optional grants received from other agents (empty when unavailable).
 pub fn grants(e: Endpoint) -> Vec<Grant> needs { http.Client } {
-    (get<GrantsReply>(e, "/grants/received") ?? GrantsReply { grants: [] }).grants
+    let v = match try preflight(e) {
+        .Ok(v) => v
+        .Err(_) => return []
+    }
+    (get<GrantsReply>(v, "/grants/received") ?? GrantsReply { grants: [] }).grants
 }
 
 /// Optional file transfers list (empty when unavailable).
 pub fn transfers(e: Endpoint) -> Vec<Transfer> needs { http.Client } {
-    (get<TransfersReply>(e, "/files/transfers") ?? TransfersReply { transfers: [] }).transfers
+    let v = match try preflight(e) {
+        .Ok(v) => v
+        .Err(_) => return []
+    }
+    (get<TransfersReply>(v, "/files/transfers") ?? TransfersReply { transfers: [] }).transfers
 }
 
 /// Optional daemon upgrade status.
 pub fn upgrade(e: Endpoint) -> Option<UpgradeInfo> needs { http.Client } {
-    match try get<UpgradeInfo>(e, "/upgrade") {
+    let v = match try preflight(e) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    match try get<UpgradeInfo>(v, "/upgrade") {
         .Ok(u) => .Some(move u)
         .Err(_) => .None
     }
@@ -360,17 +437,21 @@ struct DirectSendBody { pub agent_id: str, pub payload: str, pub require_durable
 
 /// Fetches this daemon's signed contact card link (`GET /agent/card`).
 pub fn my_card(e: Endpoint) -> str needs { http.Client } fails { Trouble } {
-    get<CardReply>(e, "/agent/card")?.link
+    let v = preflight(e)?
+    get<CardReply>(v, "/agent/card")?.link
 }
 
 @derive(std.Json)
 struct EmptyBody {}
 
-priv fn post_json<B: std.Json>(e: Endpoint, path: str, body: B) -> str needs { http.Client } fails { Trouble } {
-    if !is_loopback_url(e.base) { fail Trouble { why: "x0xd address is not loopback" } }
+/// Maximum characters of daemon-supplied error detail surfaced in the window.
+const ERROR_DETAIL_MAX_CHARS: u64 = 200
+
+priv fn post_json<B: std.Json>(v: Verified, path: str, body: B) -> str needs { http.Client } fails { Trouble } {
+    let url = endpoint_url(v.base, path)?
     let signed = try {
-        http.ClientRequest.post("${e.base}$path")
-            .with_bearer(e.token)?
+        http.ClientRequest.post(url)
+            .with_bearer(v.token)?
             .with_json(body)
     } catch { _ => fail Trouble { why: "the api-token file is malformed" } }
     let limits = http.ClientTimeout { connect_ms: 2000, headers_ms: 6000, total_ms: 8000, idle_ms: 6000 }
@@ -384,7 +465,9 @@ priv fn post_json<B: std.Json>(e: Endpoint, path: str, body: B) -> str needs { h
             if status == 413u16 {
                 if (try std.text.from_utf8_slice(body)) is .Ok(txt) {
                     if (try std.json.decode<PayloadLimitErr>(txt)) is .Ok(lim) {
-                        if !lim.detail.is_empty() { fail Trouble { why: lim.detail } }
+                        // The 413 body is untrusted: strip control/bidi characters and bound it.
+                        let detail = x0x_base.text.clean(lim.detail, ERROR_DETAIL_MAX_CHARS)
+                        if !detail.is_empty() { fail Trouble { why: detail } }
                         if lim.max_payload_bytes > 0 { fail Trouble { why: "payload exceeds ${lim.max_payload_bytes} bytes" } }
                     }
                 }
@@ -394,11 +477,11 @@ priv fn post_json<B: std.Json>(e: Endpoint, path: str, body: B) -> str needs { h
     }
 }
 
-priv fn delete_json(e: Endpoint, path: str) -> str needs { http.Client } fails { Trouble } {
-    if !is_loopback_url(e.base) { fail Trouble { why: "x0xd address is not loopback" } }
+priv fn delete_json(v: Verified, path: str) -> str needs { http.Client } fails { Trouble } {
+    let url = endpoint_url(v.base, path)?
     let signed = try {
-        http.ClientRequest.delete("${e.base}$path")
-            .with_bearer(e.token)?
+        http.ClientRequest.delete(url)
+            .with_bearer(v.token)?
     } catch { _ => fail Trouble { why: "the api-token file is malformed" } }
     let limits = http.ClientTimeout { connect_ms: 2000, headers_ms: 6000, total_ms: 8000, idle_ms: 6000 }
     let req = (move signed).with_timeout(limits)
@@ -414,7 +497,8 @@ priv fn delete_json(e: Endpoint, path: str) -> str needs { http.Client } fails {
 /// Grants direct-message standing for `agent_id` (`POST /contacts/:agent_id/dm-allow`).
 pub fn allow_dm(e: Endpoint, agent_id: str) -> DmAllowResp needs { http.Client } fails { Trouble } {
     if !is_hex64(agent_id) { fail Trouble { why: "invalid agent id" } }
-    let raw = post_json(e, "/contacts/$agent_id/dm-allow", EmptyBody {})?
+    let v = preflight(e)?
+    let raw = post_json(v, "/contacts/$agent_id/dm-allow", EmptyBody {})?
     try { std.json.decode<DmAllowResp>(raw)? } catch {
         std.json.Bad { .. } => fail Trouble { why: "x0xd returned a malformed dm-allow reply" }
     }
@@ -423,7 +507,8 @@ pub fn allow_dm(e: Endpoint, agent_id: str) -> DmAllowResp needs { http.Client }
 /// Revokes direct-message standing for `agent_id` (`DELETE /contacts/:agent_id/dm-allow`).
 pub fn revoke_dm(e: Endpoint, agent_id: str) -> DmAllowResp needs { http.Client } fails { Trouble } {
     if !is_hex64(agent_id) { fail Trouble { why: "invalid agent id" } }
-    let raw = delete_json(e, "/contacts/$agent_id/dm-allow")?
+    let v = preflight(e)?
+    let raw = delete_json(v, "/contacts/$agent_id/dm-allow")?
     try { std.json.decode<DmAllowResp>(raw)? } catch {
         std.json.Bad { .. } => fail Trouble { why: "x0xd returned a malformed dm-allow reply" }
     }
@@ -431,14 +516,16 @@ pub fn revoke_dm(e: Endpoint, agent_id: str) -> DmAllowResp needs { http.Client 
 
 /// Imports a signed contact card link (`POST /agent/card/import`). Only called in Interactive mode.
 pub fn import_card(e: Endpoint, card: str, trust_level: str) -> str needs { http.Client } fails { Trouble } {
-    let _ = post_json(e, "/agent/card/import", ImportCardBody { card: card.clone(), trust_level: trust_level.clone() })?
+    let v = preflight(e)?
+    let _ = post_json(v, "/agent/card/import", ImportCardBody { card: card.clone(), trust_level: trust_level.clone() })?
     "Contact card imported"
 }
 
 /// Sends a direct message payload (`POST /direct/send`). Only called in Interactive mode.
 pub fn send_dm(e: Endpoint, agent_id: str, text: str) -> str needs { http.Client } fails { Trouble } {
     if !x0x_constellation.fleet.is_hex(agent_id) { fail Trouble { why: "invalid agent id" } }
-    let _ = post_json(e, "/direct/send", DirectSendBody { agent_id: agent_id.clone(), payload: b64_encode(text), require_durable_app_ack: false })?
+    let v = preflight(e)?
+    let _ = post_json(v, "/direct/send", DirectSendBody { agent_id: agent_id.clone(), payload: b64_encode(text), require_durable_app_ack: false })?
     "Sent"
 }
 
@@ -471,22 +558,27 @@ pub fn b64_encode(s: str) -> str {
 
 /// Per-connection byte counters.
 pub fn wires(e: Endpoint) -> Vec<Wire> needs { http.Client } fails { Trouble } {
-    let got = get<Wires>(e, "/diagnostics/connectivity")?
+    let v = preflight(e)?
+    let got = get<Wires>(v, "/diagnostics/connectivity")?
     move got.per_peer_transport
 }
 
 /// Per-topic byte counters. The reply runs to megabytes, so ask rarely.
-pub fn gossip(e: Endpoint) -> Gossip needs { http.Client } fails { Trouble } { get<Gossip>(e, "/diagnostics/gossip")? }
+pub fn gossip(e: Endpoint) -> Gossip needs { http.Client } fails { Trouble } {
+    let v = preflight(e)?
+    get<Gossip>(v, "/diagnostics/gossip")?
+}
 
 /// Your spaces and the public directory. Takes one request for each space of yours, so ask rarely.
 pub fn spaces(e: Endpoint) -> Vec<x0x_constellation.spaces.Space> needs { http.Client } fails { Trouble } {
-    let ids = get<GroupIds>(e, "/groups")?
+    let v = preflight(e)?
+    let ids = get<GroupIds>(v, "/groups")?
     let yours: Vec<Group> = []
     for g in ids.groups {
         // A space can go away between the list and this request.
         if !x0x_constellation.fleet.is_hex(g.group_id) { continue }
-        try { yours.push(get<Group>(e, "/groups/${g.group_id}")?) } catch { Trouble { .. } => {} }
+        try { yours.push(get<Group>(v, "/groups/${g.group_id}")?) } catch { Trouble { .. } => {} }
     }
-    let listed = get<Listings>(e, "/groups/discover")?
+    let listed = get<Listings>(v, "/groups/discover")?
     x0x_constellation.spaces.gather(yours, listed.groups)
 }
