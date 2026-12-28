@@ -1,0 +1,554 @@
+/// Extended loopback `x0xd v0.73.0` HTTP clients for Tight v0.2:
+/// - Group-scoped CRDT KV stores (`tight-docs`, `tight-kanban`) with `%2F` topic encoding
+/// - Space admin lifecycle (create public/encrypted, members, roles, leave/withdraw)
+/// - Human/machine/agent identity enrichment & `PATCH /contacts/:id` / `PUT /profile`
+/// - Unified `group:`/`dm:` recency from `GET /history/scopes`
+/// - Voice/video call signaling (`/calls/*`) with honest `501 voice_not_built` handling
+///
+/// All bearer tokens stay strictly on `127.0.0.1` via `x0x_base.daemon.build_auth_request`.
+namespace x0x_tight.live_v2
+
+/// Enriched contact row from `GET /contacts` (`x0x >= v0.72.0` PR #2910).
+@derive(std.Json, Eq, Show)
+pub struct EnrichedContact {
+    pub agent_id: str = ""
+    pub label: Option<str> = .None
+    pub trust_level: Option<str> = .None
+    pub identity_type: Option<str> = .None
+    pub dm_allowed: Option<bool> = .None
+    pub dm_standing: Option<str> = .None
+    pub self_name: Option<str> = .None
+    pub user_id: Option<str> = .None
+    pub machine_id: Option<str> = .None
+    pub owner_label: Option<str> = .None
+    pub last_seen: Option<u64> = .None
+}
+
+@derive(std.Json)
+struct EnrichedContactsEnv {
+    pub contacts: Vec<EnrichedContact> = []
+}
+
+/// Discovered agent row from `GET /agents/discovered?unfiltered=true`.
+/// Treated strictly as untrusted hint data; `user_id` is only honored if cert unexpired.
+@derive(std.Json, Eq, Show)
+pub struct DiscoveredAgent {
+    pub agent_id: str = ""
+    pub machine_id: Option<str> = .None
+    pub self_name: Option<str> = .None
+    pub user_id: Option<str> = .None
+    pub cert_not_after: Option<u64> = .None
+    pub last_seen: Option<u64> = .None
+}
+
+@derive(std.Json)
+struct DiscoveredEnv {
+    pub agents: Vec<DiscoveredAgent> = []
+}
+
+/// Member row from `GET /groups/:id/members`.
+@derive(std.Json, Eq, Show)
+pub struct GroupMember {
+    pub agent_id: str = ""
+    pub role: Option<str> = .None
+    pub display_name: Option<str> = .None
+    pub user_id: Option<str> = .None
+    pub state: Option<str> = .None
+}
+
+@derive(std.Json)
+struct GroupMembersEnv {
+    pub members: Vec<GroupMember> = []
+}
+
+@derive(std.Json)
+struct CreateGroupReq {
+    pub name: str
+    pub description: str = ""
+    pub preset: str = "public_open"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateGroupResp {
+    pub ok: bool = false
+    pub group_id: Option<str> = .None
+    pub id: Option<str> = .None
+}
+
+@derive(std.Json)
+struct OpenGroupStoreReq {
+    pub name: str
+}
+
+/// Response from `POST /groups/:id/stores`.
+/// Note: `/stores/:id/*` expects `id` (= `topic`, percent-encoded `/` -> `%2F`), NOT hex `store_id`.
+@derive(std.Json, Eq, Show)
+pub struct GroupStoreResp {
+    pub ok: bool = false
+    pub id: str = ""
+    pub topic: str = ""
+    pub store_id: str = ""
+    pub policy: str = ""
+}
+
+@derive(std.Json)
+struct StoreKeysEnv {
+    pub keys: Vec<str> = []
+}
+
+@derive(std.Json)
+struct StoreWriter {
+    pub verified: bool = false
+    pub agent: Option<str> = .None
+}
+
+@derive(std.Json)
+struct StoreValueResp {
+    pub value: Option<str> = .None
+    pub writer: Option<StoreWriter> = .None
+}
+
+@derive(std.Json)
+struct PutStoreReq {
+    pub value: str
+}
+
+@derive(std.Json)
+struct AddMemberReq {
+    pub agent_id: str
+}
+
+@derive(std.Json)
+struct SetRoleReq {
+    pub role: str
+}
+
+@derive(std.Json)
+struct PatchLabelReq {
+    pub label: str
+}
+
+@derive(std.Json)
+struct PutProfileReq {
+    pub human_name: str
+    pub display_name: str
+    pub machine_name: str
+}
+
+@derive(std.Json)
+struct ScopeItem {
+    pub scope: str = ""
+    pub newest_seen_at_ms: Option<u64> = .None
+}
+
+@derive(std.Json)
+struct ScopesEnv {
+    pub scopes: Vec<ScopeItem> = []
+}
+
+/// Wire summary of a call from `GET /calls`.
+@derive(std.Json, Eq, Show)
+pub struct CallSummary {
+    pub call_id: str = ""
+    pub peer_agent_id: Option<str> = .None
+    pub state: str = ""
+    pub direction: Option<str> = .None
+}
+
+@derive(std.Json)
+struct CallsEnv {
+    pub calls: Vec<CallSummary> = []
+}
+
+@derive(std.Json)
+struct StartCallReq {
+    pub peer_agent_id: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CallProbeResult {
+    pub available: bool = true
+    pub calls: Vec<CallSummary> = []
+    pub note: str = ""
+}
+
+priv fn timeouts() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 1500, headers_ms: 4000, total_ms: 5000, idle_ms: 4000 }
+}
+
+/// Percent-encodes `/` as `%2F` so group store topics pass as a single URL path segment.
+pub fn encode_store_id(topic: str) -> str {
+    let b = std.text.Builder.new()
+    for i in 0..topic.len() {
+        let ch = topic.byte(i)
+        if ch == 47u8 {
+            b.push_str("%2F")
+        } else if ch == 37u8 {
+            b.push_str("%25")
+        } else if ch == 32u8 {
+            b.push_str("%20")
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.finish()
+}
+
+priv fn exec_raw(
+    ep: x0x_base.daemon.Endpoint,
+    method: http.Method,
+    path: str,
+    json_body: Option<str>,
+) -> (u16, str) needs { http.Client } fails { x0x_tight.daemon.Trouble } {
+    let req = try { x0x_base.daemon.build_auth_request(ep, method, path)? } catch {
+        x0x_base.daemon.Trouble { why } => fail x0x_tight.daemon.Trouble { why }
+    }
+    let built = match json_body {
+        .Some(b) => (move req).with_json_body(b).with_timeout(timeouts())
+        .None => (move req).with_timeout(timeouts())
+    }
+    try {
+        let resp = http.Client.execute(built)?
+        let st = resp.status
+        (st, resp.text()?)
+    } catch {
+        _ => fail x0x_tight.daemon.Trouble { why: "x0xd is not answering" }
+    }
+}
+
+priv fn ok_status(st: u16) -> bool {
+    st >= 200u16 && st < 300u16
+}
+
+/// Fetches unified last-activity timestamps (`(scope, newest_seen_at_ms)`) for both `group:` and `dm:`.
+pub fn fetch_activity_scopes(
+    ep: x0x_base.daemon.Endpoint,
+) -> Vec<(str, u64)> needs { http.Client } fails { x0x_tight.daemon.Trouble } {
+    let (st, text) = exec_raw(ep, .Get, "/history/scopes?limit=200", .None)?
+    if !ok_status(st) {
+        fail x0x_tight.daemon.Trouble { why: "x0xd answered /history/scopes with status $st" }
+    }
+    let env = match try std.json.decode<ScopesEnv>(text) {
+        .Ok(e) => move e
+        .Err(_) => return []
+    }
+    let out: Vec<(str, u64)> = []
+    for s in env.scopes {
+        if s.scope.starts_with("dm:") || s.scope.starts_with("group:") {
+            out.push((s.scope.clone(), s.newest_seen_at_ms ?? 0))
+        }
+    }
+    out
+}
+
+/// Fetches enriched contacts (`GET /contacts`).
+pub fn fetch_enriched_contacts(
+    ep: x0x_base.daemon.Endpoint,
+) -> Vec<EnrichedContact> needs { http.Client } fails { x0x_tight.daemon.Trouble } {
+    let (st, text) = exec_raw(ep, .Get, "/contacts", .None)?
+    if !ok_status(st) { return [] }
+    match try std.json.decode<EnrichedContactsEnv>(text) {
+        .Ok(env) => move env.contacts
+        .Err(_) => []
+    }
+}
+
+/// Fetches raw discovery cache (`GET /agents/discovered?unfiltered=true`). Untrusted hints only.
+pub fn fetch_discovered_agents(
+    ep: x0x_base.daemon.Endpoint,
+) -> Vec<DiscoveredAgent> needs { http.Client } fails { x0x_tight.daemon.Trouble } {
+    let (st, text) = exec_raw(ep, .Get, "/agents/discovered?unfiltered=true", .None)?
+    if !ok_status(st) { return [] }
+    match try std.json.decode<DiscoveredEnv>(text) {
+        .Ok(env) => move env.agents
+        .Err(_) => []
+    }
+}
+
+/// Updates a local contact nickname (`PATCH /contacts/:agent_id` `label`), validated <=128 B.
+pub fn set_contact_label(
+    ep: x0x_base.daemon.Endpoint,
+    agent_id: str,
+    raw_label: str,
+) -> Result<(), str> needs { http.Client } {
+    if !x0x_base.dm.is_64_lower_hex(agent_id.clone()) {
+        return .Err("invalid agent_id")
+    }
+    let clean = match x0x_tight.identity.validate_label(raw_label) {
+        .Ok(c) => c
+        .Err(why) => return .Err(why)
+    }
+    let body = std.json.encode<PatchLabelReq>(PatchLabelReq { label: clean })
+    match try exec_raw(ep, .Patch, "/contacts/$agent_id", .Some(body)) {
+        .Ok((st, _)) => if ok_status(st) { .Ok(()) } else { .Err("x0xd returned status $st") }
+        .Err(x0x_tight.daemon.Trouble { why }) => .Err(why)
+    }
+}
+
+/// Updates own profile (`PUT /profile`).
+pub fn update_profile(
+    ep: x0x_base.daemon.Endpoint,
+    human_name: str,
+    display_name: str,
+    machine_name: str,
+) -> Result<(), str> needs { http.Client } {
+    let h = match x0x_tight.identity.validate_label(human_name) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let d = match x0x_tight.identity.validate_label(display_name) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let m = match x0x_tight.identity.validate_label(machine_name) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let body = std.json.encode<PutProfileReq>(PutProfileReq { human_name: h, display_name: d, machine_name: m })
+    match try exec_raw(ep, .Put, "/profile", .Some(body)) {
+        .Ok((st, _)) => if ok_status(st) { .Ok(()) } else { .Err("x0xd returned status $st") }
+        .Err(x0x_tight.daemon.Trouble { why }) => .Err(why)
+    }
+}
+
+/// Opens (or re-opens idempotently) a group-scoped KV store (`tight-docs` / `tight-kanban`).
+/// Returns the URL-safe topic `id` ready for `/stores/:id/*`.
+pub fn open_group_store(
+    ep: x0x_base.daemon.Endpoint,
+    group_id: str,
+    name: str,
+) -> Result<str, str> needs { http.Client } {
+    if !x0x_base.dm.is_64_lower_hex(group_id.clone()) { return .Err("invalid group_id") }
+    let body = std.json.encode<OpenGroupStoreReq>(OpenGroupStoreReq { name: name.clone() })
+    match try exec_raw(ep, .Post, "/groups/$group_id/stores", .Some(body)) {
+        .Ok((st, text)) => {
+            if !ok_status(st) { return .Err("x0xd returned status $st") }
+            match try std.json.decode<GroupStoreResp>(text) {
+                .Ok(r) => {
+                    let topic = if !r.id.is_empty() { r.id } else { r.topic }
+                    if topic.is_empty() { .Err("missing store id in reply") } else { .Ok(topic) }
+                }
+                .Err(_) => .Err("malformed group store reply")
+            }
+        }
+        .Err(x0x_tight.daemon.Trouble { why }) => .Err(why)
+    }
+}
+
+pub fn list_store_keys(
+    ep: x0x_base.daemon.Endpoint,
+    store_topic: str,
+) -> Vec<str> needs { http.Client } {
+    let enc = encode_store_id(store_topic)
+    match try exec_raw(ep, .Get, "/stores/$enc/keys", .None) {
+        .Ok((st, text)) => {
+            if !ok_status(st) { return [] }
+            match try std.json.decode<StoreKeysEnv>(text) {
+                .Ok(env) => move env.keys
+                .Err(_) => []
+            }
+        }
+        .Err(_) => []
+    }
+}
+
+/// Reads a single KV entry, returning `(utf8_value, writer_verified, writer_agent_id)`.
+pub fn get_store_value(
+    ep: x0x_base.daemon.Endpoint,
+    store_topic: str,
+    key: str,
+) -> Option<(str, bool, str)> needs { http.Client } {
+    let enc = encode_store_id(store_topic)
+    match try exec_raw(ep, .Get, "/stores/$enc/$key", .None) {
+        .Ok((st, text)) => {
+            if !ok_status(st) { return .None }
+            let resp = match try std.json.decode<StoreValueResp>(text) {
+                .Ok(r) => move r
+                .Err(_) => return .None
+            }
+            let b64 = match resp.value { .Some(v) => v, .None => return .None }
+            let raw = match try std.enc.base64_decode_vec_with(b64, .Standard, .Strict) {
+                .Ok(bytes) => match try std.text.from_utf8(bytes) {
+                    .Ok(s) => s
+                    .Err(_) => return .None
+                }
+                .Err(_) => return .None
+            }
+            let (verified, agent) = match resp.writer {
+                .Some(w) => (w.verified, (w.agent ?? "").clone())
+                .None => (false, "")
+            }
+            .Some((raw, verified, agent))
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Writes a UTF-8 value (base64 encoded). Treats `200`/`201`/`202` as locally committed.
+pub fn put_store_value(
+    ep: x0x_base.daemon.Endpoint,
+    store_topic: str,
+    key: str,
+    utf8_value: str,
+) -> Result<(), str> needs { http.Client } {
+    if utf8_value.len() > x0x_tight.kanban.MAX_CARD_BYTES {
+        return .Err("entry exceeds 32 KiB limit")
+    }
+    let buf = std.bytes.Bytes.with_capacity(utf8_value.len())
+    buf.push_str(utf8_value)
+    let b64 = std.enc.base64_str(buf.view_of(), .Standard)
+    let enc = encode_store_id(store_topic)
+    let body = std.json.encode<PutStoreReq>(PutStoreReq { value: move b64 })
+    match try exec_raw(ep, .Put, "/stores/$enc/$key", .Some(body)) {
+        .Ok((st, _)) => if ok_status(st) { .Ok(()) } else { .Err("PUT refused ($st)") }
+        .Err(x0x_tight.daemon.Trouble { why }) => .Err(why)
+    }
+}
+
+pub fn delete_store_value(
+    ep: x0x_base.daemon.Endpoint,
+    store_topic: str,
+    key: str,
+) -> Result<(), str> needs { http.Client } {
+    let enc = encode_store_id(store_topic)
+    match try exec_raw(ep, .Delete, "/stores/$enc/$key", .None) {
+        .Ok((st, _)) => if ok_status(st) || st == 404u16 { .Ok(()) } else { .Err("DELETE refused ($st)") }
+        .Err(x0x_tight.daemon.Trouble { why }) => .Err(why)
+    }
+}
+
+/// Creates a public (`public_open`) or encrypted MLS (`private_secure`) Space.
+pub fn create_space(
+    ep: x0x_base.daemon.Endpoint,
+    name: str,
+    description: str,
+    encrypted: bool,
+) -> Result<str, str> needs { http.Client } {
+    let preset = if encrypted { "private_secure" } else { "public_open" }
+    let body = std.json.encode<CreateGroupReq>(CreateGroupReq {
+        name: name.clone()
+        description: description.clone()
+        preset: preset
+    })
+    match try exec_raw(ep, .Post, "/groups", .Some(body)) {
+        .Ok((st, text)) => {
+            if !ok_status(st) { return .Err("create space failed ($st)") }
+            match try std.json.decode<CreateGroupResp>(text) {
+                .Ok(r) => {
+                    let gid = match r.group_id { .Some(g) => g, .None => (r.id ?? "").clone() }
+                    if x0x_base.dm.is_64_lower_hex(gid.clone()) { .Ok(gid) } else { .Err("invalid group_id returned") }
+                }
+                .Err(_) => .Err("malformed create group reply")
+            }
+        }
+        .Err(x0x_tight.daemon.Trouble { why }) => .Err(why)
+    }
+}
+
+pub fn fetch_group_members(
+    ep: x0x_base.daemon.Endpoint,
+    group_id: str,
+) -> Vec<GroupMember> needs { http.Client } {
+    if !x0x_base.dm.is_64_lower_hex(group_id.clone()) { return [] }
+    match try exec_raw(ep, .Get, "/groups/$group_id/members", .None) {
+        .Ok((st, text)) => {
+            if !ok_status(st) { return [] }
+            match try std.json.decode<GroupMembersEnv>(text) {
+                .Ok(env) => move env.members
+                .Err(_) => []
+            }
+        }
+        .Err(_) => []
+    }
+}
+
+pub fn add_group_member(
+    ep: x0x_base.daemon.Endpoint,
+    group_id: str,
+    agent_id: str,
+) -> Result<(), str> needs { http.Client } {
+    if !x0x_base.dm.is_64_lower_hex(group_id.clone()) || !x0x_base.dm.is_64_lower_hex(agent_id.clone()) {
+        return .Err("invalid hex id")
+    }
+    let body = std.json.encode<AddMemberReq>(AddMemberReq { agent_id: agent_id.clone() })
+    match try exec_raw(ep, .Post, "/groups/$group_id/members", .Some(body)) {
+        .Ok((st, _)) => if ok_status(st) { .Ok(()) } else { .Err("add member failed ($st)") }
+        .Err(x0x_tight.daemon.Trouble { why }) => .Err(why)
+    }
+}
+
+pub fn set_member_role(
+    ep: x0x_base.daemon.Endpoint,
+    group_id: str,
+    agent_id: str,
+    role: str,
+) -> Result<(), str> needs { http.Client } {
+    if !x0x_base.dm.is_64_lower_hex(group_id.clone()) || !x0x_base.dm.is_64_lower_hex(agent_id.clone()) {
+        return .Err("invalid hex id")
+    }
+    if role != "admin" && role != "member" { return .Err("role must be admin or member") }
+    let body = std.json.encode<SetRoleReq>(SetRoleReq { role: role.clone() })
+    match try exec_raw(ep, .Patch, "/groups/$group_id/members/$agent_id/role", .Some(body)) {
+        .Ok((st, _)) => if ok_status(st) { .Ok(()) } else { .Err("set role failed ($st)") }
+        .Err(x0x_tight.daemon.Trouble { why }) => .Err(why)
+    }
+}
+
+pub fn remove_group_member(
+    ep: x0x_base.daemon.Endpoint,
+    group_id: str,
+    agent_id: str,
+) -> Result<(), str> needs { http.Client } {
+    if !x0x_base.dm.is_64_lower_hex(group_id.clone()) || !x0x_base.dm.is_64_lower_hex(agent_id.clone()) {
+        return .Err("invalid hex id")
+    }
+    match try exec_raw(ep, .Delete, "/groups/$group_id/members/$agent_id", .None) {
+        .Ok((st, _)) => if ok_status(st) { .Ok(()) } else { .Err("remove member failed ($st)") }
+        .Err(x0x_tight.daemon.Trouble { why }) => .Err(why)
+    }
+}
+
+pub fn withdraw_or_leave_space(
+    ep: x0x_base.daemon.Endpoint,
+    group_id: str,
+    admin_withdraw: bool,
+) -> Result<(), str> needs { http.Client } {
+    if !x0x_base.dm.is_64_lower_hex(group_id.clone()) { return .Err("invalid group_id") }
+    let res = if admin_withdraw {
+        try exec_raw(ep, .Post, "/groups/$group_id/state/withdraw", .None)
+    } else {
+        try exec_raw(ep, .Delete, "/groups/$group_id", .None)
+    }
+    match res {
+        .Ok((st, _)) => if ok_status(st) { .Ok(()) } else { .Err("space close failed ($st)") }
+        .Err(x0x_tight.daemon.Trouble { why }) => .Err(why)
+    }
+}
+
+/// Probes `GET /calls`, mapping HTTP `501` honestly to `available: false` (`voice_not_built`).
+pub fn probe_calls(ep: x0x_base.daemon.Endpoint) -> CallProbeResult needs { http.Client } {
+    match try exec_raw(ep, .Get, "/calls", .None) {
+        .Ok((501u16, _)) => CallProbeResult { available: false, calls: [], note: "voice_not_built" }
+        .Ok((st, text)) => {
+            if !ok_status(st) {
+                return CallProbeResult { available: false, calls: [], note: "HTTP $st" }
+            }
+            match try std.json.decode<CallsEnv>(text) {
+                .Ok(env) => CallProbeResult { available: true, calls: move env.calls, note: "" }
+                .Err(_) => CallProbeResult { available: true, calls: [], note: "" }
+            }
+        }
+        .Err(x0x_tight.daemon.Trouble { why }) => CallProbeResult { available: false, calls: [], note: why }
+    }
+}
+
+pub fn start_call(ep: x0x_base.daemon.Endpoint, peer_agent_id: str) -> Result<(), str> needs { http.Client } {
+    if !x0x_base.dm.is_64_lower_hex(peer_agent_id.clone()) { return .Err("invalid peer_agent_id") }
+    let body = std.json.encode<StartCallReq>(StartCallReq { peer_agent_id: peer_agent_id.clone() })
+    match try exec_raw(ep, .Post, "/calls", .Some(body)) {
+        .Ok((501u16, _)) => .Err("Calls unavailable on this x0xd (HTTP 501)")
+        .Ok((st, _)) => if ok_status(st) { .Ok(()) } else { .Err("call failed ($st)") }
+        .Err(x0x_tight.daemon.Trouble { why }) => .Err(why)
+    }
+}
+
+pub fn call_action(ep: x0x_base.daemon.Endpoint, call_id: str, action: str) -> Result<(), str> needs { http.Client } {
+    if !x0x_tight.envelope.is_valid_msg_id(call_id.clone()) { return .Err("invalid call_id") }
+    if action != "accept" && action != "reject" && action != "hangup" { return .Err("invalid call action") }
+    match try exec_raw(ep, .Post, "/calls/$call_id/$action", .None) {
+        .Ok((501u16, _)) => .Err("Calls unavailable on this x0xd (HTTP 501)")
+        .Ok((st, _)) => if ok_status(st) { .Ok(()) } else { .Err("call $action failed ($st)") }
+        .Err(x0x_tight.daemon.Trouble { why }) => .Err(why)
+    }
+}
