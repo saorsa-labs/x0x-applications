@@ -1,0 +1,1748 @@
+/// Live push-driven x0x file transfer model, wire codecs, path guards, and WebSocket stream for Tight.
+///
+/// Security & architecture invariants:
+/// - Strictly push-driven via `calls.line.news(ep)` (`GET /ws`): ZERO HTTP polling.
+/// - Socket opens FIRST, then `resync_once` runs ONCE on connect/reconnect (and on broadcast `"resync"`).
+/// - `FilesState.apply_event` is 100% pure: NEVER auto-opens received files or touches network/FS.
+/// - Every `transfer_id` is validated as a canonical 36-char UUID and normalized to lowercase before
+///   building any daemon path or storing in state.
+/// - Every received file path is double-guarded with `is_safe_single_filename`, `lstat` (rejecting
+///   symlinks/dirs/specials), `resolve`, parent equality, and `std.path.is_under_in`.
+/// - Opening/revealing files always delegates to qualified OS handlers via `spawn_detached` (never
+///   executes the file directly) and is refused in demo mode.
+namespace x0x_tight.files
+
+// ── Public domain types ─────────────────────────────────────────────────────
+
+@derive(Copy, Eq, Show)
+pub enum OfferKind { Stranger, Trusted }
+
+@derive(Copy, Eq, Show)
+pub enum TransferDirection { Receiving, Sending }
+
+@derive(Copy, Eq, Show)
+pub enum TransferStatus { Pending, InProgress, Complete, Failed, Rejected, Declined }
+
+@derive(Copy, Eq, Show)
+pub enum FilesConnState { Connecting, Live, Reconnecting, Offline, Demo }
+
+@derive(Eq, Show)
+pub struct FileOffer {
+    pub transfer_id: str = ""
+    pub kind: OfferKind = .Stranger
+    pub sender: str = ""
+    pub filename: str = ""
+    pub size: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct FileTransfer {
+    pub transfer_id: str = ""
+    pub direction: TransferDirection = .Receiving
+    pub remote_agent_id: str = ""
+    pub filename: str = ""
+    pub status: TransferStatus = .Pending
+    pub bytes_transferred: u64 = 0
+    pub total_size: u64 = 0
+    pub error: str = ""
+    pub stored_name: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ReceivedFile {
+    pub stored_name: str = ""
+    pub display_name: str = ""
+    pub transfer_id_prefix: str = ""
+    pub size: u64 = 0
+    pub modified_ns: i64 = 0
+    pub sender: str = ""
+}
+
+@derive(Eq, Show)
+pub enum FilePushEvent {
+    Connected
+    ResyncNeeded
+    FileRequest(FileOffer)
+    FileOffer(FileOffer)
+    FileAccepted(FileTransfer)
+    FileProgress(FileTransfer)
+    FileComplete { transfer: FileTransfer, stored_name: str, sha256: str }
+    FileRejected(FileTransfer)
+    FileDeclined { transfer_id: str, remote_agent_id: str, filename: str, total_size: u64 }
+    FileFailed(FileTransfer)
+}
+
+@derive(Eq, Show)
+pub enum FileReading {
+    Event(FilePushEvent)
+    Resync {
+        offers: Vec<FileOffer>
+        transfers: Vec<FileTransfer>
+        received: Vec<ReceivedFile>
+        transfers_dir: str
+    }
+    ReceivedList {
+        received: Vec<ReceivedFile>
+        transfers_dir: str
+    }
+    Conn { state: FilesConnState, note: str }
+    ActionDone { transfer_id: str, ok: bool, note: str }
+}
+
+@derive(Eq, Show)
+pub struct FilesState {
+    pub offers: Vec<FileOffer> = []
+    pub transfers: Vec<FileTransfer> = []
+    pub received: Vec<ReceivedFile> = []
+    pub conn: FilesConnState = .Connecting
+    pub is_demo: bool = false
+    pub status_note: str = ""
+    pub transfers_dir: str = ""
+    pub busy_ids: Vec<str> = []
+}
+
+// ── Private helpers ─────────────────────────────────────────────────────────
+
+const RESYNC_COOLDOWN_NS: u64 = 2_000_000_000u64
+const HEALTHY_CONN_RESET_NS: u64 = 10_000_000_000u64
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_forbidden_scalar(c: u32) -> bool {
+    let control = c < 32u32 || (c >= 127u32 && c < 160u32)
+    let bidi_bom = c == 0x061Cu32
+        || (c >= 0x200Bu32 && c <= 0x200Fu32)
+        || (c >= 0x2028u32 && c <= 0x202Eu32)
+        || (c >= 0x2060u32 && c <= 0x2069u32)
+        || c == 0xFEFFu32
+    control || bidi_bom
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        b.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    try { b.into_str()? } catch { _ => s.clone() }
+}
+
+priv fn starts_with_ascii_ci(haystack: str, prefix: str) -> bool {
+    if prefix.is_empty() || haystack.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if ascii_lower_byte(haystack.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_slice_bytes(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() { return "" }
+    let hi = if end > s.len() { s.len() } else { end }
+    let b = std.bytes.Bytes.with_capacity(hi - start)
+    for i in start..hi {
+        b.push_byte(s.byte(i))
+    }
+    try { b.into_str()? } catch { _ => "" }
+}
+
+priv fn has_forbidden_chars(s: str) -> bool {
+    for c in s.chars() {
+        if is_forbidden_scalar(c) { return true }
+    }
+    false
+}
+
+/// Strips forbidden control/BiDi/BOM scalars first, trims surrounding whitespace, then caps to `most`.
+/// Ensures leading whitespace or invisible chars never eat into the character budget (e.g. 64-hex IDs).
+priv fn clean_line_trimmed_to(s: str, most: u64) -> str {
+    if most == 0u64 { return "" }
+    let stripped = ""
+    for c in s.chars() {
+        if is_forbidden_scalar(c) { continue }
+        std.text.push_scalar(mut stripped, c)
+    }
+    x0x_tight.model.clean_line_to(stripped.trim(), most)
+}
+
+priv fn clean_id(s: str) -> str {
+    clean_line_trimmed_to(s.trim(), 64u64)
+}
+
+priv fn flavor_for_os(os: std.os.Os) -> std.path.PathFlavor {
+    match os {
+        .Windows => .Windows
+        _ => .Posix
+    }
+}
+
+priv fn is_valid_guarded_os_path(os: std.os.Os, p: str) -> bool {
+    if p.is_empty() || p.trim().is_empty() { return false }
+    if p.byte(0) == 45u8 { return false }
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    if has_forbidden_chars(p) { return false }
+    std.path.is_abs_in(flavor_for_os(os), p)
+}
+
+priv fn is_windows_reserved_device_name(name: str) -> bool {
+    let dot_pos = name.len()
+    for i in 0..name.len() {
+        if name.byte(i) == 46u8 {
+            dot_pos = i
+            break
+        }
+    }
+    let stem = lower_ascii(str_slice_bytes(name, 0u64, dot_pos))
+    match stem {
+        "con" | "prn" | "aux" | "nul"
+        | "com1" | "com2" | "com3" | "com4" | "com5" | "com6" | "com7" | "com8" | "com9"
+        | "lpt1" | "lpt2" | "lpt3" | "lpt4" | "lpt5" | "lpt6" | "lpt7" | "lpt8" | "lpt9" => true
+        _ => false
+    }
+}
+
+priv fn normalize_dir_for_compare(flavor: std.path.PathFlavor, dir: str) -> str {
+    let work = dir.clone()
+    if flavor == .Windows && work.starts_with("\\\\?\\") {
+        work = str_slice_bytes(work, 4u64, work.len())
+    }
+    let norm = std.path.trim_dir_in(flavor, std.path.normalize_in(flavor, work))
+    match flavor {
+        .Windows => lower_ascii(norm)
+        .Posix => {
+            if norm == "/private/var" {
+                "/var"
+            } else if norm.starts_with("/private/var/") {
+                "/var${str_slice_bytes(norm, 12u64, norm.len())}"
+            } else if norm == "/private/tmp" {
+                "/tmp"
+            } else if norm.starts_with("/private/tmp/") {
+                "/tmp${str_slice_bytes(norm, 12u64, norm.len())}"
+            } else {
+                norm
+            }
+        }
+    }
+}
+
+priv fn make_detached_cmd(program: str, args: Vec<str>) -> std.sys.Command {
+    std.sys.Command {
+        program: program.clone()
+        args: args.clone()
+        cwd: ""
+        env: .None
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 0u64
+        raw_win_args: .None
+    }
+}
+
+priv fn ok_status(st: u16) -> bool {
+    st >= 200u16 && st < 300u16
+}
+
+priv fn files_timeouts() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 1500, headers_ms: 4000, total_ms: 5000, idle_ms: 4000 }
+}
+
+priv fn is_terminal_status(st: TransferStatus) -> bool {
+    match st {
+        .Complete | .Failed | .Rejected | .Declined => true
+        .Pending | .InProgress => false
+    }
+}
+
+// ── Validation, sanitization, and formatting ────────────────────────────────
+
+/// Strict canonical 36-char UUID validator (`8-4-4-4-12` ASCII hex digits + hyphens).
+pub fn is_valid_transfer_id(id: str) -> bool {
+    if id.len() != 36u64 { return false }
+    for i in 0..36u64 {
+        let b = id.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != 45u8 { return false }
+        } else {
+            if !is_ascii_hex(b) { return false }
+        }
+    }
+    true
+}
+
+/// Validates that `name` is a single safe basename:
+/// - Rejects empty/whitespace-only, >255 bytes, `.`, `..`, any `..`, leading `-`, trailing space/dot,
+///   `:` anywhere (NTFS ADS & Windows drive prefixes), `/` or `\`, NUL, ASCII/C1 controls, BiDi/BOM,
+///   Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`),
+///   and absolute paths.
+pub fn is_safe_single_filename(name: str) -> bool {
+    if name.is_empty() || name.len() > 255u64 { return false }
+    if name.trim().is_empty() { return false }
+    if name == "." || name == ".." { return false }
+    if name.contains("..") { return false }
+    if name.byte(0) == 45u8 { return false }
+    let last_b = name.byte(name.len() - 1u64)
+    if last_b == 32u8 || last_b == 46u8 { return false }
+    if name.len() >= 2u64 && is_ascii_alpha(name.byte(0)) && name.byte(1) == 58u8 {
+        return false
+    }
+    if std.path.has_win_prefix(name)
+        || std.path.is_abs_in(.Posix, name)
+        || std.path.is_abs_in(.Windows, name)
+    {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 0u8 || b == 47u8 || b == 58u8 || b == 92u8 { return false }
+    }
+    for c in name.chars() {
+        if is_forbidden_scalar(c) { return false }
+    }
+    if is_windows_reserved_device_name(name) { return false }
+    true
+}
+
+/// Sanitizes an untrusted filename for single-line UI display.
+/// Strips ASCII/C1 controls and BiDi/BOM overrides, replaces `/` and `\` with `_`, trims, and caps to `max_len`.
+/// Returns `"(unnamed file)"` (capped to `max_len`) if the cleaned filename is empty and `max_len > 0`.
+pub fn sanitize_filename_display(raw: str, max_len: u64) -> str {
+    if max_len == 0u64 { return "" }
+    let replaced = raw.replace("/", "_").replace("\\", "_")
+    let cleaned = clean_line_trimmed_to(replaced, max_len)
+    if cleaned.is_empty() {
+        x0x_tight.model.clean_line_to("(unnamed file)", max_len)
+    } else {
+        cleaned
+    }
+}
+
+/// Formats a sender label for display: cleaned `resolved_name` if present, else shortened cleaned `raw` ID.
+pub fn sanitize_sender_display(raw: str, resolved_name: str) -> str {
+    let resolved = clean_line_trimmed_to(resolved_name.trim(), 48u64)
+    if !resolved.is_empty() { return resolved }
+    let cleaned = clean_id(raw)
+    if cleaned.is_empty() { return "Unknown sender" }
+    x0x_tight.model.clean_line_to(cleaned, 12u64)
+}
+
+priv fn format_scaled_unit(n: u64, unit: u64, suffix: str) -> str {
+    let whole = n / unit
+    let rem = n % unit
+    let frac = (rem * 10u64 + (unit / 2u64)) / unit
+    if frac >= 10u64 {
+        "${whole + 1u64}.0 $suffix"
+    } else {
+        "${whole}.${frac} $suffix"
+    }
+}
+
+/// Formats byte counts cleanly (`"0 B"`, `"512 B"`, `"1.4 KB"`, `"2.3 MB"`, `"1.1 GB"`).
+pub fn format_bytes(n: u64) -> str {
+    let kb: u64 = 1024u64
+    let mb: u64 = 1024u64 * 1024u64
+    let gb: u64 = 1024u64 * 1024u64 * 1024u64
+    let tb: u64 = 1024u64 * 1024u64 * 1024u64 * 1024u64
+    if n < kb {
+        "$n B"
+    } else if n < mb {
+        format_scaled_unit(n, kb, "KB")
+    } else if n < gb {
+        format_scaled_unit(n, mb, "MB")
+    } else if n < tb {
+        format_scaled_unit(n, gb, "GB")
+    } else {
+        format_scaled_unit(n, tb, "TB")
+    }
+}
+
+/// Splits an 8-char ASCII hex transfer prefix `<8hex>_<rest>` if present; else returns `("", stored_name)`.
+pub fn strip_transfer_prefix(stored_name: str) -> (str, str) {
+    if stored_name.len() <= 9u64 { return ("", stored_name.clone()) }
+    if stored_name.byte(8) != 95u8 { return ("", stored_name.clone()) }
+    for i in 0..8u64 {
+        if !is_ascii_hex(stored_name.byte(i)) {
+            return ("", stored_name.clone())
+        }
+    }
+    let prefix = str_slice_bytes(stored_name, 0u64, 8u64)
+    let rest = str_slice_bytes(stored_name, 9u64, stored_name.len())
+    if rest.is_empty() {
+        ("", stored_name.clone())
+    } else {
+        (prefix, rest)
+    }
+}
+
+/// Extracts and validates the single basename from a daemon-reported transfer path (`path` / `output_path`).
+/// Rejects NUL/control/BiDi/`..`, unsafe basenames, and—when `transfers_dir` is non-empty—REQUIRES
+/// a parent directory matching normalized `transfers_dir` (handling `\\?\` & case-insensitivity on
+/// Windows and `/private/var` <-> `/var`, `/private/tmp` <-> `/tmp` on POSIX/macOS).
+pub fn extract_guarded_stored_name(raw_path: str, transfers_dir: str) -> Option<str> {
+    if raw_path.is_empty() { return .None }
+    if raw_path.contains("..") { return .None }
+    if raw_path.ends_with("/") || raw_path.ends_with("\\") { return .None }
+    if has_forbidden_chars(raw_path) { return .None }
+
+    let flavor: std.path.PathFlavor = if !transfers_dir.is_empty() {
+        if std.path.has_win_prefix(transfers_dir) || transfers_dir.contains("\\") {
+            .Windows
+        } else {
+            .Posix
+        }
+    } else if std.path.has_win_prefix(raw_path) || raw_path.contains("\\") {
+        .Windows
+    } else {
+        .Posix
+    }
+
+    let base = match try std.path.file_name_in(flavor, raw_path) {
+        .Ok(b) => b
+        .Err(_) => return .None
+    }
+    if !is_safe_single_filename(base) { return .None }
+
+    if !transfers_dir.is_empty() {
+        let parent = match try std.path.parent_in(flavor, raw_path) {
+            .Ok(p) if !p.is_empty() => p
+            _ => return .None
+        }
+        let norm_parent = normalize_dir_for_compare(flavor, parent)
+        let norm_dir = normalize_dir_for_compare(flavor, transfers_dir)
+        if norm_parent != norm_dir {
+            return .None
+        }
+    }
+    .Some(base)
+}
+
+// ── Filesystem path guards & OS open/reveal commands ────────────────────────
+
+/// Returns the default x0xd received-transfers directory (`<data_dir>/transfers`), or `""` if unknown.
+pub fn default_transfers_dir() -> str needs { std.sys.Env } {
+    let base = x0x_base.places.data_dir(std.os.target(), x0x_base.places.homes())
+    if base.is_empty() { return "" }
+    std.path.join(base, "transfers")
+}
+
+/// Fail-closed canonical path guard for a received file directly inside `transfers_dir`.
+/// Rejects invalid filenames, symlinks, directories, special files, and any path escaping `transfers_dir`.
+pub fn guard_received_path(transfers_dir: str, file_name: str) -> Result<str, str> needs { std.sys.Fs } {
+    if transfers_dir.trim().is_empty() {
+        return .Err("transfers directory is not configured")
+    }
+    if !is_safe_single_filename(file_name) {
+        return .Err("unsafe filename rejected")
+    }
+    let canon_dir = match try std.sys.Fs.resolve(transfers_dir) {
+        .Ok(d) => d
+        .Err(_) => return .Err("transfers directory does not exist")
+    }
+    match try std.sys.Fs.stat(canon_dir) {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.Dir {
+                return .Err("transfers path is not a directory")
+            }
+        }
+        .Err(_) => return .Err("cannot inspect transfers directory")
+    }
+    let candidate = std.path.join(canon_dir, file_name)
+    match try std.sys.Fs.lstat(candidate) {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.File {
+                return .Err("refusing non-regular file or symlink")
+            }
+        }
+        .Err(_) => return .Err("received file not found")
+    }
+    let canon_file = match try std.sys.Fs.resolve(candidate) {
+        .Ok(p) => p
+        .Err(_) => return .Err("cannot resolve received file")
+    }
+    let parent_ok = match try std.path.parent(canon_file) {
+        .Ok(p) => p == canon_dir
+        .Err(_) => false
+    }
+    if !parent_ok || !std.path.is_under_in(std.path.host_flavor(), canon_file, canon_dir) {
+        return .Err("resolved path escapes transfers directory")
+    }
+    match try std.sys.Fs.lstat(canon_file) {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.File {
+                return .Err("refusing non-regular file")
+            }
+        }
+        .Err(_) => return .Err("cannot verify resolved file")
+    }
+    .Ok(canon_file)
+}
+
+/// Lists regular, guarded received files in `transfers_dir`, skipping dotfiles, `.part`/`.send`,
+/// symlinks, directories, and unsafe names. Sorted newest first (`modified_ns` desc, `stored_name` asc).
+pub fn list_received_files(transfers_dir: str) -> Vec<ReceivedFile> needs { std.sys.Fs } {
+    if transfers_dir.trim().is_empty() { return [] }
+    let canon_dir = match try std.sys.Fs.resolve(transfers_dir) {
+        .Ok(d) => d
+        .Err(_) => return []
+    }
+    match try std.sys.Fs.stat(canon_dir) {
+        .Ok(st) => if st.kind != std.sys.FileKind.Dir { return [] }
+        .Err(_) => return []
+    }
+    let entries = match try std.sys.Fs.list(canon_dir) {
+        .Ok(es) => es
+        .Err(_) => return []
+    }
+    let out: Vec<ReceivedFile> = []
+    for de in entries {
+        let name = de.name
+        if name.is_empty() || name.starts_with(".") { continue }
+        if name.ends_with(".part") || name.ends_with(".send") { continue }
+        if !is_safe_single_filename(name) { continue }
+        let guarded = match guard_received_path(canon_dir, name) {
+            .Ok(p) => p
+            .Err(_) => continue
+        }
+        let st = match try std.sys.Fs.lstat(guarded) {
+            .Ok(s) => s
+            .Err(_) => continue
+        }
+        if st.kind != std.sys.FileKind.File { continue }
+        let (prefix, stripped) = strip_transfer_prefix(name)
+        let display = sanitize_filename_display(stripped, 96u64)
+        out.push(ReceivedFile {
+            stored_name: name.clone()
+            display_name: display
+            transfer_id_prefix: prefix
+            size: st.len
+            modified_ns: st.modified.ns
+            sender: ""
+        })
+    }
+    // Insertion sort: newest first (`modified_ns` desc), tie-break `stored_name` asc.
+    let n = out.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 {
+            let a = out[j - 1].clone()
+            let b = out[j].clone()
+            let swap = if a.modified_ns != b.modified_ns {
+                b.modified_ns > a.modified_ns
+            } else {
+                b.stored_name < a.stored_name
+            }
+            if swap {
+                out[j - 1] = b
+                out[j] = a
+                j -= 1
+            } else {
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Platform-appropriate label for revealing a received file in the OS file manager.
+pub fn reveal_label_for_os(os: std.os.Os) -> str {
+    match os {
+        .MacOs => "Show in Finder"
+        .Windows => "Show in Explorer"
+        .Linux | .Wasm => "Show in Files"
+    }
+}
+
+/// Builds the OS handler command to open a guarded received file (never executes the file directly).
+/// Self-defending: requires an absolute, non-`-`, control-free path for `os`.
+pub fn build_open_command(os: std.os.Os, guarded_file_path: str) -> Option<std.sys.Command> {
+    if os == .Wasm { return .None }
+    if !is_valid_guarded_os_path(os, guarded_file_path) { return .None }
+    match os {
+        .MacOs => .Some(make_detached_cmd("/usr/bin/open", [guarded_file_path.clone()]))
+        .Linux => .Some(make_detached_cmd("xdg-open", [guarded_file_path.clone()]))
+        .Windows => .Some(make_detached_cmd(
+            "C:\\Windows\\System32\\rundll32.exe",
+            ["url.dll,FileProtocolHandler", guarded_file_path.clone()],
+        ))
+        .Wasm => .None
+    }
+}
+
+/// Builds the OS file-manager command to reveal a guarded received file.
+/// Self-defending: validates both paths for `os`; on Windows uses qualified `C:\Windows\explorer.exe`
+/// and falls back to opening `guarded_dir_path` if `guarded_file_path` contains `,` or `"`.
+pub fn build_reveal_command(
+    os: std.os.Os,
+    guarded_file_path: str,
+    guarded_dir_path: str,
+) -> Option<std.sys.Command> {
+    if os == .Wasm { return .None }
+    if !is_valid_guarded_os_path(os, guarded_file_path) { return .None }
+    if !is_valid_guarded_os_path(os, guarded_dir_path) { return .None }
+    match os {
+        .MacOs => .Some(make_detached_cmd("/usr/bin/open", ["-R", guarded_file_path.clone()]))
+        .Windows => {
+            let has_explorer_meta = false
+            for i in 0..guarded_file_path.len() {
+                let b = guarded_file_path.byte(i)
+                if b == 44u8 || b == 34u8 {
+                    has_explorer_meta = true
+                    break
+                }
+            }
+            if has_explorer_meta {
+                .Some(make_detached_cmd("C:\\Windows\\explorer.exe", [guarded_dir_path.clone()]))
+            } else {
+                .Some(make_detached_cmd("C:\\Windows\\explorer.exe", ["/select,$guarded_file_path"]))
+            }
+        }
+        .Linux => .Some(make_detached_cmd("xdg-open", [guarded_dir_path.clone()]))
+        .Wasm => .None
+    }
+}
+
+/// Opens a guarded received file via the OS handler (explicit user action only; refused in demo mode).
+pub fn open_received_file(
+    transfers_dir: str,
+    file_name: str,
+    is_demo: bool,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    if is_demo { return .Err("Disabled in demo mode") }
+    let guarded = match guard_received_path(transfers_dir, file_name) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let cmd = match build_open_command(std.os.target(), guarded.clone()) {
+        .Some(c) => move c
+        .None => return .Err("Opening files is not supported on this platform")
+    }
+    match try x0x_base.upgrade.spawn_detached(cmd) {
+        .Ok(_) => .Ok(guarded)
+        .Err(_) => .Err("Could not open received file")
+    }
+}
+
+/// Reveals a guarded received file in Finder/Explorer/Files (explicit user action only; refused in demo mode).
+pub fn reveal_received_file(
+    transfers_dir: str,
+    file_name: str,
+    is_demo: bool,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    if is_demo { return .Err("Disabled in demo mode") }
+    let guarded = match guard_received_path(transfers_dir.clone(), file_name) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let canon_dir = match try std.sys.Fs.resolve(transfers_dir) {
+        .Ok(d) => d
+        .Err(_) => return .Err("Cannot resolve transfers directory")
+    }
+    let cmd = match build_reveal_command(std.os.target(), guarded.clone(), canon_dir) {
+        .Some(c) => move c
+        .None => return .Err("Revealing files is not supported on this platform")
+    }
+    match try x0x_base.upgrade.spawn_detached(cmd) {
+        .Ok(_) => .Ok(guarded)
+        .Err(_) => .Err("Could not reveal received file")
+    }
+}
+
+// ── Wire JSON decoders ──────────────────────────────────────────────────────
+
+@derive(std.Json)
+struct WsTypeOnly {
+    r#type: str = ""
+    stream: Option<str> = .None
+}
+
+@derive(std.Json)
+struct WsFileData {
+    transfer_id: str = ""
+    direction: Option<str> = .None
+    remote_agent_id: Option<str> = .None
+    sender: Option<str> = .None
+    filename: str = ""
+    size: Option<u64> = .None
+    total_size: Option<u64> = .None
+    bytes_transferred: Option<u64> = .None
+    status: Option<str> = .None
+    error: Option<str> = .None
+    sha256: Option<str> = .None
+    path: Option<str> = .None
+    output_path: Option<str> = .None
+}
+
+@derive(std.Json)
+struct WsFileFrame {
+    r#type: str = ""
+    data: Option<WsFileData> = .None
+}
+
+@derive(std.Json)
+struct RawFileRequest {
+    transfer_id: str = ""
+    remote_agent_id: Option<str> = .None
+    sender: Option<str> = .None
+    filename: str = ""
+    size: Option<u64> = .None
+    total_size: Option<u64> = .None
+}
+
+@derive(std.Json)
+struct RawRequestsEnv {
+    ok: Option<bool> = .None
+    requests: Option<Vec<RawFileRequest>> = .None
+}
+
+@derive(std.Json)
+struct RawTransfer {
+    transfer_id: str = ""
+    direction: str = ""
+    remote_agent_id: Option<str> = .None
+    sender: Option<str> = .None
+    filename: str = ""
+    total_size: Option<u64> = .None
+    size: Option<u64> = .None
+    bytes_transferred: Option<u64> = .None
+    status: str = ""
+    error: Option<str> = .None
+    output_path: Option<str> = .None
+    path: Option<str> = .None
+}
+
+@derive(std.Json)
+struct RawTransfersEnv {
+    ok: Option<bool> = .None
+    transfers: Option<Vec<RawTransfer>> = .None
+}
+
+@derive(std.Json)
+struct RawErrorReply {
+    error: Option<str> = .None
+    detail: Option<str> = .None
+    message: Option<str> = .None
+}
+
+priv fn parse_direction_opt(raw: str) -> Option<TransferDirection> {
+    match raw {
+        "Receiving" | "receiving" => .Some(.Receiving)
+        "Sending" | "sending" => .Some(.Sending)
+        _ => .None
+    }
+}
+
+priv fn parse_status_opt(raw: str) -> Option<TransferStatus> {
+    match raw {
+        "Pending" | "pending" => .Some(.Pending)
+        "InProgress" | "in_progress" | "inprogress" | "Accepted" | "accepted" => .Some(.InProgress)
+        "Complete" | "complete" | "Completed" | "completed" => .Some(.Complete)
+        "Failed" | "failed" => .Some(.Failed)
+        "Rejected" | "rejected" => .Some(.Rejected)
+        "Declined" | "declined" => .Some(.Declined)
+        _ => .None
+    }
+}
+
+priv fn first_non_empty(a: Option<str>, b: Option<str>) -> str {
+    match a {
+        .Some(s) if !s.trim().is_empty() => s.clone()
+        _ => match b {
+            .Some(s2) => s2.clone()
+            .None => ""
+        }
+    }
+}
+
+/// Parses a single `/ws` JSON text frame into a typed `FilePushEvent`, validating & lowercasing
+/// `transfer_id`, filtering `"resync"` to empty/`"broadcast"` streams, and guarding `path`/`output_path`.
+pub fn parse_ws_frame(text: str, transfers_dir: str) -> Option<FilePushEvent> {
+    let head = std.json.decode<WsTypeOnly>(text) ?? return .None
+    match head.r#type {
+        "connected" => return .Some(.Connected)
+        "resync" => {
+            let st = (head.stream ?? "").trim()
+            if st.is_empty() || st == "broadcast" {
+                return .Some(.ResyncNeeded)
+            }
+            return .None
+        }
+        "file:request" | "file:offer" | "file:accepted" | "file:progress"
+        | "file:complete" | "file:rejected" | "file:declined" | "file:failed" => {}
+        _ => return .None
+    }
+    let frame = std.json.decode<WsFileFrame>(text) ?? return .None
+    let d = frame.data ?? return .None
+    if !is_valid_transfer_id(d.transfer_id) { return .None }
+
+    let tid = lower_ascii(d.transfer_id)
+    let fname_display = sanitize_filename_display(d.filename, 128u64)
+    let total = match d.total_size {
+        .Some(v) => v
+        .None => d.size ?? 0u64
+    }
+    let offer_size = match d.size {
+        .Some(v) => v
+        .None => d.total_size ?? 0u64
+    }
+    let sender_id = clean_id(first_non_empty(d.sender.clone(), d.remote_agent_id.clone()))
+    let remote_id = clean_id(first_non_empty(d.remote_agent_id.clone(), d.sender.clone()))
+    let dir = parse_direction_opt(d.direction ?? "") ?? .Receiving
+    let bytes = d.bytes_transferred ?? 0u64
+    let err_txt = clean_line_trimmed_to(d.error ?? "", 160u64)
+
+    match frame.r#type {
+        "file:request" => .Some(.FileRequest(FileOffer {
+            transfer_id: tid
+            kind: .Stranger
+            sender: sender_id
+            filename: fname_display
+            size: offer_size
+        }))
+        "file:offer" => .Some(.FileOffer(FileOffer {
+            transfer_id: tid
+            kind: .Trusted
+            sender: sender_id
+            filename: fname_display
+            size: offer_size
+        }))
+        "file:declined" => .Some(.FileDeclined {
+            transfer_id: tid
+            remote_agent_id: remote_id
+            filename: fname_display
+            total_size: total
+        })
+        "file:accepted" => {
+            let st = parse_status_opt(d.status ?? "") ?? .InProgress
+            .Some(.FileAccepted(FileTransfer {
+                transfer_id: tid
+                direction: dir
+                remote_agent_id: remote_id
+                filename: fname_display
+                status: st
+                bytes_transferred: bytes
+                total_size: total
+                error: err_txt
+                stored_name: ""
+            }))
+        }
+        "file:progress" => {
+            let st = parse_status_opt(d.status ?? "") ?? .InProgress
+            .Some(.FileProgress(FileTransfer {
+                transfer_id: tid
+                direction: dir
+                remote_agent_id: remote_id
+                filename: fname_display
+                status: st
+                bytes_transferred: bytes
+                total_size: total
+                error: err_txt
+                stored_name: ""
+            }))
+        }
+        "file:complete" => {
+            let raw_path_opt: Option<str> = match d.path.clone() {
+                .Some(p) if !p.is_empty() => .Some(p)
+                _ => match d.output_path.clone() {
+                    .Some(p2) if !p2.is_empty() => .Some(p2)
+                    _ => .None
+                }
+            }
+            let stored = match raw_path_opt {
+                .Some(p) => extract_guarded_stored_name(p, transfers_dir) ?? ""
+                .None => {
+                    if dir == .Receiving && is_safe_single_filename(d.filename) {
+                        d.filename.clone()
+                    } else {
+                        ""
+                    }
+                }
+            }
+            let sha = clean_id(d.sha256 ?? "")
+            let done_bytes = if total > 0u64 && bytes < total { total } else { bytes }
+            let tr = FileTransfer {
+                transfer_id: tid
+                direction: dir
+                remote_agent_id: remote_id
+                filename: fname_display
+                status: .Complete
+                bytes_transferred: done_bytes
+                total_size: total
+                error: err_txt
+                stored_name: stored.clone()
+            }
+            .Some(.FileComplete { transfer: move tr, stored_name: stored, sha256: sha })
+        }
+        "file:rejected" => .Some(.FileRejected(FileTransfer {
+            transfer_id: tid
+            direction: dir
+            remote_agent_id: remote_id
+            filename: fname_display
+            status: .Rejected
+            bytes_transferred: bytes
+            total_size: total
+            error: err_txt
+            stored_name: ""
+        }))
+        "file:failed" => .Some(.FileFailed(FileTransfer {
+            transfer_id: tid
+            direction: dir
+            remote_agent_id: remote_id
+            filename: fname_display
+            status: .Failed
+            bytes_transferred: bytes
+            total_size: total
+            error: err_txt
+            stored_name: ""
+        }))
+        _ => .None
+    }
+}
+
+/// Parses `GET /files/requests` JSON into validated stranger `FileOffer`s.
+pub fn parse_requests_json(body: str) -> Result<Vec<FileOffer>, str> {
+    let env = match try std.json.decode<RawRequestsEnv>(body) {
+        .Ok(e) => move e
+        .Err(_) => return .Err("malformed /files/requests response")
+    }
+    if env.ok == .Some(false) {
+        return .Err("daemon returned ok=false for /files/requests")
+    }
+    let out: Vec<FileOffer> = []
+    for r in env.requests ?? [] {
+        if !is_valid_transfer_id(r.transfer_id) { continue }
+        let sender_raw = first_non_empty(r.sender, r.remote_agent_id)
+        let sz = match r.size {
+            .Some(v) => v
+            .None => r.total_size ?? 0u64
+        }
+        out.push(FileOffer {
+            transfer_id: lower_ascii(r.transfer_id)
+            kind: .Stranger
+            sender: clean_id(sender_raw)
+            filename: sanitize_filename_display(r.filename, 128u64)
+            size: sz
+        })
+    }
+    .Ok(out)
+}
+
+/// Parses `GET /files/transfers` JSON into `(trusted_pending_offers, transfers)`.
+/// Pending receiving transfers become `OfferKind.Trusted` offers; all others become `FileTransfer`s
+/// with `output_path` validated via `extract_guarded_stored_name`.
+pub fn parse_transfers_json(
+    body: str,
+    transfers_dir: str,
+) -> Result<(Vec<FileOffer>, Vec<FileTransfer>), str> {
+    let env = match try std.json.decode<RawTransfersEnv>(body) {
+        .Ok(e) => move e
+        .Err(_) => return .Err("malformed /files/transfers response")
+    }
+    if env.ok == .Some(false) {
+        return .Err("daemon returned ok=false for /files/transfers")
+    }
+    let offers: Vec<FileOffer> = []
+    let transfers: Vec<FileTransfer> = []
+    for t in env.transfers ?? [] {
+        if !is_valid_transfer_id(t.transfer_id) { continue }
+        let tid = lower_ascii(t.transfer_id)
+        let dir = match parse_direction_opt(t.direction) {
+            .Some(d) => d
+            .None => continue
+        }
+        let st = match parse_status_opt(t.status) {
+            .Some(s) => s
+            .None => continue
+        }
+        let remote = clean_id(first_non_empty(t.remote_agent_id, t.sender))
+        let fname = sanitize_filename_display(t.filename, 128u64)
+        let total = match t.total_size {
+            .Some(v) => v
+            .None => t.size ?? 0u64
+        }
+        if dir == .Receiving && st == .Pending {
+            offers.push(FileOffer {
+                transfer_id: tid
+                kind: .Trusted
+                sender: remote
+                filename: fname
+                size: total
+            })
+        } else {
+            let raw_out = first_non_empty(t.output_path, t.path)
+            let stored = if !raw_out.is_empty() {
+                extract_guarded_stored_name(raw_out, transfers_dir) ?? ""
+            } else {
+                ""
+            }
+            transfers.push(FileTransfer {
+                transfer_id: tid
+                direction: dir
+                remote_agent_id: remote
+                filename: fname
+                status: st
+                bytes_transferred: t.bytes_transferred ?? 0u64
+                total_size: total
+                error: clean_line_trimmed_to(t.error ?? "", 160u64)
+                stored_name: stored
+            })
+        }
+    }
+    .Ok((offers, transfers))
+}
+
+// ── Decision requests & daemon HTTP calls ───────────────────────────────────
+
+/// Builds the exact HTTP method, path, and optional JSON body for accepting or declining an offer.
+/// Refuses any `transfer_id` that is not a canonical 36-char UUID, and normalizes valid IDs to lowercase.
+pub fn build_decision_request(
+    kind: OfferKind,
+    accept: bool,
+    transfer_id: str,
+) -> Result<(http.Method, str, Option<str>), str> {
+    if !is_valid_transfer_id(transfer_id) {
+        return .Err("invalid transfer_id")
+    }
+    let norm_id = lower_ascii(transfer_id)
+    match (kind, accept) {
+        (.Stranger, true) => .Ok((.Post, "/files/requests/$norm_id/accept", .None))
+        (.Stranger, false) => .Ok((.Delete, "/files/requests/$norm_id", .None))
+        (.Trusted, true) => .Ok((.Post, "/files/accept/$norm_id", .None))
+        (.Trusted, false) => .Ok((.Post, "/files/reject/$norm_id", .Some("{}")))
+    }
+}
+
+priv fn exec_daemon_http(
+    ep: x0x_base.daemon.Endpoint,
+    method: http.Method,
+    path: str,
+    json_body: Option<str>,
+) -> Result<(u16, str), str> needs { http.Client } {
+    let req = match try x0x_base.daemon.build_auth_request(ep, method, path) {
+        .Ok(r) => move r
+        .Err(x0x_base.daemon.Trouble { why }) => return .Err(why)
+    }
+    let built = match json_body {
+        .Some(b) => (move req).with_json_body(b).with_timeout(files_timeouts())
+        .None => (move req).with_timeout(files_timeouts())
+    }
+    match try http.Client.execute(built) {
+        .Ok(resp) => {
+            let st = resp.status
+            let text = try { resp.text()? } catch { _ => "" }
+            .Ok((st, text))
+        }
+        .Err(_) => .Err("x0xd is not answering")
+    }
+}
+
+priv fn extract_http_error(st: u16, body: str) -> str {
+    if (try std.json.decode<RawErrorReply>(body)) is .Ok(r) {
+        let fallback = first_non_empty(r.error, r.message)
+        let msg = first_non_empty(r.detail, if fallback.is_empty() { .None } else { .Some(fallback) })
+        let cleaned = clean_line_trimmed_to(msg, 120u64)
+        if !cleaned.is_empty() { return cleaned }
+    }
+    "x0xd returned HTTP $st"
+}
+
+priv fn enrich_received_senders(mut received: Vec<ReceivedFile>, transfers: Vec<FileTransfer>) {
+    for i in 0..received.len() {
+        if !received[i].sender.is_empty() { continue }
+        let sname = received[i].stored_name.clone()
+        let pfx = received[i].transfer_id_prefix.clone()
+        for t in transfers {
+            if t.direction != .Receiving || t.status != .Complete { continue }
+            if t.remote_agent_id.is_empty() { continue }
+            let by_name = !t.stored_name.is_empty() && t.stored_name == sname
+            let by_prefix = !pfx.is_empty() && starts_with_ascii_ci(t.transfer_id, pfx)
+            if by_name || by_prefix {
+                received[i].sender = t.remote_agent_id.clone()
+                break
+            }
+        }
+    }
+}
+
+/// Performs one full resync: `GET /files/requests` ONCE, `GET /files/transfers` ONCE, and local
+/// `list_received_files(transfers_dir)`. Merges offers (deduped by `transfer_id`) and enriches
+/// `ReceivedFile.sender` from completed receiving transfers.
+pub fn resync_once(
+    ep: x0x_base.daemon.Endpoint,
+    transfers_dir: str,
+) -> Result<(Vec<FileOffer>, Vec<FileTransfer>, Vec<ReceivedFile>), str> needs { http.Client, std.sys.Fs } {
+    let (st_req, body_req) = match exec_daemon_http(ep, .Get, "/files/requests", .None) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if !ok_status(st_req) {
+        return .Err(extract_http_error(st_req, body_req))
+    }
+    let stranger_offers = match parse_requests_json(body_req) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+
+    let (st_tr, body_tr) = match exec_daemon_http(ep, .Get, "/files/transfers", .None) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if !ok_status(st_tr) {
+        return .Err(extract_http_error(st_tr, body_tr))
+    }
+    let (trusted_offers, transfers) = match parse_transfers_json(body_tr, transfers_dir.clone()) {
+        .Ok(pair) => move pair
+        .Err(e) => return .Err(e)
+    }
+
+    // Merge offers, deduped by transfer_id (stranger requests take precedence if both appear).
+    let merged: Vec<FileOffer> = []
+    for o in stranger_offers {
+        let dup = false
+        for existing in merged {
+            if existing.transfer_id == o.transfer_id { dup = true; break }
+        }
+        if !dup { merged.push(o.clone()) }
+    }
+    for o in trusted_offers {
+        let dup = false
+        for existing in merged {
+            if existing.transfer_id == o.transfer_id { dup = true; break }
+        }
+        if !dup { merged.push(o.clone()) }
+    }
+
+    let received = list_received_files(transfers_dir)
+    enrich_received_senders(mut received, transfers.clone())
+    .Ok((merged, transfers, received))
+}
+
+/// Sends an explicit user accept or decline decision for a file offer to local `x0xd`.
+pub fn send_offer_decision(
+    ep: x0x_base.daemon.Endpoint,
+    kind: OfferKind,
+    accept: bool,
+    transfer_id: str,
+) -> Result<str, str> needs { http.Client } {
+    let (method, path, body_opt) = match build_decision_request(kind, accept, transfer_id) {
+        .Ok(req) => move req
+        .Err(e) => return .Err(e)
+    }
+    match exec_daemon_http(ep, method, path, body_opt) {
+        .Ok((st, body)) => {
+            if ok_status(st) {
+                .Ok(if accept { "Transfer accepted" } else { "Offer declined" })
+            } else {
+                .Err(extract_http_error(st, body))
+            }
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+// ── FilesState pure state machine ───────────────────────────────────────────
+
+pub fn FilesState.live(transfers_dir: str) -> FilesState {
+    FilesState {
+        offers: []
+        transfers: []
+        received: []
+        conn: .Connecting
+        is_demo: false
+        status_note: "Connecting to x0xd…"
+        transfers_dir: transfers_dir.clone()
+        busy_ids: []
+    }
+}
+
+pub fn FilesState.demo() -> FilesState {
+    FilesState {
+        offers: [
+            FileOffer {
+                transfer_id: "11111111-2222-4333-8444-555555555555"
+                kind: .Stranger
+                sender: "Alice"
+                filename: "design-review-notes.pdf"
+                size: 2_457_600u64
+            },
+        ]
+        transfers: [
+            FileTransfer {
+                transfer_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+                direction: .Receiving
+                remote_agent_id: "Kieran"
+                filename: "release-bundle.tar.gz"
+                status: .InProgress
+                bytes_transferred: 3_407_872u64
+                total_size: 5_242_880u64
+                error: ""
+                stored_name: ""
+            },
+        ]
+        received: [
+            ReceivedFile {
+                stored_name: "99999999_sprint-brief.md"
+                display_name: "sprint-brief.md"
+                transfer_id_prefix: "99999999"
+                size: 18_432u64
+                modified_ns: 0i64
+                sender: "Maya"
+            },
+        ]
+        conn: .Demo
+        is_demo: true
+        status_note: ""
+        transfers_dir: ""
+        busy_ids: []
+    }
+}
+
+pub fn FilesState.pending_offer_count(s: FilesState) -> u64 {
+    s.offers.len()
+}
+
+pub fn FilesState.is_busy(s: FilesState, transfer_id: str) -> bool {
+    let norm = lower_ascii(transfer_id)
+    for id in s.busy_ids {
+        if lower_ascii(id) == norm { return true }
+    }
+    false
+}
+
+pub fn FilesState.mark_busy(mut s: FilesState, transfer_id: str) {
+    let norm = lower_ascii(transfer_id)
+    if norm.is_empty() || s.is_busy(norm.clone()) { return }
+    s.busy_ids.push(norm)
+}
+
+pub fn FilesState.clear_busy(mut s: FilesState, transfer_id: str) {
+    let norm = lower_ascii(transfer_id)
+    let kept: Vec<str> = []
+    for id in s.busy_ids {
+        if lower_ascii(id) != norm { kept.push(id.clone()) }
+    }
+    s.busy_ids = move kept
+}
+
+priv fn remove_offer(mut s: FilesState, transfer_id: str) -> Option<FileOffer> {
+    let norm = lower_ascii(transfer_id)
+    let kept: Vec<FileOffer> = []
+    let removed: Option<FileOffer> = .None
+    for o in s.offers {
+        if lower_ascii(o.transfer_id) == norm && removed.is_none() {
+            removed = .Some(o.clone())
+        } else {
+            kept.push(o.clone())
+        }
+    }
+    s.offers = move kept
+    removed
+}
+
+priv fn has_non_pending_transfer(s: FilesState, transfer_id: str) -> bool {
+    let norm = lower_ascii(transfer_id)
+    for t in s.transfers {
+        if lower_ascii(t.transfer_id) == norm && t.status != .Pending {
+            return true
+        }
+    }
+    false
+}
+
+priv fn existing_transfer_filename(s: FilesState, transfer_id: str) -> str {
+    let norm = lower_ascii(transfer_id)
+    for t in s.transfers {
+        if lower_ascii(t.transfer_id) == norm {
+            if !t.filename.is_empty() && t.filename != "(unnamed file)" {
+                return t.filename.clone()
+            }
+            return ""
+        }
+    }
+    ""
+}
+
+priv fn is_missing_filename(name: str) -> bool {
+    name.is_empty() || name == "(unnamed file)"
+}
+
+priv fn merge_offer_fallback(mut tr: FileTransfer, prev_offer: Option<FileOffer>) {
+    if prev_offer is .Some(prev) {
+        if tr.remote_agent_id.is_empty() && !prev.sender.is_empty() {
+            tr.remote_agent_id = prev.sender.clone()
+        }
+        if is_missing_filename(tr.filename) && !is_missing_filename(prev.filename) {
+            tr.filename = prev.filename.clone()
+        }
+        if tr.total_size == 0u64 && prev.size > 0u64 {
+            tr.total_size = prev.size
+        }
+    }
+}
+
+priv fn upsert_offer(mut s: FilesState, offer: FileOffer) {
+    let item = offer.clone()
+    item.transfer_id = lower_ascii(offer.transfer_id)
+    for i in 0..s.offers.len() {
+        if lower_ascii(s.offers[i].transfer_id) == item.transfer_id {
+            // Preserve Stranger precedence (matching resync_once).
+            if s.offers[i].kind == .Stranger {
+                item.kind = .Stranger
+            }
+            s.offers[i] = move item
+            return
+        }
+    }
+    s.offers.push(move item)
+}
+
+priv fn upsert_transfer(mut s: FilesState, tr: FileTransfer) {
+    let next = tr.clone()
+    next.transfer_id = lower_ascii(tr.transfer_id)
+    for i in 0..s.transfers.len() {
+        if lower_ascii(s.transfers[i].transfer_id) == next.transfer_id {
+            let prev = s.transfers[i].clone()
+            // Never allow a delayed non-terminal event to overwrite a terminal status.
+            if is_terminal_status(prev.status) && !is_terminal_status(next.status) {
+                return
+            }
+            // Never allow bytes_transferred to decrease on InProgress updates.
+            if prev.status == .InProgress
+                && next.status == .InProgress
+                && next.bytes_transferred < prev.bytes_transferred
+            {
+                next.bytes_transferred = prev.bytes_transferred
+            }
+            if next.remote_agent_id.is_empty() { next.remote_agent_id = prev.remote_agent_id }
+            if is_missing_filename(next.filename) && !is_missing_filename(prev.filename) {
+                next.filename = prev.filename
+            }
+            if next.total_size == 0u64 { next.total_size = prev.total_size }
+            if next.stored_name.is_empty() { next.stored_name = prev.stored_name }
+            s.transfers[i] = move next
+            return
+        }
+    }
+    s.transfers.push(move next)
+}
+
+priv fn upsert_received_from_complete(mut s: FilesState, done: FileTransfer) {
+    if done.direction != .Receiving { return }
+    if done.stored_name.is_empty() || !is_safe_single_filename(done.stored_name) { return }
+    let sz = if done.total_size > 0u64 { done.total_size } else { done.bytes_transferred }
+    for i in 0..s.received.len() {
+        if s.received[i].stored_name == done.stored_name {
+            if !done.remote_agent_id.is_empty() {
+                s.received[i].sender = done.remote_agent_id.clone()
+            }
+            if sz > 0u64 && s.received[i].size == 0u64 {
+                s.received[i].size = sz
+            }
+            return
+        }
+    }
+    let (pfx, stripped) = strip_transfer_prefix(done.stored_name)
+    let disp_raw = if !is_missing_filename(done.filename) { done.filename.clone() } else { stripped }
+    let entry = ReceivedFile {
+        stored_name: done.stored_name.clone()
+        display_name: sanitize_filename_display(disp_raw, 96u64)
+        transfer_id_prefix: pfx
+        size: sz
+        modified_ns: 0i64
+        sender: done.remote_agent_id.clone()
+    }
+    let updated: Vec<ReceivedFile> = [move entry]
+    for r in s.received {
+        updated.push(r.clone())
+    }
+    s.received = move updated
+}
+
+/// Pure state transition for push events. NEVER opens files, spawns processes, or touches network/FS.
+pub fn FilesState.apply_event(mut s: FilesState, ev: FilePushEvent) {
+    match ev.clone() {
+        .Connected => {
+            s.conn = .Live
+            if s.status_note.is_empty()
+                || s.status_note.starts_with("Connecting")
+                || s.status_note.starts_with("Reconnecting")
+                || s.status_note.starts_with("Resyncing")
+            {
+                s.status_note = "Live · file events"
+            }
+        }
+        .ResyncNeeded => {
+            s.status_note = "Resyncing file transfers…"
+        }
+        .FileRequest(offer) => {
+            if has_non_pending_transfer(s, offer.transfer_id) { return }
+            let item = offer.clone()
+            item.kind = .Stranger
+            upsert_offer(mut s, item)
+        }
+        .FileOffer(offer) => {
+            if has_non_pending_transfer(s, offer.transfer_id) { return }
+            let item = offer.clone()
+            item.kind = .Trusted
+            upsert_offer(mut s, item)
+        }
+        .FileAccepted(tr) => {
+            let prev = remove_offer(mut s, tr.transfer_id.clone())
+            s.clear_busy(tr.transfer_id.clone())
+            let next = tr.clone()
+            merge_offer_fallback(mut next, prev)
+            upsert_transfer(mut s, next)
+        }
+        .FileProgress(tr) => {
+            let prev = remove_offer(mut s, tr.transfer_id.clone())
+            let next = tr.clone()
+            merge_offer_fallback(mut next, prev)
+            upsert_transfer(mut s, next)
+        }
+        .FileComplete { transfer, stored_name, sha256 } => {
+            let _ = sha256
+            let prev_tr_name = existing_transfer_filename(s, transfer.transfer_id)
+            let prev_offer = remove_offer(mut s, transfer.transfer_id.clone())
+            s.clear_busy(transfer.transfer_id.clone())
+            let done = transfer.clone()
+            merge_offer_fallback(mut done, prev_offer.clone())
+            // Preserve human display filename (avoid jumping to `<8hex>_name` when complete arrives).
+            if !is_missing_filename(prev_tr_name) {
+                done.filename = prev_tr_name
+            } else if prev_offer is .Some(po) && !is_missing_filename(po.filename) {
+                done.filename = po.filename.clone()
+            } else {
+                let (_, stripped) = strip_transfer_prefix(done.filename)
+                done.filename = sanitize_filename_display(stripped, 128u64)
+            }
+            done.status = .Complete
+            if done.total_size > 0u64 && done.bytes_transferred < done.total_size {
+                done.bytes_transferred = done.total_size
+            }
+            if !stored_name.is_empty() && is_safe_single_filename(stored_name) {
+                done.stored_name = stored_name.clone()
+            }
+            upsert_transfer(mut s, done.clone())
+            upsert_received_from_complete(mut s, done)
+            enrich_received_senders(mut s.received, s.transfers.clone())
+        }
+        .FileRejected(tr) => {
+            let prev = remove_offer(mut s, tr.transfer_id.clone())
+            s.clear_busy(tr.transfer_id.clone())
+            let rej = tr.clone()
+            merge_offer_fallback(mut rej, prev)
+            rej.status = .Rejected
+            upsert_transfer(mut s, rej)
+        }
+        .FileDeclined { transfer_id, remote_agent_id, filename, total_size } => {
+            let prev = remove_offer(mut s, transfer_id.clone())
+            s.clear_busy(transfer_id.clone())
+            let dec = FileTransfer {
+                transfer_id
+                direction: .Receiving
+                remote_agent_id
+                filename
+                status: .Declined
+                bytes_transferred: 0u64
+                total_size
+                error: ""
+                stored_name: ""
+            }
+            merge_offer_fallback(mut dec, prev)
+            upsert_transfer(mut s, dec)
+        }
+        .FileFailed(tr) => {
+            let prev = remove_offer(mut s, tr.transfer_id.clone())
+            s.clear_busy(tr.transfer_id.clone())
+            let failed = tr.clone()
+            merge_offer_fallback(mut failed, prev)
+            failed.status = .Failed
+            upsert_transfer(mut s, failed)
+        }
+    }
+}
+
+/// Applies a background `FileReading` message into `FilesState`.
+pub fn FilesState.apply_reading(mut s: FilesState, move reading: FileReading) {
+    match move reading {
+        .Event(ev) => {
+            s.apply_event(ev)
+        }
+        .Resync { offers, transfers, received, transfers_dir } => {
+            s.offers = move offers
+            s.transfers = move transfers
+            let rec = move received
+            enrich_received_senders(mut rec, s.transfers.clone())
+            s.received = move rec
+            if !transfers_dir.is_empty() {
+                s.transfers_dir = move transfers_dir
+            }
+            // Clear busy_ids on full resync so a dropped ActionDone can never leave a row stuck.
+            s.busy_ids = []
+        }
+        .ReceivedList { received, transfers_dir } => {
+            let rec = move received
+            enrich_received_senders(mut rec, s.transfers.clone())
+            s.received = move rec
+            if !transfers_dir.is_empty() {
+                s.transfers_dir = move transfers_dir
+            }
+        }
+        .Conn { state, note } => {
+            s.conn = state
+            s.status_note = clean_line_trimmed_to(note, 140u64)
+        }
+        .ActionDone { transfer_id, ok, note } => {
+            s.clear_busy(transfer_id.clone())
+            let cleaned = clean_line_trimmed_to(note, 140u64)
+            if ok {
+                let _ = remove_offer(mut s, transfer_id.clone())
+            } else {
+                let low = lower_ascii(cleaned)
+                if low.contains("not found") || low.contains("not_found") || low.contains("404") {
+                    let _ = remove_offer(mut s, transfer_id.clone())
+                }
+            }
+            if !cleaned.is_empty() {
+                s.status_note = cleaned
+            }
+        }
+    }
+}
+
+/// Interactive demo-mode offer decision without any network or filesystem access.
+pub fn FilesState.demo_decide_offer(mut s: FilesState, transfer_id: str, accept: bool) {
+    if !s.is_demo { return }
+    let offer = match remove_offer(mut s, transfer_id.clone()) {
+        .Some(o) => move o
+        .None => return
+    }
+    s.clear_busy(transfer_id)
+    if accept {
+        let initial_bytes = if offer.size >= 3u64 { offer.size / 3u64 } else { 0u64 }
+        upsert_transfer(mut s, FileTransfer {
+            transfer_id: offer.transfer_id.clone()
+            direction: .Receiving
+            remote_agent_id: offer.sender.clone()
+            filename: offer.filename.clone()
+            status: .InProgress
+            bytes_transferred: initial_bytes
+            total_size: offer.size
+            error: ""
+            stored_name: ""
+        })
+        s.status_note = "Demo: accepted ${offer.filename} (no network)"
+    } else {
+        let st = match offer.kind {
+            .Stranger => TransferStatus.Declined
+            .Trusted => TransferStatus.Rejected
+        }
+        upsert_transfer(mut s, FileTransfer {
+            transfer_id: offer.transfer_id.clone()
+            direction: .Receiving
+            remote_agent_id: offer.sender.clone()
+            filename: offer.filename.clone()
+            status: st
+            bytes_transferred: 0u64
+            total_size: offer.size
+            error: ""
+            stored_name: ""
+        })
+        s.status_note = "Demo: declined ${offer.filename} (no network)"
+    }
+}
+
+// ── Push-only WebSocket event loop ──────────────────────────────────────────
+
+priv fn reconnect_backoff_ms(attempt: u64) -> u64 {
+    match attempt {
+        0u64 => 500u64
+        1u64 => 1000u64
+        2u64 => 2000u64
+        3u64 => 4000u64
+        _ => 5000u64
+    }
+}
+
+priv fn sleep_cancelable_ms(ms: u64) -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.millis(ms.to_i64()))?
+        true
+    } catch {
+        std.tasks.Cancelled {} => false
+    }
+}
+
+/// Strictly push-based background file-event stream over `GET /ws` via `calls.line.news(ep)`.
+/// - Zero HTTP polling.
+/// - Opens the WebSocket FIRST, then calls `resync_once` ONCE on connect/reconnect (and on broadcast `"resync"`,
+///   subject to a 2s cooldown).
+/// - Refreshes local `list_received_files` after `file:complete` (local FS only, zero HTTP).
+/// - Backs off (`500ms`, `1s`, `2s`, `4s`, `5s` cap; reset only after `>= 10s` healthy connection following
+///   successful resync) and exits immediately on `std.tasks.Cancelled`.
+pub fn run_files_ws_loop(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    transfers_dir: str,
+    out: std.sync.Channel<FileReading>,
+    demo_env: bool,
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    if demo_env { return }
+    let ep = match ep_opt {
+        .Some(e) => e
+        .None => {
+            if !transfers_dir.is_empty() {
+                let rec = list_received_files(transfers_dir.clone())
+                let _ = out.try_send(.ReceivedList {
+                    received: move rec
+                    transfers_dir: transfers_dir.clone()
+                })
+            }
+            let _ = out.try_send(.Conn { state: .Offline, note: "No local x0xd api-token found" })
+            return
+        }
+    }
+
+    let attempt: u64 = 0u64
+    let ever_connected = false
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let _ = out.try_send(.Conn {
+            state: if ever_connected { .Reconnecting } else { .Connecting }
+            note: if ever_connected { "Reconnecting to x0xd file stream…" } else { "Connecting to x0xd file stream…" }
+        })
+
+        // Open WebSocket FIRST before any HTTP resync so no in-flight file events are missed.
+        let line = match try calls.line.news(ep) {
+            .Ok(l) => move l
+            .Err(_) => {
+                let _ = out.try_send(.Conn {
+                    state: if ever_connected { .Reconnecting } else { .Offline }
+                    note: if ever_connected { "x0xd stream offline — retrying…" } else { "x0xd offline" }
+                })
+                let wait_ms = reconnect_backoff_ms(attempt)
+                if attempt < 4u64 { attempt += 1u64 }
+                if !sleep_cancelable_ms(wait_ms) { return }
+                continue
+            }
+        }
+
+        ever_connected = true
+        let _ = out.try_send(.Conn { state: .Live, note: "Live · file events" })
+
+        // Single resync right after socket open; record healthy start time only after resync succeeds.
+        let initial_resync_ok = false
+        let connected_at_ns: u64 = 0u64
+        let last_resync_ns: u64 = 0u64
+        match resync_once(ep, transfers_dir.clone()) {
+            .Ok((offers, transfers, received)) => {
+                connected_at_ns = std.sys.Clock.now()
+                last_resync_ns = connected_at_ns
+                initial_resync_ok = true
+                let _ = out.try_send(.Resync {
+                    offers: move offers
+                    transfers: move transfers
+                    received: move received
+                    transfers_dir: transfers_dir.clone()
+                })
+            }
+            .Err(why) => {
+                last_resync_ns = std.sys.Clock.now()
+                let _ = out.try_send(.Conn { state: .Live, note: "Resync failed: $why" })
+            }
+        }
+
+        let closed_clean = false
+        loop {
+            if std.tasks.scope_cancelled() {
+                line.close()
+                return
+            }
+            let until = std.sys.Clock.now() + 250_000_000u64
+            match line.next(until) {
+                .Text(text) => {
+                    if parse_ws_frame(text, transfers_dir.clone()) is .Some(ev) {
+                        match ev.clone() {
+                            .ResyncNeeded => {
+                                let now_ns = std.sys.Clock.now()
+                                let cooldown_ok = last_resync_ns == 0u64
+                                    || (now_ns >= last_resync_ns && (now_ns - last_resync_ns) >= RESYNC_COOLDOWN_NS)
+                                if cooldown_ok {
+                                    last_resync_ns = now_ns
+                                    let _ = out.try_send(.Event(.ResyncNeeded))
+                                    match resync_once(ep, transfers_dir.clone()) {
+                                        .Ok((offers, transfers, received)) => {
+                                            if !initial_resync_ok {
+                                                initial_resync_ok = true
+                                                connected_at_ns = std.sys.Clock.now()
+                                            }
+                                            let _ = out.try_send(.Resync {
+                                                offers: move offers
+                                                transfers: move transfers
+                                                received: move received
+                                                transfers_dir: transfers_dir.clone()
+                                            })
+                                            let _ = out.try_send(.Conn { state: .Live, note: "Live · file events" })
+                                        }
+                                        .Err(why) => {
+                                            let _ = out.try_send(.Conn { state: .Live, note: "Resync failed: $why" })
+                                        }
+                                    }
+                                }
+                            }
+                            .FileComplete { .. } => {
+                                let _ = out.try_send(.Event(move ev))
+                                // Local FS refresh only — zero HTTP calls.
+                                let rec = list_received_files(transfers_dir.clone())
+                                let _ = out.try_send(.ReceivedList {
+                                    received: move rec
+                                    transfers_dir: transfers_dir.clone()
+                                })
+                            }
+                            _ => {
+                                let _ = out.try_send(.Event(move ev))
+                            }
+                        }
+                    }
+                }
+                .Frame(_) => {}
+                .Nothing => {
+                    if !sleep_cancelable_ms(0u64) {
+                        line.close()
+                        return
+                    }
+                }
+                .Closed(code) => {
+                    closed_clean = code == 1000u16
+                    break
+                }
+            }
+        }
+        line.close()
+
+        let now_ns = std.sys.Clock.now()
+        if initial_resync_ok
+            && now_ns >= connected_at_ns
+            && (now_ns - connected_at_ns) >= HEALTHY_CONN_RESET_NS
+        {
+            attempt = 0u64
+        }
+        let _ = out.try_send(.Conn {
+            state: .Reconnecting
+            note: if closed_clean { "Stream closed — reconnecting…" } else { "Connection lost — reconnecting…" }
+        })
+        let wait_ms = reconnect_backoff_ms(attempt)
+        if attempt < 4u64 { attempt += 1u64 }
+        if !sleep_cancelable_ms(wait_ms) { return }
+    }
+}
