@@ -51,18 +51,130 @@ pub fn probe_capabilities(ep: x0x_base.daemon.Endpoint) -> MediaState needs { ht
     let vid_hw = picture_box.can()
     let cam = if vid_hw { picture_box.here(.Camera) } else { false }
     let scr = if vid_hw { picture_box.here(.Screen) } else { false }
-    let list_count: u64 = match try calls.wire.list(ep) {
-        .Ok(cs) => cs.len()
-        .Err(_) => 0
+    let (phase, cid, pid, list_count) = match try calls.wire.list(ep) {
+        .Ok(cs) => {
+            let found_phase = CallPhase.Idle
+            let found_id = ""
+            let found_peer = ""
+            for c in cs {
+                match c.stage {
+                    .Accepted => {
+                        found_phase = .Active
+                        found_id = c.id.clone()
+                        found_peer = c.agent.clone()
+                        break
+                    }
+                    .Ringing => {
+                        if found_phase == .Idle {
+                            found_phase = if c.incoming { .Incoming } else { .Outgoing }
+                            found_id = c.id.clone()
+                            found_peer = c.agent.clone()
+                        }
+                    }
+                    .Ended(_) => {}
+                }
+            }
+            (found_phase, found_id, found_peer, cs.len())
+        }
+        .Err(_) => (CallPhase.Idle, "", "", 0u64)
     }
+    let lv = if phase == .Active && v_hw { voice_box.levels() } else { voice_box.Levels { mine: 0.0, theirs: 0.0 } }
     MediaState {
         voice_hw: v_hw
         video_hw: vid_hw
         camera_here: cam
         screen_here: scr
         daemon_sound: sound_ok
+        phase: phase
+        active_call_id: cid
+        active_peer_id: pid
+        mic_level: lv.mine
+        peer_level: lv.theirs
         calls_count: list_count
     }
+}
+
+/// Pumps live Opus audio frames between `voice_box` and `x0xd`'s `/calls/:id/media?type=audio` WebSocket
+/// until cancelled or the remote side hangs up.
+pub fn run_audio_bridge(
+    ep: x0x_base.daemon.Endpoint,
+    call_id: str,
+    muted_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+) -> str needs { http.Client, voice_box.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if !x0x_base.dm.is_32_lower_hex(call_id.clone()) { return "invalid call_id" }
+    let line = match try calls.line.sound(ep, call_id) {
+        .Ok(l) => move l
+        .Err(no) => return calls.words.no(no, "peer")
+    }
+    let jitter = calls.jitter.Jitter.new()
+    let seq: u32 = 0
+    let waits_ms: u64 = 0
+    let last_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000u64
+    let end_note = ""
+    loop {
+        if std.tasks.scope_cancelled() || stop_flag.with_mutex({ s => s }) { break }
+        let until = std.sys.Clock.now() + 8_000_000u64
+        let closed = false
+        loop {
+            match line.next(until) {
+                .Frame(raw) => {
+                    if calls.frame.decode(raw) is .Some(f) {
+                        let now_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000u64
+                        if !f.waits { jitter.put(move f, now_ms) }
+                    }
+                }
+                .Closed(code) => {
+                    end_note = if code == 1000u16 { "Call ended" } else { "Audio closed ($code)" }
+                    closed = true
+                    break
+                }
+                .Nothing => break
+                .Text(_) => {}
+            }
+            if std.sys.Clock.now() >= until { break }
+        }
+        if closed { break }
+
+        // Pull from jitter buffer into speaker until ~40ms queued.
+        let now_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000u64
+        let elapsed = if now_ms >= last_ms { now_ms - last_ms } else { 0 }
+        waits_ms = if waits_ms >= elapsed { waits_ms - elapsed } else { 0 }
+        last_ms = now_ms
+        let quiet = voice_box.levels().theirs < 0.05
+        for _ in 0..4 {
+            if waits_ms >= 40 { break }
+            waits_ms = match jitter.pull(now_ms, quiet) {
+                .Packet(f) => if f.muted { voice_box.silence() } else { voice_box.give(f.opus) }
+                .Lost => voice_box.lost()
+                .Silence => voice_box.silence()
+            }.to_u64()
+        }
+
+        // Pull captured Opus packet from microphone and transmit.
+        let is_muted = muted_flag.with_mutex({ m => m })
+        match voice_box.take() {
+            .Packet(opus) => {
+                let frame = calls.frame.Frame { seq: seq, at_ms: seq.to_u64() * 20, muted: is_muted, waits: false, opus: move opus }
+                seq = seq.wrapping_add(1)
+                if calls.frame.encode(frame) is .Some(raw) {
+                    if !line.send(raw, std.sys.Clock.now() + 80_000_000u64) {
+                        end_note = "Audio link interrupted"
+                        break
+                    }
+                }
+            }
+            .NotYet => {}
+            .Closed => {
+                let w = voice_box.why()
+                end_note = if w.is_empty() { "Audio closed" } else { w }
+                break
+            }
+        }
+        if (try std.tasks.sleep(std.time.millis(5))).is_err() { break }
+    }
+    line.close()
+    end_note
 }
 
 pub fn start_call(ep: x0x_base.daemon.Endpoint, peer_id: str, with_video: bool) -> Result<str, str> needs { http.Client, voice_box.Native, picture_box.Native } {

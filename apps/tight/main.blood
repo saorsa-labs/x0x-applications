@@ -165,6 +165,9 @@ priv fn execute_action(
     ep_opt: Option<x0x_base.daemon.Endpoint>,
     move act: x0x_tight.view.PendingAction,
     feed: std.sync.Channel<Reading>,
+    muted_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    audio_cmd: std.sync.Channel<str>,
 ) needs { http.Client, voice_box.Native, picture_box.Native } {
     let ep = match ep_opt {
         .Some(e) => e
@@ -290,6 +293,8 @@ priv fn execute_action(
         .StartCall { peer_id, with_video } => {
             match x0x_tight.media.start_call(ep, peer_id, with_video) {
                 .Ok(cid) => {
+                    stop_flag.with_mutex({ mut s => s = false })
+                    let _ = audio_cmd.try_send(cid.clone())
                     let _ = feed.try_send(.CallStarted { call_id: cid })
                     let _ = feed.try_send(.SendDone { ok: true, note: if with_video { "Video call started" } else { "Voice call started" }, refresh_group: .None })
                 }
@@ -297,8 +302,12 @@ priv fn execute_action(
             }
         }
         .AcceptCall { call_id, with_video } => {
-            match x0x_tight.media.accept_call(ep, call_id, with_video) {
-                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Call connected", refresh_group: .None }) }
+            match x0x_tight.media.accept_call(ep, call_id.clone(), with_video) {
+                .Ok(_) => {
+                    stop_flag.with_mutex({ mut s => s = false })
+                    let _ = audio_cmd.try_send(call_id)
+                    let _ = feed.try_send(.SendDone { ok: true, note: "Call connected", refresh_group: .None })
+                }
                 .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
             }
         }
@@ -309,12 +318,15 @@ priv fn execute_action(
             }
         }
         .HangUpCall { call_id } => {
+            stop_flag.with_mutex({ mut s => s = true })
+            let _ = audio_cmd.try_send("")
             match x0x_tight.media.hang_up(ep, call_id) {
                 .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Call ended", refresh_group: .None }) }
                 .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
             }
         }
         .SetMuted(on) => {
+            muted_flag.with_mutex({ mut m => m = on })
             x0x_tight.media.set_muted(on)
         }
         .SetCamera(on) => {
@@ -332,15 +344,41 @@ priv fn action_worker(
     ep_opt: Option<x0x_base.daemon.Endpoint>,
     actions: std.sync.Channel<x0x_tight.view.PendingAction>,
     feed: std.sync.Channel<Reading>,
+    muted_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    audio_cmd: std.sync.Channel<str>,
     demo_env: bool,
 ) needs { http.Client, voice_box.Native, picture_box.Native, std.tasks.Tasks } {
     if demo_env { return }
     loop {
         while actions.try_recv() is .Ok(act) {
-            execute_action(ep_opt.clone(), move act, feed)
+            execute_action(ep_opt.clone(), move act, feed, muted_flag, stop_flag, audio_cmd)
         }
         let done = try { std.tasks.sleep(std.time.millis(120))?; false } catch { std.tasks.Cancelled {} => true }
         if done { return }
+    }
+}
+
+priv fn audio_worker(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    audio_cmd: std.sync.Channel<str>,
+    muted_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    feed: std.sync.Channel<Reading>,
+    demo_env: bool,
+) needs { http.Client, voice_box.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if demo_env { return }
+    loop {
+        let done = try { std.tasks.sleep(std.time.millis(120))?; false } catch { std.tasks.Cancelled {} => true }
+        if done { return }
+        if audio_cmd.try_recv() is .Ok(cid) && !cid.is_empty() {
+            if ep_opt.clone() is .Some(ep) {
+                let note = x0x_tight.media.run_audio_bridge(ep, cid, muted_flag, stop_flag)
+                if !note.is_empty() {
+                    let _ = feed.try_send(.SendDone { ok: false, note: note, refresh_group: .None })
+                }
+            }
+        }
     }
 }
 
@@ -382,9 +420,16 @@ pub fn main() -> u8 needs { std.sys.Host } {
         defer std.sync.Channel.release(move sent)
         let actions = std.sync.Channel.new<x0x_tight.view.PendingAction>(32)
         defer std.sync.Channel.release(move actions)
+        let audio_cmd = std.sync.Channel.new<str>(8)
+        defer std.sync.Channel.release(move audio_cmd)
+        let muted_flag = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move muted_flag)
+        let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move stop_flag)
         scope {
             let reader = fork { watch(ep_opt.clone(), feed, sent, demo_env) }
-            let worker = fork { action_worker(ep_opt.clone(), actions, feed, demo_env) }
+            let worker = fork { action_worker(ep_opt.clone(), actions, feed, muted_flag, stop_flag, audio_cmd, demo_env) }
+            let audio = fork { audio_worker(ep_opt.clone(), audio_cmd, muted_flag, stop_flag, feed, demo_env) }
             let r = ui.app.Runner.open<ui.app.Main, x0x_tight.view.Msg>()
             defer r.close()
             let s = if demo_env { x0x_tight.view.State.starter() } else { x0x_tight.view.State.live() }
@@ -461,6 +506,16 @@ pub fn main() -> u8 needs { std.sys.Host } {
                                     s.ws.media.screen_here = ms.screen_here
                                     s.ws.media.daemon_sound = ms.daemon_sound
                                     s.ws.media.calls_count = ms.calls_count
+                                    s.ws.media.mic_level = ms.mic_level
+                                    s.ws.media.peer_level = ms.peer_level
+                                    if ms.phase != .Idle {
+                                        s.ws.media.phase = ms.phase
+                                        s.ws.media.active_call_id = ms.active_call_id.clone()
+                                        s.ws.media.active_peer_id = ms.active_peer_id.clone()
+                                    } else if s.ws.media.phase == .Incoming {
+                                        s.ws.media.phase = .Idle
+                                        s.ws.media.active_call_id = ""
+                                    }
                                     if ms.calls_count > s.ws.calls_count { s.ws.calls_count = ms.calls_count }
                                 }
                                 .CallStarted { call_id } => {
@@ -546,7 +601,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     let _ = feed.try_send(move res)
                 }
             }
+            stop_flag.with_mutex({ mut s => s = true })
             x0x_tight.media.close_all_media()
+            std.tasks.Task.cancel(move audio)
             std.tasks.Task.cancel(move worker)
             std.tasks.Task.cancel(move reader)
         }
