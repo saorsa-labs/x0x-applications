@@ -1,15 +1,22 @@
 /// Live push-driven x0x file transfer model, wire codecs, path guards, and WebSocket stream for Tight.
 ///
 /// Security & architecture invariants:
-/// - Strictly push-driven via `calls.line.news(ep)` (`GET /ws`): ZERO HTTP polling.
+/// - Strictly push-driven via `calls.line.news(ep)` (`GET /ws`): ZERO HTTP polling of file endpoints.
 /// - Socket opens FIRST, then `resync_once` runs ONCE on connect/reconnect (and on broadcast `"resync"`).
+/// - If `x0xd` is not yet running at startup, `run_files_ws_loop` retries daemon discovery with backoff
+///   (still zero HTTP polling of file endpoints).
 /// - `FilesState.apply_event` is 100% pure: NEVER auto-opens received files or touches network/FS.
 /// - Every `transfer_id` is validated as a canonical 36-char UUID and normalized to lowercase before
 ///   building any daemon path or storing in state.
 /// - Every received file path is double-guarded with `is_safe_single_filename`, `lstat` (rejecting
-///   symlinks/dirs/specials), `resolve`, parent equality, and `std.path.is_under_in`.
+///   symlinks/dirs/specials), `resolve`, flavor-aware parent equality, and `std.path.is_under_in`.
+/// - Windows paths are normalized (stripping drive `\\?\` and mapping `\\?\UNC\` to `\\`) before
+///   comparing or launching OS handlers; raw verbatim/device paths are refused.
 /// - Opening/revealing files always delegates to qualified OS handlers via `spawn_detached` (never
 ///   executes the file directly) and is refused in demo mode.
+/// - `Open` refuses dangerous executable/script extensions on all OSes (case-insensitive, trailing
+///   spaces/dots trimmed, double extensions checked) and executable magic bytes (`MZ`, `ELF`,
+///   Mach-O / universal fat, `#!`, `.lnk`), directing users to Show in Finder/Explorer/Files.
 namespace x0x_tight.files
 
 // ── Public domain types ─────────────────────────────────────────────────────
@@ -85,7 +92,7 @@ pub enum FileReading {
         received: Vec<ReceivedFile>
         transfers_dir: str
     }
-    Conn { state: FilesConnState, note: str }
+    Conn { state: FilesConnState, note: str, is_error: bool = false }
     ActionDone { transfer_id: str, ok: bool, note: str }
 }
 
@@ -97,6 +104,7 @@ pub struct FilesState {
     pub conn: FilesConnState = .Connecting
     pub is_demo: bool = false
     pub status_note: str = ""
+    pub status_is_error: bool = false
     pub transfers_dir: str = ""
     pub busy_ids: Vec<str> = []
 }
@@ -186,9 +194,22 @@ priv fn flavor_for_os(os: std.os.Os) -> std.path.PathFlavor {
     }
 }
 
+priv fn is_display_space(c: u32) -> bool {
+    c == 0x20u32
+        || c == 0x00A0u32
+        || c == 0x1680u32
+        || (c >= 0x2000u32 && c <= 0x200Au32)
+        || c == 0x202Fu32
+        || c == 0x205Fu32
+        || c == 0x3000u32
+}
+
 priv fn is_valid_guarded_os_path(os: std.os.Os, p: str) -> bool {
     if p.is_empty() || p.trim().is_empty() { return false }
     if p.byte(0) == 45u8 { return false }
+    if os == .Windows && (p.starts_with("\\\\?\\") || p.starts_with("\\\\.\\")) {
+        return false
+    }
     for i in 0..p.len() {
         let b = p.byte(i)
         if b < 32u8 || b == 127u8 { return false }
@@ -214,15 +235,63 @@ priv fn is_windows_reserved_device_name(name: str) -> bool {
     }
 }
 
-priv fn normalize_dir_for_compare(flavor: std.path.PathFlavor, dir: str) -> str {
-    let work = dir.clone()
-    if flavor == .Windows && work.starts_with("\\\\?\\") {
-        work = str_slice_bytes(work, 4u64, work.len())
+/// Normalizes a Windows host path for comparison and OS handler invocation:
+/// - Strips `\\?\` from verbatim drive paths (`\\?\C:\...` -> `C:\...`).
+/// - Maps verbatim UNC paths (`\\?\UNC\server\share...` -> `\\server\share...`).
+/// - Leaves other verbatim device/volume paths intact (`\\?\Volume{...}`).
+/// - Converts `/` to `\` for non-verbatim paths and trims trailing separators while preserving roots.
+pub fn normalize_windows_host_path(path: str) -> str {
+    let out = if path.starts_with("\\\\?\\") {
+        if path.len() >= 7u64
+            && is_ascii_alpha(path.byte(4))
+            && path.byte(5) == 58u8
+            && path.byte(6) == 92u8
+        {
+            str_slice_bytes(path, 4u64, path.len())
+        } else if path.len() > 8u64
+            && starts_with_ascii_ci(path, "\\\\?\\UNC\\")
+            && path.byte(8) != 92u8
+            && path.byte(8) != 47u8
+            && path.byte(8) != 46u8
+            && path.byte(8) != 63u8
+        {
+            "\\\\${str_slice_bytes(path, 8u64, path.len())}"
+        } else {
+            path.clone()
+        }
+    } else {
+        path.clone()
     }
-    let norm = std.path.trim_dir_in(flavor, std.path.normalize_in(flavor, work))
+    if !out.starts_with("\\\\?\\") {
+        out = out.replace("/", "\\")
+    }
+    std.path.trim_dir_in(.Windows, out)
+}
+
+/// Normalizes a path for flavor-aware equality/confinement comparisons:
+/// - On `.Windows`: strips drive/UNC `\\?\`, normalizes non-verbatim paths, trims trailing separators,
+///   and lowercases ASCII.
+/// - On `.Posix`: normalizes, trims trailing separators, and aliases `/private/var` -> `/var` and
+///   `/private/tmp` -> `/tmp` for macOS temp/data directories.
+pub fn normalize_path_for_compare(flavor: std.path.PathFlavor, path: str) -> str {
     match flavor {
-        .Windows => lower_ascii(norm)
+        .Windows => {
+            let host = normalize_windows_host_path(path)
+            let norm = if host.starts_with("\\\\?\\") {
+                std.path.trim_dir_in(.Windows, host)
+            } else {
+                std.path.trim_dir_in(.Windows, std.path.normalize_in(.Windows, host))
+            }
+            // Unify UNC share roots (`\\srv\share\` -> `\\srv\share`) while preserving drive roots (`C:\`).
+            if norm.starts_with("\\\\") && !norm.starts_with("\\\\?\\") {
+                while norm.len() > 2u64 && norm.ends_with("\\") {
+                    norm = str_slice_bytes(norm, 0u64, norm.len() - 1u64)
+                }
+            }
+            lower_ascii(norm)
+        }
         .Posix => {
+            let norm = std.path.trim_dir_in(.Posix, std.path.normalize_in(.Posix, path))
             if norm == "/private/var" {
                 "/var"
             } else if norm.starts_with("/private/var/") {
@@ -236,6 +305,153 @@ priv fn normalize_dir_for_compare(flavor: std.path.PathFlavor, dir: str) -> str 
             }
         }
     }
+}
+
+priv fn has_dot_path_component(raw_path: str) -> bool {
+    let n = raw_path.len()
+    let seg_start: u64 = 0u64
+    for i in 0..=n {
+        if i == n || raw_path.byte(i) == 47u8 || raw_path.byte(i) == 92u8 {
+            let seg_len = i - seg_start
+            if seg_len == 1u64 && raw_path.byte(seg_start) == 46u8 {
+                return true
+            }
+            if seg_len == 2u64
+                && raw_path.byte(seg_start) == 46u8
+                && raw_path.byte(seg_start + 1u64) == 46u8
+            {
+                return true
+            }
+            seg_start = i + 1u64
+        }
+    }
+    false
+}
+
+/// Returns true iff `child_path` is a direct child of `dir_path` under `flavor` (after normalizing
+/// Windows verbatim prefixes / case and macOS `/private` aliases), rejecting equal paths, traversal
+/// segments, and deeper nesting.
+pub fn is_direct_child_in(flavor: std.path.PathFlavor, child_path: str, dir_path: str) -> bool {
+    let c = if flavor == .Windows { normalize_windows_host_path(child_path) } else { child_path.clone() }
+    let d = if flavor == .Windows { normalize_windows_host_path(dir_path) } else { dir_path.clone() }
+    if c.is_empty() || d.is_empty() { return false }
+    if has_dot_path_component(c) { return false }
+    let c_cmp = normalize_path_for_compare(flavor, c.clone())
+    let d_cmp = normalize_path_for_compare(flavor, d.clone())
+    if c_cmp == d_cmp { return false }
+    let parent = match try std.path.parent_in(flavor, c.clone()) {
+        .Ok(p) if !p.is_empty() => p
+        _ => return false
+    }
+    if normalize_path_for_compare(flavor, parent) != d_cmp {
+        return false
+    }
+    std.path.is_under_in(flavor, c_cmp, d_cmp)
+}
+
+priv fn is_forbidden_win_root_byte(b: u8) -> bool {
+    b < 0x20u8
+        || b == 0x7Fu8
+        || b == 58u8   // ':'
+        || b == 47u8   // '/'
+        || b == 34u8   // '"'
+        || b == 39u8   // '\''
+        || b == 60u8   // '<'
+        || b == 62u8   // '>'
+        || b == 124u8  // '|'
+        || b == 63u8   // '?'
+        || b == 42u8   // '*'
+        || b == 59u8   // ';'
+        || b == 38u8   // '&'
+        || b == 37u8   // '%'
+        || b == 33u8   // '!'
+        || b == 94u8   // '^'
+        || b == 96u8   // '`'
+}
+
+/// Validates that `raw` is a safe drive-rooted Windows directory path such as `C:\Windows`
+/// (accepting a single optional trailing backslash, rejecting UNC/device/relative paths,
+/// NTFS ADS, `.`/`..`/empty segments, trailing dots/spaces, controls, and shell metacharacters).
+priv fn sanitize_windows_system_root(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.trim() != raw {
+        return .None
+    }
+    let cleaned = if raw.len() > 3u64 && raw.byte(raw.len() - 1u64) == 92u8 {
+        str_slice_bytes(raw, 0u64, raw.len() - 1u64)
+    } else {
+        raw.clone()
+    }
+    let n = cleaned.len()
+    if n < 4u64 { return .None }
+    if !is_ascii_alpha(cleaned.byte(0u64))
+        || cleaned.byte(1u64) != 58u8
+        || cleaned.byte(2u64) != 92u8
+    {
+        return .None
+    }
+    let last = cleaned.byte(n - 1u64)
+    if last == 92u8 || last == 46u8 || last == 32u8 {
+        return .None
+    }
+    if has_forbidden_chars(cleaned) { return .None }
+    for i in 3u64..n {
+        if is_forbidden_win_root_byte(cleaned.byte(i)) {
+            return .None
+        }
+    }
+    let seg_start: u64 = 3u64
+    for i in 3u64..=n {
+        if i == n || cleaned.byte(i) == 92u8 {
+            let seg_len = i - seg_start
+            if seg_len == 0u64 { return .None }
+            if seg_len == 1u64 && cleaned.byte(seg_start) == 46u8 { return .None }
+            if seg_len == 2u64
+                && cleaned.byte(seg_start) == 46u8
+                && cleaned.byte(seg_start + 1u64) == 46u8
+            {
+                return .None
+            }
+            let seg_last = cleaned.byte(i - 1u64)
+            if seg_last == 46u8 || seg_last == 32u8 { return .None }
+            seg_start = i + 1u64
+        }
+    }
+    .Some(move cleaned)
+}
+
+/// Resolves a safe Windows system root directory from `SystemRoot` / `WINDIR`, falling back to `C:\Windows`.
+pub fn windows_system_root_from(system_root: Option<str>, windir: Option<str>) -> str {
+    if system_root is .Some(sr) {
+        if sanitize_windows_system_root(sr) is .Some(root) {
+            return root
+        }
+    }
+    if windir is .Some(wd) {
+        if sanitize_windows_system_root(wd) is .Some(root) {
+            return root
+        }
+    }
+    "C:\\Windows"
+}
+
+/// Resolves the host Windows `%SystemRoot%` / `%WINDIR%` (or `"C:\\Windows"` on non-Windows).
+/// Call once on the main thread before spawning worker tasks (since `std.sys.Env` is non-shareable).
+pub fn host_windows_system_root() -> str needs { std.sys.Env } {
+    if std.os.target() != .Windows {
+        return "C:\\Windows"
+    }
+    let sr: Option<str> = .None
+    let wd: Option<str> = .None
+    for pair in std.sys.Env.vars() {
+        let (k, v) = pair
+        let lk = lower_ascii(k)
+        if lk == "systemroot" && !v.is_empty() {
+            sr = .Some(v.clone())
+        } else if lk == "windir" && !v.is_empty() {
+            wd = .Some(v.clone())
+        }
+    }
+    windows_system_root_from(sr, wd)
 }
 
 priv fn make_detached_cmd(program: str, args: Vec<str>) -> std.sys.Command {
@@ -282,31 +498,34 @@ pub fn is_valid_transfer_id(id: str) -> bool {
     true
 }
 
-/// Validates that `name` is a single safe basename:
-/// - Rejects empty/whitespace-only, >255 bytes, `.`, `..`, any `..`, leading `-`, trailing space/dot,
-///   `:` anywhere (NTFS ADS & Windows drive prefixes), `/` or `\`, NUL, ASCII/C1 controls, BiDi/BOM,
-///   Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`),
-///   and absolute paths.
-pub fn is_safe_single_filename(name: str) -> bool {
+/// Validates that `name` is a single safe basename for `os`:
+/// - Rejects empty/whitespace-only, >255 bytes, whole-component `.` or `..`, leading `-`, trailing
+///   space/dot, `/` or `\`, NUL, ASCII/C1 controls, BiDi/BOM, Windows reserved device names
+///   (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`), and absolute paths.
+/// - On `.Windows`, also rejects `:` anywhere (NTFS ADS & drive prefixes) and Windows prefixes.
+/// - Permits benign internal `..` inside a filename (e.g. `report..final.pdf`) and `:` on POSIX.
+pub fn is_safe_single_filename_for(os: std.os.Os, name: str) -> bool {
     if name.is_empty() || name.len() > 255u64 { return false }
     if name.trim().is_empty() { return false }
     if name == "." || name == ".." { return false }
-    if name.contains("..") { return false }
     if name.byte(0) == 45u8 { return false }
     let last_b = name.byte(name.len() - 1u64)
     if last_b == 32u8 || last_b == 46u8 { return false }
-    if name.len() >= 2u64 && is_ascii_alpha(name.byte(0)) && name.byte(1) == 58u8 {
-        return false
+    if os == .Windows {
+        if name.len() >= 2u64 && is_ascii_alpha(name.byte(0)) && name.byte(1) == 58u8 {
+            return false
+        }
+        if std.path.has_win_prefix(name) {
+            return false
+        }
     }
-    if std.path.has_win_prefix(name)
-        || std.path.is_abs_in(.Posix, name)
-        || std.path.is_abs_in(.Windows, name)
-    {
+    if std.path.is_abs_in(.Posix, name) || std.path.is_abs_in(.Windows, name) {
         return false
     }
     for i in 0..name.len() {
         let b = name.byte(i)
-        if b == 0u8 || b == 47u8 || b == 58u8 || b == 92u8 { return false }
+        if b == 0u8 || b == 47u8 || b == 92u8 { return false }
+        if os == .Windows && b == 58u8 { return false }
     }
     for c in name.chars() {
         if is_forbidden_scalar(c) { return false }
@@ -315,17 +534,393 @@ pub fn is_safe_single_filename(name: str) -> bool {
     true
 }
 
-/// Sanitizes an untrusted filename for single-line UI display.
-/// Strips ASCII/C1 controls and BiDi/BOM overrides, replaces `/` and `\` with `_`, trims, and caps to `max_len`.
-/// Returns `"(unnamed file)"` (capped to `max_len`) if the cleaned filename is empty and `max_len > 0`.
+/// Validates that `name` is a single safe basename for the host OS (`std.os.target()`).
+pub fn is_safe_single_filename(name: str) -> bool {
+    is_safe_single_filename_for(std.os.target(), name)
+}
+
+priv fn trim_dots_and_spaces(s: str) -> str {
+    let chars: Vec<u32> = []
+    for c in s.chars() {
+        if is_forbidden_scalar(c) { continue }
+        let cp: u32 = c
+        chars.push(cp)
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = chars.len()
+    while lo < hi && (chars[lo] == 0x2Eu32 || chars[lo] == 0x09u32 || is_display_space(chars[lo])) {
+        lo += 1u64
+    }
+    while hi > lo && (chars[hi - 1u64] == 0x2Eu32 || chars[hi - 1u64] == 0x09u32 || is_display_space(chars[hi - 1u64])) {
+        hi -= 1u64
+    }
+    let out = ""
+    for i in lo..hi {
+        std.text.push_scalar(mut out, chars[i])
+    }
+    out
+}
+
+/// Returns true iff `ext` (case-insensitive) is an executable, script, installer, shortcut,
+/// macro-enabled document, or OS handler payload that `Open` must refuse on all OSes.
+pub fn is_dangerous_open_extension(ext: str) -> bool {
+    let clean = lower_ascii(trim_dots_and_spaces(ext))
+    match clean {
+        "exe" | "bat" | "cmd" | "com" | "scr" | "pif"
+        | "msi" | "msix" | "msixbundle" | "appx" | "appxbundle" | "msp" | "mst"
+        | "lnk" | "js" | "jse" | "mjs" | "cjs"
+        | "vbs" | "vbe" | "wsf" | "wsh" | "hta"
+        | "ps1" | "ps1xml" | "ps2" | "ps2xml" | "psc1" | "psc2" | "psd1" | "psm1" | "pssc" | "cdxml"
+        | "msh" | "msh1" | "msh2" | "mshxml" | "msh1xml" | "msh2xml"
+        | "reg" | "cpl" | "inf" | "ins" | "isp" | "sct" | "wsc" | "xll" | "rdp" | "cer" | "crt"
+        | "jar" | "jnlp"
+        | "command" | "terminal" | "term" | "tool" | "app" | "pkg" | "mpkg" | "dmg"
+        | "sparseimage" | "sparsebundle" | "cdr" | "saver" | "plugin" | "qlgenerator"
+        | "desktop"
+        | "sh" | "bash" | "zsh" | "csh" | "tcsh" | "ksh" | "fish"
+        | "py" | "pyw" | "pyc" | "pyo" | "pl" | "pm" | "rb" | "php" | "lua"
+        | "scpt" | "scptd" | "applescript" | "workflow" | "action"
+        | "url" | "webloc" | "inetloc" | "fileloc"
+        | "library-ms" | "search-ms" | "searchconnector-ms" | "settingcontent-ms" | "appref-ms" | "website"
+        | "application" | "gadget" | "msc" | "job"
+        | "iso" | "img" | "vhd" | "vhdx"
+        | "apk" | "aab" | "ipa" | "appimage" | "deb" | "rpm"
+        | "run" | "bin" | "elf" | "dll" | "ocx" | "sys" | "drv"
+        | "chm" | "scf" | "shb" | "shs" | "vb" | "ws"
+        | "diagcab" | "mobileconfig" | "prefpane"
+        | "dylib" | "so" | "bundle" | "kext" | "service"
+        | "docm" | "dotm" | "xlsm" | "xltm" | "xlam" | "pptm" | "potm" | "ppam" | "ppsm" | "sldm" => true
+        _ => false
+    }
+}
+
+/// Returns true iff `name_or_path` has any dangerous executable/script extension (checking the
+/// basename after stripping invisible/control chars, trimming trailing spaces/dots, and inspecting
+/// every extension segment in double extensions case-insensitively).
+pub fn is_dangerous_open_filename(name_or_path: str) -> bool {
+    if name_or_path.is_empty() { return false }
+    let trimmed_end = name_or_path.len()
+    while trimmed_end > 0u64 {
+        let b = name_or_path.byte(trimmed_end - 1u64)
+        if b == 47u8 || b == 92u8 {
+            trimmed_end -= 1u64
+        } else {
+            break
+        }
+    }
+    if trimmed_end == 0u64 { return false }
+    let sep_pos: u64 = 0u64
+    let found_sep = false
+    for i in 0..trimmed_end {
+        let b = name_or_path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            sep_pos = i
+            found_sep = true
+        }
+    }
+    let base = if found_sep {
+        str_slice_bytes(name_or_path, sep_pos + 1u64, trimmed_end)
+    } else {
+        str_slice_bytes(name_or_path, 0u64, trimmed_end)
+    }
+    if base.is_empty() { return false }
+
+    // Strip forbidden scalars and trim trailing spaces (ASCII + Unicode) and trailing dots.
+    let chars: Vec<u32> = []
+    for c in base.chars() {
+        if is_forbidden_scalar(c) { continue }
+        let cp: u32 = c
+        chars.push(cp)
+    }
+    let end = chars.len()
+    while end > 0u64 {
+        let ch = chars[end - 1u64]
+        if ch == 0x2Eu32 || ch == 0x09u32 || is_display_space(ch) {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if end == 0u64 { return false }
+
+    let trimmed = ""
+    for i in 0..end {
+        std.text.push_scalar(mut trimmed, chars[i])
+    }
+    let parts = trimmed.split(".")
+    if parts.len() < 2u64 { return false }
+    for i in 1..parts.len() {
+        let seg = trim_dots_and_spaces(parts[i])
+        if seg.is_empty() { continue }
+        if is_dangerous_open_extension(seg) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff `header` begins with executable or shortcut magic bytes:
+/// - Windows PE/MZ (`MZ`)
+/// - Unix shebang (`#!` or UTF-8 BOM + `#!`)
+/// - ELF (`\x7FELF`)
+/// - Mach-O 32/64 BE/LE (`FEEDFACE`, `CEFAEDFE`, `FEEDFACF`, `CFFAEDFE`)
+/// - Mach-O Universal/Fat 32/64 BE/LE (`CAFEBABE`, `BEBAFECA`, `CAFEBABF`, `BFBAFECA`)
+/// - Windows Shell Link `.lnk` (20-byte header + CLSID_ShellLink)
+pub fn has_executable_magic(header: [u8]) -> bool {
+    let n = header.len()
+    if n >= 2u64 {
+        // MZ
+        if header[0] == 0x4Du8 && header[1] == 0x5Au8 { return true }
+        // #!
+        if header[0] == 0x23u8 && header[1] == 0x21u8 { return true }
+    }
+    if n >= 5u64 {
+        // UTF-8 BOM + #!
+        if header[0] == 0xEFu8
+            && header[1] == 0xBBu8
+            && header[2] == 0xBFu8
+            && header[3] == 0x23u8
+            && header[4] == 0x21u8
+        {
+            return true
+        }
+    }
+    if n >= 4u64 {
+        let b0 = header[0]
+        let b1 = header[1]
+        let b2 = header[2]
+        let b3 = header[3]
+        // ELF
+        if b0 == 0x7Fu8 && b1 == 0x45u8 && b2 == 0x4Cu8 && b3 == 0x46u8 { return true }
+        // Mach-O 32/64 BE/LE
+        if b0 == 0xFEu8 && b1 == 0xEDu8 && b2 == 0xFAu8 && (b3 == 0xCEu8 || b3 == 0xCFu8) { return true }
+        if (b0 == 0xCEu8 || b0 == 0xCFu8) && b1 == 0xFAu8 && b2 == 0xEDu8 && b3 == 0xFEu8 { return true }
+        // Mach-O Fat / Universal 32/64 BE/LE
+        if b0 == 0xCAu8 && b1 == 0xFEu8 && b2 == 0xBAu8 && (b3 == 0xBEu8 || b3 == 0xBFu8) { return true }
+        if (b0 == 0xBEu8 || b0 == 0xBFu8) && b1 == 0xBAu8 && b2 == 0xFEu8 && b3 == 0xCAu8 { return true }
+    }
+    if n >= 20u64 {
+        // Windows .lnk Shell Link (HeaderSize 0x4C + CLSID_ShellLink)
+        if header[0] == 0x4Cu8 && header[1] == 0x00u8 && header[2] == 0x00u8 && header[3] == 0x00u8
+            && header[4] == 0x01u8 && header[5] == 0x14u8 && header[6] == 0x02u8 && header[7] == 0x00u8
+            && header[8] == 0x00u8 && header[9] == 0x00u8 && header[10] == 0x00u8 && header[11] == 0x00u8
+            && header[12] == 0xC0u8 && header[13] == 0x00u8 && header[14] == 0x00u8 && header[15] == 0x00u8
+            && header[16] == 0x00u8 && header[17] == 0x00u8 && header[18] == 0x00u8 && header[19] == 0x46u8
+        {
+            return true
+        }
+    }
+    false
+}
+
+struct FileHeaderInspect {
+    bytes: Vec<u8>
+    posix_executable: bool
+}
+
+priv fn read_file_header(path: str, max_bytes: u64) -> Result<FileHeaderInspect, str> needs { std.sys.Fs } {
+    let fd = match try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) {
+        .Ok(f) => move f
+        .Err(_) => return .Err("cannot open received file for inspection")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let posix_exec = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.File {
+                return .Err("refusing non-regular file")
+            }
+            std.os.target() != .Windows && (st.mode & 0x0049u16) != 0u16
+        }
+        .Err(_) => return .Err("cannot inspect opened file")
+    }
+    let buf = std.bytes.Bytes.with_capacity(max_bytes)
+    let got: u64 = 0u64
+    while got < max_bytes {
+        let want = max_bytes - got
+        match try std.sys.Fs.read_at(fd, got, want, mut buf) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                got += n
+            }
+            .Err(_) => return .Err("cannot read file header")
+        }
+    }
+    .Ok(FileHeaderInspect {
+        bytes: std.bytes.Bytes.into_vec(move buf)
+        posix_executable: posix_exec
+    })
+}
+
+/// Clear user-facing status note when `Open` refuses a dangerous executable/script filename.
+pub fn refused_open_executable_note(os: std.os.Os) -> str {
+    let reveal = reveal_label_for_os(os)
+    "Refused to open executable or script file — use $reveal instead"
+}
+
+/// Clear user-facing status note when `Open` refuses a file whose content starts with executable magic.
+pub fn refused_open_magic_note(os: std.os.Os) -> str {
+    let reveal = reveal_label_for_os(os)
+    "Refused to open file with executable contents — use $reveal instead"
+}
+
+/// Sanitizes an untrusted filename for single-line UI display:
+/// - Replaces `/` and `\` with `_`, strips ASCII/C1 controls and BiDi/BOM overrides, collapses runs
+///   of ASCII/Unicode spaces into a single ASCII space, and trims surrounding spaces.
+/// - Middle-elides long names to at most `max_len` scalars while keeping the true final extension
+///   (and any trailing dots) visible so padded/spoofed extensions like `invoice.pdf     .exe` cannot hide.
+/// - Returns `"(unnamed file)"` (capped to `max_len`) if the cleaned filename is empty and `max_len > 0`.
 pub fn sanitize_filename_display(raw: str, max_len: u64) -> str {
     if max_len == 0u64 { return "" }
     let replaced = raw.replace("/", "_").replace("\\", "_")
-    let cleaned = clean_line_trimmed_to(replaced, max_len)
-    if cleaned.is_empty() {
-        x0x_tight.model.clean_line_to("(unnamed file)", max_len)
+    let chars: Vec<u32> = []
+    let prev_space = false
+    for c in replaced.chars() {
+        if is_forbidden_scalar(c) { continue }
+        if is_display_space(c) {
+            if !chars.is_empty() && !prev_space {
+                chars.push(0x20u32)
+                prev_space = true
+            }
+        } else {
+            let cp: u32 = c
+            chars.push(cp)
+            prev_space = false
+        }
+    }
+    if !chars.is_empty() && chars[chars.len() - 1u64] == 0x20u32 {
+        let _ = try chars.pop()
+    }
+    if chars.is_empty() {
+        let fb = "(unnamed file)"
+        let fb_chars: Vec<u32> = []
+        for c in fb.chars() {
+            let cp: u32 = c
+            fb_chars.push(cp)
+        }
+        if fb_chars.len() <= max_len { return fb }
+        if max_len == 1u64 { return "…" }
+        let out = ""
+        for i in 0..(max_len - 1u64) {
+            std.text.push_scalar(mut out, fb_chars[i])
+        }
+        out.push("…")
+        return out
+    }
+    let total = chars.len()
+    if total <= max_len {
+        let out = ""
+        for i in 0..total {
+            std.text.push_scalar(mut out, chars[i])
+        }
+        return out
+    }
+
+    // Locate the true final extension (scanning backwards past trailing spaces/dots).
+    let has_end = false
+    let end_idx: u64 = 0u64
+    let scan = total
+    while scan > 0u64 {
+        let idx = scan - 1u64
+        if chars[idx] != 0x20u32 && chars[idx] != 0x2Eu32 {
+            has_end = true
+            end_idx = idx
+            break
+        }
+        scan -= 1u64
+    }
+
+    let has_ext = false
+    let dot_idx: u64 = 0u64
+    if has_end && end_idx > 1u64 {
+        let k = end_idx
+        while k > 1u64 {
+            k -= 1u64
+            if chars[k] == 0x2Eu32 {
+                // `chars[end_idx]` is non-dot/non-space, so `k + 1 ..= end_idx` is guaranteed non-empty.
+                has_ext = true
+                dot_idx = k
+                break
+            }
+        }
+    }
+
+    if has_ext {
+        let tail_len = total - dot_idx
+        let ext_end = end_idx + 1u64
+        let ext_len = ext_end - dot_idx
+        if tail_len + 1u64 < max_len {
+            let head_len = max_len - 1u64 - tail_len
+            let out = ""
+            for i in 0..head_len {
+                std.text.push_scalar(mut out, chars[i])
+            }
+            out.push("…")
+            for i in dot_idx..total {
+                std.text.push_scalar(mut out, chars[i])
+            }
+            return out
+        } else if ext_end < total {
+            // Excessive trailing dots/spaces would otherwise crowd out the real extension;
+            // elide trailing padding while keeping `chars[dot_idx..ext_end]` visible.
+            if ext_end + 1u64 <= max_len {
+                let out = ""
+                for i in 0..ext_end {
+                    std.text.push_scalar(mut out, chars[i])
+                }
+                out.push("…")
+                return out
+            } else if ext_len + 2u64 < max_len {
+                let head_len = max_len - 2u64 - ext_len
+                let out = ""
+                for i in 0..head_len {
+                    std.text.push_scalar(mut out, chars[i])
+                }
+                out.push("…")
+                for i in dot_idx..ext_end {
+                    std.text.push_scalar(mut out, chars[i])
+                }
+                out.push("…")
+                return out
+            } else if ext_len + 2u64 == max_len {
+                let out = "…"
+                for i in dot_idx..ext_end {
+                    std.text.push_scalar(mut out, chars[i])
+                }
+                out.push("…")
+                return out
+            } else if max_len > 1u64 {
+                let keep = max_len - 1u64
+                let start = ext_end - keep
+                let out = "…"
+                for i in start..ext_end {
+                    std.text.push_scalar(mut out, chars[i])
+                }
+                return out
+            } else {
+                return "…"
+            }
+        } else if max_len > 1u64 {
+            let keep = max_len - 1u64
+            let start = total - keep
+            let out = "…"
+            for i in start..total {
+                std.text.push_scalar(mut out, chars[i])
+            }
+            return out
+        } else {
+            return "…"
+        }
+    }
+
+    if max_len > 1u64 {
+        let out = ""
+        for i in 0..(max_len - 1u64) {
+            std.text.push_scalar(mut out, chars[i])
+        }
+        out.push("…")
+        out
     } else {
-        cleaned
+        "…"
     }
 }
 
@@ -387,12 +982,13 @@ pub fn strip_transfer_prefix(stored_name: str) -> (str, str) {
 }
 
 /// Extracts and validates the single basename from a daemon-reported transfer path (`path` / `output_path`).
-/// Rejects NUL/control/BiDi/`..`, unsafe basenames, and—when `transfers_dir` is non-empty—REQUIRES
-/// a parent directory matching normalized `transfers_dir` (handling `\\?\` & case-insensitivity on
-/// Windows and `/private/var` <-> `/var`, `/private/tmp` <-> `/tmp` on POSIX/macOS).
+/// Rejects NUL/control/BiDi, `.`/`..` path components, unsafe basenames, and—when `transfers_dir` is
+/// non-empty—REQUIRES a parent directory matching normalized `transfers_dir` (handling `\\?\`,
+/// `\\?\UNC\`, and case-insensitivity on Windows and `/private/var` <-> `/var`, `/private/tmp` <-> `/tmp`
+/// on POSIX/macOS).
 pub fn extract_guarded_stored_name(raw_path: str, transfers_dir: str) -> Option<str> {
     if raw_path.is_empty() { return .None }
-    if raw_path.contains("..") { return .None }
+    if has_dot_path_component(raw_path) { return .None }
     if raw_path.ends_with("/") || raw_path.ends_with("\\") { return .None }
     if has_forbidden_chars(raw_path) { return .None }
 
@@ -412,15 +1008,16 @@ pub fn extract_guarded_stored_name(raw_path: str, transfers_dir: str) -> Option<
         .Ok(b) => b
         .Err(_) => return .None
     }
-    if !is_safe_single_filename(base) { return .None }
+    let check_os: std.os.Os = if flavor == .Windows { .Windows } else { .Linux }
+    if !is_safe_single_filename_for(check_os, base) { return .None }
 
     if !transfers_dir.is_empty() {
         let parent = match try std.path.parent_in(flavor, raw_path) {
             .Ok(p) if !p.is_empty() => p
             _ => return .None
         }
-        let norm_parent = normalize_dir_for_compare(flavor, parent)
-        let norm_dir = normalize_dir_for_compare(flavor, transfers_dir)
+        let norm_parent = normalize_path_for_compare(flavor, parent)
+        let norm_dir = normalize_path_for_compare(flavor, transfers_dir)
         if norm_parent != norm_dir {
             return .None
         }
@@ -434,11 +1031,12 @@ pub fn extract_guarded_stored_name(raw_path: str, transfers_dir: str) -> Option<
 pub fn default_transfers_dir() -> str needs { std.sys.Env } {
     let base = x0x_base.places.data_dir(std.os.target(), x0x_base.places.homes())
     if base.is_empty() { return "" }
-    std.path.join(base, "transfers")
+    std.path.join_in(std.path.host_flavor(), base, "transfers")
 }
 
 /// Fail-closed canonical path guard for a received file directly inside `transfers_dir`.
 /// Rejects invalid filenames, symlinks, directories, special files, and any path escaping `transfers_dir`.
+/// Returns a normalized host path (stripping drive/UNC `\\?\` on Windows).
 pub fn guard_received_path(transfers_dir: str, file_name: str) -> Result<str, str> needs { std.sys.Fs } {
     if transfers_dir.trim().is_empty() {
         return .Err("transfers directory is not configured")
@@ -446,10 +1044,12 @@ pub fn guard_received_path(transfers_dir: str, file_name: str) -> Result<str, st
     if !is_safe_single_filename(file_name) {
         return .Err("unsafe filename rejected")
     }
-    let canon_dir = match try std.sys.Fs.resolve(transfers_dir) {
+    let flavor = std.path.host_flavor()
+    let raw_dir = match try std.sys.Fs.resolve(transfers_dir) {
         .Ok(d) => d
         .Err(_) => return .Err("transfers directory does not exist")
     }
+    let canon_dir = if flavor == .Windows { normalize_windows_host_path(raw_dir) } else { raw_dir }
     match try std.sys.Fs.stat(canon_dir) {
         .Ok(st) => {
             if st.kind != std.sys.FileKind.Dir {
@@ -458,7 +1058,7 @@ pub fn guard_received_path(transfers_dir: str, file_name: str) -> Result<str, st
         }
         .Err(_) => return .Err("cannot inspect transfers directory")
     }
-    let candidate = std.path.join(canon_dir, file_name)
+    let candidate = std.path.join_in(flavor, canon_dir, file_name)
     match try std.sys.Fs.lstat(candidate) {
         .Ok(st) => {
             if st.kind != std.sys.FileKind.File {
@@ -467,15 +1067,12 @@ pub fn guard_received_path(transfers_dir: str, file_name: str) -> Result<str, st
         }
         .Err(_) => return .Err("received file not found")
     }
-    let canon_file = match try std.sys.Fs.resolve(candidate) {
+    let raw_file = match try std.sys.Fs.resolve(candidate) {
         .Ok(p) => p
         .Err(_) => return .Err("cannot resolve received file")
     }
-    let parent_ok = match try std.path.parent(canon_file) {
-        .Ok(p) => p == canon_dir
-        .Err(_) => false
-    }
-    if !parent_ok || !std.path.is_under_in(std.path.host_flavor(), canon_file, canon_dir) {
+    let canon_file = if flavor == .Windows { normalize_windows_host_path(raw_file) } else { raw_file }
+    if !is_direct_child_in(flavor, canon_file, canon_dir) {
         return .Err("resolved path escapes transfers directory")
     }
     match try std.sys.Fs.lstat(canon_file) {
@@ -493,10 +1090,12 @@ pub fn guard_received_path(transfers_dir: str, file_name: str) -> Result<str, st
 /// symlinks, directories, and unsafe names. Sorted newest first (`modified_ns` desc, `stored_name` asc).
 pub fn list_received_files(transfers_dir: str) -> Vec<ReceivedFile> needs { std.sys.Fs } {
     if transfers_dir.trim().is_empty() { return [] }
-    let canon_dir = match try std.sys.Fs.resolve(transfers_dir) {
+    let flavor = std.path.host_flavor()
+    let raw_dir = match try std.sys.Fs.resolve(transfers_dir) {
         .Ok(d) => d
         .Err(_) => return []
     }
+    let canon_dir = if flavor == .Windows { normalize_windows_host_path(raw_dir) } else { raw_dir }
     match try std.sys.Fs.stat(canon_dir) {
         .Ok(st) => if st.kind != std.sys.FileKind.Dir { return [] }
         .Err(_) => return []
@@ -565,66 +1164,143 @@ pub fn reveal_label_for_os(os: std.os.Os) -> str {
 }
 
 /// Builds the OS handler command to open a guarded received file (never executes the file directly).
-/// Self-defending: requires an absolute, non-`-`, control-free path for `os`.
-pub fn build_open_command(os: std.os.Os, guarded_file_path: str) -> Option<std.sys.Command> {
+/// Self-defending: normalizes Windows drive/UNC verbatim paths, refuses dangerous executable/script
+/// extensions on all OSes, requires a valid guarded absolute path, and uses a validated Windows
+/// `%SystemRoot%` (falling back to `C:\Windows`).
+pub fn build_open_command_with_root(
+    os: std.os.Os,
+    guarded_file_path: str,
+    win_system_root: str,
+) -> Option<std.sys.Command> {
     if os == .Wasm { return .None }
-    if !is_valid_guarded_os_path(os, guarded_file_path) { return .None }
+    if guarded_file_path.ends_with("/") || guarded_file_path.ends_with("\\") { return .None }
+    let path = if os == .Windows {
+        normalize_windows_host_path(guarded_file_path)
+    } else {
+        guarded_file_path.clone()
+    }
+    if !is_valid_guarded_os_path(os, path) { return .None }
+    if path.ends_with("/") || path.ends_with("\\") { return .None }
+    if is_dangerous_open_filename(path) { return .None }
     match os {
-        .MacOs => .Some(make_detached_cmd("/usr/bin/open", [guarded_file_path.clone()]))
-        .Linux => .Some(make_detached_cmd("xdg-open", [guarded_file_path.clone()]))
-        .Windows => .Some(make_detached_cmd(
-            "C:\\Windows\\System32\\rundll32.exe",
-            ["url.dll,FileProtocolHandler", guarded_file_path.clone()],
-        ))
+        .MacOs => .Some(make_detached_cmd("/usr/bin/open", [path]))
+        .Linux => .Some(make_detached_cmd("xdg-open", [path]))
+        .Windows => {
+            let root = sanitize_windows_system_root(win_system_root) ?? "C:\\Windows"
+            .Some(make_detached_cmd(
+                "$root\\System32\\rundll32.exe",
+                ["url.dll,FileProtocolHandler", path],
+            ))
+        }
         .Wasm => .None
     }
 }
 
+/// Builds the OS handler command to open a guarded received file using the default `C:\Windows` root.
+pub fn build_open_command(os: std.os.Os, guarded_file_path: str) -> Option<std.sys.Command> {
+    build_open_command_with_root(os, guarded_file_path, "C:\\Windows")
+}
+
 /// Builds the OS file-manager command to reveal a guarded received file.
-/// Self-defending: validates both paths for `os`; on Windows uses qualified `C:\Windows\explorer.exe`
-/// and falls back to opening `guarded_dir_path` if `guarded_file_path` contains `,` or `"`.
+/// Self-defending: normalizes Windows drive/UNC verbatim paths, validates both paths for `os`,
+/// uses a validated `%SystemRoot%\explorer.exe` on Windows, quotes `/select,"<path>"` via
+/// `raw_win_args` when `file_path` contains spaces, and falls back to opening `dir_path` if
+/// `file_path` contains `,`, `"`, or a trailing `\`.
+pub fn build_reveal_command_with_root(
+    os: std.os.Os,
+    guarded_file_path: str,
+    guarded_dir_path: str,
+    win_system_root: str,
+) -> Option<std.sys.Command> {
+    if os == .Wasm { return .None }
+    let file_path = if os == .Windows {
+        normalize_windows_host_path(guarded_file_path)
+    } else {
+        guarded_file_path.clone()
+    }
+    let dir_path = if os == .Windows {
+        normalize_windows_host_path(guarded_dir_path)
+    } else {
+        guarded_dir_path.clone()
+    }
+    if !is_valid_guarded_os_path(os, file_path) { return .None }
+    if !is_valid_guarded_os_path(os, dir_path) { return .None }
+    match os {
+        .MacOs => .Some(make_detached_cmd("/usr/bin/open", ["-R", file_path]))
+        .Windows => {
+            let root = sanitize_windows_system_root(win_system_root) ?? "C:\\Windows"
+            let explorer = "$root\\explorer.exe"
+            let has_explorer_meta = file_path.ends_with("\\")
+            if !has_explorer_meta {
+                for i in 0..file_path.len() {
+                    let b = file_path.byte(i)
+                    if b == 44u8 || b == 34u8 {
+                        has_explorer_meta = true
+                        break
+                    }
+                }
+            }
+            if has_explorer_meta {
+                .Some(make_detached_cmd(explorer, [dir_path]))
+            } else if file_path.contains(" ") {
+                .Some(std.sys.Command {
+                    program: explorer
+                    args: ["/select,$file_path"]
+                    cwd: ""
+                    env: .None
+                    stdout: .Null
+                    stderr: .Null
+                    timeout_ns: 0u64
+                    raw_win_args: .Some("/select,\"$file_path\"")
+                })
+            } else {
+                .Some(make_detached_cmd(explorer, ["/select,$file_path"]))
+            }
+        }
+        .Linux => .Some(make_detached_cmd("xdg-open", [dir_path]))
+        .Wasm => .None
+    }
+}
+
+/// Builds the OS file-manager command to reveal a guarded received file using the default `C:\Windows` root.
 pub fn build_reveal_command(
     os: std.os.Os,
     guarded_file_path: str,
     guarded_dir_path: str,
 ) -> Option<std.sys.Command> {
-    if os == .Wasm { return .None }
-    if !is_valid_guarded_os_path(os, guarded_file_path) { return .None }
-    if !is_valid_guarded_os_path(os, guarded_dir_path) { return .None }
-    match os {
-        .MacOs => .Some(make_detached_cmd("/usr/bin/open", ["-R", guarded_file_path.clone()]))
-        .Windows => {
-            let has_explorer_meta = false
-            for i in 0..guarded_file_path.len() {
-                let b = guarded_file_path.byte(i)
-                if b == 44u8 || b == 34u8 {
-                    has_explorer_meta = true
-                    break
-                }
-            }
-            if has_explorer_meta {
-                .Some(make_detached_cmd("C:\\Windows\\explorer.exe", [guarded_dir_path.clone()]))
-            } else {
-                .Some(make_detached_cmd("C:\\Windows\\explorer.exe", ["/select,$guarded_file_path"]))
-            }
-        }
-        .Linux => .Some(make_detached_cmd("xdg-open", [guarded_dir_path.clone()]))
-        .Wasm => .None
-    }
+    build_reveal_command_with_root(os, guarded_file_path, guarded_dir_path, "C:\\Windows")
 }
 
-/// Opens a guarded received file via the OS handler (explicit user action only; refused in demo mode).
-pub fn open_received_file(
+/// Opens a guarded received file via the OS handler using a pre-resolved Windows `%SystemRoot%`
+/// (worker-safe: requires only `std.sys.Fs` and `std.sys.Process`, no `std.sys.Env`).
+pub fn open_received_file_with_root(
     transfers_dir: str,
     file_name: str,
     is_demo: bool,
+    win_root: str,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     if is_demo { return .Err("Disabled in demo mode") }
+    if is_dangerous_open_filename(file_name) {
+        return .Err(refused_open_executable_note(std.os.target()))
+    }
     let guarded = match guard_received_path(transfers_dir, file_name) {
         .Ok(p) => p
         .Err(e) => return .Err(e)
     }
-    let cmd = match build_open_command(std.os.target(), guarded.clone()) {
+    if is_dangerous_open_filename(guarded) {
+        return .Err(refused_open_executable_note(std.os.target()))
+    }
+    let inspected = match read_file_header(guarded.clone(), 20u64) {
+        .Ok(h) => move h
+        .Err(_) => return .Err("Could not inspect received file")
+    }
+    if inspected.posix_executable {
+        return .Err(refused_open_executable_note(std.os.target()))
+    }
+    if has_executable_magic(inspected.bytes.view_of()) {
+        return .Err(refused_open_magic_note(std.os.target()))
+    }
+    let cmd = match build_open_command_with_root(std.os.target(), guarded.clone(), win_root) {
         .Some(c) => move c
         .None => return .Err("Opening files is not supported on this platform")
     }
@@ -634,22 +1310,35 @@ pub fn open_received_file(
     }
 }
 
-/// Reveals a guarded received file in Finder/Explorer/Files (explicit user action only; refused in demo mode).
-pub fn reveal_received_file(
+/// Opens a guarded received file via the OS handler (explicit user action only; refused in demo mode,
+/// for dangerous executable/script extensions, POSIX `+x`, and files starting with executable magic).
+pub fn open_received_file(
     transfers_dir: str,
     file_name: str,
     is_demo: bool,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    open_received_file_with_root(transfers_dir, file_name, is_demo, host_windows_system_root())
+}
+
+/// Reveals a guarded received file in Finder/Explorer/Files using a pre-resolved Windows `%SystemRoot%`
+/// (worker-safe: requires only `std.sys.Fs` and `std.sys.Process`, no `std.sys.Env`).
+/// Derives the reveal directory directly from the guarded path's parent without re-resolving `transfers_dir`.
+pub fn reveal_received_file_with_root(
+    transfers_dir: str,
+    file_name: str,
+    is_demo: bool,
+    win_root: str,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     if is_demo { return .Err("Disabled in demo mode") }
-    let guarded = match guard_received_path(transfers_dir.clone(), file_name) {
+    let guarded = match guard_received_path(transfers_dir, file_name) {
         .Ok(p) => p
         .Err(e) => return .Err(e)
     }
-    let canon_dir = match try std.sys.Fs.resolve(transfers_dir) {
-        .Ok(d) => d
-        .Err(_) => return .Err("Cannot resolve transfers directory")
+    let reveal_dir = match try std.path.parent_in(std.path.host_flavor(), guarded.clone()) {
+        .Ok(p) if !p.is_empty() => p
+        _ => return .Err("Cannot determine transfers directory")
     }
-    let cmd = match build_reveal_command(std.os.target(), guarded.clone(), canon_dir) {
+    let cmd = match build_reveal_command_with_root(std.os.target(), guarded.clone(), reveal_dir, win_root) {
         .Some(c) => move c
         .None => return .Err("Revealing files is not supported on this platform")
     }
@@ -657,6 +1346,15 @@ pub fn reveal_received_file(
         .Ok(_) => .Ok(guarded)
         .Err(_) => .Err("Could not reveal received file")
     }
+}
+
+/// Reveals a guarded received file in Finder/Explorer/Files (explicit user action only; refused in demo mode).
+pub fn reveal_received_file(
+    transfers_dir: str,
+    file_name: str,
+    is_demo: bool,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    reveal_received_file_with_root(transfers_dir, file_name, is_demo, host_windows_system_root())
 }
 
 // ── Wire JSON decoders ──────────────────────────────────────────────────────
@@ -1161,6 +1859,7 @@ pub fn FilesState.live(transfers_dir: str) -> FilesState {
         conn: .Connecting
         is_demo: false
         status_note: "Connecting to x0xd…"
+        status_is_error: false
         transfers_dir: transfers_dir.clone()
         busy_ids: []
     }
@@ -1203,9 +1902,15 @@ pub fn FilesState.demo() -> FilesState {
         conn: .Demo
         is_demo: true
         status_note: ""
+        status_is_error: false
         transfers_dir: ""
         busy_ids: []
     }
+}
+
+pub fn FilesState.set_status(mut s: FilesState, note: str, is_error: bool) {
+    s.status_note = clean_line_trimmed_to(note, 140u64)
+    s.status_is_error = is_error
 }
 
 pub fn FilesState.pending_offer_count(s: FilesState) -> u64 {
@@ -1374,16 +2079,19 @@ pub fn FilesState.apply_event(mut s: FilesState, ev: FilePushEvent) {
     match ev.clone() {
         .Connected => {
             s.conn = .Live
-            if s.status_note.is_empty()
-                || s.status_note.starts_with("Connecting")
-                || s.status_note.starts_with("Reconnecting")
-                || s.status_note.starts_with("Resyncing")
+            if !s.status_is_error
+                && (s.status_note.is_empty()
+                    || s.status_note.starts_with("Connecting")
+                    || s.status_note.starts_with("Reconnecting")
+                    || s.status_note.starts_with("Resyncing"))
             {
                 s.status_note = "Live · file events"
+                s.status_is_error = false
             }
         }
         .ResyncNeeded => {
             s.status_note = "Resyncing file transfers…"
+            s.status_is_error = false
         }
         .FileRequest(offer) => {
             if has_non_pending_transfer(s, offer.transfer_id) { return }
@@ -1499,9 +2207,10 @@ pub fn FilesState.apply_reading(mut s: FilesState, move reading: FileReading) {
                 s.transfers_dir = move transfers_dir
             }
         }
-        .Conn { state, note } => {
+        .Conn { state, note, is_error } => {
             s.conn = state
             s.status_note = clean_line_trimmed_to(note, 140u64)
+            s.status_is_error = is_error
         }
         .ActionDone { transfer_id, ok, note } => {
             s.clear_busy(transfer_id.clone())
@@ -1516,6 +2225,7 @@ pub fn FilesState.apply_reading(mut s: FilesState, move reading: FileReading) {
             }
             if !cleaned.is_empty() {
                 s.status_note = cleaned
+                s.status_is_error = !ok
             }
         }
     }
@@ -1543,6 +2253,7 @@ pub fn FilesState.demo_decide_offer(mut s: FilesState, transfer_id: str, accept:
             stored_name: ""
         })
         s.status_note = "Demo: accepted ${offer.filename} (no network)"
+        s.status_is_error = false
     } else {
         let st = match offer.kind {
             .Stranger => TransferStatus.Declined
@@ -1560,6 +2271,7 @@ pub fn FilesState.demo_decide_offer(mut s: FilesState, transfer_id: str, accept:
             stored_name: ""
         })
         s.status_note = "Demo: declined ${offer.filename} (no network)"
+        s.status_is_error = false
     }
 }
 
@@ -1585,50 +2297,78 @@ priv fn sleep_cancelable_ms(ms: u64) -> bool needs { std.tasks.Tasks } {
 }
 
 /// Strictly push-based background file-event stream over `GET /ws` via `calls.line.news(ep)`.
-/// - Zero HTTP polling.
+/// - Zero HTTP polling of file endpoints.
+/// - If `x0xd` is not yet running when Tight starts, retries local daemon discovery with backoff
+///   while populating local received files once.
 /// - Opens the WebSocket FIRST, then calls `resync_once` ONCE on connect/reconnect (and on broadcast `"resync"`,
-///   subject to a 2s cooldown).
+///   subject to a 2s cooldown). If initial resync fails, still refreshes local received files.
 /// - Refreshes local `list_received_files` after `file:complete` (local FS only, zero HTTP).
 /// - Backs off (`500ms`, `1s`, `2s`, `4s`, `5s` cap; reset only after `>= 10s` healthy connection following
 ///   successful resync) and exits immediately on `std.tasks.Cancelled`.
 pub fn run_files_ws_loop(
     ep_opt: Option<x0x_base.daemon.Endpoint>,
+    data_dir: str,
     transfers_dir: str,
     out: std.sync.Channel<FileReading>,
     demo_env: bool,
 ) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
     if demo_env { return }
-    let ep = match ep_opt {
-        .Some(e) => e
-        .None => {
-            if !transfers_dir.is_empty() {
-                let rec = list_received_files(transfers_dir.clone())
-                let _ = out.try_send(.ReceivedList {
-                    received: move rec
-                    transfers_dir: transfers_dir.clone()
-                })
-            }
-            let _ = out.try_send(.Conn { state: .Offline, note: "No local x0xd api-token found" })
-            return
-        }
-    }
 
+    let cached_ep: Option<x0x_base.daemon.Endpoint> = ep_opt.clone()
+    let initial_local_sent = false
     let attempt: u64 = 0u64
     let ever_connected = false
     loop {
         if std.tasks.scope_cancelled() { return }
+        if cached_ep.is_none() {
+            if !data_dir.trim().is_empty() {
+                cached_ep = match try x0x_base.daemon.locate(data_dir.clone()) {
+                    .Ok(e) => .Some(move e)
+                    .Err(_) => .None
+                }
+            }
+            if cached_ep.is_none() {
+                if !initial_local_sent && !transfers_dir.is_empty() {
+                    let rec = list_received_files(transfers_dir.clone())
+                    let _ = out.try_send(.ReceivedList {
+                        received: move rec
+                        transfers_dir: transfers_dir.clone()
+                    })
+                    initial_local_sent = true
+                }
+                let _ = out.try_send(.Conn {
+                    state: .Offline
+                    note: "Waiting for local x0xd…"
+                    is_error: true
+                })
+                let wait_ms = reconnect_backoff_ms(attempt)
+                if attempt < 4u64 { attempt += 1u64 }
+                if !sleep_cancelable_ms(wait_ms) { return }
+                continue
+            }
+        }
+        let ep = match cached_ep.clone() {
+            .Some(e) => e
+            .None => continue
+        }
+
         let _ = out.try_send(.Conn {
             state: if ever_connected { .Reconnecting } else { .Connecting }
             note: if ever_connected { "Reconnecting to x0xd file stream…" } else { "Connecting to x0xd file stream…" }
+            is_error: false
         })
 
         // Open WebSocket FIRST before any HTTP resync so no in-flight file events are missed.
         let line = match try calls.line.news(ep) {
             .Ok(l) => move l
             .Err(_) => {
+                if ep_opt.is_none() {
+                    cached_ep = .None
+                }
                 let _ = out.try_send(.Conn {
                     state: if ever_connected { .Reconnecting } else { .Offline }
                     note: if ever_connected { "x0xd stream offline — retrying…" } else { "x0xd offline" }
+                    is_error: true
                 })
                 let wait_ms = reconnect_backoff_ms(attempt)
                 if attempt < 4u64 { attempt += 1u64 }
@@ -1638,7 +2378,7 @@ pub fn run_files_ws_loop(
         }
 
         ever_connected = true
-        let _ = out.try_send(.Conn { state: .Live, note: "Live · file events" })
+        let _ = out.try_send(.Conn { state: .Live, note: "Live · file events", is_error: false })
 
         // Single resync right after socket open; record healthy start time only after resync succeeds.
         let initial_resync_ok = false
@@ -1649,6 +2389,7 @@ pub fn run_files_ws_loop(
                 connected_at_ns = std.sys.Clock.now()
                 last_resync_ns = connected_at_ns
                 initial_resync_ok = true
+                initial_local_sent = true
                 let _ = out.try_send(.Resync {
                     offers: move offers
                     transfers: move transfers
@@ -1658,7 +2399,15 @@ pub fn run_files_ws_loop(
             }
             .Err(why) => {
                 last_resync_ns = std.sys.Clock.now()
-                let _ = out.try_send(.Conn { state: .Live, note: "Resync failed: $why" })
+                if !transfers_dir.is_empty() {
+                    let rec = list_received_files(transfers_dir.clone())
+                    let _ = out.try_send(.ReceivedList {
+                        received: move rec
+                        transfers_dir: transfers_dir.clone()
+                    })
+                    initial_local_sent = true
+                }
+                let _ = out.try_send(.Conn { state: .Live, note: "Resync failed: $why", is_error: true })
             }
         }
 
@@ -1666,6 +2415,9 @@ pub fn run_files_ws_loop(
         loop {
             if std.tasks.scope_cancelled() {
                 line.close()
+        if ep_opt.is_none() {
+            cached_ep = .None
+        }
                 return
             }
             let until = std.sys.Clock.now() + 250_000_000u64
@@ -1692,10 +2444,10 @@ pub fn run_files_ws_loop(
                                                 received: move received
                                                 transfers_dir: transfers_dir.clone()
                                             })
-                                            let _ = out.try_send(.Conn { state: .Live, note: "Live · file events" })
+                                            let _ = out.try_send(.Conn { state: .Live, note: "Live · file events", is_error: false })
                                         }
                                         .Err(why) => {
-                                            let _ = out.try_send(.Conn { state: .Live, note: "Resync failed: $why" })
+                                            let _ = out.try_send(.Conn { state: .Live, note: "Resync failed: $why", is_error: true })
                                         }
                                     }
                                 }
@@ -1719,6 +2471,9 @@ pub fn run_files_ws_loop(
                 .Nothing => {
                     if !sleep_cancelable_ms(0u64) {
                         line.close()
+        if ep_opt.is_none() {
+            cached_ep = .None
+        }
                         return
                     }
                 }
@@ -1729,6 +2484,9 @@ pub fn run_files_ws_loop(
             }
         }
         line.close()
+        if ep_opt.is_none() {
+            cached_ep = .None
+        }
 
         let now_ns = std.sys.Clock.now()
         if initial_resync_ok
@@ -1740,6 +2498,7 @@ pub fn run_files_ws_loop(
         let _ = out.try_send(.Conn {
             state: .Reconnecting
             note: if closed_clean { "Stream closed — reconnecting…" } else { "Connection lost — reconnecting…" }
+            is_error: !closed_clean
         })
         let wait_ms = reconnect_backoff_ms(attempt)
         if attempt < 4u64 { attempt += 1u64 }

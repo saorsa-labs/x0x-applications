@@ -10,12 +10,26 @@ const PEER_A: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789a
 const PEER_B: str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
 
 priv fn make_temp_root(tag: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let flavor = std.path.host_flavor()
+    let tmp_base = std.sys.temp_dir_for(flavor)
     let (pid_i, seed) = std.sys.Fs.temp_seed(tag)
     let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
-    let root = std.path.join(tmp_base, "x0x-tight-files-$tag-$pid_u-$seed")
+    let root = std.path.join_in(flavor, tmp_base, "x0x-tight-files-$tag-$pid_u-$seed")
     std.sys.Fs.make_dir_all(root.clone())?
-    root
+    if flavor == .Windows {
+        let resolved = std.sys.Fs.resolve(root.clone()) ?? root
+        normalize_windows_host_path(resolved)
+    } else {
+        root
+    }
+}
+
+priv fn scalar_len(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _ in s.chars() {
+        n += 1u64
+    }
+    n
 }
 
 priv fn read_tight_source(rel_name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
@@ -470,11 +484,12 @@ test "parse_requests_json and parse_transfers_json parse realistic x0xd payloads
 
 test "resync_once issues exactly 2 GET requests, merges offers and transfers, and enriches received senders" {
     provide { http.Client.Stub(.empty()), std.sys.SystemFs, std.sys.SystemEnv } {
+        let flavor = std.path.host_flavor()
         let root = make_temp_root("resync")?
         defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
-        let tdir = std.path.join(root.clone(), "transfers")
+        let tdir = std.path.join_in(flavor, root.clone(), "transfers")
         std.sys.Fs.make_dir_all(tdir.clone())?
-        let done_path = std.path.join(tdir.clone(), "880e8400_report.txt")
+        let done_path = std.path.join_in(flavor, tdir.clone(), "880e8400_report.txt")
         std.sys.write_text(done_path.clone(), "verified payload")?
 
         let req_json = "{\"ok\":true,\"requests\":[{\"transfer_id\":\"$UUID_A\",\"sender\":\"$PEER_A\",\"filename\":\"stranger.md\",\"size\":128}]}"
@@ -518,23 +533,22 @@ test "resync_once issues exactly 2 GET requests, merges offers and transfers, an
 
 // ── 5. Path-traversal & symlink escape guard ────────────────────────────────
 
-test "is_safe_single_filename rejects traversal, separators, drives, flags, NUL, controls, and BiDi" {
+test "is_safe_single_filename rejects traversal, separators, drives, flags, NUL, controls, and BiDi while allowing benign internal double-dots and POSIX colons" {
     let rejected = [
         ""
         "   "
         "."
         ".."
         "../secret"
+        "a/../b"
         "a/b"
         "a\\b"
         "/etc/passwd"
         "C:\\Windows\\win.ini"
-        "C:foo"
         "-rf"
         "a\u{0000}b"
         "a\nb"
         "a\u{202E}txt"
-        "foo..bar"
         "a".repeat(256)
     ]
     for bad in rejected {
@@ -545,13 +559,25 @@ test "is_safe_single_filename rejects traversal, separators, drives, flags, NUL,
     assert is_safe_single_filename("550e8400_notes.txt")
     assert is_safe_single_filename("design_v2.tar.gz")
     assert is_safe_single_filename("café-2026.md")
+    assert is_safe_single_filename("foo..bar")
+    assert is_safe_single_filename("report..final.pdf")
+
+    // OS-specific colon / drive-prefix rules
+    assert !is_safe_single_filename_for(.Windows, "C:foo")
+    assert !is_safe_single_filename_for(.Windows, "report.txt:evil.exe")
+    assert !is_safe_single_filename_for(.Windows, "foo:bar")
+    assert is_safe_single_filename_for(.MacOs, "2026-12-29_10:30.log")
+    assert is_safe_single_filename_for(.Linux, "2026-12-29_10:30.log")
 }
 
 test "extract_guarded_stored_name, strip_transfer_prefix, and format_bytes enforce boundaries" {
     assert extract_guarded_stored_name("/tmp/transfers/550e8400_a.txt", "/tmp/transfers") == .Some("550e8400_a.txt")
     assert extract_guarded_stored_name("/tmp/transfers/550e8400_a.txt", "/tmp/transfers/") == .Some("550e8400_a.txt")
+    assert extract_guarded_stored_name("/tmp/transfers/880e8400_report..final.pdf", "/tmp/transfers") == .Some("880e8400_report..final.pdf")
     assert extract_guarded_stored_name("/etc/passwd", "/tmp/transfers").is_none()
     assert extract_guarded_stored_name("/tmp/transfers/../outside.txt", "/tmp/transfers").is_none()
+    assert extract_guarded_stored_name("/tmp/transfers/../escape.txt", "/tmp/transfers").is_none()
+    assert extract_guarded_stored_name("/tmp/transfers/./foo.txt", "/tmp/transfers").is_none()
     assert extract_guarded_stored_name("/tmp/other/a.txt", "/tmp/transfers").is_none()
     assert extract_guarded_stored_name("/tmp/transfers/", "/tmp/transfers").is_none()
     assert extract_guarded_stored_name("", "/tmp/transfers").is_none()
@@ -570,36 +596,99 @@ test "extract_guarded_stored_name, strip_transfer_prefix, and format_bytes enfor
     assert format_bytes(1_073_741_824u64) == "1.0 GB"
 }
 
+test "normalize_windows_host_path, normalize_path_for_compare, and is_direct_child_in handle Windows verbatim, UNC, case, and separators cross-OS" {
+    // Verbatim drive prefix stripped
+    assert normalize_windows_host_path("\\\\?\\C:\\Users\\RUNNER~1\\AppData\\Roaming\\x0x\\transfers\\file.txt")
+        == "C:\\Users\\RUNNER~1\\AppData\\Roaming\\x0x\\transfers\\file.txt"
+    // Verbatim UNC prefix mapped to \\server\share (case-insensitive)
+    assert normalize_windows_host_path("\\\\?\\UNC\\fileserver\\share\\x0x\\transfers\\file.txt")
+        == "\\\\fileserver\\share\\x0x\\transfers\\file.txt"
+    assert normalize_windows_host_path("\\\\?\\unc\\fileserver\\share\\x0x\\transfers\\file.txt")
+        == "\\\\fileserver\\share\\x0x\\transfers\\file.txt"
+    // Non-drive / non-UNC verbatim volume path preserved intact
+    assert normalize_windows_host_path("\\\\?\\Volume{1234-5678}\\transfers\\file.txt")
+        == "\\\\?\\Volume{1234-5678}\\transfers\\file.txt"
+    // Mixed forward/backslash normalized and trailing separator trimmed
+    assert normalize_windows_host_path("C:/Users/Alice/x0x/transfers/")
+        == "C:\\Users\\Alice\\x0x\\transfers"
+    // Drive root preserved with trailing backslash
+    assert normalize_windows_host_path("\\\\?\\C:\\") == "C:\\"
+
+    // normalize_path_for_compare canonicalizes Windows case, separators, and verbatim prefixes
+    assert normalize_path_for_compare(.Windows, "\\\\?\\C:\\Users\\Alice\\Transfers\\")
+        == normalize_path_for_compare(.Windows, "c:/users/alice/transfers")
+    assert normalize_path_for_compare(.Windows, "\\\\?\\UNC\\SRV\\Share\\Transfers\\")
+        == normalize_path_for_compare(.Windows, "\\\\srv\\share\\transfers")
+    assert normalize_path_for_compare(.Posix, "/private/var/folders/x/transfers/")
+        == normalize_path_for_compare(.Posix, "/var/folders/x/transfers")
+    assert normalize_path_for_compare(.Posix, "/private/tmp/transfers/")
+        == normalize_path_for_compare(.Posix, "/tmp/transfers")
+
+    // is_direct_child_in(.Windows, ...): positive cases
+    assert is_direct_child_in(
+        .Windows,
+        "\\\\?\\C:\\Users\\RUNNER~1\\transfers\\22222222_newer.txt",
+        "C:\\Users\\RUNNER~1\\transfers",
+    )
+    assert is_direct_child_in(
+        .Windows,
+        "c:\\users\\alice\\transfers\\doc.pdf",
+        "C:\\Users\\Alice\\Transfers\\",
+    )
+    assert is_direct_child_in(
+        .Windows,
+        "C:/Users/Alice/transfers/doc.pdf",
+        "C:\\Users\\Alice\\transfers",
+    )
+    assert is_direct_child_in(
+        .Windows,
+        "\\\\?\\UNC\\srv\\share\\transfers\\a.txt",
+        "\\\\SRV\\Share\\transfers",
+    )
+
+    // is_direct_child_in(.Windows, ...): negative cases (nested, sibling, parent, equal, traversal)
+    assert !is_direct_child_in(.Windows, "C:\\Users\\Alice\\transfers\\sub\\doc.pdf", "C:\\Users\\Alice\\transfers")
+    assert !is_direct_child_in(.Windows, "C:\\Users\\Alice\\transfers2\\doc.pdf", "C:\\Users\\Alice\\transfers")
+    assert !is_direct_child_in(.Windows, "C:\\Users\\Alice\\doc.pdf", "C:\\Users\\Alice\\transfers")
+    assert !is_direct_child_in(.Windows, "C:\\Users\\Alice\\transfers", "C:\\Users\\Alice\\transfers")
+    assert !is_direct_child_in(.Windows, "C:\\Users\\Alice\\transfers\\..\\outside.txt", "C:\\Users\\Alice\\transfers")
+}
+
 test "guard_received_path and list_received_files enforce real-FS confinement and reject traversal, dirs, and symlinks" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let flavor = std.path.host_flavor()
         let root = make_temp_root("guard")?
         defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
 
-        let tdir = std.path.join(root.clone(), "transfers")
+        let tdir = std.path.join_in(flavor, root.clone(), "transfers")
         std.sys.Fs.make_dir_all(tdir.clone())?
 
         // Outside file in parent directory
-        let outside = std.path.join(root.clone(), "outside.txt")
+        let outside = std.path.join_in(flavor, root.clone(), "outside.txt")
         std.sys.write_text(outside.clone(), "top secret")?
 
-        // Regular files inside transfers_dir
+        // Regular files inside transfers_dir (including benign internal "..")
         let older_name = "11111111_older.txt"
         let newer_name = "22222222_newer.txt"
-        let older_path = std.path.join(tdir.clone(), older_name.clone())
-        let newer_path = std.path.join(tdir.clone(), newer_name.clone())
+        let dotted_name = "report..final.pdf"
+        let older_path = std.path.join_in(flavor, tdir.clone(), older_name.clone())
+        let newer_path = std.path.join_in(flavor, tdir.clone(), newer_name.clone())
+        let dotted_path = std.path.join_in(flavor, tdir.clone(), dotted_name.clone())
         std.sys.write_text(older_path.clone(), "old content")?
         std.sys.write_text(newer_path.clone(), "newer content")?
+        std.sys.write_text(dotted_path.clone(), "%PDF-1.7 report")?
 
         // Ignored files & subdir inside transfers_dir
-        std.sys.write_text(std.path.join(tdir.clone(), "inprogress.part"), "partial")?
-        std.sys.write_text(std.path.join(tdir.clone(), "outbound.send"), "sending")?
-        std.sys.write_text(std.path.join(tdir.clone(), ".hidden"), "dotfile")?
-        let subdir = std.path.join(tdir.clone(), "nested_dir")
+        std.sys.write_text(std.path.join_in(flavor, tdir.clone(), "inprogress.part"), "partial")?
+        std.sys.write_text(std.path.join_in(flavor, tdir.clone(), "outbound.send"), "sending")?
+        std.sys.write_text(std.path.join_in(flavor, tdir.clone(), ".hidden"), "dotfile")?
+        let subdir = std.path.join_in(flavor, tdir.clone(), "nested_dir")
         std.sys.Fs.make_dir_all(subdir.clone())?
 
-        // Accepts regular file inside transfers_dir
+        // Accepts regular files inside transfers_dir (including benign internal "..")
         let ok_res = guard_received_path(tdir.clone(), newer_name.clone())
         assert ok_res.is_ok()
+        assert guard_received_path(tdir.clone(), dotted_name.clone()).is_ok()
 
         // Rejects ../outside.txt even though outside.txt exists in parent directory
         assert guard_received_path(tdir.clone(), "../outside.txt").is_err()
@@ -613,29 +702,37 @@ test "guard_received_path and list_received_files enforce real-FS confinement an
 
         // Symlink tests on Unix (macOS / Linux)
         if std.os.target() != .Windows {
-            let link_out = std.path.join(tdir.clone(), "escape_link.txt")
+            let link_out = std.path.join_in(flavor, tdir.clone(), "escape_link.txt")
             let _ = std.sys.Process.run(std.sys.argv_command(["/bin/ln", "-s", outside.clone(), link_out.clone()]))?
             assert guard_received_path(tdir.clone(), "escape_link.txt").is_err()
 
-            let link_in = std.path.join(tdir.clone(), "internal_link.txt")
+            let link_in = std.path.join_in(flavor, tdir.clone(), "internal_link.txt")
             let _ = std.sys.Process.run(std.sys.argv_command(["/bin/ln", "-s", newer_path.clone(), link_in.clone()]))?
             assert guard_received_path(tdir.clone(), "internal_link.txt").is_err()
 
-            // Set deterministic mtimes so newer_name is strictly newer than older_name
+            // Set deterministic mtimes so newer_name > dotted_name > older_name
             let _ = std.sys.Process.run(std.sys.argv_command(["/usr/bin/touch", "-t", "202401010000", older_path.clone()]))?
+            let _ = std.sys.Process.run(std.sys.argv_command(["/usr/bin/touch", "-t", "202501010000", dotted_path.clone()]))?
             let _ = std.sys.Process.run(std.sys.argv_command(["/usr/bin/touch", "-t", "202601010000", newer_path.clone()]))?
         }
 
-        // list_received_files skips .part, .send, dotfiles, subdirs, and symlinks; sorted newest first
+        // list_received_files skips .part, .send, dotfiles, subdirs, and symlinks; includes report..final.pdf
         let listed = list_received_files(tdir.clone())
-        assert listed.len() == 2u64
+        assert listed.len() == 3u64
+        let saw_dotted = false
+        for item in listed {
+            if item.stored_name == dotted_name { saw_dotted = true }
+        }
+        assert saw_dotted
         if std.os.target() != .Windows {
             assert listed[0].stored_name == newer_name
             assert listed[0].display_name == "newer.txt"
             assert listed[0].transfer_id_prefix == "22222222"
-            assert listed[1].stored_name == older_name
-            assert listed[1].display_name == "older.txt"
-            assert listed[1].transfer_id_prefix == "11111111"
+            assert listed[1].stored_name == dotted_name
+            assert listed[1].display_name == "report..final.pdf"
+            assert listed[2].stored_name == older_name
+            assert listed[2].display_name == "older.txt"
+            assert listed[2].transfer_id_prefix == "11111111"
         }
     }
 }
@@ -700,12 +797,19 @@ test "FileComplete and Tick never auto-open; Open/Reveal only queue on explicit 
     x0x_tight.view.on(mut s, .RevealReceivedFile("a/b.txt"), mut cmds)
     assert s.pending_actions.is_empty()
 
-    // Explicit OpenReceivedFile / RevealReceivedFile with safe name in live mode queues actions
+    // Explicit OpenReceivedFile with dangerous executable/script filename is REFUSED (zero actions)
+    // with an error status note directing the user to Show in Finder/Explorer/Files,
+    // while RevealReceivedFile still queues RevealReceivedFile.
     x0x_tight.view.on(mut s, .OpenReceivedFile("550e8400_payload.sh"), mut cmds)
+    assert s.pending_actions.is_empty()
+    assert s.files.status_is_error
+    assert s.files.status_note.contains(reveal_label_for_os(std.os.target()))
+
+    x0x_tight.view.on(mut s, .OpenReceivedFile("550e8400_report.txt"), mut cmds)
     x0x_tight.view.on(mut s, .RevealReceivedFile("550e8400_payload.sh"), mut cmds)
     assert s.pending_actions.len() == 2u64
     let first_ok = match s.pending_actions[0] {
-        .OpenReceivedFile { stored_name } => stored_name == "550e8400_payload.sh"
+        .OpenReceivedFile { stored_name } => stored_name == "550e8400_report.txt"
         _ => false
     }
     let second_ok = match s.pending_actions[1] {
@@ -722,88 +826,214 @@ test "FileComplete and Tick never auto-open; Open/Reveal only queue on explicit 
     assert demo_s.pending_actions.is_empty()
 
     // open_received_file and reveal_received_file refuse demo mode directly
-    provide { std.sys.MemFs, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
         assert open_received_file("/tmp/transfers", "99999999_sprint-brief.md", true).is_err()
         assert reveal_received_file("/tmp/transfers", "99999999_sprint-brief.md", true).is_err()
     }
 }
 
-test "OS opener and reveal command builders never execute the received file directly" {
+test "OS opener and reveal command builders refuse dangerous extensions, strip Windows verbatim prefixes, handle %SystemRoot% and explorer quoting" {
     assert reveal_label_for_os(.MacOs) == "Show in Finder"
     assert reveal_label_for_os(.Windows) == "Show in Explorer"
     assert reveal_label_for_os(.Linux) == "Show in Files"
     assert reveal_label_for_os(.Wasm) == "Show in Files"
 
-    let mac_file = "/tmp/transfers/550e8400_malware.sh"
+    // Safe files return Some on macOS, Windows, and Linux and never invoke the received file directly
+    let mac_safe = "/tmp/transfers/550e8400_report.pdf"
+    let mac_notes = "/tmp/transfers/550e8400_notes.txt"
     let mac_dir = "/tmp/transfers"
-    let mac_open = build_open_command(.MacOs, mac_file.clone())
+    let mac_open = build_open_command(.MacOs, mac_safe.clone())
     assert mac_open.is_some()
     if mac_open is .Some(cmd) {
         assert cmd.program == "/usr/bin/open"
-        assert cmd.program != mac_file
-        assert cmd.args == [mac_file.clone()]
+        assert cmd.program != mac_safe
+        assert cmd.args == [mac_safe.clone()]
     }
-    let mac_rev = build_reveal_command(.MacOs, mac_file.clone(), mac_dir.clone())
+    assert build_open_command(.MacOs, mac_notes.clone()).is_some()
+    let mac_rev = build_reveal_command(.MacOs, mac_safe.clone(), mac_dir.clone())
     assert mac_rev.is_some()
     if mac_rev is .Some(cmd) {
         assert cmd.program == "/usr/bin/open"
-        assert cmd.program != mac_file
-        assert cmd.args == ["-R", mac_file.clone()]
+        assert cmd.program != mac_safe
+        assert cmd.args == ["-R", mac_safe.clone()]
     }
 
-    let win_file = "C:\\Users\\alice\\x0x\\transfers\\550e8400_evil.exe"
+    let win_safe = "C:\\Users\\alice\\x0x\\transfers\\550e8400_report.pdf"
+    let win_notes = "C:\\Users\\alice\\x0x\\transfers\\550e8400_notes.txt"
     let win_dir = "C:\\Users\\alice\\x0x\\transfers"
-    let win_open = build_open_command(.Windows, win_file.clone())
+    let win_open = build_open_command(.Windows, win_safe.clone())
     assert win_open.is_some()
     if win_open is .Some(cmd) {
         assert cmd.program == "C:\\Windows\\System32\\rundll32.exe"
-        assert cmd.program != win_file
-        assert cmd.args == ["url.dll,FileProtocolHandler", win_file.clone()]
+        assert cmd.program != win_safe
+        assert cmd.args == ["url.dll,FileProtocolHandler", win_safe.clone()]
     }
-    let win_rev = build_reveal_command(.Windows, win_file.clone(), win_dir.clone())
+    assert build_open_command(.Windows, win_notes.clone()).is_some()
+    let win_rev = build_reveal_command(.Windows, win_safe.clone(), win_dir.clone())
     assert win_rev.is_some()
     if win_rev is .Some(cmd) {
         assert cmd.program == "C:\\Windows\\explorer.exe"
-        assert cmd.program != win_file
-        assert cmd.args == ["/select,$win_file"]
+        assert cmd.program != win_safe
+        assert cmd.args == ["/select,$win_safe"]
+        assert cmd.raw_win_args.is_none()
     }
 
-    // Windows reveal falls back to [guarded_dir_path] when guarded_file_path contains ',' or '"'
+    // Windows verbatim drive & UNC paths are normalized before passing to rundll32.exe and explorer.exe
+    let win_verb_file = "\\\\?\\C:\\Users\\Alice\\x0x\\transfers\\report.pdf"
+    let win_verb_dir = "\\\\?\\C:\\Users\\Alice\\x0x\\transfers"
+    let win_norm_file = "C:\\Users\\Alice\\x0x\\transfers\\report.pdf"
+    if build_open_command(.Windows, win_verb_file.clone()) is .Some(cmd) {
+        assert cmd.args == ["url.dll,FileProtocolHandler", win_norm_file.clone()]
+    } else {
+        std.test.fail_msg("expected Some for Windows verbatim drive open")
+    }
+    if build_reveal_command(.Windows, win_verb_file.clone(), win_verb_dir.clone()) is .Some(cmd) {
+        assert cmd.args == ["/select,$win_norm_file"]
+    } else {
+        std.test.fail_msg("expected Some for Windows verbatim drive reveal")
+    }
+
+    let win_unc_file = "\\\\?\\UNC\\srv\\share\\transfers\\report.pdf"
+    let win_unc_dir = "\\\\?\\UNC\\srv\\share\\transfers"
+    let win_unc_norm = "\\\\srv\\share\\transfers\\report.pdf"
+    if build_open_command(.Windows, win_unc_file.clone()) is .Some(cmd) {
+        assert cmd.args == ["url.dll,FileProtocolHandler", win_unc_norm.clone()]
+    } else {
+        std.test.fail_msg("expected Some for Windows verbatim UNC open")
+    }
+    if build_reveal_command(.Windows, win_unc_file.clone(), win_unc_dir.clone()) is .Some(cmd) {
+        assert cmd.args == ["/select,$win_unc_norm"]
+    } else {
+        std.test.fail_msg("expected Some for Windows verbatim UNC reveal")
+    }
+
+    // Verbatim Volume GUID device paths are rejected (None)
+    let win_vol_file = "\\\\?\\Volume{1234}\\transfers\\report.pdf"
+    let win_vol_dir = "\\\\?\\Volume{1234}\\transfers"
+    assert build_open_command(.Windows, win_vol_file.clone()).is_none()
+    assert build_reveal_command(.Windows, win_vol_file.clone(), win_vol_dir.clone()).is_none()
+    assert build_reveal_command(.Windows, win_vol_file, win_dir.clone()).is_none()
+    assert build_reveal_command(.Windows, win_safe.clone(), win_vol_dir).is_none()
+
+    // Custom %SystemRoot% validated; malicious/invalid roots fall back to C:\Windows
+    if build_open_command_with_root(.Windows, win_safe.clone(), "D:\\WinNT") is .Some(cmd) {
+        assert cmd.program == "D:\\WinNT\\System32\\rundll32.exe"
+    } else {
+        std.test.fail_msg("expected Some for custom SystemRoot open")
+    }
+    if build_reveal_command_with_root(.Windows, win_safe.clone(), win_dir.clone(), "D:\\WinNT") is .Some(cmd) {
+        assert cmd.program == "D:\\WinNT\\explorer.exe"
+    } else {
+        std.test.fail_msg("expected Some for custom SystemRoot reveal")
+    }
+    for bad_root in ["\\\\evil\\share", "C:\\Win;calc", "Windows", "C:\\Windows\\..\\Evil", ""] {
+        assert windows_system_root_from(.Some(bad_root.clone()), .None) == "C:\\Windows"
+        if build_open_command_with_root(.Windows, win_safe.clone(), bad_root.clone()) is .Some(cmd) {
+            assert cmd.program == "C:\\Windows\\System32\\rundll32.exe"
+        } else {
+            std.test.fail_msg("expected fallback C:\\Windows open for bad root $bad_root")
+        }
+        if build_reveal_command_with_root(.Windows, win_safe.clone(), win_dir.clone(), bad_root.clone()) is .Some(cmd) {
+            assert cmd.program == "C:\\Windows\\explorer.exe"
+        } else {
+            std.test.fail_msg("expected fallback C:\\Windows reveal for bad root $bad_root")
+        }
+    }
+    assert windows_system_root_from(.None, .Some("D:\\WinNT\\")) == "D:\\WinNT"
+
+    // Windows explorer.exe with spaces sets raw_win_args and produces exact command line
+    let win_space_file = "C:\\Users\\Alice Smith\\x0x\\transfers\\my report.pdf"
+    let win_space_dir = "C:\\Users\\Alice Smith\\x0x\\transfers"
+    if build_reveal_command(.Windows, win_space_file.clone(), win_space_dir.clone()) is .Some(cmd) {
+        assert cmd.program == "C:\\Windows\\explorer.exe"
+        assert cmd.raw_win_args == .Some("/select,\"C:\\Users\\Alice Smith\\x0x\\transfers\\my report.pdf\"")
+        assert std.sys.win_command_line_for(cmd)
+            == "C:\\Windows\\explorer.exe /select,\"C:\\Users\\Alice Smith\\x0x\\transfers\\my report.pdf\""
+    } else {
+        std.test.fail_msg("expected Some for Windows spaced reveal")
+    }
+
+    // Windows reveal falls back to [guarded_dir_path] with raw_win_args == None when file has ',', '"', or trailing '\'
     let win_comma_file = "C:\\Users\\alice\\x0x\\transfers\\550e8400_a,b.txt"
-    let win_comma_rev = build_reveal_command(.Windows, win_comma_file, win_dir.clone())
-    assert win_comma_rev.is_some()
-    if win_comma_rev is .Some(cmd) {
+    if build_reveal_command(.Windows, win_comma_file, win_dir.clone()) is .Some(cmd) {
         assert cmd.program == "C:\\Windows\\explorer.exe"
         assert cmd.args == [win_dir.clone()]
+        assert cmd.raw_win_args.is_none()
+    } else {
+        std.test.fail_msg("expected Some for Windows comma reveal fallback")
     }
     let win_quote_file = "C:\\Users\\alice\\x0x\\transfers\\550e8400_a\"b.txt"
-    let win_quote_rev = build_reveal_command(.Windows, win_quote_file, win_dir.clone())
-    assert win_quote_rev.is_some()
-    if win_quote_rev is .Some(cmd) {
+    if build_reveal_command(.Windows, win_quote_file, win_dir.clone()) is .Some(cmd) {
         assert cmd.program == "C:\\Windows\\explorer.exe"
         assert cmd.args == [win_dir.clone()]
+        assert cmd.raw_win_args.is_none()
+    } else {
+        std.test.fail_msg("expected Some for Windows quote reveal fallback")
+    }
+    if build_reveal_command(.Windows, "C:\\", win_dir.clone()) is .Some(cmd) {
+        assert cmd.program == "C:\\Windows\\explorer.exe"
+        assert cmd.args == [win_dir.clone()]
+        assert cmd.raw_win_args.is_none()
+    } else {
+        std.test.fail_msg("expected Some for Windows trailing backslash reveal fallback")
     }
 
-    let lin_file = "/home/alice/.local/share/x0x/transfers/550e8400_run.sh"
+    let lin_safe = "/home/alice/.local/share/x0x/transfers/550e8400_report.pdf"
+    let lin_notes = "/home/alice/.local/share/x0x/transfers/550e8400_notes.txt"
     let lin_dir = "/home/alice/.local/share/x0x/transfers"
-    let lin_open = build_open_command(.Linux, lin_file.clone())
+    let lin_open = build_open_command(.Linux, lin_safe.clone())
     assert lin_open.is_some()
     if lin_open is .Some(cmd) {
         assert cmd.program == "xdg-open"
-        assert cmd.program != lin_file
-        assert cmd.args == [lin_file.clone()]
+        assert cmd.program != lin_safe
+        assert cmd.args == [lin_safe.clone()]
     }
-    let lin_rev = build_reveal_command(.Linux, lin_file.clone(), lin_dir.clone())
+    assert build_open_command(.Linux, lin_notes.clone()).is_some()
+    let lin_rev = build_reveal_command(.Linux, lin_safe.clone(), lin_dir.clone())
     assert lin_rev.is_some()
     if lin_rev is .Some(cmd) {
         assert cmd.program == "xdg-open"
-        assert cmd.program != lin_file
+        assert cmd.program != lin_safe
         assert cmd.args == [lin_dir.clone()]
     }
 
+    // Dangerous executables/scripts/shortcuts/installers return None from build_open_command on ALL OSes,
+    // while build_reveal_command STILL returns Some on all desktop OSes.
+    let dangerous_names = [
+        "malware.sh"
+        "evil.exe"
+        "run.bat"
+        "dropper.ps1"
+        "installer.msi"
+        "shortcut.lnk"
+        "script.vbs"
+        "page.hta"
+        "app.dmg"
+        "launcher.desktop"
+        "archive.iso"
+        "tool.command"
+        "evil.py"
+        "evil.jar"
+        "evil.apk"
+        "evil.webloc"
+        "evil.settingcontent-ms"
+        "evil.library-ms"
+    ]
+    for name in dangerous_names {
+        let m_path = "/tmp/transfers/550e8400_$name"
+        let w_path = "C:\\Users\\alice\\x0x\\transfers\\550e8400_$name"
+        let l_path = "/home/alice/.local/share/x0x/transfers/550e8400_$name"
+        assert build_open_command(.MacOs, m_path.clone()).is_none()
+        assert build_open_command(.Windows, w_path.clone()).is_none()
+        assert build_open_command(.Linux, l_path.clone()).is_none()
+        assert build_reveal_command(.MacOs, m_path, mac_dir.clone()).is_some()
+        assert build_reveal_command(.Windows, w_path, win_dir.clone()).is_some()
+        assert build_reveal_command(.Linux, l_path, lin_dir.clone()).is_some()
+    }
+
     // Wasm / empty / relative / leading '-' / forbidden control chars return None
-    assert build_open_command(.Wasm, mac_file.clone()).is_none()
-    assert build_reveal_command(.Wasm, mac_file.clone(), mac_dir.clone()).is_none()
+    assert build_open_command(.Wasm, mac_safe.clone()).is_none()
+    assert build_reveal_command(.Wasm, mac_safe.clone(), mac_dir.clone()).is_none()
     assert build_open_command(.MacOs, "").is_none()
     assert build_open_command(.MacOs, "relative/file.txt").is_none()
     assert build_open_command(.Linux, "foo.txt").is_none()
@@ -813,10 +1043,139 @@ test "OS opener and reveal command builders never execute the received file dire
     assert build_open_command(.MacOs, "/tmp/bad\nfile").is_none()
     assert build_open_command(.MacOs, "/tmp/bad\u{0000}file").is_none()
     assert build_reveal_command(.MacOs, "relative/file.txt", mac_dir.clone()).is_none()
-    assert build_reveal_command(.MacOs, mac_file.clone(), "relative/dir").is_none()
+    assert build_reveal_command(.MacOs, mac_safe.clone(), "relative/dir").is_none()
     assert build_reveal_command(.MacOs, "-flag", mac_dir.clone()).is_none()
-    assert build_reveal_command(.Linux, lin_file.clone(), "").is_none()
-    assert build_reveal_command(.Linux, lin_file, "/tmp/bad\ndir").is_none()
+    assert build_reveal_command(.Linux, lin_safe.clone(), "").is_none()
+    assert build_reveal_command(.Linux, lin_safe, "/tmp/bad\ndir").is_none()
+}
+
+test "is_dangerous_open_filename catches case variants, trailing dots/spaces, and double extensions while allowing safe multi-dot names" {
+    // Case-insensitivity
+    assert is_dangerous_open_filename("REPORT.EXE")
+    assert is_dangerous_open_filename("Script.Ps1")
+    assert is_dangerous_open_filename("Run.Sh")
+
+    // Trailing dots and spaces
+    assert is_dangerous_open_filename("invoice.exe.")
+    assert is_dangerous_open_filename("invoice.exe   ")
+    assert is_dangerous_open_filename("invoice.BAT. . .")
+    assert is_dangerous_open_filename("script.cmd .")
+
+    // Double extensions (dangerous extension at end OR embedded)
+    assert is_dangerous_open_filename("invoice.pdf.exe")
+    assert is_dangerous_open_filename("invoice.exe.txt")
+    assert is_dangerous_open_filename("payload.bat.pdf")
+    assert is_dangerous_open_filename("script.sh.bak")
+    assert is_dangerous_open_filename("photo.scr .jpg")
+
+    // Safe multi-dot and extensionless filenames
+    assert !is_dangerous_open_filename("report..final.pdf")
+    assert !is_dangerous_open_filename("design_v2.tar.gz")
+    assert !is_dangerous_open_filename("notes.2026.txt")
+    assert !is_dangerous_open_filename("README")
+}
+
+test "has_executable_magic and open_received_file refuse disguised executables by header bytes without spawning" {
+    // Executable & shortcut magic headers
+    let mz: Vec<u8> = [0x4Du8, 0x5Au8, 0x90u8, 0x00u8]
+    let elf: Vec<u8> = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8, 0x02u8, 0x01u8]
+    let macho64_le: Vec<u8> = [0xCFu8, 0xFAu8, 0xEDu8, 0xFEu8, 0x07u8, 0x00u8]
+    let macho64_be: Vec<u8> = [0xFEu8, 0xEDu8, 0xFAu8, 0xCFu8, 0x00u8, 0x00u8]
+    let macho32_le: Vec<u8> = [0xCEu8, 0xFAu8, 0xEDu8, 0xFEu8]
+    let macho32_be: Vec<u8> = [0xFEu8, 0xEDu8, 0xFAu8, 0xCEu8]
+    let fat_be: Vec<u8> = [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8]
+    let fat_le: Vec<u8> = [0xBEu8, 0xBAu8, 0xFEu8, 0xCAu8]
+    let fat64_be: Vec<u8> = [0xCAu8, 0xFEu8, 0xBAu8, 0xBFu8]
+    let fat64_le: Vec<u8> = [0xBFu8, 0xBAu8, 0xFEu8, 0xCAu8]
+    let shebang: Vec<u8> = [0x23u8, 0x21u8, 0x2Fu8, 0x62u8, 0x69u8, 0x6Eu8, 0x2Fu8, 0x73u8, 0x68u8, 0x0Au8]
+    let bom_shebang: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8, 0x23u8, 0x21u8, 0x2Fu8, 0x62u8, 0x69u8, 0x6Eu8, 0x2Fu8, 0x73u8, 0x68u8]
+    let lnk_hdr: Vec<u8> = [
+        0x4Cu8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x14u8, 0x02u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xC0u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x46u8,
+    ]
+    assert has_executable_magic(mz.view_of())
+    assert has_executable_magic(elf.view_of())
+    assert has_executable_magic(macho64_le.view_of())
+    assert has_executable_magic(macho64_be.view_of())
+    assert has_executable_magic(macho32_le.view_of())
+    assert has_executable_magic(macho32_be.view_of())
+    assert has_executable_magic(fat_be.view_of())
+    assert has_executable_magic(fat_le.view_of())
+    assert has_executable_magic(fat64_be.view_of())
+    assert has_executable_magic(fat64_le.view_of())
+    assert has_executable_magic(shebang.view_of())
+    assert has_executable_magic(bom_shebang.view_of())
+    assert has_executable_magic(lnk_hdr.view_of())
+
+    // Safe non-executable headers
+    let pdf: Vec<u8> = [0x25u8, 0x50u8, 0x44u8, 0x46u8, 0x2Du8, 0x31u8, 0x2Eu8, 0x37u8]
+    let png: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    let txt: Vec<u8> = [0x48u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0x20u8, 0x77u8, 0x6Fu8, 0x72u8, 0x6Cu8, 0x64u8]
+    let empty: Vec<u8> = []
+    let one_byte: Vec<u8> = [0x4Du8]
+    assert !has_executable_magic(pdf.view_of())
+    assert !has_executable_magic(png.view_of())
+    assert !has_executable_magic(txt.view_of())
+    assert !has_executable_magic(empty.view_of())
+    assert !has_executable_magic(one_byte.view_of())
+
+    // Real-FS end-to-end refusal of disguised .txt/.pdf files via open_received_file (Process.Test guarantees zero native spawn)
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test } {
+        let flavor = std.path.host_flavor()
+        let root = make_temp_root("magic")?
+        defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
+        let tdir = std.path.join_in(flavor, root.clone(), "transfers")
+        std.sys.Fs.make_dir_all(tdir.clone())?
+
+        let expected_reveal = reveal_label_for_os(std.os.target())
+        let expected_magic_err = refused_open_magic_note(std.os.target())
+        let expected_ext_err = refused_open_executable_note(std.os.target())
+
+        let disguised_payloads: Vec<(str, Vec<u8>)> = [
+            ("550e8400_harmless_mz.txt", mz.clone())
+            ("550e8400_harmless_elf.txt", elf.clone())
+            ("550e8400_harmless_macho.pdf", macho64_le.clone())
+            ("550e8400_harmless_shebang.txt", shebang.clone())
+            ("550e8400_harmless_bom.txt", bom_shebang.clone())
+            ("550e8400_harmless_lnk.pdf", lnk_hdr.clone())
+        ]
+        for pair in disguised_payloads {
+            let (fname, bytes) = pair
+            let fpath = std.path.join_in(flavor, tdir.clone(), fname.clone())
+            std.sys.Fs.write(fpath, bytes)?
+            match open_received_file(tdir.clone(), fname.clone(), false) {
+                .Err(msg) => {
+                    assert msg == expected_magic_err
+                    assert msg.contains(expected_reveal)
+                }
+                .Ok(_) => std.test.fail_msg("expected open_received_file to refuse disguised $fname")
+            }
+        }
+
+        // Dangerous filename refused even with benign content
+        let ext_path = std.path.join_in(flavor, tdir.clone(), "550e8400_dropper.exe")
+        std.sys.Fs.write(ext_path, txt.clone())?
+        match open_received_file(tdir.clone(), "550e8400_dropper.exe", false) {
+            .Err(msg) => {
+                assert msg == expected_ext_err
+                assert msg.contains(expected_reveal)
+            }
+            .Ok(_) => std.test.fail_msg("expected open_received_file to refuse dangerous extension")
+        }
+
+        // Benign .txt file passes both filename & magic guards and reaches spawn_detached (which Process.Test blocks safely)
+        let safe_path = std.path.join_in(flavor, tdir.clone(), "550e8400_safe.txt")
+        std.sys.Fs.write(safe_path, txt.clone())?
+        assert open_received_file(tdir.clone(), "550e8400_safe.txt", false) == .Err("Could not open received file")
+
+        // reveal_received_file still allows revealing a dangerous .exe (deriving parent from guarded path)
+        // while refusing traversal filenames before spawning
+        assert reveal_received_file(tdir.clone(), "550e8400_dropper.exe", false) == .Err("Could not reveal received file")
+        assert reveal_received_file(tdir.clone(), "../outside.txt", false) == .Err("unsafe filename rejected")
+    }
 }
 
 // ── 7. No polling (source-level + behavioral) ───────────────────────────────
@@ -855,13 +1214,34 @@ test "no-polling invariant holds in main.blood and files.blood source and across
 
 // ── 8. Display sanitisation ─────────────────────────────────────────────────
 
-test "sanitize_filename_display and sanitize_sender_display strip controls, C1, BiDi, and cap length" {
+test "sanitize_filename_display and sanitize_sender_display strip controls, collapse spaces, preserve final extension on truncation, and cap length" {
     // Strips ASCII controls (\n, \r, \t, \0, BEL), C1 controls (DEL, NEL), BiDi overrides (RLO, LRI, BOM)
     // and replaces '/' and '\\' with '_'.
     assert sanitize_filename_display("  foo/bar\\baz\n\r\t\u{0000}\u{0007}\u{007F}\u{0085}\u{202E}\u{2066}\u{FEFF}.pdf  ", 64) == "foo_bar_baz.pdf"
     assert sanitize_filename_display("invoice_\u{202E}fdp.exe", 64) == "invoice_fdp.exe"
-    assert sanitize_filename_display("0123456789abcdef", 8) == "01234567…"
+    assert sanitize_filename_display("0123456789abcdef", 8) == "0123456…"
+    assert scalar_len(sanitize_filename_display("0123456789abcdef", 8)) <= 8u64
     assert sanitize_filename_display("anything.txt", 0) == ""
+
+    // Whitespace collapsing (ASCII spaces + Unicode spaces) prevents hiding true final extension
+    assert sanitize_filename_display("invoice.pdf          .exe", 64) == "invoice.pdf .exe"
+    assert sanitize_filename_display("invoice.pdf\u{00A0}\u{2003}\u{3000}.exe", 64) == "invoice.pdf .exe"
+
+    // Middle-elision keeps the true final extension (and trailing dots) visible within <= max_len scalars
+    let long_spoof = sanitize_filename_display("quarterly_board_financial_report_final_reviewed_approved_2026.pdf.exe", 32)
+    assert long_spoof.ends_with(".exe")
+    assert long_spoof.contains("…")
+    assert scalar_len(long_spoof) <= 32u64
+
+    let long_pdf = sanitize_filename_display("very_long_report_2026_final_draft.pdf", 20)
+    assert long_pdf.ends_with(".pdf")
+    assert long_pdf.contains("…")
+    assert scalar_len(long_pdf) <= 20u64
+
+    let long_trailing_dots = sanitize_filename_display("very_long_payload_name_disguised.exe..", 20)
+    assert long_trailing_dots.ends_with(".exe..")
+    assert long_trailing_dots.contains("…")
+    assert scalar_len(long_trailing_dots) <= 20u64
 
     // Resolved name preferred & cleaned
     assert sanitize_sender_display(PEER_A, "  Maya\u{202E}Lin\n\t\u{0007}  ") == "MayaLin"
@@ -950,10 +1330,8 @@ test "hardening: leading-space 64-hex IDs, NTFS ADS/reserved/trailing filenames,
         .Err(e) => std.test.fail_msg("unexpected Err($e)")
     }
 
-    // NTFS ADS, trailing space/dot, and Windows reserved device names rejected
-    let win_bad_names = [
-        "report.txt:evil.exe"
-        "foo:bar"
+    // Trailing space/dot and Windows reserved device names rejected on all OSes; NTFS ADS rejected on Windows
+    let universal_bad_names = [
         "a.txt "
         "a.txt."
         "CON"
@@ -963,9 +1341,11 @@ test "hardening: leading-space 64-hex IDs, NTFS ADS/reserved/trailing filenames,
         "prn.md"
         "AUX"
     ]
-    for bad in win_bad_names {
+    for bad in universal_bad_names {
         assert !is_safe_single_filename(bad)
     }
+    assert !is_safe_single_filename_for(.Windows, "report.txt:evil.exe")
+    assert !is_safe_single_filename_for(.Windows, "foo:bar")
 
     // extract_guarded_stored_name: rejects parentless bare name when transfers_dir is non-empty,
     // handles macOS /private/var <-> /var and /private/tmp <-> /tmp, and strips \\?\ on Windows.
@@ -997,9 +1377,26 @@ test "hardening: FileComplete immediate received insert, monotonic progress, ter
     let upper_a = "550E8400-E29B-41D4-A716-446655440000"
 
     // Connected preserves an existing resync error note rather than overwriting it
-    st.apply_reading(.Conn { state: .Live, note: "Live · resync failed: timeout" })
+    st.apply_reading(.Conn { state: .Live, note: "Live · resync failed: timeout", is_error: true })
+    assert st.status_is_error
     st.apply_event(.Connected)
     assert st.status_note == "Live · resync failed: timeout"
+    assert st.status_is_error
+
+    // Explicit status_is_error tracking avoids substring false positives/negatives
+    let st_err = FilesState.live("/tmp/transfers")
+    st_err.apply_reading(.ActionDone { transfer_id: UUID_A, ok: true, note: "Opened error-report.pdf" })
+    assert !st_err.status_is_error
+    assert st_err.status_note == "Opened error-report.pdf"
+
+    st_err.apply_reading(.ActionDone { transfer_id: UUID_A, ok: false, note: "Could not open received file" })
+    assert st_err.status_is_error
+    assert st_err.status_note == "Could not open received file"
+
+    st_err.apply_reading(.Conn { state: .Offline, note: "x0xd offline", is_error: true })
+    assert st_err.status_is_error
+    st_err.apply_reading(.Conn { state: .Live, note: "Live · file events", is_error: false })
+    assert !st_err.status_is_error
 
     // Uppercase UUID normalizes to lowercase across offers, busy_ids, and transfers
     st.apply_event(.FileOffer(FileOffer {
@@ -1188,4 +1585,77 @@ test "ui.Scene files_theme button toggles Auto, Light, and Dark cleanly while in
         { mut s, move m, move c => x0x_tight.view.on(mut s, move m, mut c); move c },
     )
     assert s.files_open && s.theme_pref == .System && s.theme == .Light
+}
+
+test "adversarial round 2 regressions: trailing-dot padding, trailing slash, extended blocklist, UNC dots, root dirs, and POSIX +x" {
+    // 1. Trailing-dot padding cannot hide real extension in UI display
+    let padded_short = "invoice.pdf.exe...................................................................................................."
+    let disp_72 = sanitize_filename_display(padded_short, 72)
+    assert disp_72 == "invoice.pdf.exe…"
+    assert disp_72.contains(".exe")
+    let disp_32 = sanitize_filename_display(padded_short, 32)
+    assert disp_32 == "invoice.pdf.exe…"
+    let padded_long = "very_long_quarterly_board_financial_report_2026.pdf.exe................................................................................"
+    let disp_long = sanitize_filename_display(padded_long, 24)
+    assert disp_long.ends_with(".exe…")
+    let disp_long_chars: u64 = 0u64
+    for _ in disp_long.chars() { disp_long_chars += 1u64 }
+    assert disp_long_chars <= 24u64
+
+    // 2. Trailing slash/backslash cannot bypass dangerous filename check or build_open_command
+    assert is_dangerous_open_filename("/tmp/transfers/evil.app/")
+    assert is_dangerous_open_filename("C:\\Users\\Alice\\transfers\\evil.exe\\")
+    assert build_open_command(.MacOs, "/tmp/transfers/evil.app/").is_none()
+    assert build_open_command(.MacOs, "/tmp/transfers/report.pdf/").is_none()
+    assert build_open_command(.Windows, "C:\\Users\\Alice\\transfers\\report.pdf\\").is_none()
+
+    // 3. Extended high-risk Windows & macOS extensions are refused
+    for ext_file in [
+        "app.appref-ms"
+        "find.search-ms"
+        "addin.xll"
+        "disk.sparseimage"
+        "disk.sparsebundle"
+        "remote.rdp"
+        "script.sct"
+        "screen.saver"
+    ] {
+        assert is_dangerous_open_filename(ext_file)
+        assert build_open_command(.Windows, "C:\\Users\\Alice\\transfers\\$ext_file").is_none()
+        assert build_open_command(.MacOs, "/tmp/transfers/$ext_file").is_none()
+    }
+
+    // 4. Bogus verbatim UNC with . or ? does not synthesize \\.\ or \\?\ device prefix
+    assert normalize_windows_host_path("\\\\?\\UNC\\.\\PhysicalDrive0") == "\\\\?\\UNC\\.\\PhysicalDrive0"
+    assert normalize_windows_host_path("\\\\?\\UNC\\?\\C:\\evil.txt") == "\\\\?\\UNC\\?\\C:\\evil.txt"
+    assert build_open_command(.Windows, "\\\\?\\UNC\\.\\PhysicalDrive0\\a.txt").is_none()
+
+    // 5. Windows root-directory direct-child confinement
+    assert is_direct_child_in(.Windows, "C:\\report.pdf", "C:\\")
+    assert is_direct_child_in(.Windows, "\\\\?\\C:\\report.pdf", "C:\\")
+    assert is_direct_child_in(.Windows, "\\\\srv\\share\\report.pdf", "\\\\srv\\share")
+    assert is_direct_child_in(.Windows, "\\\\?\\UNC\\srv\\share\\report.pdf", "\\\\SRV\\Share")
+    assert !is_direct_child_in(.Windows, "C:\\sub\\report.pdf", "C:\\")
+
+    // 6. POSIX +x file without extension or magic is refused by open_received_file (Unix only)
+    if std.os.target() != .Windows {
+        provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+            let root = make_temp_root("posix-exec")?
+            defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
+            let flavor = std.path.host_flavor()
+            let tdir = std.path.join_in(flavor, root, "transfers")
+            std.sys.Fs.make_dir_all(tdir.clone())?
+            let plain_exec = std.path.join_in(flavor, tdir, "550e8400_runme")
+            std.sys.write_text(plain_exec.clone(), "echo pwned\n")?
+            let _ = std.sys.Process.run(std.sys.argv_command(["/bin/chmod", "+x", plain_exec.clone()]))?
+            provide { std.sys.Process.Test } {
+                let res = open_received_file(tdir, "550e8400_runme", false)
+                assert res.is_err()
+                match res {
+                    .Err(msg) => assert msg.contains(reveal_label_for_os(std.os.target()))
+                    .Ok(_) => assert false
+                }
+            }
+        }
+    }
 }
