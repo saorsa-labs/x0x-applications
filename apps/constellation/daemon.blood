@@ -123,6 +123,8 @@ pub struct Transfer {
     pub transfer_id: str = ""
     pub filename: str = ""
     pub total_size: u64 = 0
+    pub source_path: Option<str> = .None
+    pub output_path: Option<str> = .None
     pub id: str = ""
     pub file_name: Option<str> = .None
     pub direction: Option<str> = .None
@@ -712,6 +714,224 @@ pub fn inspect_endpoint(e: Endpoint, path: str) -> InspectReply needs { http.Cli
     let raw = try { resp.text()? } catch { _ => fail Trouble { why: "unreadable response from $path" } }
     let dt_ms = if std.sys.Clock.now() > t0 { (std.sys.Clock.now() - t0) / 1_000_000 } else { 0 }
     InspectReply { path: path.clone(), status, ms: dt_ms, raw_bytes: raw.len(), body: pretty_json(raw, 16384) }
+}
+
+priv fn basename_of(path: str) -> str {
+    let slash: i64 = -1
+    for i in 0..path.len() {
+        let ch = path.byte(i)
+        if ch == 47u8 || ch == 92u8 { slash = i.to_i64() }
+    }
+    if slash >= 0 && (slash.to_u64() + 1) < path.len() {
+        path[(slash.to_u64() + 1)..].clone()
+    } else {
+        path.clone()
+    }
+}
+
+priv fn safe_single_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    if name.ends_with(".part") || name.ends_with(".send") { return false }
+    for i in 0..name.len() {
+        let ch = name.byte(i)
+        if ch < 32u8 || ch == 127u8 || ch == 47u8 || ch == 92u8 { return false }
+    }
+    true
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 { b.push_byte(ch + 32u8) } else { b.push_byte(ch) }
+    }
+    try { b.into_str()? } catch { _ => "" }
+}
+
+priv fn is_dangerous_ext(name: str) -> bool {
+    let low = ascii_lower_str(name)
+    for ext in [".app", ".dmg", ".pkg", ".sh", ".command", ".bash", ".zsh", ".py", ".rb", ".pl", ".exe", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jar", ".scr", ".com"] {
+        if low.ends_with(ext) { return true }
+    }
+    false
+}
+
+/// Validates that `output_path` resolves to a direct regular file inside `<data_dir>/transfers`.
+priv fn guard_transfer_file(data_dir: str, output_path: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    if data_dir.is_empty() || output_path.is_empty() {
+        fail Trouble { why: "missing file path" }
+    }
+    let name = basename_of(output_path)
+    if !safe_single_name(name) {
+        fail Trouble { why: "unsafe transfer filename" }
+    }
+    let transfers_dir = std.path.join(data_dir, "transfers")
+    let canon_dir = try { std.sys.Fs.resolve(transfers_dir)? } catch {
+        _ => fail Trouble { why: "transfers directory not found" }
+    }
+    let candidate = std.path.join(canon_dir, name)
+    let st1 = try { std.sys.Fs.lstat(candidate)? } catch {
+        _ => fail Trouble { why: "file no longer exists on disk" }
+    }
+    if st1.kind != .File {
+        fail Trouble { why: "refusing to touch non-regular file or symlink" }
+    }
+    let canon_file = try { std.sys.Fs.resolve(candidate)? } catch {
+        _ => fail Trouble { why: "cannot resolve file path" }
+    }
+    let expect_dir = if canon_dir.ends_with("/") || canon_dir.ends_with("\\") { canon_dir.clone() } else { "$canon_dir/" }
+    if !canon_file.starts_with(expect_dir) {
+        fail Trouble { why: "file escapes transfers directory" }
+    }
+    let st2 = try { std.sys.Fs.lstat(canon_file)? } catch {
+        _ => fail Trouble { why: "file no longer exists on disk" }
+    }
+    if st2.kind != .File {
+        fail Trouble { why: "refusing to touch non-regular file or symlink" }
+    }
+    canon_file
+}
+
+/// Safely opens a completed received file using direct OS argv (no shell interpolation).
+pub fn open_received_file(data_dir: str, output_path: str, is_demo: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if is_demo { fail Trouble { why: "disabled in demo mode" } }
+    let os = std.os.target()
+    if os == .Wasm { fail Trouble { why: "unsupported on wasm" } }
+    let canon = guard_transfer_file(data_dir, output_path)?
+    if is_dangerous_ext(basename_of(canon)) {
+        fail Trouble { why: "refusing to launch executable/script file directly" }
+    }
+    let cmd = match os {
+        .MacOs => {
+            let c = std.sys.command("/usr/bin/open")
+            std.sys.arg(mut c, canon.clone())
+            c
+        }
+        .Windows => {
+            let c = std.sys.command("rundll32.exe")
+            std.sys.arg(mut c, "url.dll,FileProtocolHandler")
+            std.sys.arg(mut c, canon.clone())
+            c
+        }
+        _ => {
+            let c = std.sys.command("xdg-open")
+            std.sys.arg(mut c, canon.clone())
+            c
+        }
+    }
+    let ok = try { x0x_base.upgrade.spawn_detached(cmd)?; true } catch { _ => false }
+    if !ok { fail Trouble { why: "failed to open file" } }
+    "Opened ${basename_of(canon)}"
+}
+
+/// Safely deletes a completed received file strictly inside `<data_dir>/transfers`.
+pub fn delete_received_file(data_dir: str, output_path: str, is_demo: bool) -> str needs { std.sys.Fs } fails { Trouble } {
+    if is_demo { fail Trouble { why: "disabled in demo mode" } }
+    if std.os.target() == .Wasm { fail Trouble { why: "unsupported on wasm" } }
+    let canon = guard_transfer_file(data_dir, output_path)?
+    let _ = try { std.sys.Fs.remove(canon)? } catch {
+        _ => fail Trouble { why: "could not delete file" }
+    }
+    "Deleted ${basename_of(canon)}"
+}
+
+/// Blocked admin/key-export/streaming prefixes that the in-app API Workbench refuses to send.
+priv fn is_blocked_workbench_path(path: str) -> bool {
+    if !path.starts_with("/") || path.contains("..") || path.contains("\\") || path.contains("?") || path.contains("#") {
+        return true
+    }
+    for i in 0..path.len() {
+        let ch = path.byte(i)
+        if ch <= 32u8 || ch == 127u8 { return true }
+    }
+    for bad in ["/shutdown", "/upgrade/apply", "/agent/move", "/identity/revoke", "/owner/", "/auth/", "/sync/devices", "/exec", "/acl", "/forwards", "/grants", "/v1/", "/events", "/ws", "/direct/events", "/presence/events", "/peers/events", "/rider/events", "/contacts/prune", "/diagnostics/webhooks"] {
+        if path.starts_with(bad) { return true }
+    }
+    false
+}
+
+/// Curated preset for Constellation's interactive `x0xd` API Workbench (post-v0.73.0 verified).
+pub struct ApiPreset {
+    pub category: str
+    pub method: str
+    pub path: str
+    pub desc: str
+    pub sample_body: str
+}
+
+pub const API_PRESETS: [ApiPreset; 16] = [
+    ApiPreset { category: "Health", method: "GET", path: "/health", desc: "Liveness, version, uptime", sample_body: "" },
+    ApiPreset { category: "Health", method: "GET", path: "/status", desc: "Full daemon status summary", sample_body: "" },
+    ApiPreset { category: "Network", method: "GET", path: "/network/status", desc: "Peers, NAT, direct/relayed", sample_body: "" },
+    ApiPreset { category: "Network", method: "GET", path: "/diagnostics/connectivity", desc: "Per-peer RTT, loss, MTU & bytes", sample_body: "" },
+    ApiPreset { category: "Network", method: "GET", path: "/diagnostics/gossip", desc: "Gossip topics, kinds & counters", sample_body: "" },
+    ApiPreset { category: "Network", method: "GET", path: "/diagnostics/connect", desc: "Connect & seed-keep reasons", sample_body: "" },
+    ApiPreset { category: "Network", method: "POST", path: "/announce", desc: "Broadcast fresh presence announce", sample_body: "{}" },
+    ApiPreset { category: "Messages", method: "GET", path: "/direct/connections", desc: "Active direct DM links", sample_body: "" },
+    ApiPreset { category: "Messages", method: "GET", path: "/direct/requests", desc: "Held inbound DM requests", sample_body: "" },
+    ApiPreset { category: "Messages", method: "GET", path: "/history/stats", desc: "Message history store counters", sample_body: "" },
+    ApiPreset { category: "Messages", method: "POST", path: "/direct/send", desc: "Send DM (base64 payload)", sample_body: "{\"agent_id\":\"<64-hex>\",\"payload\":\"aGVsbG8=\"}" },
+    ApiPreset { category: "Messages", method: "POST", path: "/publish", desc: "Publish gossip topic message", sample_body: "{\"topic\":\"x0x/dev/ping\",\"payload\":\"aGVsbG8=\"}" },
+    ApiPreset { category: "Identity", method: "GET", path: "/profile", desc: "Read display, human & machine name", sample_body: "" },
+    ApiPreset { category: "Spaces", method: "GET", path: "/groups", desc: "Joined & discovered Spaces", sample_body: "" },
+    ApiPreset { category: "Spaces", method: "POST", path: "/groups", desc: "Create a new Space", sample_body: "{\"name\":\"My Space\",\"description\":\"\",\"preset\":\"private_secure\"}" },
+    ApiPreset { category: "Files", method: "GET", path: "/files/transfers", desc: "Active & completed file transfers", sample_body: "" },
+]
+
+/// Executes a validated local `127.0.0.1` `x0xd` Workbench request (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`).
+/// Bearer token never leaves `daemon.blood`; `/health` stays strictly unauthenticated.
+pub fn execute_api(e: Endpoint, method: str, path: str, body: str) -> InspectReply needs { http.Client, std.sys.Clock } fails { Trouble } {
+    if is_blocked_workbench_path(path) {
+        fail Trouble { why: "path blocked by API Workbench safety policy" }
+    }
+    if method == "DELETE" && (path == "/history" || path.starts_with("/groups/")) {
+        fail Trouble { why: "destructive delete blocked in Workbench" }
+    }
+    if method == "GET" && path == "/health" {
+        return inspect_endpoint(e, "/health")?
+    }
+    let v = preflight(e)?
+    let url = endpoint_url(v.base, path)?
+    let limits = http.ClientTimeout { connect_ms: 2000, headers_ms: 4000, total_ms: 8000, idle_ms: 4000 }
+    let t0 = std.sys.Clock.now()
+
+    let req = try {
+        let base_req = if method == "GET" {
+            http.ClientRequest.get(url)
+        } else if method == "POST" {
+            http.ClientRequest.post(url)
+        } else if method == "PUT" {
+            http.ClientRequest.put(url)
+        } else if method == "PATCH" {
+            http.ClientRequest.patch(url)
+        } else if method == "DELETE" {
+            http.ClientRequest.delete(url)
+        } else {
+            fail Trouble { why: "unsupported HTTP method: $method" }
+        }
+        let authed = (move base_req).with_bearer(v.token)?
+        if method == "POST" || method == "PUT" || method == "PATCH" {
+            let payload = if body.is_empty() { "{}" } else { body.clone() }
+            let json_req = (move authed).with_header("Content-Type", "application/json")?
+            json_req.body = http.ClientBody.Bytes { data: std.bytes.of_str(payload) }
+            move json_req
+        } else {
+            move authed
+        }
+    } catch {
+        Trouble { why } => fail Trouble { why }
+        _ => fail Trouble { why: "failed to build request" }
+    }
+
+    let final_req = (move req).with_timeout(limits)
+    let resp = try { http.Client.execute(final_req)? } catch {
+        http.ClientError.Request { .. } => fail Trouble { why: "x0xd is not answering" }
+        http.ClientError.Response { status, .. } => fail Trouble { why: "x0xd returned HTTP $status" }
+    }
+    let status = resp.status
+    let raw = try { resp.text()? } catch { _ => fail Trouble { why: "unreadable response from $path" } }
+    let dt_ms = if std.sys.Clock.now() > t0 { (std.sys.Clock.now() - t0) / 1_000_000 } else { 0 }
+    InspectReply { path: "$method $path", status, ms: dt_ms, raw_bytes: raw.len(), body: pretty_json(raw, 16384) }
 }
 
 /// Sends a direct message payload (`POST /direct/send`). Only called in Interactive mode.
