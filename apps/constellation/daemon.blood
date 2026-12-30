@@ -13,7 +13,14 @@ pub struct Endpoint { pub base: str, pub token: str }
 pub struct Trouble { pub why: str }
 
 @derive(std.Json)
-pub struct Me { pub agent_id: str, pub machine_id: str, pub display_name: Option<str>, pub human_name: Option<str>, pub user_id: Option<str> }
+pub struct Me {
+    pub agent_id: str
+    pub machine_id: str
+    pub display_name: Option<str>
+    pub human_name: Option<str>
+    pub machine_name: Option<str> = .None
+    pub user_id: Option<str>
+}
 
 @derive(std.Json)
 pub struct Agent {
@@ -537,6 +544,174 @@ pub fn import_card(e: Endpoint, card: str, trust_level: str) -> str needs { http
     let v = preflight(e)?
     let _ = post_json(v, "/agent/card/import", ImportCardBody { card: card.clone(), trust_level: trust_level.clone() })?
     "Contact card imported"
+}
+
+/// Payload for `PUT /profile` (all three fields support live update with no daemon restart).
+@derive(std.Json)
+struct PutProfileReq {
+    human_name: str
+    display_name: str
+    machine_name: str
+}
+
+/// Safe single-pass JSON pretty-printer capped at `max_bytes` (strips control/bidi chars).
+pub fn pretty_json(raw: str, max_bytes: u64) -> str {
+    let out = ""
+    let depth: u64 = 0
+    let in_str = false
+    let esc = false
+    let n = raw.len()
+    let truncated = false
+    for i in 0..n {
+        if out.len() >= max_bytes {
+            truncated = true
+            break
+        }
+        let ch = raw.byte(i)
+        if in_str {
+            if esc {
+                out.push_byte(ch)
+                esc = false
+            } else if ch == 92u8 {
+                out.push_byte(ch)
+                esc = true
+            } else if ch == 34u8 {
+                out.push_byte(ch)
+                in_str = false
+            } else if ch >= 32u8 && ch != 127u8 {
+                out.push_byte(ch)
+            }
+            continue
+        }
+        if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+            continue
+        }
+        if ch == 34u8 {
+            in_str = true
+            out.push_byte(ch)
+        } else if ch == 123u8 || ch == 91u8 {
+            out.push_byte(ch)
+            if depth < 12 { depth += 1 }
+            out.push_byte(10u8)
+            for _ in 0..depth * 2 { out.push_byte(32u8) }
+        } else if ch == 125u8 || ch == 93u8 {
+            if depth > 0 { depth -= 1 }
+            out.push_byte(10u8)
+            for _ in 0..depth * 2 { out.push_byte(32u8) }
+            out.push_byte(ch)
+        } else if ch == 44u8 {
+            out.push_byte(ch)
+            out.push_byte(10u8)
+            for _ in 0..depth * 2 { out.push_byte(32u8) }
+        } else if ch == 58u8 {
+            out.push_byte(58u8)
+            out.push_byte(32u8)
+        } else if ch >= 32u8 && ch != 127u8 {
+            out.push_byte(ch)
+        }
+    }
+    if truncated {
+        out.push("\n… (truncated at ${max_bytes / 1024} KiB)")
+    }
+    out
+}
+
+priv fn put_json<B: std.Json>(v: Verified, path: str, body: B) -> str needs { http.Client } fails { Trouble } {
+    let url = endpoint_url(v.base, path)?
+    let signed = try {
+        http.ClientRequest.put(url)
+            .with_bearer(v.token)?
+            .with_json(body)
+    } catch { _ => fail Trouble { why: "the api-token file is malformed" } }
+    let limits = http.ClientTimeout { connect_ms: 2000, headers_ms: 6000, total_ms: 8000, idle_ms: 6000 }
+    let req = (move signed).with_timeout(limits)
+    try {
+        let resp = http.Client.execute(req)?.filter_status_ok()?
+        resp.text()?
+    } catch {
+        http.ClientError.Request { .. } => fail Trouble { why: "x0xd is not answering" }
+        http.ClientError.Response { status, .. } => fail Trouble { why: "x0xd refused $path ($status)" }
+    }
+}
+
+priv fn valid_profile_field(s: str) -> bool {
+    if s.len() > 128 { return false }
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch < 32u8 || ch == 127u8 { return false }
+    }
+    true
+}
+
+/// Updates `human_name`, `display_name`, and `machine_name` atomically via `PUT /profile`.
+pub fn update_profile(e: Endpoint, human_name: str, display_name: str, machine_name: str) -> str needs { http.Client } fails { Trouble } {
+    if !valid_profile_field(human_name) || !valid_profile_field(display_name) || !valid_profile_field(machine_name) {
+        fail Trouble { why: "names must be <= 128 bytes with no control characters" }
+    }
+    let v = preflight(e)?
+    let _ = put_json(v, "/profile", PutProfileReq {
+        human_name: human_name.clone()
+        display_name: display_name.clone()
+        machine_name: machine_name.clone()
+    })?
+    "Saved to x0xd"
+}
+
+/// Closed allowlist of safe read-only `GET` endpoints inspectable in `My Node`.
+pub const INSPECT_ENDPOINTS: [str; 6] = [
+    "/health",
+    "/network/status",
+    "/diagnostics/gossip",
+    "/diagnostics/connectivity",
+    "/groups",
+    "/upgrade",
+]
+
+pub struct InspectReply {
+    pub path: str
+    pub status: u16
+    pub ms: u64
+    pub body: str
+    pub raw_bytes: u64
+}
+
+/// Fetches a safe allowlisted `GET` endpoint from local `127.0.0.1` `x0xd` (bearer token never
+/// leaves `daemon.blood`; `/health` is strictly unauthenticated).
+pub fn inspect_endpoint(e: Endpoint, path: str) -> InspectReply needs { http.Client, std.sys.Clock } fails { Trouble } {
+    let allowed = false
+    for p in INSPECT_ENDPOINTS { if p == path { allowed = true; break } }
+    if !allowed { fail Trouble { why: "endpoint not in read-only allowlist" } }
+
+    let t0 = std.sys.Clock.now()
+    if path == "/health" {
+        let req = try { x0x_base.daemon.build_health_request(e.base)? } catch {
+            _ => fail Trouble { why: "invalid local daemon URL" }
+        }
+        let resp = try { http.Client.execute(req)? } catch {
+            http.ClientError.Request { .. } => fail Trouble { why: "x0xd is not answering" }
+            http.ClientError.Response { status, .. } => fail Trouble { why: "x0xd returned HTTP $status" }
+        }
+        let status = resp.status
+        let raw = try { resp.text()? } catch { _ => fail Trouble { why: "unreadable /health reply" } }
+        let dt_ms = if std.sys.Clock.now() > t0 { (std.sys.Clock.now() - t0) / 1_000_000 } else { 0 }
+        return InspectReply { path: path.clone(), status, ms: dt_ms, raw_bytes: raw.len(), body: pretty_json(raw, 16384) }
+    }
+
+    let v = preflight(e)?
+    let url = endpoint_url(v.base, path)?
+    let signed = try {
+        http.ClientRequest.get(url).with_bearer(v.token)?
+    } catch { _ => fail Trouble { why: "the api-token file is malformed" } }
+    let limits = http.ClientTimeout { connect_ms: 2000, headers_ms: 4000, total_ms: 5000, idle_ms: 4000 }
+    let req = (move signed).with_timeout(limits)
+    let resp = try { http.Client.execute(req)? } catch {
+        http.ClientError.Request { .. } => fail Trouble { why: "x0xd is not answering" }
+        http.ClientError.Response { status, .. } => fail Trouble { why: "x0xd returned HTTP $status" }
+    }
+    let status = resp.status
+    let raw = try { resp.text()? } catch { _ => fail Trouble { why: "unreadable response from $path" } }
+    let dt_ms = if std.sys.Clock.now() > t0 { (std.sys.Clock.now() - t0) / 1_000_000 } else { 0 }
+    InspectReply { path: path.clone(), status, ms: dt_ms, raw_bytes: raw.len(), body: pretty_json(raw, 16384) }
 }
 
 /// Sends a direct message payload (`POST /direct/send`). Only called in Interactive mode.
