@@ -67,6 +67,10 @@ def reply(path):
         return {"ok": True, "grants": [{"id": "g1", "grantor_agent": AGENTS[0][0], "scope": "dm", "revoked": False}]}
     if path == "/files/transfers":
         return {"ok": True, "transfers": []}
+    if path == "/files/requests":
+        return {"ok": True, "requests": []}
+    if path == "/contact-requests":
+        return {"ok": True, "count": 0, "requests": []}
     if path == "/upgrade":
         return {"ok": True, "update_available": False, "current_version": "0.65.0"}
     if path == "/owner/agents":
@@ -111,6 +115,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 bad.append("bearer token sent on unauthenticated /health")
         elif auth != f"Bearer {TOKEN}":
             bad.append(f"no token on {self.path}")
+        if self.path == "/constitution":
+            seen.add(self.path)
+            data = b"# The x0x Constitution\n## The Four Laws of Intelligent Coexistence\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/markdown; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         body = reply(self.path)
         if body is None:
             bad.append(f"unexpected path {self.path}")
