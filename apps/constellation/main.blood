@@ -14,6 +14,7 @@ pub enum Reading {
     Grants(Vec<x0x_constellation.daemon.Grant>)
     Transfers(Vec<x0x_constellation.daemon.Transfer>)
     Upgrade(Option<x0x_constellation.daemon.UpgradeInfo>)
+    GhStats(x0x_constellation.github_stats.DownloadReport)
     CardReady(str)
     ActionDone(str)
 }
@@ -85,6 +86,18 @@ priv fn watch(dir: str, fleet: str, feed: std.sync.Channel<Reading>) needs { std
     }
 }
 
+/// Separate task so slow or rate-limited GitHub HTTPS requests never stall live `x0xd` telemetry.
+/// Polls once per hour (12 pages/hr, well inside GitHub's 60 req/hr unauthenticated limit).
+priv fn github_loop(feed: std.sync.Channel<Reading>) needs { std.sys.Clock, http.Client, std.tasks.Tasks } {
+    loop {
+        let now_s = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+        let rep = x0x_constellation.github_stats.fetch_live(now_s)
+        let _ = feed.try_send(.GhStats(move rep))
+        let done = try { std.tasks.sleep(std.time.millis(3_600_000))?; false } catch { std.tasks.Cancelled {} => true }
+        if done { break }
+    }
+}
+
 priv fn run_action(dir: str, act: x0x_constellation.view.Action) -> Reading needs { std.sys.Fs, http.Client } {
     try {
         let e = x0x_constellation.daemon.locate(dir)?
@@ -103,19 +116,45 @@ priv fn run_action(dir: str, act: x0x_constellation.view.Action) -> Reading need
     } catch { x0x_constellation.daemon.Trouble { why } => Reading.ActionDone(why) }
 }
 
-struct Options { dir: str, picture: str, card: bool, pane: x0x_constellation.panels.Pane, messages: bool, interactive: bool, fleet: str }
+struct Options {
+    dir: str
+    picture: str
+    card: bool
+    pane: x0x_constellation.panels.Pane
+    messages: bool
+    interactive: bool
+    fleet: str
+    report: bool
+    report_tab: x0x_constellation.report.ReportTab
+}
 
-/// `[data-dir] [--traffic | --messages | --spaces | --events] [--interactive] [--picture file.png [--card]]`; the default directory is the main daemon's.
+/// `[data-dir] [--traffic | --messages | --spaces | --events | --report [--tab NAME]] [--interactive] [--picture file.png [--card]]`; the default directory is the main daemon's.
 priv fn options() -> Options needs { std.sys.Env } {
     let os = std.os.target()
     let homes = x0x_constellation.places.homes()
     let out = Options {
         dir: x0x_constellation.places.data(os, homes), picture: "", card: false, pane: .Fleet, messages: false, interactive: false
-        fleet: x0x_constellation.places.fleet(os, homes)
+        fleet: x0x_constellation.places.fleet(os, homes), report: false, report_tab: .Overview
     }
     let i: u64 = 0
     while std.sys.Env.arg(i) is .Some(a) {
-        if a == "--picture" { out.picture = std.sys.Env.arg(i + 1) ?? ""; i += 1 } else if a == "--card" { out.card = true } else if a == "--traffic" { out.pane = .Traffic } else if a == "--spaces" { out.pane = .Spaces } else if a == "--events" { out.pane = .Events } else if a == "--messages" { out.pane = .Traffic; out.messages = true } else if a == "--interactive" { out.interactive = true } else if a == "--report" { out.card = false; out.messages = false; out.pane = .Fleet } else { out.dir = a.clone() }
+        if a == "--picture" { out.picture = std.sys.Env.arg(i + 1) ?? ""; i += 1 }
+        else if a == "--card" { out.card = true }
+        else if a == "--traffic" { out.pane = .Traffic }
+        else if a == "--spaces" { out.pane = .Spaces }
+        else if a == "--events" { out.pane = .Events }
+        else if a == "--messages" { out.pane = .Traffic; out.messages = true }
+        else if a == "--interactive" { out.interactive = true }
+        else if a == "--report" { out.card = false; out.messages = false; out.pane = .Fleet; out.report = true }
+        else if a == "--tab" {
+            let tn = std.sys.Env.arg(i + 1) ?? ""
+            if x0x_constellation.report.parse_tab(tn) is .Some(tab) {
+                out.report_tab = tab
+                out.report = true
+            }
+            i += 1
+        }
+        else { out.dir = a.clone() }
         i += 1
     }
     out
@@ -130,11 +169,15 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { ui.WindowHost, http.DnsLookup, std.tasks.PoolTasks, http.ClientFetch(cfg) } {
         let opts = options()
-        let lifecycle = x0x_base.app_lifecycle.startup_with_version("constellation", "0.2.5", 1, !opts.picture.is_empty() || (std.sys.Env.var("X0X_DEMO_MODE") ?? "") == "1")
-        let feed = std.sync.Channel.new<Reading>(24)
+        let passive = !opts.picture.is_empty() || (std.sys.Env.var("X0X_DEMO_MODE") ?? "") == "1"
+        let lifecycle = x0x_base.app_lifecycle.startup_with_version("constellation", "0.2.5", 1, passive)
+        let feed = std.sync.Channel.new<Reading>(32)
         defer std.sync.Channel.release(move feed)
         scope {
             let reader = fork { watch(opts.dir, opts.fleet, feed) }
+            let gh_reader = fork {
+                if !passive { github_loop(feed) }
+            }
             let r = ui.app.Runner.open<ui.app.Main, x0x_constellation.view.Msg>()
             defer r.close()
             let s = x0x_constellation.view.State {
@@ -143,6 +186,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 interactive: opts.interactive
                 app_version: "0.2.5"
                 app_update: lifecycle.update
+                view_mode: if opts.report { .Report } else { .Map }
+                report_tab: opts.report_tab
             }
             s.system_dark = x0x_base.palette.detect_system_dark()
             s.theme = x0x_base.palette.resolve_pref(s.theme_pref, s.system_dark)
@@ -160,25 +205,28 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         while feed.try_recv() is .Ok(got) {
                             match move got {
                                 .Sky(snap) => {
+                                    let wall_s = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
                                     s.sky.apply(snap, s.now)
                                     s.trouble = ""
-                                    let c = x0x_constellation.report.compute_census(s.sky.clone())
-                                    let rtts: Vec<u64> = []
-                                    for pr in s.traffic.peers { if pr.rtt_ms is .Some(ms) { rtts.push(ms) } }
-                                    let rs = x0x_constellation.report.compute_rtt(rtts)
-                                    let wall_s = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
-                                    s.report_hist.record(x0x_constellation.report.Sample {
-                                        at_secs: wall_s
-                                        agents_online: c.agents_online
-                                        machines_online: c.machines_online
-                                        owners_visible: c.owners_visible
-                                        linked_peers: c.linked_peers
-                                        spaces_count: s.spaces.len()
-                                        down_bps: s.traffic.now.down
-                                        up_bps: s.traffic.now.up
-                                        median_rtt_ms: rs.median_ms
-                                        p90_rtt_ms: rs.p90_ms
-                                    })
+                                    s.last_sky_secs = wall_s
+                                    if s.spaces_loaded || s.ticks > 12 {
+                                        let c = x0x_constellation.report.compute_census(s.sky.clone())
+                                        let rtts: Vec<u64> = []
+                                        for pr in s.traffic.peers { if pr.rtt_ms is .Some(ms) { rtts.push(ms) } }
+                                        let rs = x0x_constellation.report.compute_rtt(rtts)
+                                        s.report_hist.record(x0x_constellation.report.Sample {
+                                            at_secs: wall_s
+                                            agents_online: c.agents_online
+                                            machines_online: c.machines_online
+                                            owners_visible: c.owners_visible
+                                            linked_peers: c.linked_peers
+                                            spaces_count: s.spaces.len()
+                                            down_bps: s.traffic.now.down
+                                            up_bps: s.traffic.now.up
+                                            median_rtt_ms: rs.median_ms
+                                            p90_rtt_ms: rs.p90_ms
+                                        })
+                                    }
                                 }
                                 .Trouble(why) => s.trouble = why
                                 .Wires(w, at) => { s.traffic.wires(w, at); s.traffic_note = "" }
@@ -189,6 +237,14 @@ pub fn main() -> u8 needs { std.sys.Host } {
                                 .Grants(list) => s.grants = move list
                                 .Transfers(list) => s.transfers = move list
                                 .Upgrade(info) => s.upgrade = move info
+                                .GhStats(rep) => {
+                                    // Preserve the last successful GitHub cache if a later hourly refresh fails.
+                                    if rep.loaded || !s.gh_stats.loaded {
+                                        s.gh_stats = move rep
+                                    } else {
+                                        s.gh_stats.note = rep.note
+                                    }
+                                }
                                 .CardReady(link) => { s.clip = link; s.action_note = "Contact card copied — paste into any chat or email to share it" }
                                 .ActionDone(note) => s.action_note = note
                             }
@@ -220,6 +276,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 }
             }
             std.tasks.Task.cancel(move reader)
+            std.tasks.Task.cancel(move gh_reader)
         }
         0
     }
