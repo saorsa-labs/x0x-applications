@@ -45,6 +45,23 @@ def count(n):
     }
 
 
+# link: (lifetime loss, packets sent in the window, packets lost in the window)
+LOSS = {
+    2: (0.08, 500, 5),  # lossy once, now recovered
+    3: (0.08, 50, 4),  # lossy once, now too quiet to measure
+    4: (0.01, 500, 40),  # losing packets now
+}
+
+
+def loss(i):
+    """Loss figures for link i. Link 5 is shaped like an older x0xd, with no windowed figures."""
+    if i == 5:
+        return {"packet_loss_rate": 0.01}
+    lifetime, sent, lost = LOSS.get(i, (0.01, 500, 0))
+    rate = lost / sent if sent >= 200 else None
+    return {"packet_loss_rate": lifetime, "windowed_packet_loss_rate": rate, "window_sent_packets": sent, "window_lost_packets": lost, "window_secs": 60}
+
+
 def reply(path):
     age = time.time() - START
     if path == "/agent":
@@ -78,7 +95,7 @@ def reply(path):
     if path == "/owner/machines":
         return {"machines": []}
     if path == "/diagnostics/connectivity":
-        return {"per_peer_transport": [{"peer_id": m, "generation": 1, "rtt_ms": 18 + i * 24, "packet_loss_rate": 0.06 if i == 4 else 0.0, "current_mtu": 1350, "udp_rx_bytes": int(age * 900 * (i + 1)), "udp_tx_bytes": int(age * 1500 * (9 - i))} for i, (_, m, _) in enumerate(AGENTS[:9])]}
+        return {"per_peer_transport": [{"peer_id": m, "generation": 1, "rtt_ms": 18 + i * 24, **loss(i), "current_mtu": 1350, "udp_rx_bytes": int(age * 900 * (i + 1)), "udp_tx_bytes": int(age * 1500 * (9 - i))} for i, (_, m, _) in enumerate(AGENTS[:9])]}
     if path == "/diagnostics/gossip":
         topics = [("x0x/caps/v1", 21000), ("x0x.identity.announce.v2", 9000), ("x0x.revocation.v3", 3000), (f"x0x.group.{'c1' * 8}.meta", 1200), ("weather", 600)]
         return {
