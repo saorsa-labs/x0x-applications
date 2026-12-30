@@ -1,0 +1,259 @@
+/// Live read-only GitHub release download stats for Constellation's `Apps` tab.
+///
+/// Security hygiene:
+/// - Strictly public unauthenticated HTTPS GETs to `api.github.com` only.
+/// - Never attaches `Authorization` or any `x0xd` bearer token.
+/// - Uses small page sizes (`per_page=10` for `x0x-applications`, `per_page=4` for `x0x`)
+///   so every response stays well under Blood's 1 MiB HTTP body limit.
+namespace x0x_constellation.github_stats
+
+@derive(std.Json, Eq, Show)
+pub struct GhAsset {
+    pub name: str = ""
+    pub download_count: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GhRelease {
+    pub tag_name: str = ""
+    pub draft: bool = false
+    pub prerelease: bool = false
+    pub published_at: Option<str> = .None
+    pub assets: Vec<GhAsset> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AppStat {
+    pub slug: str
+    pub name: str
+    pub latest_ver: str = ""
+    pub releases: u64 = 0
+    pub downloads: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PlatformStat {
+    pub mac_arm64: u64 = 0
+    pub mac_x64: u64 = 0
+    pub win_x64: u64 = 0
+    pub lin_x64: u64 = 0
+    pub lin_arm64: u64 = 0
+    pub other: u64 = 0
+}
+
+pub fn PlatformStat.total(p: PlatformStat) -> u64 {
+    p.mac_arm64 + p.mac_x64 + p.win_x64 + p.lin_x64 + p.lin_arm64 + p.other
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DownloadReport {
+    pub loaded: bool = false
+    pub partial: bool = false
+    pub fetched_at_secs: u64 = 0
+    pub note: str = ""
+    pub total_app_downloads: u64 = 0
+    pub total_app_releases: u64 = 0
+    pub apps: Vec<AppStat> = []
+    pub app_platforms: PlatformStat = PlatformStat {}
+    pub daemon_latest: str = ""
+    pub daemon_releases: u64 = 0
+    pub daemon_downloads: u64 = 0
+    pub daemon_platforms: PlatformStat = PlatformStat {}
+}
+
+/// Loads previously cached GitHub download stats from disk (best-effort, zero panic).
+pub fn load_cache(path: str) -> Option<DownloadReport> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    match try std.json.decode<DownloadReport>(text) {
+        .Ok(rep) => if rep.loaded { .Some(move rep) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+/// Persists a valid `DownloadReport` to disk (best-effort; never overwrites cache with errors).
+pub fn save_cache(path: str, rep: DownloadReport) needs { std.sys.Fs } {
+    if path.is_empty() || !rep.loaded { return }
+    let slash: i64 = -1
+    for i in 0..path.len() {
+        let ch = path.byte(i)
+        if ch == 47u8 || ch == 92u8 { slash = i.to_i64() }
+    }
+    if slash > 0 {
+        let dir = path[0..slash.to_u64()].clone()
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => {} }
+    }
+    let body = std.json.encode(rep)
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(body))? } catch { _ => {} }
+}
+
+priv fn is_downloadable_artifact(name: str) -> bool {
+    let n = name.len()
+    if n < 4 { return false }
+    if name.ends_with(".sig") || name.ends_with(".asc") || name.ends_with(".sha256") || name.ends_with(".txt") || name.ends_with(".json") {
+        return false
+    }
+    name.ends_with(".dmg") || name.ends_with(".zip") || name.ends_with(".tar.gz") || name.ends_with(".tgz") || name.ends_with(".AppImage") || name.ends_with(".exe") || name.ends_with(".msi")
+}
+
+priv fn count_platform(mut ps: PlatformStat, name: str, count: u64) {
+    if name.contains("macos-arm64") || name.contains("aarch64-apple-darwin") || name.contains("darwin-arm64") {
+        ps.mac_arm64 += count
+    } else if name.contains("macos-x64") || name.contains("x86_64-apple-darwin") || name.contains("darwin-x64") {
+        ps.mac_x64 += count
+    } else if name.contains("windows") || name.contains("pc-windows") || name.ends_with(".exe") || name.ends_with(".msi") {
+        ps.win_x64 += count
+    } else if name.contains("linux-arm64") || name.contains("aarch64-unknown-linux") {
+        ps.lin_arm64 += count
+    } else if name.contains("linux-x64") || name.contains("x86_64-unknown-linux") {
+        ps.lin_x64 += count
+    } else {
+        ps.other += count
+    }
+}
+
+/// Splits `<slug>-v<version>` into `(slug, version)`. Returns `("", "")` if unmatched.
+pub fn split_app_tag(tag: str) -> (str, str) {
+    for entry in x0x_constellation.report.APP_CATALOG {
+        let prefix = "${entry.slug}-v"
+        if tag.starts_with(prefix) && tag.len() > prefix.len() {
+            let ver = tag[prefix.len()..].clone()
+            return (entry.slug.clone(), ver)
+        }
+    }
+    ("", "")
+}
+
+/// Aggregates parsed app & daemon releases into a complete `DownloadReport` (pure, testable).
+pub fn aggregate(app_releases: [GhRelease], daemon_releases: [GhRelease]) -> DownloadReport {
+    let out = DownloadReport { loaded: true }
+    let apps: Vec<AppStat> = []
+    for e in x0x_constellation.report.APP_CATALOG {
+        apps.push(AppStat { slug: e.slug.clone(), name: e.name.clone(), latest_ver: "", releases: 0, downloads: 0 })
+    }
+    for rel in app_releases {
+        if rel.draft || rel.prerelease { continue }
+        let (slug, ver) = split_app_tag(rel.tag_name.clone())
+        if slug.is_empty() { continue }
+        out.total_app_releases += 1
+        let rel_dl: u64 = 0
+        for a in rel.assets {
+            if !is_downloadable_artifact(a.name.clone()) { continue }
+            rel_dl += a.download_count
+            count_platform(mut out.app_platforms, a.name.clone(), a.download_count)
+        }
+        out.total_app_downloads += rel_dl
+        for i in 0..apps.len() {
+            if apps[i].slug == slug {
+                apps[i].releases += 1
+                apps[i].downloads += rel_dl
+                if apps[i].latest_ver.is_empty() {
+                    apps[i].latest_ver = ver.clone()
+                }
+                break
+            }
+        }
+    }
+    out.apps = move apps
+
+    for rel in daemon_releases {
+        if rel.draft || rel.prerelease { continue }
+        out.daemon_releases += 1
+        if out.daemon_latest.is_empty() {
+            out.daemon_latest = rel.tag_name.clone()
+        }
+        for a in rel.assets {
+            if !is_downloadable_artifact(a.name.clone()) { continue }
+            out.daemon_downloads += a.download_count
+            count_platform(mut out.daemon_platforms, a.name.clone(), a.download_count)
+        }
+    }
+    out
+}
+
+priv fn fetch_page(url: str) -> Result<Vec<GhRelease>, str> needs { http.Client } {
+    if !url.starts_with("https://api.github.com/") {
+        return .Err("refused non-GitHub URL")
+    }
+    let req = try {
+        http.ClientRequest.get(url)
+            .with_header("Accept", "application/vnd.github+json")?
+            .with_header("User-Agent", "saorsa-constellation")?
+            .with_timeout(http.ClientTimeout { connect_ms: 4000, headers_ms: 8000, total_ms: 12000, idle_ms: 8000 })
+    } catch {
+        _ => return .Err("invalid GitHub request header")
+    }
+    match try http.Client.execute(req) {
+        .Ok(resp) => {
+            if resp.status == 403u16 || resp.status == 429u16 {
+                return .Err("GitHub API rate-limited (HTTP ${resp.status})")
+            }
+            if resp.status < 200u16 || resp.status >= 300u16 {
+                return .Err("GitHub API HTTP ${resp.status}")
+            }
+            let text = try { resp.text()? } catch { _ => return .Err("unreadable GitHub response") }
+            match try std.json.decode<Vec<GhRelease>>(text) {
+                .Ok(list) => .Ok(move list)
+                .Err(_) => .Err("malformed GitHub releases JSON")
+            }
+        }
+        .Err(_) => .Err("GitHub API unreachable")
+    }
+}
+
+/// Fetches real release download counts from GitHub (up to 8 pages x 10 = 80 app releases,
+/// and up to 4 pages x 4 = 16 daemon releases; stays well below Blood's 1 MiB response cap).
+pub fn fetch_live(now_secs: u64) -> DownloadReport needs { http.Client } {
+    let app_rels: Vec<GhRelease> = []
+    let note = ""
+    let partial = false
+    for page in 1..9u64 {
+        let url = "https://api.github.com/repos/saorsa-labs/x0x-applications/releases?per_page=10&page=$page"
+        match fetch_page(url) {
+            .Ok(list) => {
+                let n = list.len()
+                for r in list { app_rels.push(r.clone()) }
+                if n < 10 { break }
+            }
+            .Err(e) => {
+                if app_rels.is_empty() {
+                    note = e
+                } else {
+                    partial = true
+                    note = "Partial app stats (stopped at page $page): $e"
+                }
+                break
+            }
+        }
+    }
+
+    let daemon_rels: Vec<GhRelease> = []
+    for page in 1..5u64 {
+        let url = "https://api.github.com/repos/saorsa-labs/x0x/releases?per_page=4&page=$page"
+        match fetch_page(url) {
+            .Ok(list) => {
+                let n = list.len()
+                for r in list { daemon_rels.push(r.clone()) }
+                if n < 4 { break }
+            }
+            .Err(e) => {
+                if daemon_rels.is_empty() {
+                    if note.is_empty() { note = e }
+                } else {
+                    partial = true
+                    if note.is_empty() { note = "Partial daemon stats (stopped at page $page): $e" }
+                }
+                break
+            }
+        }
+    }
+
+    if app_rels.is_empty() && daemon_rels.is_empty() {
+        return DownloadReport { loaded: false, fetched_at_secs: now_secs, note: if note.is_empty() { "No releases returned" } else { note } }
+    }
+    let rep = aggregate(app_rels, daemon_rels)
+    rep.partial = partial
+    rep.fetched_at_secs = now_secs
+    rep.note = note
+    rep
+}
