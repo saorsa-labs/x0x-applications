@@ -1,0 +1,2705 @@
+/// Unit and stub-HTTP tests for Tight's MLS / TreeKEM encrypted Space client,
+/// history decoder, encrypted Docs & Board folding (Refs #98), WS push parser,
+/// and Workspace MLS state transitions.
+namespace x0x_tight.mls
+
+const TEST_GID: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+const TEST_GID_B: str = "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+const TEST_STABLE_ID: str = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+const TEST_STABLE_ID_B: str = "bbccddeeff0011223344556677889900bbccddeeff0011223344556677889900"
+const TEST_AID: str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+const TEST_AID_B: str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+const TEST_DAEMON_ID: str = "9988776655443322110099887766554433221100998877665544332211009988"
+
+fn test_ep() -> x0x_base.daemon.Endpoint {
+    x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: "mls-test-tok" }
+}
+
+fn b64(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    buf.push_str(s)
+    std.enc.base64_str(buf.view_of(), .Standard)
+}
+
+// ── 1. HTTP Error Extraction & live_v2 non-2xx surfacing ────────────────────
+
+test "extract_http_error parses error/detail/message, sanitizes controls/ANSI, and falls back on non-JSON" {
+    assert extract_http_error(
+        400u16,
+        r#"{"ok":false,"error":"TreeKEM key package required for private_secure group"}"#,
+    ) == "TreeKEM key package required for private_secure group"
+
+    assert extract_http_error(403u16, r#"{"detail":"caller is not an admin"}"#) == "caller is not an admin"
+    assert extract_http_error(422u16, r#"{"message":"invite has expired"}"#) == "invite has expired"
+    assert extract_http_error(403u16, r#"{"error":"forbidden","detail":"not a member"}"#) == "forbidden: not a member"
+    assert extract_http_error(400u16, r#"{"error":"duplicate","detail":"duplicate"}"#) == "duplicate"
+
+    // Untrusted daemon error strings containing ANSI ESC, C0 controls, and BiDi overrides are sanitized.
+    let dirty = extract_http_error(
+        400u16,
+        r#"{"error":"\u001b[31mTreeKEM\r\n\t\u0007\u202edenied\u001b[0m"}"#,
+    )
+    assert dirty.contains("TreeKEM") && dirty.contains("denied")
+    for c in dirty.chars() {
+        assert c >= 32 && (c < 127 || c >= 160)
+        assert c != 0x202e && c != 0x200b
+    }
+
+    // Non-JSON / empty / empty-object replies fall back cleanly.
+    assert extract_http_error(500u16, "internal server error") == "x0xd returned HTTP 500"
+    assert extract_http_error(500u16, "") == "x0xd returned HTTP 500"
+    assert extract_http_error(502u16, r#"{}"#) == "x0xd returned HTTP 502"
+}
+
+test "live_v2 create_space, remove_group_member, and set_member_role surface x0xd JSON errors on 400/403" {
+    let ep = test_ep()
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/groups",
+            400u16,
+            r#"{"ok":false,"error":"private_secure preset requires initialized MLS keys"}"#,
+        )
+        http.ClientStubCtrl.on_delete(
+            "/groups/$TEST_GID/members/$TEST_AID",
+            403u16,
+            r#"{"ok":false,"error":"only admins can remove members"}"#,
+        )
+        http.ClientStubCtrl.on_patch(
+            "/groups/$TEST_GID/members/$TEST_AID/role",
+            403u16,
+            r#"{"ok":false,"error":"cannot demote last group admin"}"#,
+        )
+
+        assert x0x_tight.live_v2.create_space(ep, "Vault", "", true)
+            == .Err("private_secure preset requires initialized MLS keys")
+        assert x0x_tight.live_v2.remove_group_member(ep, TEST_GID, TEST_AID)
+            == .Err("only admins can remove members")
+        assert x0x_tight.live_v2.set_member_role(ep, TEST_GID, TEST_AID, "member")
+            == .Err("cannot demote last group admin")
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert reqs[0].method == .Post && reqs[0].url.ends_with("/groups")
+        assert reqs[1].method == .Delete && reqs[1].url.ends_with("/groups/$TEST_GID/members/$TEST_AID")
+        assert reqs[2].method == .Patch && reqs[2].url.ends_with("/groups/$TEST_GID/members/$TEST_AID/role")
+        for r in reqs {
+            assert r.headers.get("Authorization") == .Some("Bearer mls-test-tok")
+        }
+    }
+}
+
+// ── 2. Group Detail Hydration & Confidentiality Detection ───────────────────
+
+test "fetch_group_info fails closed on invalid group_id with zero HTTP requests" {
+    let ep = test_ep()
+    provide { http.Client.Stub(.empty()) } {
+        let bad_ids = [
+            "",
+            "short",
+            "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+            "../groups/evil",
+            "${TEST_GID}0",
+        ]
+        for bad in bad_ids {
+            assert fetch_group_info(ep, bad) == .Err("invalid group_id")
+        }
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "fetch_group_info detects mls_encrypted vs signed_public and resolves effective_stable_id" {
+    let ep = test_ep()
+    let mls_body = "{\"group_id\":\"$TEST_GID\",\"stable_group_id\":\"$TEST_STABLE_ID\",\"name\":\"Vault\",\"description\":\"Encrypted ops\",\"policy\":{\"confidentiality\":\"mls_encrypted\",\"discoverability\":\"hidden\"},\"keys_state\":\"ready\",\"membership_state\":\"active\",\"state_revision\":5,\"secret_epoch\":2,\"member_count\":2,\"members\":[{\"agent_id\":\"$TEST_AID\",\"role\":\"admin\",\"display_name\":\"Maya\",\"state\":\"active\"},{\"agent_id\":\"$TEST_AID_B\",\"role\":\"member\",\"display_name\":\"Sora\",\"state\":\"active\"}]}"
+    let pub_body = "{\"group_id\":\"$TEST_GID_B\",\"name\":\"Townhall\",\"policy\":{\"confidentiality\":\"signed_public\",\"discoverability\":\"public_directory\"},\"state_revision\":1,\"secret_epoch\":0}"
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/groups/$TEST_GID", 200u16, mls_body)
+        http.ClientStubCtrl.on_get("/groups/$TEST_GID_B", 200u16, pub_body)
+
+        match fetch_group_info(ep, TEST_GID) {
+            .Ok(info) => {
+                assert is_mls_encrypted(info.clone())
+                assert effective_stable_id(info.clone(), TEST_GID) == TEST_STABLE_ID
+                assert info.keys_state == .Some("ready")
+                assert info.membership_state == .Some("active")
+                assert info.state_revision == .Some(5u64)
+                assert info.secret_epoch == .Some(2u64)
+                match info.policy {
+                    .Some(p) => assert p.discoverability == .Some("hidden")
+                    .None => assert false
+                }
+                match info.members {
+                    .Some(ms) => assert ms.len() == 2u64 && ms[0].agent_id == TEST_AID
+                    .None => assert false
+                }
+            }
+            .Err(_) => assert false
+        }
+
+        match fetch_group_info(ep, TEST_GID_B) {
+            .Ok(pub_info) => {
+                assert !is_mls_encrypted(pub_info.clone())
+                assert effective_stable_id(pub_info.clone(), TEST_GID_B) == TEST_GID_B
+            }
+            .Err(_) => assert false
+        }
+
+        // Empty/whitespace stable_group_id falls back to group_id.
+        let blank_stable = GroupInfo { group_id: TEST_GID, stable_group_id: .Some("   ") }
+        assert effective_stable_id(blank_stable, TEST_GID) == TEST_GID
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer mls-test-tok")
+        assert reqs[1].headers.get("Authorization") == .Some("Bearer mls-test-tok")
+    }
+}
+
+test "Workspace apply_live_snapshot and apply_group_info preserve MlsPrivateSpace across refreshes" {
+    let w = x0x_tight.model.live_empty()
+    w.apply_live_snapshot(
+        TEST_AID,
+        "Maya",
+        4u64,
+        "0.73.0",
+        [(TEST_GID, "Vault", "Encrypted ops", 2u64)],
+        [],
+    )
+    assert w.rooms.len() == 1u64
+    assert w.rooms[0].kind == x0x_tight.model.RoomKind.UnknownSpace
+
+    let info = GroupInfo {
+        group_id: TEST_GID
+        stable_group_id: .Some(TEST_STABLE_ID)
+        name: .Some("Vault")
+        description: .Some("Encrypted ops")
+        policy: .Some(GroupPolicy {
+            confidentiality: .Some("mls_encrypted")
+            discoverability: .Some("hidden")
+        })
+        keys_state: .Some("ready")
+        membership_state: .Some("active")
+        state_revision: .Some(5u64)
+        secret_epoch: .Some(2u64)
+        member_count: .Some(2u64)
+        members: .Some([
+            x0x_tight.live_v2.GroupMember { agent_id: TEST_AID, role: .Some("admin"), display_name: .Some("Maya") }
+            x0x_tight.live_v2.GroupMember { agent_id: TEST_AID_B, role: .Some("member"), display_name: .Some("Sora") }
+        ])
+    }
+    w.apply_group_info(TEST_GID, info)
+    assert w.rooms[0].kind == x0x_tight.model.RoomKind.MlsPrivateSpace
+    assert w.rooms[0].stable_group_id == TEST_STABLE_ID
+    assert w.rooms[0].discoverability == "hidden"
+    assert w.rooms[0].keys_state == "ready"
+    assert w.rooms[0].membership_state == "active"
+    assert w.rooms[0].state_revision == 5u64
+    assert w.rooms[0].secret_epoch == 2u64
+    assert w.group_members.len() == 2u64
+
+    // Subsequent snapshot refresh from GET /groups (summary-only) MUST NOT revert MLS metadata.
+    w.apply_live_snapshot(
+        TEST_AID,
+        "Maya",
+        5u64,
+        "0.73.0",
+        [(TEST_GID, "Vault", "Encrypted ops", 3u64)],
+        [],
+    )
+    assert w.rooms.len() == 1u64
+    assert w.rooms[0].kind == x0x_tight.model.RoomKind.MlsPrivateSpace
+    assert w.rooms[0].stable_group_id == TEST_STABLE_ID
+    assert w.rooms[0].discoverability == "hidden"
+    assert w.rooms[0].keys_state == "ready"
+    assert w.rooms[0].membership_state == "active"
+    assert w.rooms[0].state_revision == 5u64
+    assert w.rooms[0].secret_epoch == 2u64
+    assert w.rooms[0].member_count == 3u64
+}
+
+// ── 3. Create Space (private_secure vs public_open) ─────────────────────────
+
+test "live_v2 create_space sends preset private_secure for encrypted and public_open for public" {
+    let ep = test_ep()
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/groups", 200u16, "{\"ok\":true,\"group_id\":\"$TEST_GID\"}")
+
+        assert x0x_tight.live_v2.create_space(ep, "Vault", "", true) == .Ok(TEST_GID)
+        assert x0x_tight.live_v2.create_space(ep, "Townhall", "Open room", false) == .Ok(TEST_GID)
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].method == .Post && reqs[0].url.ends_with("/groups")
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer mls-test-tok")
+        match reqs[0].body {
+            http.ClientBody.Json { data } => {
+                assert data.contains("\"preset\":\"private_secure\"")
+                assert data.contains("\"name\":\"Vault\"")
+            }
+            _ => assert false
+        }
+        match reqs[1].body {
+            http.ClientBody.Json { data } => {
+                assert data.contains("\"preset\":\"public_open\"")
+                assert data.contains("\"name\":\"Townhall\"")
+            }
+            _ => assert false
+        }
+    }
+}
+
+// ── 4. Invite Link, Join by Invite, and Direct Add with TreeKEM Key Package ─
+
+test "create_invite validates group_id, posts default expiry_secs, and surfaces JSON errors" {
+    let ep = test_ep()
+    provide { http.Client.Stub(.empty()) } {
+        assert create_invite(ep, "not-hex").is_err()
+        assert http.ClientStubCtrl.requests().is_empty()
+
+        http.ClientStubCtrl.on_post(
+            "/groups/$TEST_GID/invite",
+            200u16,
+            r#"{"ok":true,"invite_link":"x0x://invite/eyJncm91cCI6IjAxMjMifQ"}"#,
+        )
+        assert create_invite(ep, TEST_GID) == .Ok("x0x://invite/eyJncm91cCI6IjAxMjMifQ")
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].method == .Post && reqs[0].url.ends_with("/groups/$TEST_GID/invite")
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer mls-test-tok")
+        match reqs[0].body {
+            http.ClientBody.Json { data } => {
+                assert data.contains("\"expiry_secs\":604800")
+            }
+            _ => assert false
+        }
+    }
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/groups/$TEST_GID/invite",
+            403u16,
+            r#"{"ok":false,"error":"only admins can mint invites"}"#,
+        )
+        assert create_invite(ep, TEST_GID) == .Err("only admins can mint invites")
+    }
+}
+
+test "join_space_by_invite validates prefix, omits empty display_name, and decodes JoinSpaceResp" {
+    let ep = test_ep()
+    provide { http.Client.Stub(.empty()) } {
+        assert join_space_by_invite(ep, "").is_err()
+        assert join_space_by_invite(ep, "   ").is_err()
+        assert join_space_by_invite(ep, "https://evil.example/invite/123").is_err()
+        assert join_space_by_invite(ep, "x0x://group/123").is_err()
+        assert http.ClientStubCtrl.requests().is_empty()
+
+        http.ClientStubCtrl.on_post(
+            "/groups/join",
+            200u16,
+            "{\"ok\":true,\"group_id\":\"$TEST_GID\",\"stable_group_id\":\"$TEST_STABLE_ID\",\"status\":\"pending_welcome\",\"keys_state\":\"awaiting_welcome\"}",
+        )
+
+        match join_space_by_invite(ep, "x0x://invite/token-one", "Maya") {
+            .Ok(resp) => {
+                assert resp.ok == .Some(true)
+                assert resp.group_id == .Some(TEST_GID)
+                assert resp.stable_group_id == .Some(TEST_STABLE_ID)
+                assert resp.status == .Some("pending_welcome")
+                assert resp.keys_state == .Some("awaiting_welcome")
+            }
+            .Err(_) => assert false
+        }
+
+        match join_space_by_invite(ep, "x0x://invite/token-two", "") {
+            .Ok(resp) => assert resp.group_id == .Some(TEST_GID)
+            .Err(_) => assert false
+        }
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].method == .Post && reqs[0].url.ends_with("/groups/join")
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer mls-test-tok")
+        match reqs[0].body {
+            http.ClientBody.Json { data } => {
+                assert data.contains("\"invite\":\"x0x://invite/token-one\"")
+                assert data.contains("\"display_name\":\"Maya\"")
+            }
+            _ => assert false
+        }
+        match reqs[1].body {
+            http.ClientBody.Json { data } => {
+                assert data.contains("\"invite\":\"x0x://invite/token-two\"")
+                assert !data.contains("display_name")
+            }
+            _ => assert false
+        }
+    }
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/groups/join",
+            400u16,
+            r#"{"ok":false,"error":"invite token expired"}"#,
+        )
+        assert join_space_by_invite(ep, "x0x://invite/old") == .Err("invite token expired")
+    }
+}
+
+test "add_member_with_key_package validates IDs, includes or omits treekem_key_package_b64, and surfaces 400 error" {
+    let ep = test_ep()
+    provide { http.Client.Stub(.empty()) } {
+        assert add_member_with_key_package(ep, "bad-gid", TEST_AID, "", "a2V5").is_err()
+        assert add_member_with_key_package(ep, TEST_GID, "bad-aid", "", "a2V5").is_err()
+        assert http.ClientStubCtrl.requests().is_empty()
+
+        http.ClientStubCtrl.on_post("/groups/$TEST_GID/members", 200u16, r#"{"ok":true}"#)
+
+        // Non-empty key package + display_name: includes treekem_key_package_b64.
+        assert add_member_with_key_package(ep, TEST_GID, TEST_AID, "Sora", "a2V5LXBrZy12MQ==") == .Ok(())
+        // Empty key package (and whitespace): MUST completely omit treekem_key_package_b64.
+        assert add_member_with_key_package(ep, TEST_GID, TEST_AID_B, "Atlas", "") == .Ok(())
+        assert add_member_with_key_package(ep, TEST_GID, TEST_AID_B, "", "   ") == .Ok(())
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert reqs[0].method == .Post && reqs[0].url.ends_with("/groups/$TEST_GID/members")
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer mls-test-tok")
+        match reqs[0].body {
+            http.ClientBody.Json { data } => {
+                assert data.contains("\"agent_id\":\"$TEST_AID\"")
+                assert data.contains("\"display_name\":\"Sora\"")
+                assert data.contains("\"treekem_key_package_b64\":\"a2V5LXBrZy12MQ==\"")
+            }
+            _ => assert false
+        }
+        match reqs[1].body {
+            http.ClientBody.Json { data } => {
+                assert data.contains("\"agent_id\":\"$TEST_AID_B\"")
+                assert data.contains("\"display_name\":\"Atlas\"")
+                assert !data.contains("treekem_key_package_b64")
+            }
+            _ => assert false
+        }
+        match reqs[2].body {
+            http.ClientBody.Json { data } => {
+                assert data.contains("\"agent_id\":\"$TEST_AID_B\"")
+                assert !data.contains("treekem_key_package_b64")
+                assert !data.contains("display_name")
+            }
+            _ => assert false
+        }
+    }
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/groups/$TEST_GID/members",
+            400u16,
+            r#"{"error":"key package missing"}"#,
+        )
+        assert add_member_with_key_package(ep, TEST_GID, TEST_AID, "", "") == .Err("key package missing")
+    }
+}
+
+// ── 5. Encrypted Messaging (secure/send, secure/encrypt, secure/decrypt) ────
+
+test "send_secure_message validates inputs, sends bearer auth + body, decodes reply, and surfaces errors" {
+    let ep = test_ep()
+    provide { http.Client.Stub(.empty()) } {
+        assert send_secure_message(ep, "bad-gid", "hello").is_err()
+        assert send_secure_message(ep, TEST_GID, "   \n\t ").is_err()
+        assert http.ClientStubCtrl.requests().is_empty()
+
+        http.ClientStubCtrl.on_post(
+            "/groups/$TEST_GID/secure/send",
+            200u16,
+            "{\"ok\":true,\"group_id\":\"$TEST_GID\",\"secret_epoch\":4,\"ciphertext_b64\":\"Y2lwaGVy\",\"msg_id\":\"m-enc-1\"}",
+        )
+        match send_secure_message(ep, TEST_GID, "Launch checklist ready") {
+            .Ok(resp) => {
+                assert resp.secret_epoch == .Some(4u64)
+                assert resp.ciphertext_b64 == .Some("Y2lwaGVy")
+                assert resp.msg_id == .Some("m-enc-1")
+            }
+            .Err(_) => assert false
+        }
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].method == .Post && reqs[0].url.ends_with("/groups/$TEST_GID/secure/send")
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer mls-test-tok")
+        match reqs[0].body {
+            http.ClientBody.Json { data } => {
+                assert data.contains("\"body\":\"Launch checklist ready\"")
+            }
+            _ => assert false
+        }
+    }
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/groups/$TEST_GID/secure/send",
+            409u16,
+            r#"{"ok":false,"error":"TreeKEM keys not ready yet"}"#,
+        )
+        assert send_secure_message(ep, TEST_GID, "hi") == .Err("TreeKEM keys not ready yet")
+    }
+}
+
+test "secure_encrypt and secure_decrypt validate inputs, post expected JSON, and parse replies" {
+    let ep = test_ep()
+    provide { http.Client.Stub(.empty()) } {
+        assert secure_encrypt(ep, "bad-gid", "aGk=").is_err()
+        assert secure_encrypt(ep, TEST_GID, "   ").is_err()
+        assert secure_decrypt(ep, "bad-gid", "Y3Q=", .Some("bmM="), .Some(1u64)).is_err()
+        assert secure_decrypt(ep, TEST_GID, "", .Some("bmM="), .Some(1u64)).is_err()
+        assert http.ClientStubCtrl.requests().is_empty()
+
+        http.ClientStubCtrl.on_post(
+            "/groups/$TEST_GID/secure/encrypt",
+            200u16,
+            r#"{"ok":true,"ciphertext_b64":"Y2lwaGVydGV4dA==","nonce_b64":"bm9uY2UxMjM=","secret_epoch":3}"#,
+        )
+        http.ClientStubCtrl.on_post(
+            "/groups/$TEST_GID/secure/decrypt",
+            200u16,
+            r#"{"ok":true,"payload_b64":"aGVsbG8="}"#,
+        )
+
+        match secure_encrypt(ep, TEST_GID, "aGVsbG8=") {
+            .Ok(enc) => {
+                assert enc.ciphertext_b64 == .Some("Y2lwaGVydGV4dA==")
+                assert enc.nonce_b64 == .Some("bm9uY2UxMjM=")
+                assert enc.secret_epoch == .Some(3u64)
+            }
+            .Err(_) => assert false
+        }
+
+        // TreeKEM: omits both nonce_b64 and secret_epoch.
+        match secure_decrypt(ep, TEST_GID, "Y2lwaGVydGV4dA==", .None, .None) {
+            .Ok(dec) => assert dec.payload_b64 == .Some("aGVsbG8=")
+            .Err(_) => assert false
+        }
+
+        // TreeKEM with whitespace nonce: omits nonce_b64, includes secret_epoch.
+        match secure_decrypt(ep, TEST_GID, "Y2lwaGVydGV4dA==", .Some("   "), .Some(3u64)) {
+            .Ok(dec) => assert dec.payload_b64 == .Some("aGVsbG8=")
+            .Err(_) => assert false
+        }
+
+        // GSS: includes both nonce_b64 and secret_epoch.
+        match secure_decrypt(ep, TEST_GID, "Y2lwaGVydGV4dA==", .Some("bm9uY2UxMjM="), .Some(3u64)) {
+            .Ok(dec) => assert dec.payload_b64 == .Some("aGVsbG8=")
+            .Err(_) => assert false
+        }
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4u64
+        assert reqs[0].method == .Post && reqs[0].url.ends_with("/groups/$TEST_GID/secure/encrypt")
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer mls-test-tok")
+        match reqs[0].body {
+            http.ClientBody.Json { data } => assert data.contains("\"payload_b64\":\"aGVsbG8=\"")
+            _ => assert false
+        }
+        assert reqs[1].method == .Post && reqs[1].url.ends_with("/groups/$TEST_GID/secure/decrypt")
+        assert reqs[1].headers.get("Authorization") == .Some("Bearer mls-test-tok")
+        match reqs[1].body {
+            http.ClientBody.Json { data } => {
+                assert data.contains("\"ciphertext_b64\":\"Y2lwaGVydGV4dA==\"")
+                assert !data.contains("nonce_b64")
+                assert !data.contains("secret_epoch")
+            }
+            _ => assert false
+        }
+        assert reqs[2].method == .Post && reqs[2].url.ends_with("/groups/$TEST_GID/secure/decrypt")
+        assert reqs[2].headers.get("Authorization") == .Some("Bearer mls-test-tok")
+        match reqs[2].body {
+            http.ClientBody.Json { data } => {
+                assert data.contains("\"ciphertext_b64\":\"Y2lwaGVydGV4dA==\"")
+                assert !data.contains("nonce_b64")
+                assert data.contains("\"secret_epoch\":3")
+            }
+            _ => assert false
+        }
+        assert reqs[3].method == .Post && reqs[3].url.ends_with("/groups/$TEST_GID/secure/decrypt")
+        assert reqs[3].headers.get("Authorization") == .Some("Bearer mls-test-tok")
+        match reqs[3].body {
+            http.ClientBody.Json { data } => {
+                assert data.contains("\"ciphertext_b64\":\"Y2lwaGVydGV4dA==\"")
+                assert data.contains("\"nonce_b64\":\"bm9uY2UxMjM=\"")
+                assert data.contains("\"secret_epoch\":3")
+            }
+            _ => assert false
+        }
+    }
+}
+
+// ── 6. History Fetch & Base64 Envelope Decoding ─────────────────────────────
+
+test "history_path_for_group rejects bad IDs and percent-encodes group scope colon" {
+    assert history_path_for_group("").is_err()
+    assert history_path_for_group("not-64-hex").is_err()
+    assert history_path_for_group("AABBCCDDEEFF00112233445566778899aabbccddeeff00112233445566778899").is_err()
+    assert history_path_for_group("../etc").is_err()
+
+    assert history_path_for_group(TEST_STABLE_ID) == .Ok("/history?scope=group%3A$TEST_STABLE_ID&limit=200")
+    assert history_path_for_group(TEST_STABLE_ID, 50u64) == .Ok("/history?scope=group%3A$TEST_STABLE_ID&limit=50")
+}
+
+test "fetch_group_history decodes SecureGroupMessageEnvelopeView, plain UTF-8, records/items/payload_b64, sorts oldest-first, and skips bad payloads" {
+    let ep = test_ep()
+
+    // 1. application/x0x-secure-group-msg+json with daemon-verified author_agent (preferred over rider/daemon).
+    let env1_b64 = b64("{\"content_type\":\"application/x0x-secure-group-msg+json\",\"body\":\"Verified envelope msg\",\"sender_daemon_id\":\"$TEST_DAEMON_ID\",\"sent_at_ms\":3000,\"rider_provenance\":{\"sub_agent_id\":\"$TEST_AID_B\"}}")
+    // 2. application/x0x-secure-group-msg+json falling back to rider_provenance.sub_agent_id.
+    let env2_b64 = b64("{\"content_type\":\"application/x0x-secure-group-msg+json\",\"body\":\"Rider provenance msg\",\"sender_daemon_id\":\"$TEST_DAEMON_ID\",\"sent_at_ms\":2000,\"rider_provenance\":{\"sub_agent_id\":\"$TEST_AID_B\"}}")
+    // 3. application/x0x-secure-group-msg+json falling back to sender_daemon_id.
+    let env3_b64 = b64("{\"content_type\":\"application/x0x-secure-group-msg+json\",\"body\":\"Daemon fallback msg\",\"sender_daemon_id\":\"$TEST_DAEMON_ID\",\"sent_at_ms\":2500}")
+    // 4. x0x.group.secure.msg.v1 envelope.
+    let env4_b64 = b64("{\"content_type\":\"x0x.group.secure.msg.v1\",\"body\":\"V1 secure envelope\",\"sender_daemon_id\":\"$TEST_DAEMON_ID\",\"sent_at_ms\":1500}")
+    // 5. Plain UTF-8 non-JSON base64 payload.
+    let plain_b64 = b64("Plain UTF-8 encrypted message")
+
+    // Deliver records deliberately out of order + invalid base64 + invalid UTF-8 (/w== is 0xFF).
+    let records_json = "{\"ok\":true,\"records\":[{\"msg_id\":\"m-3000\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":2999,\"direction\":\"Inbound\",\"payload\":\"$env1_b64\"},{\"msg_id\":\"m-bad-b64\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":2100,\"payload\":\"!!!not-base64!!!\"},{\"msg_id\":\"m-bad-utf8\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":2200,\"payload\":\"/w==\"},{\"msg_id\":\"m-2500\",\"sent_at_ms\":2500,\"direction\":\"Inbound\",\"payload\":\"$env3_b64\"},{\"msg_id\":\"m-1000\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":1000,\"direction\":\"Outbound\",\"payload_b64\":\"$plain_b64\"},{\"msg_id\":\"m-2000\",\"sent_at_ms\":2000,\"direction\":\"Inbound\",\"payload\":\"$env2_b64\"},{\"msg_id\":\"m-1500\",\"sent_at_ms\":1500,\"direction\":\"Inbound\",\"payload\":\"$env4_b64\"}]}"
+
+    provide { http.Client.Stub(.empty()) } {
+        assert fetch_group_history(ep, "bad-id").is_err()
+        assert http.ClientStubCtrl.requests().is_empty()
+
+        http.ClientStubCtrl.on_get("/history", 200u16, records_json)
+        match fetch_group_history(ep, TEST_STABLE_ID) {
+            .Ok(msgs) => {
+                assert msgs.len() == 5u64
+                // Sorted oldest-first by sent_at_ms: 1000, 1500, 2000, 2500, 2999.
+                assert msgs[0].msg_id == "m-1000"
+                assert msgs[0].body == "Plain UTF-8 encrypted message"
+                assert msgs[0].author_verified
+                assert msgs[0].author_agent == TEST_AID
+                assert msgs[0].sent_at_ms == 1000u64
+
+                // Null/missing rec.author_agent MUST stay unverified with empty author_agent
+                // even when inner JSON carries sender_daemon_id or rider_provenance.
+                assert msgs[1].msg_id == "m-1500"
+                assert msgs[1].body == "V1 secure envelope"
+                assert !msgs[1].author_verified
+                assert msgs[1].author_agent == ""
+                assert msgs[1].sent_at_ms == 1500u64
+
+                assert msgs[2].msg_id == "m-2000"
+                assert msgs[2].body == "Rider provenance msg"
+                assert !msgs[2].author_verified
+                assert msgs[2].author_agent == ""
+                assert msgs[2].sent_at_ms == 2000u64
+
+                assert msgs[3].msg_id == "m-2500"
+                assert msgs[3].body == "Daemon fallback msg"
+                assert !msgs[3].author_verified
+                assert msgs[3].author_agent == ""
+                assert msgs[3].sent_at_ms == 2500u64
+
+                // Valid 64-lower-hex rec.author_agent is verified, and daemon rec.sent_at_ms (2999)
+                // is preferred over inner env.sent_at_ms (3000).
+                assert msgs[4].msg_id == "m-3000"
+                assert msgs[4].body == "Verified envelope msg"
+                assert msgs[4].author_verified
+                assert msgs[4].author_agent == TEST_AID
+                assert msgs[4].sent_at_ms == 2999u64
+            }
+            .Err(_) => assert false
+        }
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].method == .Get
+        assert reqs[0].url.ends_with("/history?scope=group%3A$TEST_STABLE_ID&limit=200")
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer mls-test-tok")
+    }
+
+    // Verify `items` wrapper with string msg_id + `payload_b64` fallback.
+    let items_str_json = "{\"ok\":true,\"items\":[{\"msg_id\":\"item-1\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":4000,\"payload_b64\":\"$plain_b64\"}]}"
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/history", 200u16, items_str_json)
+        match fetch_group_history(ep, TEST_STABLE_ID) {
+            .Ok(msgs) => {
+                assert msgs.len() == 1u64
+                assert msgs[0].msg_id == "item-1"
+                assert msgs[0].body == "Plain UTF-8 encrypted message"
+                assert msgs[0].author_verified
+                assert msgs[0].author_agent == TEST_AID
+                assert msgs[0].sent_at_ms == 4000u64
+            }
+            .Err(_) => assert false
+        }
+    }
+
+    // Verify numeric SQLite row `id` fallback on `items` wrapper.
+    let items_num_json = "{\"ok\":true,\"items\":[{\"id\":42,\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":5000,\"payload_b64\":\"$plain_b64\"}]}"
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/history", 200u16, items_num_json)
+        match fetch_group_history(ep, TEST_STABLE_ID) {
+            .Ok(msgs) => {
+                assert msgs.len() == 1u64
+                assert msgs[0].msg_id == "42"
+                assert msgs[0].body == "Plain UTF-8 encrypted message"
+                assert msgs[0].author_verified
+                assert msgs[0].author_agent == TEST_AID
+                assert msgs[0].sent_at_ms == 5000u64
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+// ── 7. WebSocket Push Event Parsing (parse_group_ws_frame) ──────────────────
+
+test "parse_group_ws_frame decodes all MLS group push events, connected, resync, and ignores unknown/malformed" {
+    assert parse_group_ws_frame(
+        "{\"type\":\"group.secure_message\",\"data\":{\"group_id\":\"$TEST_GID\",\"msg_id\":\"m-9\",\"secret_epoch\":4,\"sender\":\"$TEST_AID\",\"sent_at_ms\":1700000009000}}",
+    ) == .SecureMessage {
+        group_id: TEST_GID
+        msg_id: "m-9"
+        secret_epoch: 4u64
+        sender: TEST_AID
+        sent_at_ms: 1700000009000u64
+    }
+
+    assert parse_group_ws_frame(
+        "{\"type\":\"group.member_changed\",\"data\":{\"group_id\":\"$TEST_GID\",\"agent_id\":\"$TEST_AID_B\",\"action\":\"joined\"}}",
+    ) == .MemberChanged {
+        group_id: TEST_GID
+        agent_id: TEST_AID_B
+        action: "joined"
+    }
+
+    assert parse_group_ws_frame(
+        "{\"type\":\"group.epoch_changed\",\"group_id\":\"$TEST_GID\",\"secret_epoch\":6,\"state_revision\":11}",
+    ) == .EpochChanged {
+        group_id: TEST_GID
+        secret_epoch: 6u64
+        state_revision: 11u64
+    }
+
+    assert parse_group_ws_frame(
+        "{\"type\":\"group.keys_ready\",\"data\":{\"group_id\":\"$TEST_GID\",\"secret_epoch\":6}}",
+    ) == .KeysReady {
+        group_id: TEST_GID
+        secret_epoch: 6u64
+    }
+
+    assert parse_group_ws_frame(
+        "{\"type\":\"group.updated\",\"group_id\":\"$TEST_GID\"}",
+    ) == .GroupUpdated { group_id: TEST_GID }
+
+    assert parse_group_ws_frame(
+        "{\"type\":\"group.join_status\",\"data\":{\"group_id\":\"$TEST_GID\",\"status\":\"active\",\"detail\":\"welcome applied\"}}",
+    ) == .JoinStatus {
+        group_id: TEST_GID
+        status: "active"
+        join_state: ""
+        membership_state: ""
+        keys_state: ""
+        pending_cause: ""
+        last_join_outcome: ""
+        detail: "welcome applied"
+    }
+
+    assert parse_group_ws_frame(
+        "{\"type\":\"group.join_request_outcome\",\"data\":{\"group_id\":\"$TEST_GID\",\"outcome\":\"approved\",\"reason\":\"admin accepted\"}}",
+    ) == .JoinStatus {
+        group_id: TEST_GID
+        status: "approved"
+        join_state: ""
+        membership_state: ""
+        keys_state: ""
+        pending_cause: ""
+        last_join_outcome: ""
+        detail: "admin accepted"
+    }
+
+    assert parse_group_ws_frame(r#"{"type":"connected"}"#) == .Connected
+    assert parse_group_ws_frame(r#"{"type":"resync"}"#) == .Resync
+    assert parse_group_ws_frame(r#"{"type":"resync","stream":"broadcast"}"#) == .Resync
+    assert parse_group_ws_frame(r#"{"type":"resync","stream":"groups"}"#) == .Resync
+    assert parse_group_ws_frame(r#"{"type":"resync","stream":"direct"}"#) == .Ignored
+
+    assert parse_group_ws_frame(r#"{"type":"unknown.event","group_id":"abc"}"#) == .Ignored
+    assert parse_group_ws_frame(r#"{"type":"group.secure_message"}"#) == .Ignored
+    assert parse_group_ws_frame("not valid json {{{") == .Ignored
+    assert parse_group_ws_frame("") == .Ignored
+}
+
+// ── 8. Docs & Board Encrypted Envelopes, LWW Folding, IDs & Chat Filtering ──
+
+test "make_unique_id produces full agent_id-timestamp-seq, avoids prefix collisions, and round-trips without truncation" {
+    let id_a = make_unique_id(TEST_AID, 1700000000000u64, 1u64)
+    let id_b = make_unique_id(TEST_AID_B, 1700000000000u64, 1u64)
+    assert id_a == "$TEST_AID-1700000000000-1"
+    assert id_b == "$TEST_AID_B-1700000000000-1"
+    assert id_a != id_b
+
+    // Two 64-hex authors sharing the exact same 8-char prefix must produce distinct full-length IDs.
+    let same_prefix_a = "abcdef01${"a".repeat(56)}"
+    let same_prefix_b = "abcdef01${"b".repeat(56)}"
+    let uid_a = make_unique_id(same_prefix_a.clone(), 1700000000000u64, 7u64)
+    let uid_b = make_unique_id(same_prefix_b.clone(), 1700000000000u64, 7u64)
+    assert uid_a == "$same_prefix_a-1700000000000-7"
+    assert uid_b == "$same_prefix_b-1700000000000-7"
+    assert uid_a != uid_b
+
+    // Full-length make_unique_id round-trips cleanly without truncation through Doc/Board envelopes,
+    // fold_group_history, and kanban.encode_card/decode_card.
+    let doc_json = match encode_doc_upsert(id_a.clone(), "Full ID Doc", "Body text", 1700000000100u64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; "" }
+    }
+    let board_json = match encode_board_upsert(id_b.clone(), "Full ID Card", "todo", "Maya", 1700000000200u64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; "" }
+    }
+    let folded = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "m-full-doc"
+            author_agent: TEST_AID
+            author_verified: true
+            body: doc_json
+            sent_at_ms: 1700000000100u64
+            seen_at_ms: 1700000000100u64
+            direction: "Outbound"
+        }
+        DecodedSecureMessage {
+            msg_id: "m-full-card"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: board_json
+            sent_at_ms: 1700000000200u64
+            seen_at_ms: 1700000000200u64
+            direction: "Outbound"
+        }
+    ])
+    assert folded.docs.len() == 1u64
+    assert folded.docs[0].id == id_a
+    assert folded.cards.len() == 1u64
+    assert folded.cards[0].id == id_b
+
+    let card_wire = match x0x_tight.kanban.encode_card(folded.cards[0].clone()) {
+        .Ok(s) => s
+        .Err(_) => { assert false; "" }
+    }
+    match x0x_tight.kanban.decode_card(card_wire, true, "Maya") {
+        .Some(decoded_card) => {
+            assert decoded_card.id == id_b
+            assert decoded_card.title == "Full ID Card"
+        }
+        .None => assert false
+    }
+
+    // Fallback prefix when author has no alphanumeric characters.
+    assert make_unique_id("!!!", 42u64, 0u64) == "local000-42-0"
+}
+
+test "encode_doc and encode_board round-trip through classify_secure_body while plain text and unrelated JSON stay Chat" {
+    assert encode_doc_upsert("   ", "T", "B", 1u64).is_err()
+    assert encode_doc_delete("", 1u64).is_err()
+    assert encode_board_upsert("", "Card", "todo", "", 1u64).is_err()
+    assert encode_board_delete("  ", 1u64).is_err()
+
+    let doc_up = match encode_doc_upsert("doc-1", "Runbook", "Step 1: seal", 1000u64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; "" }
+    }
+    match classify_secure_body(doc_up) {
+        .Doc(f) => {
+            assert f.schema == DOC_SCHEMA_V1 && f.op == "upsert"
+            assert f.doc_id == "doc-1" && f.title == "Runbook" && f.body == "Step 1: seal" && f.updated_ms == 1000u64
+        }
+        _ => assert false
+    }
+
+    let doc_del = match encode_doc_delete("doc-1", 2000u64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; "" }
+    }
+    match classify_secure_body(doc_del) {
+        .Doc(f) => assert f.schema == DOC_SCHEMA_V1 && f.op == "delete" && f.doc_id == "doc-1" && f.updated_ms == 2000u64
+        _ => assert false
+    }
+
+    let card_up = match encode_board_upsert("card-1", "Ship MLS", "in_progress", "Maya", 3000u64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; "" }
+    }
+    match classify_secure_body(card_up) {
+        .Board(f) => {
+            assert f.schema == BOARD_SCHEMA_V1 && f.op == "upsert"
+            assert f.card_id == "card-1" && f.title == "Ship MLS" && f.col == "in_progress"
+            assert f.assignee == "Maya" && f.updated_ms == 3000u64
+        }
+        _ => assert false
+    }
+
+    let card_del = match encode_board_delete("card-1", 4000u64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; "" }
+    }
+    match classify_secure_body(card_del) {
+        .Board(f) => assert f.schema == BOARD_SCHEMA_V1 && f.op == "delete" && f.card_id == "card-1" && f.updated_ms == 4000u64
+        _ => assert false
+    }
+
+    assert classify_secure_body("hello team") == .Chat("hello team")
+    assert classify_secure_body(r#"{"other":"json","count":3}"#) == .Chat(r#"{"other":"json","count":3}"#)
+    assert classify_secure_body(r#"{"schema":"x0x.other.v1","op":"upsert"}"#) == .Chat(r#"{"schema":"x0x.other.v1","op":"upsert"}"#)
+}
+
+test "fold_group_history resolves LWW conflicts and tombstones for Docs and Board while excluding envelopes from chat" {
+    let doc1_v1 = match encode_doc_upsert("doc-1", "Draft v1", "Initial", 100u64) { .Ok(s) => s, .Err(_) => "" }
+    let doc1_v2 = match encode_doc_upsert("doc-1", "Draft v2", "Updated", 200u64) { .Ok(s) => s, .Err(_) => "" }
+    // Tie at updated_ms == 200: msg_id "m-tie-b" > "m-tie-a" must win regardless of arrival order.
+    let doc1_tie_win = match encode_doc_upsert("doc-1", "Final LWW", "Tie winner", 200u64) { .Ok(s) => s, .Err(_) => "" }
+    let doc1_stale = match encode_doc_upsert("doc-1", "Stale", "Should lose", 150u64) { .Ok(s) => s, .Err(_) => "" }
+
+    let doc2_up = match encode_doc_upsert("doc-2", "Temp doc", "Will delete", 100u64) { .Ok(s) => s, .Err(_) => "" }
+    let doc2_del = match encode_doc_delete("doc-2", 300u64) { .Ok(s) => s, .Err(_) => "" }
+
+    let card1_up = match encode_board_upsert("card-1", "Audit TreeKEM", "todo", "Maya", 100u64) { .Ok(s) => s, .Err(_) => "" }
+    let card1_move = match encode_board_upsert("card-1", "Audit TreeKEM", "review", "Sora", 250u64) { .Ok(s) => s, .Err(_) => "" }
+    let card1_stale = match encode_board_upsert("card-1", "Old Card", "backlog", "Maya", 180u64) { .Ok(s) => s, .Err(_) => "" }
+
+    let card2_up = match encode_board_upsert("card-2", "Drop me", "backlog", "", 100u64) { .Ok(s) => s, .Err(_) => "" }
+    let card2_del = match encode_board_delete("card-2", 400u64) { .Ok(s) => s, .Err(_) => "" }
+
+    let records: Vec<DecodedSecureMessage> = [
+        DecodedSecureMessage { msg_id: "c-1", author_agent: TEST_AID, author_verified: true, body: "Welcome to Vault", sent_at_ms: 50u64, direction: "Inbound" }
+        DecodedSecureMessage { msg_id: "d-1", author_agent: TEST_AID, author_verified: true, body: doc1_v1, sent_at_ms: 100u64, direction: "Inbound" }
+        DecodedSecureMessage { msg_id: "m-tie-b", author_agent: TEST_AID_B, author_verified: true, body: doc1_tie_win, sent_at_ms: 200u64, direction: "Inbound" }
+        DecodedSecureMessage { msg_id: "m-tie-a", author_agent: TEST_AID, author_verified: true, body: doc1_v2, sent_at_ms: 200u64, direction: "Inbound" }
+        DecodedSecureMessage { msg_id: "d-stale", author_agent: TEST_AID, author_verified: true, body: doc1_stale, sent_at_ms: 210u64, direction: "Inbound" }
+        DecodedSecureMessage { msg_id: "d2-1", author_agent: TEST_AID, author_verified: true, body: doc2_up, sent_at_ms: 100u64, direction: "Inbound" }
+        DecodedSecureMessage { msg_id: "d2-2", author_agent: TEST_AID, author_verified: true, body: doc2_del, sent_at_ms: 300u64, direction: "Inbound" }
+        DecodedSecureMessage { msg_id: "k1-1", author_agent: TEST_AID, author_verified: true, body: card1_up, sent_at_ms: 100u64, direction: "Inbound" }
+        DecodedSecureMessage { msg_id: "k1-2", author_agent: TEST_AID_B, author_verified: true, body: card1_move, sent_at_ms: 250u64, direction: "Inbound" }
+        DecodedSecureMessage { msg_id: "k1-stale", author_agent: TEST_AID, author_verified: true, body: card1_stale, sent_at_ms: 260u64, direction: "Inbound" }
+        DecodedSecureMessage { msg_id: "k2-1", author_agent: TEST_AID, author_verified: true, body: card2_up, sent_at_ms: 100u64, direction: "Inbound" }
+        DecodedSecureMessage { msg_id: "k2-2", author_agent: TEST_AID, author_verified: true, body: card2_del, sent_at_ms: 400u64, direction: "Inbound" }
+        DecodedSecureMessage { msg_id: "c-2", author_agent: TEST_AID_B, author_verified: true, body: "All set!", sent_at_ms: 500u64, direction: "Inbound" }
+    ]
+
+    let folded = fold_group_history(records)
+
+    // Chat contains ONLY plain chat messages; zero Doc or Board envelopes leak into chat.
+    assert folded.chat.len() == 2u64
+    assert folded.chat[0].body == "Welcome to Vault"
+    assert folded.chat[1].body == "All set!"
+    for m in folded.chat {
+        assert !m.body.contains(DOC_SCHEMA_V1)
+        assert !m.body.contains(BOARD_SCHEMA_V1)
+    }
+
+    // Docs contains winning LWW doc-1 and excludes deleted doc-2.
+    assert folded.docs.len() == 1u64
+    assert folded.docs[0].id == "doc-1"
+    assert folded.docs[0].title == "Final LWW"
+    assert folded.docs[0].body == "Tie winner"
+    assert folded.docs[0].writer_verified
+
+    // Board cards contains winning LWW card-1 (in review) and tombstoned card-2 (deleted == true).
+    assert folded.cards.len() == 2u64
+    let found_c1 = false
+    let found_c2 = false
+    for c in folded.cards {
+        if c.id == "card-1" {
+            found_c1 = true
+            assert !c.deleted
+            assert c.title == "Audit TreeKEM"
+            assert c.col == "review"
+            assert c.assignee == "Sora"
+        } else if c.id == "card-2" {
+            found_c2 = true
+            assert c.deleted
+        }
+    }
+    assert found_c1 && found_c2
+}
+
+test "Workspace apply_folded_space_history and select_room preserve chat, docs, and board per room" {
+    let w = x0x_tight.model.live_empty()
+    w.apply_live_snapshot(
+        TEST_AID,
+        "Maya",
+        3u64,
+        "0.73.0",
+        [
+            (TEST_GID, "Vault A", "Encrypted A", 2u64)
+            (TEST_GID_B, "Vault B", "Encrypted B", 2u64)
+        ],
+        [],
+    )
+    assert w.rooms.len() == 2u64
+    assert w.select_room_by_id(TEST_GID)
+
+    let doc_a = match encode_doc_upsert("doc-a", "Doc A", "Body A", 100u64) { .Ok(s) => s, .Err(_) => "" }
+    let card_a = match encode_board_upsert("card-a", "Card A", "todo", "Maya", 100u64) { .Ok(s) => s, .Err(_) => "" }
+    let folded_a = fold_group_history([
+        DecodedSecureMessage { msg_id: "ma-1", author_agent: TEST_AID, author_verified: true, body: "Hello from A", sent_at_ms: 100u64, direction: "Inbound" }
+        DecodedSecureMessage { msg_id: "ma-2", author_agent: TEST_AID, author_verified: true, body: doc_a, sent_at_ms: 101u64, direction: "Inbound" }
+        DecodedSecureMessage { msg_id: "ma-3", author_agent: TEST_AID, author_verified: true, body: card_a, sent_at_ms: 102u64, direction: "Inbound" }
+    ])
+
+    let doc_b = match encode_doc_upsert("doc-b", "Doc B", "Body B", 200u64) { .Ok(s) => s, .Err(_) => "" }
+    let card_b = match encode_board_upsert("card-b", "Card B", "done", "Sora", 200u64) { .Ok(s) => s, .Err(_) => "" }
+    let folded_b = fold_group_history([
+        DecodedSecureMessage { msg_id: "mb-1", author_agent: TEST_AID_B, author_verified: true, body: "Hello from B", sent_at_ms: 200u64, direction: "Inbound" }
+        DecodedSecureMessage { msg_id: "mb-2", author_agent: TEST_AID_B, author_verified: true, body: doc_b, sent_at_ms: 201u64, direction: "Inbound" }
+        DecodedSecureMessage { msg_id: "mb-3", author_agent: TEST_AID_B, author_verified: true, body: card_b, sent_at_ms: 202u64, direction: "Inbound" }
+    ])
+
+    w.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, folded_a)
+    w.apply_folded_space_history(TEST_GID_B, TEST_STABLE_ID_B, folded_b)
+
+    // Room A is active.
+    assert w.visible_messages().len() == 1u64 && w.visible_messages()[0].body == "Hello from A"
+    assert w.docs.len() == 1u64 && w.docs[0].id == "doc-a" && w.docs[0].title == "Doc A"
+    assert w.board.cards.len() == 1u64 && w.board.cards[0].id == "card-a" && w.board.cards[0].col == "todo"
+
+    // Switch to Room B -> Room B's chat, docs, and board load cleanly.
+    assert w.select_room_by_id(TEST_GID_B)
+    assert w.visible_messages().len() == 1u64 && w.visible_messages()[0].body == "Hello from B"
+    assert w.docs.len() == 1u64 && w.docs[0].id == "doc-b" && w.docs[0].title == "Doc B"
+    assert w.board.cards.len() == 1u64 && w.board.cards[0].id == "card-b" && w.board.cards[0].col == "done"
+
+    // Switch back to Room A -> Room A's cached chat, docs, and board survive intact.
+    assert w.select_room_by_id(TEST_GID)
+    assert w.visible_messages().len() == 1u64 && w.visible_messages()[0].body == "Hello from A"
+    assert w.docs.len() == 1u64 && w.docs[0].id == "doc-a" && w.docs[0].title == "Doc A"
+    assert w.board.cards.len() == 1u64 && w.board.cards[0].id == "card-a" && w.board.cards[0].col == "todo"
+}
+
+// ── 9. Remove, Ban & Rekey (ban_group_member, seal_group_state, Workspace) ──
+
+test "ban_group_member, seal_group_state, and remove_group_member validate IDs, hit expected routes, and surface errors" {
+    let ep = test_ep()
+    provide { http.Client.Stub(.empty()) } {
+        assert ban_group_member(ep, "bad-gid", TEST_AID).is_err()
+        assert ban_group_member(ep, TEST_GID, "bad-aid").is_err()
+        assert seal_group_state(ep, "bad-gid").is_err()
+        assert x0x_tight.live_v2.remove_group_member(ep, "bad-gid", TEST_AID).is_err()
+        assert http.ClientStubCtrl.requests().is_empty()
+
+        http.ClientStubCtrl.on_post("/groups/$TEST_GID/ban/$TEST_AID", 200u16, r#"{"ok":true}"#)
+        http.ClientStubCtrl.on_post(
+            "/groups/$TEST_GID/state/seal",
+            200u16,
+            "{\"ok\":true,\"group_id\":\"$TEST_GID\",\"state_revision\":8,\"secret_epoch\":4,\"keys_state\":\"ready\"}",
+        )
+        http.ClientStubCtrl.on_delete("/groups/$TEST_GID/members/$TEST_AID_B", 200u16, r#"{"ok":true}"#)
+
+        assert ban_group_member(ep, TEST_GID, TEST_AID) == .Ok(())
+        match seal_group_state(ep, TEST_GID) {
+            .Ok(resp) => {
+                assert resp.state_revision == .Some(8u64)
+                assert resp.secret_epoch == .Some(4u64)
+                assert resp.keys_state == .Some("ready")
+            }
+            .Err(_) => assert false
+        }
+        assert x0x_tight.live_v2.remove_group_member(ep, TEST_GID, TEST_AID_B) == .Ok(())
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert reqs[0].method == .Post && reqs[0].url.ends_with("/groups/$TEST_GID/ban/$TEST_AID")
+        assert reqs[1].method == .Post && reqs[1].url.ends_with("/groups/$TEST_GID/state/seal")
+        assert reqs[2].method == .Delete && reqs[2].url.ends_with("/groups/$TEST_GID/members/$TEST_AID_B")
+        for r in reqs {
+            assert r.headers.get("Authorization") == .Some("Bearer mls-test-tok")
+        }
+    }
+
+    // 403 surfaces JSON error cleanly.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/groups/$TEST_GID/ban/$TEST_AID",
+            403u16,
+            r#"{"ok":false,"error":"admin role required to ban members"}"#,
+        )
+        http.ClientStubCtrl.on_post(
+            "/groups/$TEST_GID/state/seal",
+            403u16,
+            r#"{"ok":false,"error":"cannot seal without admin authority"}"#,
+        )
+        assert ban_group_member(ep, TEST_GID, TEST_AID) == .Err("admin role required to ban members")
+        assert seal_group_state(ep, TEST_GID) == .Err("cannot seal without admin authority")
+    }
+}
+
+test "Workspace apply_mls_epoch and apply_mls_keys_ready update epoch, revision, keys_state, and status banner" {
+    let w = x0x_tight.model.live_empty()
+    w.apply_live_snapshot(
+        TEST_AID,
+        "Maya",
+        3u64,
+        "0.73.0",
+        [(TEST_GID, "Vault", "Encrypted ops", 2u64)],
+        [],
+    )
+    w.apply_group_info(
+        TEST_GID,
+        GroupInfo {
+            group_id: TEST_GID
+            stable_group_id: .Some(TEST_STABLE_ID)
+            policy: .Some(GroupPolicy {
+                confidentiality: .Some("mls_encrypted")
+                discoverability: .Some("hidden")
+            })
+            keys_state: .Some("awaiting_welcome")
+            state_revision: .Some(1u64)
+            secret_epoch: .Some(1u64)
+        },
+    )
+    assert w.rooms[0].keys_state == "awaiting_welcome"
+    assert w.rooms[0].secret_epoch == 1u64
+    assert w.rooms[0].state_revision == 1u64
+
+    w.apply_mls_epoch(TEST_GID, 3u64, 7u64)
+    assert w.rooms[0].secret_epoch == 3u64
+    assert w.rooms[0].state_revision == 7u64
+    assert w.status_banner == "Vault rekeyed · TreeKEM epoch 3"
+    assert !w.status_is_error
+
+    // Match by stable_group_id as well as group_id.
+    w.apply_mls_keys_ready(TEST_STABLE_ID, 4u64)
+    assert w.rooms[0].keys_state == "ready"
+    assert w.rooms[0].secret_epoch == 4u64
+    assert w.status_banner == "TreeKEM keys ready"
+    assert !w.status_is_error
+}
+
+test "mls stable_group_id routing avoids duplicate rooms and preserves unsaved docs" {
+    let w = x0x_tight.model.live_empty()
+    w.apply_live_snapshot(
+        TEST_AID,
+        "Alice",
+        2u64,
+        "0.73.0",
+        [(TEST_GID, "Vault", "Encrypted space", 2u64)],
+        [],
+    )
+    let info = GroupInfo {
+        group_id: TEST_GID
+        stable_group_id: .Some(TEST_STABLE_ID)
+        name: .Some("Vault")
+        policy: .Some(GroupPolicy {
+            confidentiality: .Some("mls_encrypted")
+            discoverability: .Some("hidden")
+        })
+        keys_state: .Some("ready")
+        secret_epoch: .Some(2u64)
+        state_revision: .Some(4u64)
+    }
+    w.apply_group_info(TEST_GID, info.clone())
+    assert w.rooms.len() == 1u64
+
+    // Hydrating again via stable_group_id must update the existing room, not duplicate it.
+    let info2 = GroupInfo {
+        group_id: TEST_GID
+        stable_group_id: .Some(TEST_STABLE_ID)
+        policy: .Some(GroupPolicy { confidentiality: .Some("mls_encrypted"), discoverability: .Some("hidden") })
+        keys_state: .Some("ready")
+        secret_epoch: .Some(5u64)
+    }
+    w.apply_group_info(TEST_STABLE_ID, info2)
+    assert w.rooms.len() == 1u64
+    assert w.rooms[0].secret_epoch == 5u64
+
+    // Create an unsaved local doc before a WS chat message triggers apply_folded_space_history.
+    w.docs.push(x0x_tight.model.DocItem {
+        id: "unsaved-doc-99"
+        title: "Draft Notes"
+        body: "Typing..."
+        writer_label: "Alice"
+        writer_verified: true
+    })
+    w.selected_doc = 0u64
+    w.selected_doc_id = "unsaved-doc-99"
+    w.unsaved_doc_id = "unsaved-doc-99"
+    w.doc_draft_title = "Draft Notes"
+    w.doc_draft_body = "Typing..."
+
+    let d1 = match encode_doc_upsert("doc-remote-1", "Remote Doc", "Hello from Bob", 1700000001000u64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; "" }
+    }
+    let folded = fold_group_history([
+        DecodedSecureMessage { msg_id: "m1", author_agent: TEST_AID_B, author_verified: true, body: "Ping via stable id", sent_at_ms: 1700000002000u64, direction: "inbound" },
+        DecodedSecureMessage { msg_id: "m2", author_agent: TEST_AID_B, author_verified: true, body: d1, sent_at_ms: 1700000001000u64, direction: "inbound" },
+    ])
+    // Pass TEST_STABLE_ID as group_id to verify canonical room resolution!
+    w.apply_folded_space_history(TEST_STABLE_ID, TEST_STABLE_ID, folded)
+    assert w.messages.len() == 1u64
+    assert w.messages[0].room_id == TEST_GID
+    assert w.messages[0].body == "Ping via stable id"
+    // Unsaved local doc must still be preserved and selected!
+    assert w.docs.len() == 2u64
+    assert w.selected_doc_id == "unsaved-doc-99"
+    assert w.docs[w.selected_doc].id == "unsaved-doc-99"
+    assert w.doc_draft_title == "Draft Notes"
+
+    // Now select the remote doc, clear unsaved flag, and simulate remote deletion of that doc.
+    w.unsaved_doc_id = ""
+    w.selected_doc = 0u64
+    w.selected_doc_id = "doc-remote-1"
+    w.doc_draft_title = "Remote Doc"
+    w.doc_draft_body = "Hello from Bob"
+    let folded_empty = fold_group_history([
+        DecodedSecureMessage { msg_id: "m3", author_agent: TEST_AID_B, author_verified: true, body: "Doc gone", sent_at_ms: 1700000003000u64, direction: "inbound" },
+    ])
+    w.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, folded_empty)
+    assert w.docs.is_empty()
+    assert w.selected_doc_id == ""
+    assert w.doc_draft_title == ""
+    assert w.doc_draft_body == ""
+}
+
+test "mls next_write_ms is strictly monotonic and live post_auth_json parses JSON errors" {
+    let w = x0x_tight.model.live_empty()
+    w.now_ms = 1700000000500u64
+    let t1 = w.next_write_ms()
+    let t2 = w.next_write_ms()
+    let t3 = w.next_write_ms()
+    assert t1 == 1700000000500u64
+    assert t2 == 1700000000501u64
+    assert t3 == 1700000000502u64
+
+    let ep = test_ep()
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/direct/send", 403u16, r#"{"ok":false,"error":"Peer has not allowed direct messages"}"#)
+        match try x0x_tight.live.send_direct_message(ep, TEST_AID_B, "x0x://invite/abc") {
+            .Ok(_) => assert false
+            .Err(x0x_tight.daemon.Trouble { why }) => {
+                assert why == "Peer has not allowed direct messages"
+            }
+        }
+    }
+}
+
+// ── 10. Round 2 Tightened Contract Tests (Fixes 1–7 + High-Value Fixes) ─────
+
+test "reduced GET /groups/:id without policy keeps UnknownSpace and never downgrades MlsPrivateSpace" {
+    let w = x0x_tight.model.live_empty()
+    w.apply_live_snapshot(
+        TEST_AID,
+        "Maya",
+        4u64,
+        "0.73.0",
+        [
+            (TEST_GID, "Vault", "Encrypted ops", 2u64)
+            (TEST_GID_B, "Townhall", "Open space", 2u64)
+        ],
+        [],
+    )
+    assert w.rooms.len() == 2u64
+    assert w.rooms[0].kind == x0x_tight.model.RoomKind.UnknownSpace
+    assert w.rooms[1].kind == x0x_tight.model.RoomKind.UnknownSpace
+
+    // Reduced GET /groups/:id with policy: None MUST leave room as UnknownSpace.
+    w.apply_group_info(
+        TEST_GID,
+        GroupInfo {
+            group_id: TEST_GID
+            stable_group_id: .Some(TEST_STABLE_ID)
+            policy: .None
+            keys_state: .Some("awaiting_keys")
+            membership_state: .Some("pending_authority_commit")
+        },
+    )
+    assert w.rooms[0].kind == x0x_tight.model.RoomKind.UnknownSpace
+    assert w.rooms[0].keys_state == "awaiting_keys"
+    assert w.rooms[0].membership_state == "pending_authority_commit"
+
+    // Full hydration with mls_encrypted upgrades to MlsPrivateSpace.
+    w.apply_group_info(
+        TEST_GID,
+        GroupInfo {
+            group_id: TEST_GID
+            stable_group_id: .Some(TEST_STABLE_ID)
+            policy: .Some(GroupPolicy {
+                confidentiality: .Some("mls_encrypted")
+                discoverability: .Some("hidden")
+            })
+            keys_state: .Some("ready")
+            membership_state: .Some("active")
+            secret_epoch: .Some(2u64)
+        },
+    )
+    assert w.rooms[0].kind == x0x_tight.model.RoomKind.MlsPrivateSpace
+
+    // Subsequent reduced GET /groups/:id with policy: None MUST NEVER downgrade MlsPrivateSpace.
+    w.apply_group_info(
+        TEST_GID,
+        GroupInfo {
+            group_id: TEST_GID
+            stable_group_id: .Some(TEST_STABLE_ID)
+            policy: .None
+            keys_state: .Some("ready")
+            membership_state: .Some("active")
+        },
+    )
+    assert w.rooms[0].kind == x0x_tight.model.RoomKind.MlsPrivateSpace
+
+    // Explicit signed_public transitions UnknownSpace -> PublicSpace.
+    w.apply_group_info(
+        TEST_GID_B,
+        GroupInfo {
+            group_id: TEST_GID_B
+            policy: .Some(GroupPolicy {
+                confidentiality: .Some("signed_public")
+                discoverability: .Some("public_directory")
+            })
+        },
+    )
+    assert w.rooms[1].kind == x0x_tight.model.RoomKind.PublicSpace
+}
+
+test "fetch_group_history_paged paginates numeric and string next_before_id, filters scope, and skips replace_key" {
+    let ep = test_ep()
+    let p1_msg = b64("Newer message on page 1")
+    let foreign_msg = b64("Foreign scope leak")
+    let card_msg = b64("Agent card replacement record")
+    let p2_msg = b64("Older message on page 2")
+
+    // Numeric i64 next_before_id pagination.
+    let page1_num = "{\"ok\":true,\"next_before_id\":100,\"records\":[{\"id\":102,\"msg_id\":\"m-new\",\"scope\":\"group:$TEST_STABLE_ID\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":2000,\"seen_at_ms\":2001,\"direction\":\"Inbound\",\"payload\":\"$p1_msg\"},{\"id\":101,\"msg_id\":\"m-foreign\",\"scope\":\"group:$TEST_STABLE_ID_B\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":1900,\"seen_at_ms\":1901,\"direction\":\"Inbound\",\"payload\":\"$foreign_msg\"},{\"id\":100,\"msg_id\":\"m-replace\",\"scope\":\"group:$TEST_STABLE_ID\",\"replace_key\":\"agent-card:$TEST_AID\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":1800,\"seen_at_ms\":1801,\"direction\":\"Inbound\",\"payload\":\"$card_msg\"}]}"
+    let page2_num = "{\"ok\":true,\"next_before_id\":null,\"records\":[{\"id\":99,\"msg_id\":\"m-old\",\"scope\":\"group:$TEST_STABLE_ID\",\"author_agent\":\"$TEST_AID_B\",\"sent_at_ms\":1000,\"seen_at_ms\":1001,\"direction\":\"Inbound\",\"payload\":\"$p2_msg\"}]}"
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=2" },
+            200u16,
+            page1_num,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=2&before_id=100" },
+            200u16,
+            page2_num,
+        )
+
+        match fetch_group_history_paged(ep, TEST_STABLE_ID, 2u64) {
+            .Ok(res) => {
+                assert !res.truncated
+                assert res.messages.len() == 2u64
+                assert res.messages[0].msg_id == "m-old"
+                assert res.messages[0].body == "Older message on page 2"
+                assert res.messages[0].author_verified
+                assert res.messages[0].author_agent == TEST_AID_B
+                assert res.messages[1].msg_id == "m-new"
+                assert res.messages[1].body == "Newer message on page 1"
+                assert res.messages[1].author_verified
+                assert res.messages[1].author_agent == TEST_AID
+            }
+            .Err(_) => assert false
+        }
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].url.ends_with("/history?scope=group%3A$TEST_STABLE_ID&limit=2")
+        assert reqs[1].url.ends_with("/history?scope=group%3A$TEST_STABLE_ID&limit=2&before_id=100")
+    }
+
+    // String next_before_id pagination.
+    let page1_str = "{\"ok\":true,\"next_before_id\":\"cur-2\",\"records\":[{\"msg_id\":\"s-new\",\"scope\":\"group:$TEST_STABLE_ID\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":4000,\"payload\":\"$p1_msg\"}]}"
+    let page2_str = "{\"ok\":true,\"records\":[{\"msg_id\":\"s-old\",\"scope\":\"group:$TEST_STABLE_ID\",\"author_agent\":\"$TEST_AID_B\",\"sent_at_ms\":3000,\"payload\":\"$p2_msg\"}]}"
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=2" },
+            200u16,
+            page1_str,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=2&before_id=cur-2" },
+            200u16,
+            page2_str,
+        )
+
+        match fetch_group_history_paged(ep, TEST_STABLE_ID, 2u64) {
+            .Ok(res) => {
+                assert !res.truncated
+                assert res.messages.len() == 2u64
+                assert res.messages[0].msg_id == "s-old"
+                assert res.messages[1].msg_id == "s-new"
+            }
+            .Err(_) => assert false
+        }
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[1].url.ends_with("&before_id=cur-2")
+    }
+}
+
+test "null author_agent with spoofed inner provenance stays unverified across Chat, Docs, and Board" {
+    let spoofed_chat_env = b64("{\"content_type\":\"application/x0x-secure-group-msg+json\",\"body\":\"Spoofed chat\",\"sender_daemon_id\":\"$TEST_DAEMON_ID\",\"sent_at_ms\":1000,\"rider_provenance\":{\"sub_agent_id\":\"$TEST_AID_B\"}}")
+    let raw_doc = match encode_doc_upsert("doc-spoof", "Spoofed Doc", "Untrusted body", 1001u64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; "" }
+    }
+    let raw_card = match encode_board_upsert("card-spoof", "Spoofed Card", "todo", "Maya", 1002u64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; "" }
+    }
+
+    let chat_rec = HistoryRecordWire {
+        msg_id: .Some("m-spoof-chat")
+        author_agent: .None
+        sender: .Some(TEST_AID)
+        sent_at_ms: .Some(1000u64)
+        seen_at_ms: .Some(1000u64)
+        direction: .Some("Inbound")
+        payload: .Some(spoofed_chat_env)
+    }
+    let decoded_chat = match decode_history_record(chat_rec) {
+        .Some(m) => m
+        .None => {
+            assert false
+            DecodedSecureMessage { msg_id: "", author_agent: "", body: "", sent_at_ms: 0u64, direction: "" }
+        }
+    }
+    assert !decoded_chat.author_verified
+    assert decoded_chat.author_agent == ""
+    assert decoded_chat.body == "Spoofed chat"
+
+    let doc_rec = HistoryRecordWire {
+        msg_id: .Some("m-spoof-doc")
+        author_agent: .None
+        sender: .Some(TEST_AID)
+        sent_at_ms: .Some(1001u64)
+        seen_at_ms: .Some(1001u64)
+        direction: .Some("Inbound")
+        payload: .Some(b64(raw_doc))
+    }
+    let decoded_doc = match decode_history_record(doc_rec) {
+        .Some(m) => m
+        .None => {
+            assert false
+            DecodedSecureMessage { msg_id: "", author_agent: "", body: "", sent_at_ms: 0u64, direction: "" }
+        }
+    }
+    assert !decoded_doc.author_verified
+    assert decoded_doc.author_agent == ""
+
+    let card_rec = HistoryRecordWire {
+        msg_id: .Some("m-spoof-card")
+        author_agent: .None
+        sender: .Some(TEST_AID)
+        sent_at_ms: .Some(1002u64)
+        seen_at_ms: .Some(1002u64)
+        direction: .Some("Inbound")
+        payload: .Some(b64(raw_card))
+    }
+    let decoded_card = match decode_history_record(card_rec) {
+        .Some(m) => m
+        .None => {
+            assert false
+            DecodedSecureMessage { msg_id: "", author_agent: "", body: "", sent_at_ms: 0u64, direction: "" }
+        }
+    }
+    assert !decoded_card.author_verified
+    assert decoded_card.author_agent == ""
+
+    let folded = fold_group_history([decoded_chat, decoded_doc, decoded_card])
+    assert folded.chat.len() == 1u64
+    assert folded.docs.len() == 1u64
+    assert !folded.docs[0].writer_verified
+    assert folded.docs[0].writer_display() == "Unknown writer"
+    assert folded.cards.len() == 1u64
+    assert !folded.cards[0].writer_verified
+    assert x0x_tight.kanban.card_writer_display(folded.cards[0].clone()) == "Unknown writer"
+
+    let w = x0x_tight.model.live_empty()
+    w.apply_live_snapshot(
+        TEST_AID,
+        "Maya",
+        2u64,
+        "0.73.0",
+        [(TEST_GID, "Vault", "Encrypted ops", 2u64)],
+        [],
+    )
+    w.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, folded)
+    assert w.messages.len() == 1u64
+    assert w.messages[0].provenance == x0x_tight.model.WriterProvenance.Unknown
+    assert w.docs.len() == 1u64
+    assert !w.docs[0].writer_verified
+    assert w.docs[0].writer_display() == "Unknown writer"
+    assert w.board.cards.len() == 1u64
+    assert !w.board.cards[0].writer_verified
+    assert x0x_tight.kanban.card_writer_display(w.board.cards[0].clone()) == "Unknown writer"
+}
+
+test "doc draft safety preserves dirty drafts on remote update and delete while refreshing clean editors" {
+    let w = x0x_tight.model.live_empty()
+    w.apply_live_snapshot(
+        TEST_AID,
+        "Maya",
+        2u64,
+        "0.73.0",
+        [(TEST_GID, "Vault", "Encrypted ops", 2u64)],
+        [],
+    )
+    assert w.select_room_by_id(TEST_GID)
+
+    // Initial remote doc loaded cleanly.
+    let doc_v1 = match encode_doc_upsert("doc-1", "Runbook v1", "Initial content", 1000u64) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    let folded_v1 = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "d-v1"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: doc_v1
+            sent_at_ms: 1000u64
+            seen_at_ms: 1000u64
+            direction: "Inbound"
+        }
+    ])
+    w.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, folded_v1)
+    assert w.docs.len() == 1u64
+    assert w.doc_draft_title == "Runbook v1"
+    assert w.doc_draft_body == "Initial content"
+    assert !w.doc_dirty
+
+    // Scenario A: dirty draft + remote edit -> draft preserved + unsaved_doc_id/doc_dirty kept + notice shown.
+    w.doc_dirty = true
+    w.unsaved_doc_id = "doc-1"
+    w.doc_draft_title = "My Local Title"
+    w.doc_draft_body = "My Unsaved Draft Body"
+
+    let doc_v2 = match encode_doc_upsert("doc-1", "Runbook v2", "Remote peer edit", 2000u64) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    let folded_v2 = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "d-v2"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: doc_v2.clone()
+            sent_at_ms: 2000u64
+            seen_at_ms: 2000u64
+            direction: "Inbound"
+        }
+    ])
+    w.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, folded_v2)
+    assert w.doc_draft_title == "My Local Title"
+    assert w.doc_draft_body == "My Unsaved Draft Body"
+    assert w.doc_dirty
+    assert w.unsaved_doc_id == "doc-1"
+    assert w.status_banner == "Doc updated remotely while editing — your unsaved draft was preserved."
+
+    // Scenario B: dirty draft + remote deletion -> draft preserved + deletion notice shown.
+    w.unsaved_doc_id = ""
+    let doc_del = match encode_doc_delete("doc-1", 3000u64) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    let folded_del = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "d-v2"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: doc_v2
+            sent_at_ms: 2000u64
+            seen_at_ms: 2000u64
+            direction: "Inbound"
+        }
+        DecodedSecureMessage {
+            msg_id: "d-del"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: doc_del
+            sent_at_ms: 3000u64
+            seen_at_ms: 3000u64
+            direction: "Inbound"
+        }
+    ])
+    w.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, folded_del)
+    assert w.doc_draft_title == "My Local Title"
+    assert w.doc_draft_body == "My Unsaved Draft Body"
+    assert w.doc_dirty
+    assert w.status_banner == "Open doc was deleted remotely — your unsaved draft was preserved. Save to restore."
+
+    // Scenario C: clean editor (doc_dirty == false) immediately refreshes draft to remote values.
+    w.doc_dirty = false
+    w.unsaved_doc_id = ""
+    let doc_v3 = match encode_doc_upsert("doc-1", "Runbook v3", "Fresh remote body", 4000u64) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    let folded_v3 = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "d-v3"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: doc_v3
+            sent_at_ms: 4000u64
+            seen_at_ms: 4000u64
+            direction: "Inbound"
+        }
+    ])
+    w.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, folded_v3)
+    assert w.docs.len() == 1u64
+    assert w.doc_draft_title == "Runbook v3"
+    assert w.doc_draft_body == "Fresh remote body"
+}
+
+test "encode_doc_upsert rejects body over 32,000 chars and round-trips full 32,000-char body" {
+    let over_body = "a".repeat(32001)
+    assert encode_doc_upsert("doc-over", "Oversized", over_body, 1000u64)
+        == .Err("Doc body exceeds 32,000-char limit")
+
+    let exact_body = "a".repeat(32000)
+    let encoded = match encode_doc_upsert("doc-exact", "Max Body", exact_body.clone(), 1000u64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; "" }
+    }
+    match classify_secure_body(encoded.clone()) {
+        .Doc(f) => {
+            assert f.doc_id == "doc-exact"
+            assert f.body.len() == 32000u64
+            assert f.body == exact_body
+        }
+        _ => assert false
+    }
+
+    let folded = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "d-exact"
+            author_agent: TEST_AID
+            author_verified: true
+            body: encoded
+            sent_at_ms: 1000u64
+            seen_at_ms: 1000u64
+            direction: "Outbound"
+        }
+    ])
+    assert folded.docs.len() == 1u64
+    assert folded.docs[0].body.len() == 32000u64
+    assert folded.docs[0].body == exact_body
+}
+
+test "LWW u64::MAX updated_ms is clamped against seen_at_ms so subsequent local writes win" {
+    let peer_seen: u64 = 1700000000000u64
+    let expected_clamped: u64 = 1700000300000u64
+    let doc_poison = match encode_doc_upsert("doc-lww", "Poisoned Doc", "Max ts", 18446744073709551615u64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; "" }
+    }
+    let card_poison = match encode_board_upsert("card-lww", "Poisoned Card", "backlog", "Mallory", 18446744073709551615u64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; "" }
+    }
+
+    let poison_doc_rec = DecodedSecureMessage {
+        msg_id: "m-poison-doc"
+        author_agent: TEST_AID_B
+        author_verified: true
+        body: doc_poison
+        sent_at_ms: peer_seen
+        seen_at_ms: peer_seen
+        direction: "Inbound"
+    }
+    let poison_card_rec = DecodedSecureMessage {
+        msg_id: "m-poison-card"
+        author_agent: TEST_AID_B
+        author_verified: true
+        body: card_poison
+        sent_at_ms: peer_seen
+        seen_at_ms: peer_seen
+        direction: "Inbound"
+    }
+
+    let folded = fold_group_history([poison_doc_rec.clone(), poison_card_rec.clone()])
+    assert folded.docs.len() == 1u64
+    assert folded.docs[0].updated_ms == expected_clamped
+    assert folded.cards.len() == 1u64
+    assert folded.cards[0].updated_at_ms == expected_clamped
+
+    let w = x0x_tight.model.live_empty()
+    w.now_ms = 1700000005000u64
+    let local_doc_ts = w.next_write_ms_after(folded.docs[0].updated_ms)
+    assert local_doc_ts == 1700000300001u64
+    let local_card_ts = w.next_write_ms_after(folded.cards[0].updated_at_ms)
+    assert local_card_ts == 1700000300002u64
+
+    let doc_local = match encode_doc_upsert("doc-lww", "Local Recovery", "Local wins", local_doc_ts) {
+        .Ok(s) => s
+        .Err(_) => { assert false; "" }
+    }
+    let card_local = match encode_board_upsert("card-lww", "Local Card", "done", "Maya", local_card_ts) {
+        .Ok(s) => s
+        .Err(_) => { assert false; "" }
+    }
+
+    let folded_after = fold_group_history([
+        poison_doc_rec
+        poison_card_rec
+        DecodedSecureMessage {
+            msg_id: "m-local-doc"
+            author_agent: TEST_AID
+            author_verified: true
+            body: doc_local
+            sent_at_ms: local_doc_ts
+            seen_at_ms: local_doc_ts
+            direction: "Outbound"
+        }
+        DecodedSecureMessage {
+            msg_id: "m-local-card"
+            author_agent: TEST_AID
+            author_verified: true
+            body: card_local
+            sent_at_ms: local_card_ts
+            seen_at_ms: local_card_ts
+            direction: "Outbound"
+        }
+    ])
+    assert folded_after.docs.len() == 1u64
+    assert folded_after.docs[0].title == "Local Recovery"
+    assert folded_after.docs[0].updated_ms == local_doc_ts
+    assert folded_after.cards.len() == 1u64
+    assert folded_after.cards[0].title == "Local Card"
+    assert folded_after.cards[0].col == "done"
+    assert folded_after.cards[0].updated_at_ms == local_card_ts
+}
+
+test "group.join_status and POST /groups/join decode real x0xd 0.73.0 fields and treat inactive as non-active" {
+    assert parse_group_ws_frame(
+        "{\"type\":\"group.join_status\",\"data\":{\"group_id\":\"$TEST_GID\",\"join_state\":\"active\",\"membership_state\":\"active\",\"keys_state\":\"ready\",\"pending_cause\":\"\",\"last_join_outcome\":\"approved\"}}",
+    ) == .JoinStatus {
+        group_id: TEST_GID
+        status: "active"
+        join_state: "active"
+        membership_state: "active"
+        keys_state: "ready"
+        pending_cause: ""
+        last_join_outcome: "approved"
+        detail: ""
+    }
+
+    assert join_status_is_active("", "active", "", "")
+    assert join_status_is_active("", "", "active", "")
+    assert join_status_is_active("approved", "", "", "")
+    assert join_status_is_active("accepted", "", "", "")
+    assert !join_status_is_active("inactive", "inactive", "inactive", "rejected")
+    assert !join_status_is_active("pending_welcome", "pending", "pending_authority_commit", "")
+
+    let ep = test_ep()
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/groups/join",
+            200u16,
+            "{\"ok\":true,\"group_id\":\"$TEST_GID\",\"stable_group_id\":\"$TEST_STABLE_ID\",\"join_state\":\"pending\",\"membership_state\":\"pending_authority_commit\",\"keys_state\":\"awaiting_keys\",\"pending_cause\":\"awaiting admin commit\",\"last_join_outcome\":\"submitted\"}",
+        )
+        match join_space_by_invite(ep, "x0x://invite/real-073", "") {
+            .Ok(resp) => {
+                assert resp.join_state == .Some("pending")
+                assert resp.membership_state == .Some("pending_authority_commit")
+                assert resp.keys_state == .Some("awaiting_keys")
+                assert resp.pending_cause == .Some("awaiting admin commit")
+                assert resp.last_join_outcome == .Some("submitted")
+                assert join_resp_status_label(resp) == "pending_authority_commit"
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "SealStateResp decodes nested commit object and string commit fallback" {
+    let ep = test_ep()
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/groups/$TEST_GID/state/seal",
+            200u16,
+            "{\"ok\":true,\"group_id\":\"$TEST_GID\",\"commit\":{\"hash\":\"deadbeef01234567\",\"revision\":9}}",
+        )
+        match seal_group_state(ep, TEST_GID) {
+            .Ok(resp) => {
+                match resp.commit.clone() {
+                    .Some(c) => {
+                        assert c.hash == .Some("deadbeef01234567")
+                        assert c.revision == .Some(9u64)
+                    }
+                    .None => assert false
+                }
+                assert resp.effective_revision() == .Some(9u64)
+                assert resp.effective_commit_hash() == .Some("deadbeef01234567")
+            }
+            .Err(_) => assert false
+        }
+    }
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/groups/$TEST_GID/state/seal",
+            200u16,
+            "{\"ok\":true,\"group_id\":\"$TEST_GID\",\"commit\":\"cafebabe\"}",
+        )
+        match seal_group_state(ep, TEST_GID) {
+            .Ok(resp) => {
+                assert resp.effective_commit_hash() == .Some("cafebabe")
+                assert resp.effective_revision() == .None
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "board envelope round-trips body and priority_high through classify_secure_body and fold_group_history" {
+    let encoded = match encode_board_upsert(
+        "card-rich",
+        "Ship v1",
+        "in_progress",
+        "Maya",
+        5000u64,
+        "Full card notes\nline 2",
+        true,
+    ) {
+        .Ok(s) => s
+        .Err(_) => { assert false; "" }
+    }
+
+    match classify_secure_body(encoded.clone()) {
+        .Board(f) => {
+            assert f.card_id == "card-rich"
+            assert f.title == "Ship v1"
+            assert f.col == "in_progress"
+            assert f.assignee == "Maya"
+            assert f.body == "Full card notes\nline 2"
+            assert f.priority_high
+            assert f.updated_ms == 5000u64
+        }
+        _ => assert false
+    }
+
+    let folded = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "k-rich"
+            author_agent: TEST_AID
+            author_verified: true
+            body: encoded
+            sent_at_ms: 5000u64
+            seen_at_ms: 5000u64
+            direction: "Outbound"
+        }
+    ])
+    assert folded.cards.len() == 1u64
+    assert folded.cards[0].id == "card-rich"
+    assert folded.cards[0].body == "Full card notes\nline 2"
+    assert folded.cards[0].priority_high
+    assert folded.cards[0].col == "in_progress"
+    assert folded.cards[0].assignee == "Maya"
+}
+
+test "fetch_group_members_result surfaces HTTP 500 error and active_member_count excludes banned members" {
+    let ep = test_ep()
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/groups/$TEST_GID/members",
+            500u16,
+            r#"{"ok":false,"error":"temporary member store failure"}"#,
+        )
+        assert x0x_tight.live_v2.fetch_group_members_result(ep, TEST_GID)
+            == .Err("temporary member store failure")
+    }
+
+    let roster: Vec<x0x_tight.live_v2.GroupMember> = [
+        x0x_tight.live_v2.GroupMember { agent_id: TEST_AID, role: .Some("admin"), state: .Some("active") }
+        x0x_tight.live_v2.GroupMember { agent_id: TEST_AID_B, role: .Some("member"), state: .Some("active") }
+        x0x_tight.live_v2.GroupMember { agent_id: TEST_DAEMON_ID, role: .Some("member"), state: .Some("banned") }
+    ]
+    assert x0x_tight.model.active_member_count(roster) == 2u64
+}
+
+test "view blocks sending in UnknownSpace and SubmitJoinSpace preserves empty display_name" {
+    let s = x0x_tight.view.State.live()
+    s.ws.apply_live_snapshot(
+        TEST_AID,
+        "Maya",
+        3u64,
+        "0.73.0",
+        [(TEST_GID, "Mystery Space", "Unchecked policy", 2u64)],
+        [],
+    )
+    assert s.ws.rooms.len() == 1u64
+    assert s.ws.rooms[0].kind == x0x_tight.model.RoomKind.UnknownSpace
+    assert s.ws.select_room_by_id(TEST_GID)
+
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+    s.ws.composer_draft = "Hold until policy known"
+    x0x_tight.view.on(mut s, .SendComposer, mut cmds)
+    assert s.pending_send == .None
+    assert s.ws.composer_draft == "Hold until policy known"
+    assert s.ws.status_banner == "Checking Space encryption policy…"
+
+    // SubmitJoinSpace with empty join_space_name_draft MUST pass display_name: "" (NOT me_name).
+    s.ws.join_space_invite_draft = "x0x://invite/fresh-token-123"
+    s.ws.join_space_name_draft = ""
+    x0x_tight.view.on(mut s, .SubmitJoinSpace, mut cmds)
+    assert s.pending_actions.len() == 1u64
+    match s.pending_actions[0] {
+        x0x_tight.view.PendingAction.JoinSpace { invite, display_name } => {
+            assert invite == "x0x://invite/fresh-token-123"
+            assert display_name == ""
+        }
+        _ => assert false
+    }
+}
+
+// ── 11. Round 3 Tightened Contract & Regression Tests ───────────────────────
+
+fn setup_two_mls_spaces_state() -> x0x_tight.view.State {
+    let s = x0x_tight.view.State.live()
+    s.ws.now_ms = 1700000000000u64
+    s.ws.apply_live_snapshot(
+        TEST_AID,
+        "Maya",
+        4u64,
+        "0.73.0",
+        [
+            (TEST_GID, "Vault A", "Encrypted ops A", 2u64)
+            (TEST_GID_B, "Vault B", "Encrypted ops B", 2u64)
+        ],
+        [],
+    )
+    s.ws.apply_group_info(
+        TEST_GID,
+        GroupInfo {
+            group_id: TEST_GID
+            stable_group_id: .Some(TEST_STABLE_ID)
+            policy: .Some(GroupPolicy {
+                confidentiality: .Some("mls_encrypted")
+                discoverability: .Some("hidden")
+            })
+            keys_state: .Some("ready")
+            membership_state: .Some("active")
+            secret_epoch: .Some(2u64)
+        },
+    )
+    s.ws.apply_group_info(
+        TEST_GID_B,
+        GroupInfo {
+            group_id: TEST_GID_B
+            stable_group_id: .Some(TEST_STABLE_ID_B)
+            policy: .Some(GroupPolicy {
+                confidentiality: .Some("mls_encrypted")
+                discoverability: .Some("hidden")
+            })
+            keys_state: .Some("ready")
+            membership_state: .Some("active")
+            secret_epoch: .Some(1u64)
+        },
+    )
+    assert s.ws.select_room_by_id(TEST_GID)
+    move s
+}
+
+test "DocSave followed by SetDocBody or SetDocTitle before SendDone ok preserves newer typing while unchanged draft clears dirty" {
+    let s = setup_two_mls_spaces_state()
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+
+    let doc_v1 = match encode_doc_upsert("doc-1", "Title v1", "Body v1", 1000u64) {
+        .Ok(raw) => raw
+        .Err(_) => { assert false; "" }
+    }
+    let folded_v1 = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "m-doc-v1"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: doc_v1
+            sent_at_ms: 1000u64
+            seen_at_ms: 1000u64
+            direction: "Inbound"
+        }
+    ])
+    s.ws.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, folded_v1)
+    assert s.ws.docs.len() == 1u64
+    assert s.ws.selected_doc_id == "doc-1"
+    assert s.ws.doc_draft_title == "Title v1"
+    assert s.ws.doc_draft_body == "Body v1"
+    assert !s.ws.doc_dirty
+
+    // Edit title & body, click SaveDoc.
+    x0x_tight.view.on(mut s, .SetDocTitle("Title v2"), mut cmds)
+    x0x_tight.view.on(mut s, .SetDocBody("Body v2"), mut cmds)
+    x0x_tight.view.on(mut s, .SaveDoc, mut cmds)
+    assert s.pending_actions.len() == 1u64
+
+    let (save_gid, save_key, save_title, save_body, save_ms) = match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.SaveDoc { group_id, key, title, body, updated_ms, .. } => {
+            (group_id, key, title, body, updated_ms)
+        }
+        _ => {
+            assert false
+            ("", "", "", "", 0u64)
+        }
+    }
+    assert save_gid == TEST_GID
+    assert save_key == "doc-1"
+    assert save_title == "Title v2"
+    assert save_body == "Body v2"
+
+    // Before SendDone ok arrives, user keeps typing in body.
+    x0x_tight.view.on(mut s, .SetDocBody("Body v2 + typed while saving"), mut cmds)
+
+    // SendDone ok arrives for the older save -> draft changed, so doc_dirty MUST stay true!
+    s.ws.apply_doc_save_result(save_gid.clone(), save_key.clone(), save_title.clone(), save_body.clone(), true)
+    assert s.ws.doc_dirty
+
+    // Queued resync fold arrives with the older saved doc -> MUST NOT discard newer body typing.
+    let doc_v2_wire = match encode_doc_upsert(save_key.clone(), save_title.clone(), save_body.clone(), save_ms) {
+        .Ok(raw) => raw
+        .Err(_) => { assert false; "" }
+    }
+    let folded_v2 = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "m-doc-v2"
+            author_agent: TEST_AID
+            author_verified: true
+            body: doc_v2_wire
+            sent_at_ms: save_ms
+            seen_at_ms: save_ms
+            direction: "Outbound"
+        }
+    ])
+    s.ws.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, folded_v2)
+    assert s.ws.doc_draft_body == "Body v2 + typed while saving"
+    assert s.ws.doc_dirty
+
+    // Also verify SetDocTitle while saving preserves newer title across SendDone ok + fold.
+    s.pending_actions = []
+    x0x_tight.view.on(mut s, .SaveDoc, mut cmds)
+    assert s.pending_actions.len() == 1u64
+    let (save2_gid, save2_key, save2_title, save2_body, save2_ms) = match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.SaveDoc { group_id, key, title, body, updated_ms, .. } => {
+            (group_id, key, title, body, updated_ms)
+        }
+        _ => {
+            assert false
+            ("", "", "", "", 0u64)
+        }
+    }
+    x0x_tight.view.on(mut s, .SetDocTitle("Title v2 + edited while saving"), mut cmds)
+    s.ws.apply_doc_save_result(save2_gid.clone(), save2_key.clone(), save2_title.clone(), save2_body.clone(), true)
+    assert s.ws.doc_dirty
+
+    let doc_v2b_wire = match encode_doc_upsert(save2_key.clone(), save2_title.clone(), save2_body.clone(), save2_ms) {
+        .Ok(raw) => raw
+        .Err(_) => { assert false; "" }
+    }
+    let folded_v2b = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "m-doc-v2b"
+            author_agent: TEST_AID
+            author_verified: true
+            body: doc_v2b_wire
+            sent_at_ms: save2_ms
+            seen_at_ms: save2_ms
+            direction: "Outbound"
+        }
+    ])
+    s.ws.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, folded_v2b)
+    assert s.ws.doc_draft_title == "Title v2 + edited while saving"
+    assert s.ws.doc_draft_body == "Body v2 + typed while saving"
+    assert s.ws.doc_dirty
+
+    // Unchanged draft case: SaveDoc with no subsequent edits -> SendDone ok clears dirty & unsaved_doc_id,
+    // and a subsequent fold with remote v3 cleanly refreshes title & body.
+    s.pending_actions = []
+    x0x_tight.view.on(mut s, .SaveDoc, mut cmds)
+    assert s.pending_actions.len() == 1u64
+    let (save3_gid, save3_key, save3_title, save3_body, save3_ms) = match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.SaveDoc { group_id, key, title, body, updated_ms, .. } => {
+            (group_id, key, title, body, updated_ms)
+        }
+        _ => {
+            assert false
+            ("", "", "", "", 0u64)
+        }
+    }
+    s.ws.apply_doc_save_result(save3_gid, save3_key, save3_title, save3_body, true)
+    assert !s.ws.doc_dirty
+    assert s.ws.unsaved_doc_id == ""
+
+    let v3_ms = save3_ms + 500u64
+    let doc_v3_wire = match encode_doc_upsert("doc-1", "Title v3", "Body v3", v3_ms) {
+        .Ok(raw) => raw
+        .Err(_) => { assert false; "" }
+    }
+    let folded_v3 = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "m-doc-v3"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: doc_v3_wire
+            sent_at_ms: v3_ms
+            seen_at_ms: v3_ms
+            direction: "Inbound"
+        }
+    ])
+    s.ws.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, folded_v3)
+    assert !s.ws.doc_dirty
+    assert s.ws.doc_draft_title == "Title v3"
+    assert s.ws.doc_draft_body == "Body v3"
+}
+
+test "failed DocSave preserves cross-room dirty draft and does not overwrite same-room newly created unsaved_doc_id" {
+    // Part A: Cross-room failed DocSave preserves room-scoped dirty draft across background fold.
+    let s = setup_two_mls_spaces_state()
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+
+    x0x_tight.view.on(mut s, .NewDoc, mut cmds)
+    x0x_tight.view.on(mut s, .SetDocTitle("Room A Draft"), mut cmds)
+    x0x_tight.view.on(mut s, .SetDocBody("Important notes in Room A"), mut cmds)
+    x0x_tight.view.on(mut s, .SaveDoc, mut cmds)
+    assert s.pending_actions.len() == 1u64
+    let (doc_a_id, doc_a_title, doc_a_body) = match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.SaveDoc { key, title, body, .. } => (key, title, body)
+        _ => {
+            assert false
+            ("", "", "")
+        }
+    }
+    assert !doc_a_id.is_empty()
+
+    // Switch to Room B while Room A's SaveDoc is still in flight.
+    assert s.ws.select_room_by_id(TEST_GID_B)
+
+    // Room A's SaveDoc fails while Room B is active.
+    s.ws.apply_doc_save_result(TEST_GID, doc_a_id.clone(), doc_a_title.clone(), doc_a_body.clone(), false)
+
+    // Background fold arrives for Room A without the unsaved doc (only another remote doc).
+    let remote_other_wire = match encode_doc_upsert("doc-remote-other", "Remote Other", "Body", 1700000001000u64) {
+        .Ok(raw) => raw
+        .Err(_) => { assert false; "" }
+    }
+    let bg_fold = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "m-bg-other"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: remote_other_wire
+            sent_at_ms: 1700000001000u64
+            seen_at_ms: 1700000001000u64
+            direction: "Inbound"
+        }
+    ])
+    s.ws.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, bg_fold)
+
+    // Switch back to Room A -> dirty draft & unsaved doc must be intact.
+    assert s.ws.select_room_by_id(TEST_GID)
+    assert s.ws.doc_dirty
+    assert s.ws.unsaved_doc_id == doc_a_id
+    assert s.ws.doc_draft_title == "Room A Draft"
+    assert s.ws.doc_draft_body == "Important notes in Room A"
+    let found_preserved = false
+    for d in s.ws.docs {
+        if d.id == doc_a_id {
+            found_preserved = true
+            break
+        }
+    }
+    assert found_preserved
+
+    // Part B: Same-room failed SaveDoc does NOT overwrite a newer unsaved doc's unsaved_doc_id.
+    let s2 = setup_two_mls_spaces_state()
+    let cmds2 = ui.Cmds.new<x0x_tight.view.Msg>()
+    x0x_tight.view.on(mut s2, .NewDoc, mut cmds2)
+    x0x_tight.view.on(mut s2, .SetDocTitle("Doc One"), mut cmds2)
+    x0x_tight.view.on(mut s2, .SetDocBody("First body"), mut cmds2)
+    x0x_tight.view.on(mut s2, .SaveDoc, mut cmds2)
+    let (doc1_id, t1, b1) = match s2.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.SaveDoc { key, title, body, .. } => (key, title, body)
+        _ => {
+            assert false
+            ("", "", "")
+        }
+    }
+
+    // Immediately click NewDoc before Doc One's SaveDoc settles.
+    x0x_tight.view.on(mut s2, .NewDoc, mut cmds2)
+    let new_doc_id = s2.ws.unsaved_doc_id.clone()
+    assert !new_doc_id.is_empty()
+    assert new_doc_id != doc1_id
+
+    // Now Doc One's save fails -> MUST NOT overwrite s2.ws.unsaved_doc_id.
+    s2.ws.apply_doc_save_result(TEST_GID, doc1_id, t1, b1, false)
+    assert s2.ws.unsaved_doc_id == new_doc_id
+}
+
+test "join_status_is_active returns false for explicit non-active membership_state even when last_join_outcome is approved or accepted" {
+    assert !join_status_is_active("", "", "inactive", "approved")
+    assert !join_status_is_active("approved", "active", "banned", "approved")
+    assert !join_status_is_active("accepted", "active", "removed", "accepted")
+    assert !join_status_is_active("", "", "pending", "approved")
+    assert !join_status_is_active("", "", "pending_authority_commit", "accepted")
+    assert join_status_is_active("", "", "active", "approved")
+    assert join_status_is_active("", "", "", "approved")
+    assert join_status_is_active("", "", "", "accepted")
+}
+
+test "resync_group_once emits HistorySyncError on history fetch failure and apply_mls_history_error sets error banner" {
+    let ep = test_ep()
+    let ch = std.sync.Channel.new<MlsReading>(16)
+    defer std.sync.Channel.release(move ch)
+
+    let mls_info_body = "{\"group_id\":\"$TEST_GID\",\"stable_group_id\":\"$TEST_STABLE_ID\",\"name\":\"Vault\",\"policy\":{\"confidentiality\":\"mls_encrypted\",\"discoverability\":\"hidden\"},\"keys_state\":\"ready\",\"membership_state\":\"active\",\"secret_epoch\":2,\"members\":[{\"agent_id\":\"$TEST_AID\",\"role\":\"admin\",\"state\":\"active\"}]}"
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/groups/$TEST_GID", 200u16, mls_info_body)
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=200" },
+            500u16,
+            r#"{"ok":false,"error":"sqlite history unavailable"}"#,
+        )
+
+        let resolved = resync_group_once(ep, TEST_GID, "", ch)
+        assert resolved == TEST_STABLE_ID
+    }
+
+    let got_error_gid = ""
+    let got_error_why = ""
+    let saw_history_error = false
+    while ch.try_recv() is .Ok(ev) {
+        match move ev {
+            .HistorySyncError { group_id, why } => {
+                saw_history_error = true
+                got_error_gid = group_id
+                got_error_why = why
+            }
+            _ => {}
+        }
+    }
+    assert saw_history_error
+    assert got_error_gid == TEST_GID
+    assert got_error_why == "sqlite history unavailable"
+
+    let w = x0x_tight.model.live_empty()
+    w.apply_live_snapshot(
+        TEST_AID,
+        "Maya",
+        2u64,
+        "0.73.0",
+        [(TEST_GID, "Vault", "Encrypted ops", 2u64)],
+        [],
+    )
+    w.apply_mls_history_error(got_error_gid, got_error_why)
+    assert w.status_is_error
+    assert w.status_banner.contains("sqlite history unavailable")
+}
+
+test "fetch_group_history_paged_with_caps avoids false truncation at exact cap and reports true truncation when more records exist" {
+    let ep = test_ep()
+    let m1 = b64("Msg 1")
+    let m2 = b64("Msg 2")
+    let m3 = b64("Msg 3")
+
+    // Case 1: Exact max_records = 2, page 1 has 2 records + next_before_id "c1",
+    // page 2 (before_id=c1) has empty records and null cursor -> NOT truncated.
+    let p1_two = "{\"ok\":true,\"next_before_id\":\"c1\",\"records\":[{\"msg_id\":\"r-2\",\"scope\":\"group:$TEST_STABLE_ID\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":2000,\"payload\":\"$m2\"},{\"msg_id\":\"r-1\",\"scope\":\"group:$TEST_STABLE_ID\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":1000,\"payload\":\"$m1\"}]}"
+    let p2_empty = "{\"ok\":true,\"next_before_id\":null,\"records\":[]}"
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=2" },
+            200u16,
+            p1_two.clone(),
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=2&before_id=c1" },
+            200u16,
+            p2_empty.clone(),
+        )
+        match fetch_group_history_paged_with_caps(ep, TEST_STABLE_ID, 2u64, 10u64, 2u64) {
+            .Ok(res) => {
+                assert res.messages.len() == 2u64
+                assert !res.truncated
+            }
+            .Err(_) => assert false
+        }
+    }
+
+    // Case 1b: Exact max_records = 2, probe page repeats cursor "c1" with no matching records -> NOT truncated.
+    let p2_repeat_cursor = "{\"ok\":true,\"next_before_id\":\"c1\",\"records\":[{\"msg_id\":\"r-foreign\",\"scope\":\"group:$TEST_STABLE_ID_B\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":500,\"payload\":\"$m3\"}]}"
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=2" },
+            200u16,
+            p1_two.clone(),
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=2&before_id=c1" },
+            200u16,
+            p2_repeat_cursor,
+        )
+        match fetch_group_history_paged_with_caps(ep, TEST_STABLE_ID, 2u64, 10u64, 2u64) {
+            .Ok(res) => {
+                assert res.messages.len() == 2u64
+                assert !res.truncated
+            }
+            .Err(_) => assert false
+        }
+    }
+
+    // Case 2: Exact max_records = 2, page 2 (before_id=c1) has 1 matching record -> truncated = true.
+    let p2_one = "{\"ok\":true,\"next_before_id\":null,\"records\":[{\"msg_id\":\"r-0\",\"scope\":\"group:$TEST_STABLE_ID\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":500,\"payload\":\"$m3\"}]}"
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=2" },
+            200u16,
+            p1_two,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=2&before_id=c1" },
+            200u16,
+            p2_one.clone(),
+        )
+        match fetch_group_history_paged_with_caps(ep, TEST_STABLE_ID, 2u64, 10u64, 2u64) {
+            .Ok(res) => {
+                assert res.messages.len() == 2u64
+                assert res.truncated
+            }
+            .Err(_) => assert false
+        }
+    }
+
+    // Case 3: Exact max_pages = 2, page 1 (1 rec, c1), page 2 (1 rec, c2), page 3 (empty) -> NOT truncated.
+    let pg1 = "{\"ok\":true,\"next_before_id\":\"c1\",\"records\":[{\"msg_id\":\"p-2\",\"scope\":\"group:$TEST_STABLE_ID\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":2000,\"payload\":\"$m2\"}]}"
+    let pg2 = "{\"ok\":true,\"next_before_id\":\"c2\",\"records\":[{\"msg_id\":\"p-1\",\"scope\":\"group:$TEST_STABLE_ID\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":1000,\"payload\":\"$m1\"}]}"
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=1" },
+            200u16,
+            pg1.clone(),
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=1&before_id=c1" },
+            200u16,
+            pg2.clone(),
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=1&before_id=c2" },
+            200u16,
+            p2_empty,
+        )
+        match fetch_group_history_paged_with_caps(ep, TEST_STABLE_ID, 1u64, 2u64, 10u64) {
+            .Ok(res) => {
+                assert res.messages.len() == 2u64
+                assert !res.truncated
+            }
+            .Err(_) => assert false
+        }
+    }
+
+    // Case 4: Exact max_pages = 2, page 3 (before_id=c2) has 1 matching record -> truncated = true.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=1" },
+            200u16,
+            pg1,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=1&before_id=c1" },
+            200u16,
+            pg2,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=1&before_id=c2" },
+            200u16,
+            p2_one,
+        )
+        match fetch_group_history_paged_with_caps(ep, TEST_STABLE_ID, 1u64, 2u64, 10u64) {
+            .Ok(res) => {
+                assert res.messages.len() == 2u64
+                assert res.truncated
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "restoring a remotely deleted doc updates unsaved_doc_id to fresh_id so pre-echo fold preserves it without false notice" {
+    let s = setup_two_mls_spaces_state()
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+
+    let doc_old_wire = match encode_doc_upsert("doc-old", "Old Title", "Old Body", 1000u64) {
+        .Ok(raw) => raw
+        .Err(_) => { assert false; "" }
+    }
+    let folded_init = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "m-old-1"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: doc_old_wire.clone()
+            sent_at_ms: 1000u64
+            seen_at_ms: 1000u64
+            direction: "Inbound"
+        }
+    ])
+    s.ws.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, folded_init)
+    assert s.ws.docs.len() == 1u64
+    assert s.ws.selected_doc_id == "doc-old"
+
+    // User has a dirty draft on doc-old when a remote tombstone deletes doc-old.
+    x0x_tight.view.on(mut s, .SetDocBody("Restored draft body"), mut cmds)
+    let del_wire = match encode_doc_delete("doc-old", 2000u64) {
+        .Ok(raw) => raw
+        .Err(_) => { assert false; "" }
+    }
+    let folded_del = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "m-old-1"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: doc_old_wire
+            sent_at_ms: 1000u64
+            seen_at_ms: 1000u64
+            direction: "Inbound"
+        }
+        DecodedSecureMessage {
+            msg_id: "m-old-del"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: del_wire
+            sent_at_ms: 2000u64
+            seen_at_ms: 2000u64
+            direction: "Inbound"
+        }
+    ])
+    s.ws.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, folded_del)
+    assert s.ws.docs.is_empty()
+    assert s.ws.selected_doc == 0u64
+    assert s.ws.selected_doc_id == "doc-old"
+    // Also simulate non-empty stale unsaved_doc_id ("doc-old") before SaveDoc.
+    s.ws.unsaved_doc_id = "doc-old"
+
+    // User clicks SaveDoc to restore -> must allocate a fresh_id and update unsaved_doc_id & selected_doc_id.
+    x0x_tight.view.on(mut s, .SaveDoc, mut cmds)
+    assert s.pending_actions.len() == 1u64
+    let new_id = match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.SaveDoc { key, .. } => key
+        _ => {
+            assert false
+            ""
+        }
+    }
+    assert !new_id.is_empty()
+    assert new_id != "doc-old"
+    assert s.ws.unsaved_doc_id == new_id
+    assert s.ws.selected_doc_id == new_id
+
+    // A fold arrives BEFORE the restored doc echoes back (still empty docs list).
+    let pre_echo_fold = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "m-ping-before-echo"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: "Unrelated chat message"
+            sent_at_ms: 2500u64
+            seen_at_ms: 2500u64
+            direction: "Inbound"
+        }
+    ])
+    s.ws.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, pre_echo_fold)
+    assert s.ws.docs.len() == 1u64
+    assert s.ws.docs[0].id == new_id
+    assert s.ws.doc_draft_body == "Restored draft body"
+    assert !s.ws.status_banner.contains("deleted remotely")
+}
+
+test "failed MoveCard and DeleteCard roll back optimistic mutations in-room and cross-room without clobbering newer rev" {
+    let s = setup_two_mls_spaces_state()
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+
+    let card_id = "card-rb-1"
+    let initial_card = x0x_tight.kanban.BoardCard {
+        id: card_id.clone()
+        title: "Ship MLS rollback"
+        col: "backlog"
+        rev: 1u64
+        updated_at_ms: 1000u64
+        deleted: false
+        writer_label: "Maya"
+        writer_verified: true
+    }
+    let _ = s.ws.board.merge_card(initial_card.clone())
+    s.ws.save_current_room_board_cache()
+
+    // 1. In-room MoveCard optimistic mutation + rollback.
+    x0x_tight.view.on(mut s, .MoveCard(card_id.clone(), .InProgress), mut cmds)
+    assert s.ws.board.cards.len() == 1u64
+    assert s.ws.board.cards[0].col == "in_progress"
+    assert s.ws.board.cards[0].rev == 2u64
+    assert s.pending_actions.len() == 1u64
+
+    let (moved_rev, moved_ms, moved_prev) = match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.PutCard { card, is_new, prev_card, .. } => {
+            assert !is_new
+            match prev_card {
+                .Some(p) => {
+                    assert p.col == "backlog"
+                    assert p.rev == 1u64
+                    (card.rev, card.updated_at_ms, p)
+                }
+                .None => {
+                    assert false
+                    (0u64, 0u64, initial_card.clone())
+                }
+            }
+        }
+        _ => {
+            assert false
+            (0u64, 0u64, initial_card.clone())
+        }
+    }
+
+    s.ws.rollback_board_card(TEST_GID, moved_rev, moved_ms, moved_prev, "Card move", "MLS send failed")
+    assert s.ws.board.cards[0].col == "backlog"
+    assert s.ws.board.cards[0].rev == 1u64
+    assert s.ws.status_is_error
+    assert s.ws.status_banner.contains("Card move failed")
+
+    // 2. In-room DeleteCard optimistic mutation + rollback.
+    s.pending_actions = []
+    x0x_tight.view.on(mut s, .DeleteCard(card_id.clone()), mut cmds)
+    assert s.ws.board.cards[0].deleted
+    assert s.pending_actions.len() == 1u64
+
+    let (del_rev, del_ms, del_prev) = match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.DeleteCard { card, prev_card, .. } => {
+            assert !prev_card.deleted
+            assert prev_card.col == "backlog"
+            (card.rev, card.updated_at_ms, prev_card)
+        }
+        _ => {
+            assert false
+            (0u64, 0u64, initial_card.clone())
+        }
+    }
+
+    s.ws.rollback_board_card(TEST_GID, del_rev, del_ms, del_prev, "Card delete", "MLS send failed")
+    assert !s.ws.board.cards[0].deleted
+    assert s.ws.board.cards[0].col == "backlog"
+    assert s.ws.board.cards[0].rev == 1u64
+    assert s.ws.status_is_error
+    assert s.ws.status_banner.contains("Card delete failed")
+
+    // 3. Cross-room rollback: move in Room A, switch to Room B, roll back Room A, switch back to Room A.
+    s.pending_actions = []
+    x0x_tight.view.on(mut s, .MoveCard(card_id.clone(), .Review), mut cmds)
+    assert s.ws.board.cards[0].col == "review"
+    let (xr_rev, xr_ms, xr_prev) = match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.PutCard { card, prev_card, .. } => {
+            match prev_card {
+                .Some(p) => (card.rev, card.updated_at_ms, p)
+                .None => {
+                    assert false
+                    (0u64, 0u64, initial_card.clone())
+                }
+            }
+        }
+        _ => {
+            assert false
+            (0u64, 0u64, initial_card.clone())
+        }
+    }
+    assert s.ws.select_room_by_id(TEST_GID_B)
+    s.ws.rollback_board_card(TEST_GID, xr_rev, xr_ms, xr_prev, "Card move", "offline")
+    assert s.ws.status_is_error
+    assert s.ws.status_banner.contains("Card move failed")
+    assert s.ws.select_room_by_id(TEST_GID)
+    assert s.ws.board.cards.len() == 1u64
+    assert s.ws.board.cards[0].col == "backlog"
+    assert s.ws.board.cards[0].rev == 1u64
+
+    // 4. Stale rollback protection: if card already advanced to rev 3, rolling back stale rev 2 must NOT clobber it.
+    s.pending_actions = []
+    x0x_tight.view.on(mut s, .MoveCard(card_id.clone(), .InProgress), mut cmds)
+    let (stale_rev, stale_ms, stale_prev) = match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.PutCard { card, prev_card, .. } => {
+            match prev_card {
+                .Some(p) => (card.rev, card.updated_at_ms, p)
+                .None => {
+                    assert false
+                    (0u64, 0u64, initial_card.clone())
+                }
+            }
+        }
+        _ => {
+            assert false
+            (0u64, 0u64, initial_card.clone())
+        }
+    }
+    x0x_tight.view.on(mut s, .MoveCard(card_id, .Done), mut cmds)
+    assert s.ws.board.cards[0].col == "done"
+    assert s.ws.board.cards[0].rev == 3u64
+
+    s.ws.rollback_board_card(TEST_GID, stale_rev, stale_ms, stale_prev, "Card move", "late timeout")
+    assert s.ws.board.cards[0].col == "done"
+    assert s.ws.board.cards[0].rev == 3u64
+}
+
+test "two-step BanMember confirmation requires matching ConfirmBanMember and clears on Cancel or room switch" {
+    let s = setup_two_mls_spaces_state()
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+
+    // Step 1: RequestBanMember arms confirmation without queuing BanMember.
+    x0x_tight.view.on(mut s, .RequestBanMember(TEST_GID, TEST_AID_B), mut cmds)
+    assert s.pending_actions.is_empty()
+    assert s.ws.pending_ban_group_id == TEST_GID
+    assert s.ws.pending_ban_agent_id == TEST_AID_B
+
+    // Mismatched agent_id in ConfirmBanMember MUST NOT queue BanMember.
+    x0x_tight.view.on(mut s, .ConfirmBanMember(TEST_GID, TEST_AID), mut cmds)
+    assert s.pending_actions.is_empty()
+    assert s.ws.pending_ban_group_id == TEST_GID
+    assert s.ws.pending_ban_agent_id == TEST_AID_B
+
+    // CancelBanMember clears pending state.
+    x0x_tight.view.on(mut s, .CancelBanMember, mut cmds)
+    assert s.ws.pending_ban_group_id == ""
+    assert s.ws.pending_ban_agent_id == ""
+    assert s.pending_actions.is_empty()
+
+    // Request -> matching Confirm queues exactly one BanMember action and clears pending state.
+    x0x_tight.view.on(mut s, .RequestBanMember(TEST_GID, TEST_AID_B), mut cmds)
+    x0x_tight.view.on(mut s, .ConfirmBanMember(TEST_GID, TEST_AID_B), mut cmds)
+    assert s.ws.pending_ban_group_id == ""
+    assert s.ws.pending_ban_agent_id == ""
+    assert s.pending_actions.len() == 1u64
+    match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.BanMember { group_id, agent_id } => {
+            assert group_id == TEST_GID
+            assert agent_id == TEST_AID_B
+        }
+        _ => assert false
+    }
+
+    // Switching rooms clears any armed pending ban confirmation.
+    x0x_tight.view.on(mut s, .RequestBanMember(TEST_GID, TEST_AID_B), mut cmds)
+    assert s.ws.pending_ban_group_id == TEST_GID
+    assert s.ws.pending_ban_agent_id == TEST_AID_B
+    assert s.ws.select_room_by_id(TEST_GID_B)
+    assert s.ws.pending_ban_group_id == ""
+    assert s.ws.pending_ban_agent_id == ""
+}
+
+test "merge-integration: MLS GroupInfo and reaction confidentiality stay synchronized and fail closed" {
+    let s = x0x_tight.view.State.live()
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+    let stable_a = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    s.ws.apply_live_snapshot(
+        TEST_AID,
+        "David",
+        3,
+        "0.72.0",
+        [
+            (TEST_GID, "Space A", "Unprobed", 2),
+            (TEST_GID_B, "Space B", "Public", 2),
+        ],
+        [],
+    )
+    // 1. Both newly discovered Spaces start UnknownSpace (fail-closed).
+    assert s.ws.rooms[0].kind == .UnknownSpace
+    assert s.ws.rooms[1].kind == .UnknownSpace
+    assert s.ws.lookup_group_confidentiality(TEST_GID) == .Unknown
+
+    // 2. Hydrating Space B as signed_public with a cached chat_topic, then applying GroupInfo,
+    //    MUST preserve the cached chat_topic while keeping Room.kind == .PublicSpace.
+    let topic_b = "x0x.groups.public.${TEST_GID_B}.chat"
+    s.ws.set_group_meta(TEST_GID_B, .SignedPublic, topic_b.clone())
+    assert s.ws.rooms[1].kind == .PublicSpace
+    assert s.ws.lookup_group_chat_topic(TEST_GID_B) == topic_b
+    s.ws.apply_group_info(TEST_GID_B, GroupInfo {
+        group_id: TEST_GID_B
+        policy: .Some(GroupPolicy {
+            confidentiality: .Some("signed_public")
+            discoverability: .Some("listed")
+        })
+    })
+    assert s.ws.rooms[1].kind == .PublicSpace
+    assert s.ws.lookup_group_confidentiality(TEST_GID_B) == .SignedPublic
+    assert s.ws.lookup_group_chat_topic(TEST_GID_B) == topic_b
+
+    // 3. Hydrating Space A via apply_group_info as mls_encrypted MUST sync group_confidentiality
+    //    to .MlsEncrypted AND purge any stale group_chat_topics entry, and refuse AddReaction.
+    s.ws.set_group_meta(TEST_GID, .SignedPublic, "x0x.groups.public.${TEST_GID}.chat")
+    s.ws.apply_group_info(TEST_GID, GroupInfo {
+        group_id: TEST_GID
+        stable_group_id: .Some(stable_a.clone())
+        policy: .Some(GroupPolicy {
+            confidentiality: .Some("mls_encrypted")
+            discoverability: .Some("hidden")
+        })
+        secret_epoch: .Some(3u64)
+    })
+    assert s.ws.rooms[0].kind == .MlsPrivateSpace
+    assert s.ws.lookup_group_confidentiality(TEST_GID) == .MlsEncrypted
+    assert s.ws.lookup_group_chat_topic(TEST_GID).is_empty()
+    s.ws.apply_live_messages(TEST_GID, [("m-mls-1", TEST_AID_B, "Secret hello", 1000u64, .None)])
+    assert s.ws.select_room_by_id(TEST_GID)
+    x0x_tight.view.on(mut s, .AddReaction("m-mls-1", "👍"), mut cmds)
+    assert s.pending_actions.is_empty()
+    assert s.ws.status_is_error
+    assert s.ws.status_banner == "Reactions are not yet supported in encrypted Spaces (not sent)"
+
+    // 4. Re-running apply_live_snapshot preserves MlsPrivateSpace and PublicSpace and never downgrades.
+    s.ws.apply_live_snapshot(
+        TEST_AID,
+        "David",
+        3,
+        "0.72.0",
+        [
+            (TEST_GID, "Space A", "Encrypted", 2),
+            (TEST_GID_B, "Space B", "Public", 2),
+        ],
+        [],
+    )
+    assert s.ws.rooms[0].kind == .MlsPrivateSpace
+    assert s.ws.rooms[1].kind == .PublicSpace
+
+    // 5. Defense-in-depth: if Room.kind is UnknownSpace while group_confidentiality is out of sync,
+    //    AddReaction STILL fails closed and refuses to send.
+    let s_unk = x0x_tight.view.State.live()
+    s_unk.ws.apply_live_snapshot(TEST_AID, "David", 2, "0.72.0", [(TEST_GID, "Unk", "", 2)], [])
+    s_unk.ws.apply_live_messages(TEST_GID, [("m-unk-1", TEST_AID_B, "Hi", 1000u64, .None)])
+    s_unk.ws.set_group_confidentiality(TEST_GID, .SignedPublic)
+    s_unk.ws.rooms[0].kind = .UnknownSpace
+    x0x_tight.view.on(mut s_unk, .AddReaction("m-unk-1", "👍"), mut cmds)
+    assert s_unk.ws.status_is_error
+    assert s_unk.ws.status_banner == "Could not verify Space confidentiality — reaction not sent"
+    assert s_unk.pending_actions.len() == 1u64
+    match s_unk.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.RefreshSpaceMeta { group_id } => assert group_id == TEST_GID
+        _ => assert false
+    }
+}
