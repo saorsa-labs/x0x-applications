@@ -1,0 +1,774 @@
+/// Pure state machine, cross-platform path resolution, plain copy builders,
+/// atomic backup-reminder marker persistence, and fail-closed file-manager reveal
+/// for Tight's Human Owner (`user.key`) creation and backup flow (Issue #101).
+///
+/// Security invariants:
+/// - Never reads `user.key` contents or passes secret material into UI copy or logs.
+/// - `request_create` strictly requires `step == .Confirming && !has_user_key`.
+/// - Demo mode never writes marker files or spawns OS file-manager processes.
+/// - Marker persistence checks `lstat` on parent dir and target file (refusing symlinks),
+///   caps file size at 4096 bytes, and writes atomically via `std.sys.Fs.write_atomic`.
+/// - Reveal verifies `lstat(identity_dir) == .Dir` and `lstat(key_file) == .File`, then
+///   delegates command construction to `x0x_tight.files.build_reveal_command_with_root`.
+namespace x0x_tight.owner_key
+
+pub const DEMO_USER_ID: str = "7c14e902demo0000"
+pub const MARKER_FILENAME: str = "owner-key-backup.json"
+
+const MAX_MARKER_FILE_BYTES: u64 = 4096u64
+const MAX_DISPLAY_PATH_CHARS: u64 = 160u64
+const MAX_NOTE_CHARS: u64 = 140u64
+const MAX_USER_ID_CHARS: u64 = 128u64
+
+@derive(Copy, Eq, Show)
+pub enum OwnerKeyStep {
+    Idle
+    Confirming
+    Creating
+    BackupPrompt
+}
+
+@derive(Copy, Eq, Show)
+pub enum CreateDecision {
+    Blocked
+    SimulateDemo { publish_in_announces: bool }
+    QueueLive { publish_in_announces: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SnapshotReconcile {
+    ApplyNormal
+    KeepPendingCreate
+    BackfillMarker
+}
+
+@derive(Eq, Show)
+pub struct OwnerKeyPaths {
+    pub identity_dir: str = ""
+    pub key_file: str = ""
+    pub display_path: str = "~/.x0x/user.key"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OwnerBackupMarker {
+    pub version: u32 = 1u32
+    pub created_via_tight: bool = true
+    pub backed_up: bool = false
+    pub user_id: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ConfirmCopy {
+    pub title: str
+    pub identity_line: str
+    pub publish_line: str
+    pub publish_off_line: str
+    pub toggle_label: str
+}
+
+@derive(Eq, Show)
+pub struct BackupCopy {
+    pub title: str
+    pub path_label: str
+    pub display_path: str
+    pub warning_line: str
+    pub phrase_line: str
+    pub reveal_label: str
+}
+
+@derive(Eq, Show)
+pub struct OwnerKeyState {
+    pub step: OwnerKeyStep = .Idle
+    pub confirm_publish: bool = true
+    pub resolved_identity_dir: str = ""
+    pub resolved_key_path: str = ""
+    pub display_key_path: str = "~/.x0x/user.key"
+    pub backup_pending: bool = false
+    pub created_user_id: str = ""
+    pub step_note: str = ""
+    pub step_note_is_err: bool = false
+    pub is_demo: bool = false
+    pub awaiting_snapshot_grace: u8 = 0u8
+}
+
+priv fn sanitize_user_id(raw: str) -> str {
+    x0x_tight.model.clean_line_to(raw, MAX_USER_ID_CHARS)
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn slice_bytes_utf8(s: str, start: u64, end: u64) -> str {
+    if start >= end || end > s.len() {
+        return ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        buf.push_byte(s.byte(i))
+    }
+    try { buf.into_str()? } catch { _ => "" }
+}
+
+priv fn strip_trailing_sep(os: std.os.Os, raw: str) -> str {
+    let end = raw.len()
+    if end == 0u64 {
+        return ""
+    }
+    if os == .Windows {
+        while end > 1u64 {
+            let b = raw.byte(end - 1u64)
+            if b != 92u8 && b != 47u8 {
+                break
+            }
+            // Keep Windows drive root such as `C:\` or `C:/`.
+            if end == 3u64 && is_ascii_alpha(raw.byte(0u64)) && raw.byte(1u64) == 58u8 {
+                break
+            }
+            end -= 1u64
+        }
+    } else {
+        while end > 1u64 && raw.byte(end - 1u64) == 47u8 {
+            end -= 1u64
+        }
+    }
+    if end == raw.len() {
+        raw.clone()
+    } else {
+        slice_bytes_utf8(raw, 0u64, end)
+    }
+}
+
+/// Returns a demo-mode `OwnerKeyState` with synthetic display path and empty host paths.
+pub fn OwnerKeyState.demo() -> OwnerKeyState {
+    OwnerKeyState {
+        is_demo: true
+        display_key_path: demo_display_path(std.os.target())
+        resolved_identity_dir: ""
+        resolved_key_path: ""
+    }
+}
+
+/// Applies resolved identity directory and `user.key` paths onto state.
+pub fn OwnerKeyState.set_paths(mut st: OwnerKeyState, paths: OwnerKeyPaths) {
+    st.resolved_identity_dir = paths.identity_dir.clone()
+    st.resolved_key_path = paths.key_file.clone()
+    let disp = x0x_tight.model.clean_line_to(paths.display_path.clone(), MAX_DISPLAY_PATH_CHARS)
+    st.display_key_path = if disp.is_empty() {
+        demo_display_path(std.os.target())
+    } else {
+        disp
+    }
+}
+
+/// Opens the inline confirmation step prior to creating `user.key`.
+/// Refuses if an owner key already exists or creation is already in flight.
+pub fn OwnerKeyState.open_confirm(
+    mut st: OwnerKeyState,
+    current_publish: bool,
+    has_user_key: bool,
+) -> bool {
+    if has_user_key || st.step == .Creating {
+        return false
+    }
+    st.step = .Confirming
+    st.confirm_publish = current_publish
+    st.step_note = ""
+    st.step_note_is_err = false
+    true
+}
+
+/// Toggles the confirmation step's `publish_in_announces` preference (only while `.Confirming`).
+pub fn OwnerKeyState.toggle_confirm_publish(mut st: OwnerKeyState) {
+    if st.step == .Confirming {
+        st.confirm_publish = !st.confirm_publish
+    }
+}
+
+/// Cancels an active `.Confirming` step back to `.Idle`.
+pub fn OwnerKeyState.cancel_confirm(mut st: OwnerKeyState) {
+    if st.step == .Confirming {
+        st.step = .Idle
+        st.step_note = ""
+        st.step_note_is_err = false
+    }
+}
+
+/// Transitions from `.Confirming` to key creation (or demo simulation).
+/// Strictly blocks unless `st.step == .Confirming && !has_user_key`.
+pub fn OwnerKeyState.request_create(
+    mut st: OwnerKeyState,
+    has_user_key: bool,
+    is_demo: bool,
+) -> CreateDecision {
+    if st.step != .Confirming || has_user_key {
+        return .Blocked
+    }
+    if is_demo || st.is_demo {
+        st.step = .BackupPrompt
+        st.backup_pending = true
+        st.created_user_id = DEMO_USER_ID
+        st.step_note = ""
+        st.step_note_is_err = false
+        return .SimulateDemo { publish_in_announces: st.confirm_publish }
+    }
+    st.step = .Creating
+    st.step_note = ""
+    st.step_note_is_err = false
+    .QueueLive { publish_in_announces: st.confirm_publish }
+}
+
+/// Applies the live daemon result of creating `user.key`.
+pub fn OwnerKeyState.apply_create_result(
+    mut st: OwnerKeyState,
+    ok: bool,
+    user_id: str,
+    error: str,
+) {
+    if ok {
+        st.step = .BackupPrompt
+        st.backup_pending = true
+        st.created_user_id = sanitize_user_id(user_id)
+        st.awaiting_snapshot_grace = 2u8
+        st.step_note = ""
+        st.step_note_is_err = false
+    } else {
+        if st.step == .Creating {
+            st.step = .Confirming
+        }
+        let cleaned = x0x_tight.model.clean_line_to(error, MAX_NOTE_CHARS)
+        st.step_note = if cleaned.is_empty() { "Could not create owner key" } else { cleaned }
+        st.step_note_is_err = true
+    }
+}
+
+/// Marks the newly created owner key as backed up and returns to `.Idle`.
+pub fn OwnerKeyState.mark_backed_up(mut st: OwnerKeyState) {
+    st.backup_pending = false
+    st.step = .Idle
+    st.step_note = ""
+    st.step_note_is_err = false
+}
+
+/// Dismisses the backup prompt for now while keeping the gentle reminder badge active.
+pub fn OwnerKeyState.skip_backup(mut st: OwnerKeyState) {
+    st.backup_pending = true
+    st.step = .Idle
+    st.step_note = ""
+    st.step_note_is_err = false
+}
+
+/// Re-opens the backup prompt when the user already has a bound `user.key`.
+pub fn OwnerKeyState.open_backup_prompt(mut st: OwnerKeyState, has_user_key: bool) -> bool {
+    if !has_user_key {
+        return false
+    }
+    st.step = .BackupPrompt
+    st.step_note = ""
+    st.step_note_is_err = false
+    true
+}
+
+/// Collapses transient `.Confirming` or `.BackupPrompt` cards when leaving the You drawer,
+/// preserving `backup_pending` and leaving `.Creating` untouched.
+pub fn OwnerKeyState.collapse_on_drawer_leave(mut st: OwnerKeyState) {
+    if st.step == .Confirming {
+        st.cancel_confirm()
+    } else if st.step == .BackupPrompt {
+        st.step = .Idle
+        st.step_note = ""
+        st.step_note_is_err = false
+    }
+}
+
+/// Resets owner-key UI workflow state when the daemon reports no bound `user.key`.
+pub fn OwnerKeyState.reset_for_unbound(mut st: OwnerKeyState) {
+    st.step = .Idle
+    st.backup_pending = false
+    st.created_user_id = ""
+    st.awaiting_snapshot_grace = 0u8
+    st.step_note = ""
+    st.step_note_is_err = false
+}
+
+/// Reconciles `OwnerKeyState` with an incoming live `GET /agent` snapshot.
+/// - If the daemon reports a bound `user_id` while `.Confirming`, cancels the stale confirmation.
+/// - If a newly created key lacked `user_id` in the HTTP response and the snapshot supplies one,
+///   backfills `created_user_id` and asks the caller to update the marker.
+/// - If an in-flight pre-create snapshot arrives with empty `user_id` right after creation,
+///   absorbs it (bounded by `awaiting_snapshot_grace`) so the Backup prompt stays intact.
+/// - Otherwise, if the daemon is genuinely unbound, resets stale `.BackupPrompt` / reminder state.
+pub fn OwnerKeyState.reconcile_live_snapshot(
+    mut st: OwnerKeyState,
+    snap_user_id: str,
+) -> SnapshotReconcile {
+    let uid = sanitize_user_id(snap_user_id)
+    if !uid.is_empty() {
+        st.awaiting_snapshot_grace = 0u8
+        if st.step == .Confirming {
+            st.cancel_confirm()
+        }
+        if st.backup_pending && st.created_user_id.is_empty() {
+            st.created_user_id = uid
+            return .BackfillMarker
+        }
+        return .ApplyNormal
+    }
+    if st.awaiting_snapshot_grace > 0u8 {
+        st.awaiting_snapshot_grace -= 1u8
+        return .KeepPendingCreate
+    }
+    if st.step == .BackupPrompt || st.backup_pending {
+        st.reset_for_unbound()
+    }
+    .ApplyNormal
+}
+
+/// Sets a sanitized single-line inline status or error note on the owner card.
+pub fn OwnerKeyState.set_note(mut st: OwnerKeyState, note: str, is_err: bool) {
+    st.step_note = x0x_tight.model.clean_line_to(note, MAX_NOTE_CHARS)
+    st.step_note_is_err = is_err
+}
+
+/// Applies a persisted `OwnerBackupMarker` loaded from disk.
+pub fn OwnerKeyState.apply_loaded_marker(
+    mut st: OwnerKeyState,
+    marker: Option<OwnerBackupMarker>,
+) {
+    match marker {
+        .Some(m) => {
+            if m.created_via_tight && !m.backed_up {
+                st.backup_pending = true
+                st.created_user_id = sanitize_user_id(m.user_id)
+            } else {
+                st.backup_pending = false
+            }
+        }
+        .None => {
+            st.backup_pending = false
+        }
+    }
+}
+
+/// Returns true iff the gentle "Back up user.key" reminder badge should be shown in `.Idle`.
+pub fn OwnerKeyState.should_show_backup_badge(
+    st: OwnerKeyState,
+    has_user_key: bool,
+    current_user_id: str,
+) -> bool {
+    if !has_user_key || !st.backup_pending || st.step != .Idle {
+        return false
+    }
+    let cur = sanitize_user_id(current_user_id)
+    if !st.created_user_id.is_empty() && !cur.is_empty() && st.created_user_id != cur {
+        return false
+    }
+    true
+}
+
+/// Platform-appropriate synthetic display path for demo mode and fallback rendering.
+pub fn demo_display_path(os: std.os.Os) -> str {
+    match os {
+        .Windows => "%USERPROFILE%\\.x0x\\user.key"
+        _ => "~/.x0x/user.key"
+    }
+}
+
+/// Resolves the x0x identity directory, `user.key` path, and sanitized display path
+/// purely from target OS and environment strings.
+pub fn resolve_owner_key_paths(
+    os: std.os.Os,
+    x0x_home_env: str,
+    home_env: str,
+    userprofile_env: str,
+) -> OwnerKeyPaths {
+    let flavor: std.path.PathFlavor = if os == .Windows { .Windows } else { .Posix }
+    let x0x_home = strip_trailing_sep(os, x0x_home_env.trim())
+    let home = strip_trailing_sep(os, home_env.trim())
+    let userprofile = strip_trailing_sep(os, userprofile_env.trim())
+
+    let used_custom = !x0x_home.is_empty()
+    let identity_dir = if used_custom {
+        x0x_home
+    } else if os == .Windows {
+        let base = if !userprofile.is_empty() { userprofile } else { home }
+        if base.is_empty() {
+            ""
+        } else {
+            std.path.join_in(.Windows, base, ".x0x")
+        }
+    } else if home.is_empty() {
+        ""
+    } else {
+        std.path.join_in(.Posix, home, ".x0x")
+    }
+
+    let key_file = if identity_dir.is_empty() {
+        ""
+    } else {
+        std.path.join_in(flavor, identity_dir.clone(), "user.key")
+    }
+
+    let raw_display = if os == .Windows {
+        if key_file.is_empty() {
+            demo_display_path(os)
+        } else {
+            key_file.clone()
+        }
+    } else if used_custom {
+        key_file.clone()
+    } else {
+        "~/.x0x/user.key"
+    }
+
+    let cleaned_display = x0x_tight.model.clean_line_to(raw_display, MAX_DISPLAY_PATH_CHARS)
+    let display_path = if cleaned_display.is_empty() {
+        demo_display_path(os)
+    } else {
+        cleaned_display
+    }
+
+    OwnerKeyPaths {
+        identity_dir
+        key_file
+        display_path
+    }
+}
+
+/// Resolves the host's x0x identity directory and `user.key` paths from process environment.
+pub fn resolve_host_owner_key_paths() -> OwnerKeyPaths needs { std.sys.Env } {
+    let x0x_home = std.sys.Env.var("X0X_HOME") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    let userprofile = std.sys.Env.var("USERPROFILE") ?? ""
+    resolve_owner_key_paths(std.os.target(), x0x_home, home, userprofile)
+}
+
+/// Builds plain-language confirmation copy shown before creating `user.key`.
+pub fn build_confirm_copy(publish_on: bool) -> ConfirmCopy {
+    ConfirmCopy {
+        title: "Create owner key?"
+        identity_line: "This creates a long-lived owner identity on this computer (user.key)."
+        publish_line: if publish_on {
+            "Your owner ID will be published in announces so contacts can verify it. You can turn publishing off later, but past announces cannot be erased."
+        } else {
+            "Publishing is off: your owner ID will not be included in announces. You can turn publishing on later, but once published, past announces cannot be erased."
+        }
+        publish_off_line: ""
+        toggle_label: if publish_on {
+            "Publish in announces: ON"
+        } else {
+            "Publish in announces: OFF"
+        }
+    }
+}
+
+/// Builds plain-language backup prompt copy strictly from target OS and sanitized display path
+/// (never accepts key material).
+pub fn build_backup_copy(os: std.os.Os, display_path: str) -> BackupCopy {
+    let cleaned = x0x_tight.model.clean_line_to(display_path, MAX_DISPLAY_PATH_CHARS)
+    let safe_path = if cleaned.is_empty() {
+        demo_display_path(os)
+    } else {
+        cleaned
+    }
+    BackupCopy {
+        title: "Back up your owner key"
+        path_label: "Saved at:"
+        display_path: safe_path
+        warning_line: "Copy user.key to a safe place. Losing this file loses your owner identity, and x0x cannot recover it."
+        phrase_line: "This key has no recovery phrase; the file is the only backup."
+        reveal_label: x0x_tight.files.reveal_label_for_os(os)
+    }
+}
+
+/// Formats the status banner shown right after an owner key is created.
+pub fn created_banner(user_id: str) -> str {
+    let cleaned = sanitize_user_id(user_id)
+    if cleaned.is_empty() {
+        "Owner key created — back up user.key"
+    } else {
+        let short = x0x_tight.identity.short_hex(cleaned)
+        "Owner key created ($short) — back up user.key"
+    }
+}
+
+priv fn flavor_for_os(os: std.os.Os) -> std.path.PathFlavor {
+    match os {
+        .Windows => .Windows
+        _ => .Posix
+    }
+}
+
+priv fn has_parent_traversal_segment(p: str) -> bool {
+    let seg_start: u64 = 0u64
+    let n = p.len()
+    for i in 0u64..(n + 1u64) {
+        let is_sep = if i == n {
+            true
+        } else {
+            let b = p.byte(i)
+            b == 47u8 || b == 92u8
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64 && p.byte(seg_start) == 46u8 && p.byte(seg_start + 1u64) == 46u8 {
+                return true
+            }
+            seg_start = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn is_safe_reveal_os_path(os: std.os.Os, p: str) -> bool {
+    if p.is_empty() || p.trim().is_empty() { return false }
+    if p.byte(0u64) == 45u8 { return false }
+    if has_parent_traversal_segment(p) { return false }
+    for i in 0u64..p.len() {
+        let b = p.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    std.path.is_abs_in(flavor_for_os(os), p)
+}
+
+priv fn is_direct_user_key_child(flavor: std.path.PathFlavor, key_path: str, dir_path: str) -> bool {
+    let parent = match try std.path.parent_in(flavor, key_path.clone()) {
+        .Ok(p) => p
+        .Err(_) => return false
+    }
+    let expected = std.path.join_in(flavor, dir_path.clone(), "user.key")
+    parent == dir_path && key_path == expected
+}
+
+/// Returns `<data_dir>/tight/owner-key-backup.json` using the target OS path flavor
+/// (or `""` when `data_dir` is unset).
+pub fn backup_marker_path_in(os: std.os.Os, data_dir: str) -> str {
+    let trimmed = strip_trailing_sep(os, data_dir.trim())
+    if trimmed.is_empty() {
+        ""
+    } else {
+        let flavor = flavor_for_os(os)
+        std.path.join_in(flavor, std.path.join_in(flavor, trimmed, "tight"), MARKER_FILENAME)
+    }
+}
+
+/// Returns `<data_dir>/tight/owner-key-backup.json` for the host OS (or `""` when `data_dir` is unset).
+pub fn backup_marker_path(data_dir: str) -> str {
+    backup_marker_path_in(std.os.target(), data_dir)
+}
+
+/// Loads the local backup-reminder marker fail-closed.
+/// Refuses demo mode, symlinks (via `OpenHow.ReadNonBlockNoFollow` + `lstat` parent),
+/// non-regular files, oversized files (> 4096 B), and malformed JSON.
+pub fn load_backup_marker(
+    data_dir: str,
+    is_demo: bool,
+) -> Option<OwnerBackupMarker> needs { std.sys.Fs } {
+    if is_demo || data_dir.trim().is_empty() {
+        return .None
+    }
+    let flavor = std.path.host_flavor()
+    let path = backup_marker_path(data_dir)
+    if path.is_empty() {
+        return .None
+    }
+    let parent = match try std.path.parent_in(flavor, path.clone()) {
+        .Ok(p) => p
+        .Err(_) => return .None
+    }
+    if parent.is_empty() {
+        return .None
+    }
+    match try std.sys.Fs.lstat(parent) {
+        .Ok(pst) => {
+            if pst.kind != std.sys.FileKind.Dir {
+                return .None
+            }
+        }
+        .Err(_) => return .None
+    }
+    let fd = match try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) {
+        .Ok(f) => move f
+        .Err(_) => return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    if st.kind != std.sys.FileKind.File || st.len == 0u64 || st.len > MAX_MARKER_FILE_BYTES {
+        return .None
+    }
+    let cap = MAX_MARKER_FILE_BYTES + 1u64
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let got: u64 = 0u64
+    while got < cap {
+        let want = cap - got
+        match try std.sys.Fs.read_at(fd, got, want, mut buf) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                got += n
+            }
+            .Err(_) => return .None
+        }
+    }
+    if got == 0u64 || got > MAX_MARKER_FILE_BYTES {
+        return .None
+    }
+    let text = match try buf.into_str() {
+        .Ok(t) => t
+        .Err(_) => return .None
+    }
+    match try std.json.decode<OwnerBackupMarker>(text) {
+        .Ok(decoded) => {
+            if decoded.version != 1u32 {
+                return .None
+            }
+            .Some(OwnerBackupMarker {
+                version: decoded.version
+                created_via_tight: decoded.created_via_tight
+                backed_up: decoded.backed_up
+                user_id: sanitize_user_id(decoded.user_id)
+            })
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Atomically persists the local backup-reminder marker to `<data_dir>/tight/owner-key-backup.json`.
+/// No-op in demo mode; refuses symlinks and non-regular files.
+pub fn save_backup_marker(
+    data_dir: str,
+    marker: OwnerBackupMarker,
+    is_demo: bool,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if is_demo {
+        return .Ok(())
+    }
+    let flavor = std.path.host_flavor()
+    let path = backup_marker_path(data_dir)
+    if path.is_empty() {
+        return .Err("Tight data directory is unset")
+    }
+    let parent = match try std.path.parent_in(flavor, path.clone()) {
+        .Ok(p) => p
+        .Err(_) => return .Err("Invalid Tight data directory")
+    }
+    if parent.is_empty() {
+        return .Err("Invalid Tight data directory")
+    }
+    match try std.sys.Fs.lstat(parent.clone()) {
+        .Ok(pst) => {
+            if pst.kind != std.sys.FileKind.Dir {
+                return .Err("Tight data directory is not a regular directory")
+            }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+        .Err(_) => return .Err("Cannot inspect Tight data directory")
+    }
+    match try std.sys.Fs.make_dir_all(parent.clone()) {
+        .Ok(_) => {}
+        .Err(_) => return .Err("Failed to create Tight data directory")
+    }
+    match try std.sys.Fs.lstat(parent) {
+        .Ok(pst) => {
+            if pst.kind != std.sys.FileKind.Dir {
+                return .Err("Tight data directory is not a regular directory")
+            }
+        }
+        .Err(_) => return .Err("Cannot verify Tight data directory")
+    }
+    match try std.sys.Fs.lstat(path.clone()) {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.File {
+                return .Err("Backup marker path is not a regular file")
+            }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+        .Err(_) => return .Err("Cannot inspect backup marker path")
+    }
+
+    let clean_marker = OwnerBackupMarker {
+        version: 1u32
+        created_via_tight: marker.created_via_tight
+        backed_up: marker.backed_up
+        user_id: sanitize_user_id(marker.user_id)
+    }
+    let encoded = std.json.encode<OwnerBackupMarker>(clean_marker)
+    if encoded.len() > MAX_MARKER_FILE_BYTES {
+        return .Err("Encoded backup marker exceeds size cap")
+    }
+    let buf = std.bytes.Bytes.with_capacity(encoded.len())
+    buf.push_str(encoded)
+    match try std.sys.Fs.write_atomic(path, buf.view_of()) {
+        .Ok(_) => .Ok(())
+        .Err(_) => .Err("Failed to write backup marker")
+    }
+}
+
+/// Reveals `user.key` in the OS file manager without ever reading the key file's contents.
+/// Refuses demo mode, relative/traversal paths, symlinks, non-regular files/directories,
+/// and any path where `key_file` is not a direct `user.key` child of `identity_dir`.
+pub fn reveal_owner_key_with_root(
+    os: std.os.Os,
+    identity_dir: str,
+    key_file: str,
+    is_demo: bool,
+    win_root: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    if is_demo {
+        return .Err("Disabled in demo mode")
+    }
+    let dir_clean = strip_trailing_sep(os, identity_dir.trim())
+    let file_clean = key_file.trim()
+    if !is_safe_reveal_os_path(os, dir_clean) || !is_safe_reveal_os_path(os, file_clean) {
+        return .Err("Owner key path is unavailable")
+    }
+    let flavor = flavor_for_os(os)
+    if !is_direct_user_key_child(flavor, file_clean, dir_clean) {
+        return .Err("Owner key path must point directly to user.key")
+    }
+    match try std.sys.Fs.lstat(dir_clean.clone()) {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.Dir {
+                return .Err("Owner key folder is not a regular directory")
+            }
+        }
+        .Err(_) => return .Err("Owner key folder not found")
+    }
+    match try std.sys.Fs.lstat(file_clean.clone()) {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.File {
+                return .Err("Owner key file is not a regular file")
+            }
+        }
+        .Err(_) => return .Err("Owner key file not found")
+    }
+    let canon_dir = match try std.sys.Fs.resolve(dir_clean.clone()) {
+        .Ok(d) => strip_trailing_sep(os, d)
+        .Err(_) => return .Err("Owner key folder not found")
+    }
+    let canon_file = match try std.sys.Fs.resolve(file_clean.clone()) {
+        .Ok(f) => f
+        .Err(_) => return .Err("Owner key file not found")
+    }
+    if !is_direct_user_key_child(flavor, canon_file, canon_dir) {
+        return .Err("Owner key path escapes identity directory")
+    }
+    match try std.sys.Fs.lstat(canon_file.clone()) {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.File {
+                return .Err("Owner key file is not a regular file")
+            }
+        }
+        .Err(_) => return .Err("Owner key file not found")
+    }
+    let cmd = match x0x_tight.files.build_reveal_command_with_root(os, canon_file, canon_dir, win_root) {
+        .Some(c) => move c
+        .None => return .Err("Revealing user.key is not supported on this platform")
+    }
+    match try x0x_base.upgrade.spawn_detached(cmd) {
+        .Ok(_) => .Ok("Opened file manager for user.key")
+        .Err(_) => .Err("Could not open file manager for user.key")
+    }
+}
