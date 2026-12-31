@@ -365,11 +365,23 @@ priv fn MediaState.upsert_waiting_incoming(mut m: MediaState, snap: CallSnapshot
     m.waiting_incoming.push(move item)
 }
 
-priv fn MediaState.remove_waiting_incoming(mut m: MediaState, call_id: str) {
+priv fn MediaState.has_waiting_incoming_for_other_peer(m: MediaState, call_id: str, peer_id: str) -> bool {
+    if call_id.is_empty() || peer_id.is_empty() { return false }
+    for i in 0..m.waiting_incoming.len() {
+        let item = m.waiting_incoming[i].clone()
+        if item.call_id == call_id && !item.peer_id.is_empty() && item.peer_id != peer_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn MediaState.remove_waiting_incoming(mut m: MediaState, call_id: str, peer_id: str = "") {
     if call_id.is_empty() { return }
     let i: u64 = 0u64
     while i < m.waiting_incoming.len() {
-        if m.waiting_incoming[i].call_id == call_id {
+        let item = m.waiting_incoming[i].clone()
+        if item.call_id == call_id && (peer_id.is_empty() || item.peer_id == peer_id) {
             let _ = m.waiting_incoming.try_remove(i)
         } else {
             i += 1u64
@@ -525,11 +537,24 @@ pub fn MediaState.apply_call_started(mut m: MediaState, call_id: str, attempt_se
             }
         }
         if attempt_seq != m.call_attempt_seq && m.active_call_id == call_id {
-            m.active_call_id = ""
-            m.active_updated_at_ms = 0u64
-            m.active_call_id_speculative = false
-            if m.active_is_outgoing_attempt && m.phase == .Active {
-                m.phase = .Outgoing
+            if m.active_is_outgoing_attempt {
+                m.active_call_id = ""
+                m.active_updated_at_ms = 0u64
+                m.active_call_id_speculative = false
+                if m.phase == .Active {
+                    m.phase = .Outgoing
+                }
+            } else {
+                m.call_attempt_seq += 1u64
+                m.reset_call_state("Call ended")
+                let _ = m.promote_next_waiting_incoming()
+                return CallStartedOutcome {
+                    accepted: false
+                    orphan_hangup: false
+                    release_media: true
+                    release_seq: m.call_attempt_seq
+                    status_banner: ""
+                }
             }
         }
         return CallStartedOutcome {}
@@ -537,15 +562,23 @@ pub fn MediaState.apply_call_started(mut m: MediaState, call_id: str, attempt_se
     if attempt_seq != m.call_attempt_seq {
         m.remember_ended(call_id.clone())
         m.remove_waiting_incoming(call_id.clone())
+        let released = false
         if m.active_call_id == call_id {
-            m.active_call_id = ""
-            m.active_updated_at_ms = 0u64
-            m.active_call_id_speculative = false
-            if m.active_is_outgoing_attempt && m.phase == .Active {
-                m.phase = .Outgoing
+            if m.active_is_outgoing_attempt {
+                m.active_call_id = ""
+                m.active_updated_at_ms = 0u64
+                m.active_call_id_speculative = false
+                if m.phase == .Active {
+                    m.phase = .Outgoing
+                }
+            } else {
+                m.call_attempt_seq += 1u64
+                m.reset_call_state("Call ended")
+                let _ = m.promote_next_waiting_incoming()
+                released = true
             }
         }
-        let rel = m.phase == .Idle || m.phase == .Incoming
+        let rel = released || m.phase == .Idle || m.phase == .Incoming
         return CallStartedOutcome {
             accepted: false
             orphan_hangup: true
@@ -618,7 +651,20 @@ pub fn MediaState.apply_call_ws_frame(mut m: MediaState, frame: CallWsFrame) -> 
     }
     match snap.stage {
         .Ended(reason) => {
-            m.remove_waiting_incoming(snap.call_id.clone())
+            if snap.incoming && reason == .Refused { return CallTransition {} }
+            if !m.active_call_id.is_empty()
+                && snap.call_id == m.active_call_id
+                && !m.active_peer_id.is_empty()
+                && snap.peer_id != m.active_peer_id
+            {
+                return CallTransition {}
+            }
+            if m.has_waiting_incoming_for_other_peer(snap.call_id.clone(), snap.peer_id.clone()) {
+                return CallTransition {}
+            }
+            if reason != .Refused {
+                m.remove_waiting_incoming(snap.call_id.clone(), snap.peer_id.clone())
+            }
             let already_ended = m.is_ended(snap.call_id.clone())
             if reason != .Refused {
                 m.remember_ended(snap.call_id.clone())
@@ -626,6 +672,8 @@ pub fn MediaState.apply_call_ws_frame(mut m: MediaState, frame: CallWsFrame) -> 
             if m.phase == .Idle { return CallTransition {} }
             let matches = if !m.active_call_id.is_empty() {
                 snap.call_id == m.active_call_id
+                    && (m.active_peer_id.is_empty() || snap.peer_id == m.active_peer_id)
+                    && (reason != .Refused || m.phase != .Incoming)
             } else {
                 m.phase == .Outgoing
                     && !snap.incoming
@@ -652,6 +700,9 @@ pub fn MediaState.apply_call_ws_frame(mut m: MediaState, frame: CallWsFrame) -> 
             }
             if m.is_ended(snap.call_id.clone()) { return CallTransition {} }
             if !m.active_call_id.is_empty() && m.active_call_id == snap.call_id {
+                if !m.active_peer_id.is_empty() && snap.peer_id != m.active_peer_id {
+                    return CallTransition {}
+                }
                 if snap.updated_at_ms > 0u64
                     && m.active_updated_at_ms > 0u64
                     && snap.updated_at_ms < m.active_updated_at_ms
@@ -692,6 +743,9 @@ pub fn MediaState.apply_call_ws_frame(mut m: MediaState, frame: CallWsFrame) -> 
                 }
                 return CallTransition {}
             }
+            if !snap.incoming && m.has_abandoned_outgoing_for(snap.peer_id.clone()) {
+                return CallTransition {}
+            }
             m.remove_waiting_incoming(snap.call_id.clone())
             m.active_call_id = snap.call_id
             m.active_peer_id = snap.peer_id
@@ -709,6 +763,21 @@ pub fn MediaState.apply_call_ws_frame(mut m: MediaState, frame: CallWsFrame) -> 
     }
 }
 
+priv fn has_live_call_for_other_peer(calls: Vec<CallSnapshot>, limit: u64, call_id: str, peer_id: str) -> bool {
+    if call_id.is_empty() || peer_id.is_empty() { return false }
+    for i in 0..limit {
+        let item = calls[i].clone()
+        if !(item.stage is .Ended(_))
+            && item.call_id == call_id
+            && !item.peer_id.is_empty()
+            && item.peer_id != peer_id
+        {
+            return true
+        }
+    }
+    false
+}
+
 /// Pure race-guarded reconciliation against a one-shot `GET /calls` resync snapshot list.
 pub fn MediaState.apply_calls_resync(mut m: MediaState, calls: Vec<CallSnapshot>) -> CallTransition {
     let limit = std.num.min(calls.len(), MAX_RESYNC_CALLS)
@@ -716,11 +785,21 @@ pub fn MediaState.apply_calls_resync(mut m: MediaState, calls: Vec<CallSnapshot>
         let found: Option<CallSnapshot> = .None
         for i in 0..limit {
             let c = calls[i].clone()
+            if c.incoming && c.stage == .Ended(.Refused) { continue }
             if c.call_id == m.active_call_id {
+                if (!m.active_peer_id.is_empty() && c.peer_id != m.active_peer_id)
+                    || (c.stage == .Ended(.Refused) && m.phase == .Incoming)
+                {
+                    continue
+                }
                 if found.is_none() || (c.stage is .Ended(_)) {
                     found = .Some(move c)
                 }
-            } else if c.stage is .Ended(_) {
+            } else if c.stage is .Ended(_)
+                && c.stage != .Ended(.Refused)
+                && !m.has_waiting_incoming_for_other_peer(c.call_id.clone(), c.peer_id.clone())
+                && !has_live_call_for_other_peer(calls.clone(), limit, c.call_id.clone(), c.peer_id.clone())
+            {
                 m.remember_ended(c.call_id.clone())
             }
         }
@@ -728,7 +807,9 @@ pub fn MediaState.apply_calls_resync(mut m: MediaState, calls: Vec<CallSnapshot>
         return match found {
             .Some(c) => match c.stage {
                 .Ended(reason) => {
-                    m.remember_ended(c.call_id.clone())
+                    if reason != .Refused {
+                        m.remember_ended(c.call_id.clone())
+                    }
                     m.call_attempt_seq += 1u64
                     let note = reason.note()
                     m.reset_call_state(note.clone())
@@ -775,7 +856,11 @@ pub fn MediaState.apply_calls_resync(mut m: MediaState, calls: Vec<CallSnapshot>
     if m.phase == .Outgoing && m.active_call_id.is_empty() {
         for i in 0..limit {
             let c = calls[i].clone()
-            if c.stage is .Ended(_) {
+            if c.stage is .Ended(_)
+                && c.stage != .Ended(.Refused)
+                && !m.has_waiting_incoming_for_other_peer(c.call_id.clone(), c.peer_id.clone())
+                && !has_live_call_for_other_peer(calls.clone(), limit, c.call_id.clone(), c.peer_id.clone())
+            {
                 m.remember_ended(c.call_id.clone())
             }
         }
@@ -809,7 +894,11 @@ pub fn MediaState.apply_calls_resync(mut m: MediaState, calls: Vec<CallSnapshot>
     // Idle (or defensive fallback): remember all ended calls, then adopt highest-priority live call.
     for i in 0..limit {
         let c = calls[i].clone()
-        if c.stage is .Ended(_) {
+        if c.stage is .Ended(_)
+            && c.stage != .Ended(.Refused)
+            && !m.has_waiting_incoming_for_other_peer(c.call_id.clone(), c.peer_id.clone())
+            && !has_live_call_for_other_peer(calls.clone(), limit, c.call_id.clone(), c.peer_id.clone())
+        {
             m.remember_ended(c.call_id.clone())
         }
     }
@@ -821,6 +910,7 @@ pub fn MediaState.apply_calls_resync(mut m: MediaState, calls: Vec<CallSnapshot>
             continue
         }
         if m.is_ended(c.call_id.clone()) { continue }
+        if !c.incoming && m.has_abandoned_outgoing_for(c.peer_id.clone()) { continue }
         if c.stage == .Active || c.stage == .Connecting {
             best = .Some(move c)
             break
