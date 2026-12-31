@@ -46,6 +46,28 @@
  *   zero `WKURLSchemeHandler`, `javaScriptCanOpenWindowsAutomatically = NO`,
  *   `inspectable = NO` (macOS 13.3+), and disables developer extras via
  *   `_setDeveloperExtrasEnabled:` (plus `setDeveloperExtrasEnabled:` if present).
+ * - Runtime-probed private WebKit lifecycle/storage teardown selectors (all
+ *   guarded by `respondsToSelector:`):
+ *   - `-[WKWebView _webProcessIdentifier]`: reports the WebContent PID for
+ *     test/lifecycle observation (omitted if absent).
+ *   - `-[WKWebView _close]`: deterministically tears down the WebContent
+ *     process during Step B before releasing the view (skipped if absent).
+ *   - `-[WKWebsiteDataStore _sendNetworkProcessPrepareToSuspend:]` (primary)
+ *     and `-[WKWebsiteDataStore _closeDatabases:]` (secondary): flushes and
+ *     checkpoints `SQLiteStorageArea`'s open SQLite WAL transaction during
+ *     Step C. `_sendNetworkProcessPrepareToSuspend:` is intentionally NOT
+ *     paired with a resume call; this is safe only because the helper process
+ *     exits immediately afterwards.
+ *   - Public fallback: if neither private store selector is present, Step C
+ *     falls back to `-[WKWebsiteDataStore fetchDataRecordsOfTypes:completionHandler:]`
+ *     (which orders behind queued storage IPCs without guaranteeing an immediate
+ *     WAL checkpoint) and emits a `WASM_HOST_TEARDOWN_FALLBACK_FETCH_RECORDS`
+ *     diagnostic to `stderr`.
+ *   - Signature-drift trade-off: `respondsToSelector:` prevents unrecognized-
+ *     selector crashes if Apple removes a private selector in a future macOS
+ *     release, but cannot detect a future Objective-C method signature change
+ *     under the same selector name; the chosen selectors take minimal, stable
+ *     signatures (zero-arg `_close` and single void-completion-block flush).
  */
 #define _DARWIN_C_SOURCE 1
 
@@ -1460,8 +1482,9 @@ static void retry_initial_nav_slot(void *arg)
         ctx->nav_retry_pending = 0;
         Class cls_url = objc_getClass("NSURL");
         Class cls_req = objc_getClass("NSURLRequest");
-        id nsurl = cls_url
-            ? msg_id_id((id)cls_url, sel_registerName("URLWithString:"), nsstring_from_cstr(ctx->origin))
+        id origin_ns = nsstring_from_cstr(ctx->origin);
+        id nsurl = (cls_url && origin_ns)
+            ? msg_id_id((id)cls_url, sel_registerName("URLWithString:"), origin_ns)
             : NULL;
         id nsreq = (nsurl && cls_req)
             ? msg_id_id((id)cls_req, sel_registerName("requestWithURL:"), nsurl)
@@ -2916,10 +2939,22 @@ static id teardown_block_make_heap_copy(
     return msg_id((id)&stack_blk, sel_registerName("copy"));
 }
 
-static void pump_runloop_until_barrier(X0xTeardownBarrier *barrier, uint64_t deadline_ms)
+static void teardown_sleep_bounded_ms(uint64_t rem_ms)
+{
+    uint64_t sleep_ms = (rem_ms < 10u) ? rem_ms : 10u;
+    if (sleep_ms == 0u) {
+        sleep_ms = 1u;
+    }
+    struct timespec slp;
+    slp.tv_sec = 0;
+    slp.tv_nsec = (long)(sleep_ms * 1000000u);
+    nanosleep(&slp, NULL);
+}
+
+static int pump_runloop_until_barrier(X0xTeardownBarrier *barrier, uint64_t deadline_ms)
 {
     if (!barrier) {
-        return;
+        return 0;
     }
 
     typedef int32_t (*x0x_cf_runloop_run_in_mode_fn)(
@@ -2954,7 +2989,7 @@ static void pump_runloop_until_barrier(X0xTeardownBarrier *barrier, uint64_t dea
 
     for (;;) {
         if (atomic_load_explicit(&barrier->done, memory_order_acquire) != 0) {
-            break;
+            return 1;
         }
         uint64_t now_ms = monotonic_ms();
         if (now_ms >= deadline_ms) {
@@ -2966,21 +3001,43 @@ static void pump_runloop_until_barrier(X0xTeardownBarrier *barrier, uint64_t dea
             void *iter_pool = objc_autoreleasePoolPush();
             int32_t rl_res = cf_run_in_mode(cf_default_mode, slice_s, 1u);
             objc_autoreleasePoolPop(iter_pool);
-            /* 1 = kCFRunLoopRunFinished, 2 = kCFRunLoopRunStopped */
+            /* 1 = kCFRunLoopRunFinished, 2 = kCFRunLoopRunStopped: do NOT abandon
+             * an unfinished barrier while budget remains (e.g. after Step B closed
+             * the window/webview or `[app stop:nil]` stopped the run loop). Sleep
+             * briefly to avoid spinning while the XPC/GCD completion arrives. */
             if (rl_res == 1 || rl_res == 2) {
-                break;
+                if (atomic_load_explicit(&barrier->done, memory_order_acquire) != 0) {
+                    return 1;
+                }
+                uint64_t after_ms = monotonic_ms();
+                if (after_ms >= deadline_ms) {
+                    break;
+                }
+                teardown_sleep_bounded_ms(deadline_ms - after_ms);
             }
         } else if (rl && cls_date && rl_mode) {
             void *iter_pool = objc_autoreleasePoolPush();
             id limit = msg_id_double((id)cls_date, sel_registerName("dateWithTimeIntervalSinceNow:"), slice_s);
+            int ran = 0;
             if (limit) {
-                (void)msg_bool_id_id(rl, sel_registerName("runMode:beforeDate:"), rl_mode, limit);
+                ran = msg_bool_id_id(rl, sel_registerName("runMode:beforeDate:"), rl_mode, limit) ? 1 : 0;
             }
             objc_autoreleasePoolPop(iter_pool);
+            if (!ran) {
+                if (atomic_load_explicit(&barrier->done, memory_order_acquire) != 0) {
+                    return 1;
+                }
+                uint64_t after_ms = monotonic_ms();
+                if (after_ms >= deadline_ms) {
+                    break;
+                }
+                teardown_sleep_bounded_ms(deadline_ms - after_ms);
+            }
         } else {
-            break;
+            teardown_sleep_bounded_ms(rem_ms);
         }
     }
+    return atomic_load_explicit(&barrier->done, memory_order_acquire) != 0 ? 1 : 0;
 }
 
 static void flush_and_close_store_on_main(
@@ -2990,9 +3047,9 @@ static void flush_and_close_store_on_main(
     id *webview_ptr,
     id store,
     void *stack_block_isa,
-    int startup_failed)
+    int startup_failed,
+    uint64_t cleanup_start_ms)
 {
-    uint64_t start_ms = monotonic_ms();
     int clean_exit = (!startup_failed
                       && !ctx->timed_out
                       && !ctx->load_failed
@@ -3000,16 +3057,16 @@ static void flush_and_close_store_on_main(
     uint64_t total_budget_ms = clean_exit
         ? (ctx->self_test ? 2000u : 750u)
         : 200u;
-    uint64_t total_deadline_ms = start_ms + total_budget_ms;
+    uint64_t total_deadline_ms = cleanup_start_ms + total_budget_ms;
 
     /* Step A — Drain WebContent -> NetworkProcess FIFO NetworkStorageManager queue
      * in an isolated WKContentWorld (`defaultClientWorld`) so untrusted page scripts
      * cannot sabotage `navigator.storage.estimate()`, falling back to
      * `evaluateJavaScript:@"void 0"` only if `WKContentWorld` / `callAsyncJavaScript:`
      * is unavailable. */
-    if (*webview_ptr != NULL && stack_block_isa != NULL && clean_exit) {
+    if (*webview_ptr != NULL && stack_block_isa != NULL && clean_exit && monotonic_ms() < total_deadline_ms) {
         uint64_t step_a_budget_ms = ctx->self_test ? 800u : 350u;
-        uint64_t step_a_deadline_ms = start_ms + step_a_budget_ms;
+        uint64_t step_a_deadline_ms = monotonic_ms() + step_a_budget_ms;
         if (step_a_deadline_ms > total_deadline_ms) {
             step_a_deadline_ms = total_deadline_ms;
         }
@@ -3055,7 +3112,14 @@ static void flush_and_close_store_on_main(
                     heap_blk);
             }
             msg_void(heap_blk, sel_registerName("release"));
-            pump_runloop_until_barrier(barrier, step_a_deadline_ms);
+            if (!pump_runloop_until_barrier(barrier, step_a_deadline_ms)) {
+                fprintf(
+                    stderr,
+                    "WASM_HOST_TEARDOWN_FLUSH_TIMEOUT uuid=%s step=js_drain budget_ms=%llu\n",
+                    ctx->uuid_str,
+                    (unsigned long long)step_a_budget_ms);
+                fflush(stderr);
+            }
         }
         teardown_barrier_release(barrier);
     }
@@ -3090,49 +3154,88 @@ static void flush_and_close_store_on_main(
 
     /* Step C — Flush and checkpoint retained WKWebsiteDataStore SQLite WAL storage:
      * prefer `_sendNetworkProcessPrepareToSuspend:` (commits SQLiteStorageArea open WAL
-     * transactions), falling back to `_closeDatabases:` and then
+     * transactions; intentionally not paired with a resume call because the helper
+     * process exits immediately afterwards), falling back to `_closeDatabases:` and then
      * `fetchDataRecordsOfTypes:completionHandler:` only if unavailable. */
-    if (store != NULL && stack_block_isa != NULL && !startup_failed && monotonic_ms() < total_deadline_ms) {
-        SEL sel_prepare_suspend = sel_registerName("_sendNetworkProcessPrepareToSuspend:");
-        SEL sel_close_dbs = sel_registerName("_closeDatabases:");
-        SEL sel_void_flush = NULL;
-        if (msg_bool_sel(store, sel_registerName("respondsToSelector:"), sel_prepare_suspend)) {
-            sel_void_flush = sel_prepare_suspend;
-        } else if (msg_bool_sel(store, sel_registerName("respondsToSelector:"), sel_close_dbs)) {
-            sel_void_flush = sel_close_dbs;
-        }
-        if (sel_void_flush != NULL) {
-            X0xTeardownBarrier *barrier = teardown_barrier_create();
-            id heap_blk = barrier
-                ? teardown_block_make_heap_copy(
-                      stack_block_isa,
-                      (void (*)(void *, ...))teardown_void_completion,
-                      barrier)
-                : NULL;
-            if (heap_blk != NULL) {
-                msg_void_ptr(store, sel_void_flush, heap_blk);
-                msg_void(heap_blk, sel_registerName("release"));
-                pump_runloop_until_barrier(barrier, total_deadline_ms);
-            }
-            teardown_barrier_release(barrier);
+    if (store != NULL && stack_block_isa != NULL && !startup_failed) {
+        if (monotonic_ms() >= total_deadline_ms) {
+            fprintf(
+                stderr,
+                "WASM_HOST_TEARDOWN_FLUSH_TIMEOUT uuid=%s step=store_flush_skipped budget_ms=%llu\n",
+                ctx->uuid_str,
+                (unsigned long long)total_budget_ms);
+            fflush(stderr);
         } else {
-            SEL sel_fetch = sel_registerName("fetchDataRecordsOfTypes:completionHandler:");
-            Class cls_ds = objc_getClass("WKWebsiteDataStore");
-            id all_types = cls_ds ? msg_id((id)cls_ds, sel_registerName("allWebsiteDataTypes")) : NULL;
-            if (all_types != NULL && msg_bool_sel(store, sel_registerName("respondsToSelector:"), sel_fetch)) {
+            SEL sel_prepare_suspend = sel_registerName("_sendNetworkProcessPrepareToSuspend:");
+            SEL sel_close_dbs = sel_registerName("_closeDatabases:");
+            SEL sel_void_flush = NULL;
+            const char *flush_step_name = NULL;
+            if (msg_bool_sel(store, sel_registerName("respondsToSelector:"), sel_prepare_suspend)) {
+                sel_void_flush = sel_prepare_suspend;
+                flush_step_name = "prepare_to_suspend";
+            } else if (msg_bool_sel(store, sel_registerName("respondsToSelector:"), sel_close_dbs)) {
+                sel_void_flush = sel_close_dbs;
+                flush_step_name = "close_databases";
+            }
+            if (sel_void_flush != NULL) {
                 X0xTeardownBarrier *barrier = teardown_barrier_create();
                 id heap_blk = barrier
                     ? teardown_block_make_heap_copy(
                           stack_block_isa,
-                          (void (*)(void *, ...))teardown_id_completion,
+                          (void (*)(void *, ...))teardown_void_completion,
                           barrier)
                     : NULL;
                 if (heap_blk != NULL) {
-                    msg_void_id_ptr(store, sel_fetch, all_types, heap_blk);
+                    msg_void_ptr(store, sel_void_flush, heap_blk);
                     msg_void(heap_blk, sel_registerName("release"));
-                    pump_runloop_until_barrier(barrier, total_deadline_ms);
+                    if (!pump_runloop_until_barrier(barrier, total_deadline_ms)) {
+                        fprintf(
+                            stderr,
+                            "WASM_HOST_TEARDOWN_FLUSH_TIMEOUT uuid=%s step=%s budget_ms=%llu\n",
+                            ctx->uuid_str,
+                            flush_step_name,
+                            (unsigned long long)total_budget_ms);
+                        fflush(stderr);
+                    }
                 }
                 teardown_barrier_release(barrier);
+            } else {
+                SEL sel_fetch = sel_registerName("fetchDataRecordsOfTypes:completionHandler:");
+                Class cls_ds = objc_getClass("WKWebsiteDataStore");
+                id all_types = cls_ds ? msg_id((id)cls_ds, sel_registerName("allWebsiteDataTypes")) : NULL;
+                if (all_types != NULL && msg_bool_sel(store, sel_registerName("respondsToSelector:"), sel_fetch)) {
+                    fprintf(
+                        stderr,
+                        "WASM_HOST_TEARDOWN_FALLBACK_FETCH_RECORDS uuid=%s\n",
+                        ctx->uuid_str);
+                    fflush(stderr);
+                    X0xTeardownBarrier *barrier = teardown_barrier_create();
+                    id heap_blk = barrier
+                        ? teardown_block_make_heap_copy(
+                              stack_block_isa,
+                              (void (*)(void *, ...))teardown_id_completion,
+                              barrier)
+                        : NULL;
+                    if (heap_blk != NULL) {
+                        msg_void_id_ptr(store, sel_fetch, all_types, heap_blk);
+                        msg_void(heap_blk, sel_registerName("release"));
+                        if (!pump_runloop_until_barrier(barrier, total_deadline_ms)) {
+                            fprintf(
+                                stderr,
+                                "WASM_HOST_TEARDOWN_FLUSH_TIMEOUT uuid=%s step=fetch_data_records budget_ms=%llu\n",
+                                ctx->uuid_str,
+                                (unsigned long long)total_budget_ms);
+                            fflush(stderr);
+                        }
+                    }
+                    teardown_barrier_release(barrier);
+                } else {
+                    fprintf(
+                        stderr,
+                        "WASM_HOST_TEARDOWN_FALLBACK_NONE uuid=%s\n",
+                        ctx->uuid_str);
+                    fflush(stderr);
+                }
             }
         }
     }
@@ -3561,8 +3664,13 @@ int32_t x0x_wasm_host_run(
     /* 7. Start loading the validated origin URL. */
     Class cls_url = objc_getClass("NSURL");
     Class cls_req = objc_getClass("NSURLRequest");
-    id nsurl = msg_id_id((id)cls_url, sel_registerName("URLWithString:"), nsstring_from_cstr(ctx.origin));
-    id nsreq = nsurl ? msg_id_id((id)cls_req, sel_registerName("requestWithURL:"), nsurl) : NULL;
+    id origin_ns = nsstring_from_cstr(ctx.origin);
+    id nsurl = (cls_url && origin_ns)
+        ? msg_id_id((id)cls_url, sel_registerName("URLWithString:"), origin_ns)
+        : NULL;
+    id nsreq = (nsurl && cls_req)
+        ? msg_id_id((id)cls_req, sel_registerName("requestWithURL:"), nsurl)
+        : NULL;
     if (!nsreq) {
         fail_code = X0X_WASM_ERR_INVALID_ARG;
         fail_msg = "NSURLRequest creation failed";
@@ -3609,6 +3717,7 @@ int32_t x0x_wasm_host_run(
 cleanup:
     /* 10. Clean teardown: stop watcher, flush/close WebKit & data store, then stop proxy and release objects. */
     ctx.stopping = 1;
+    uint64_t cleanup_start_ms = monotonic_ms();
     if (ctx.stdin_thread_started) {
         uint8_t wake_byte = 1u;
         (void)write(ctx.wake_pipe[1], &wake_byte, 1u);
@@ -3618,7 +3727,8 @@ cleanup:
     if (ctx.wake_pipe[1] >= 0) close(ctx.wake_pipe[1]);
 
     /* Steps A–C: drain WebContent JS turn, cleanly close WKWebView, flush & close WKWebsiteDataStore. */
-    flush_and_close_store_on_main(&ctx, &cfg, &window, &webview, store, stack_block_isa, fail_msg != NULL);
+    flush_and_close_store_on_main(
+        &ctx, &cfg, &window, &webview, store, stack_block_isa, fail_msg != NULL, cleanup_start_ms);
 
     /* Step D: clear proxy config & stop SOCKS5 proxy AFTER [webview _close] & store flush,
      * then release retained store, delegates, and remaining ObjC objects. */

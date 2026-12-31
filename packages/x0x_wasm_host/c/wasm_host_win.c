@@ -4241,8 +4241,14 @@ static HRESULT STDMETHODCALLTYPE teardown_suspend_invoke(
     HRESULT errorCode,
     BOOL isSuccessful)
 {
-    (void)errorCode;
-    (void)isSuccessful;
+    if (FAILED(errorCode) || !isSuccessful) {
+        fprintf(
+            stderr,
+            "WASM_HOST_TEARDOWN_SUSPEND_FAILED hr=0x%08lX ok=%d\n",
+            (unsigned long)errorCode,
+            isSuccessful ? 1 : 0);
+        fflush(stderr);
+    }
     X0xTeardownSuspendHandler *self = (X0xTeardownSuspendHandler *)This;
     if (self->signal != NULL && self->signal->event != NULL) {
         (void)SetEvent(self->signal->event);
@@ -4280,7 +4286,13 @@ static void teardown_barrier_execute_script(ICoreWebView2 *webview, DWORD max_ms
     HRESULT hr = ICoreWebView2_ExecuteScript(webview, L"void 0", &h->iface);
     ICoreWebView2ExecuteScriptCompletedHandler_Release(&h->iface);
     if (SUCCEEDED(hr)) {
-        (void)pump_sta_wait_handle(sig->event, max_ms);
+        if (!pump_sta_wait_handle(sig->event, max_ms)) {
+            fprintf(
+                stderr,
+                "WASM_HOST_TEARDOWN_FLUSH_TIMEOUT step=exec_script budget_ms=%lu\n",
+                (unsigned long)max_ms);
+            fflush(stderr);
+        }
     }
     browser_exit_signal_release(sig);
 }
@@ -4291,8 +4303,13 @@ static void teardown_barrier_try_suspend(ICoreWebView2 *webview, DWORD max_ms)
         return;
     }
     ICoreWebView2_3 *webview3 = NULL;
-    if (FAILED(ICoreWebView2_QueryInterface(webview, &X0X_IID_ICoreWebView2_3, (void **)&webview3))
-        || webview3 == NULL) {
+    HRESULT qi_hr = ICoreWebView2_QueryInterface(webview, &X0X_IID_ICoreWebView2_3, (void **)&webview3);
+    if (FAILED(qi_hr) || webview3 == NULL) {
+        fprintf(
+            stderr,
+            "WASM_HOST_TEARDOWN_SUSPEND_UNAVAILABLE hr=0x%08lX\n",
+            (unsigned long)qi_hr);
+        fflush(stderr);
         return;
     }
     X0xBrowserExitSignal *sig = browser_exit_signal_create();
@@ -4315,7 +4332,19 @@ static void teardown_barrier_try_suspend(ICoreWebView2 *webview, DWORD max_ms)
     HRESULT hr = ICoreWebView2_3_TrySuspend(webview3, &h->iface);
     ICoreWebView2TrySuspendCompletedHandler_Release(&h->iface);
     if (SUCCEEDED(hr)) {
-        (void)pump_sta_wait_handle(sig->event, max_ms);
+        if (!pump_sta_wait_handle(sig->event, max_ms)) {
+            fprintf(
+                stderr,
+                "WASM_HOST_TEARDOWN_FLUSH_TIMEOUT step=try_suspend budget_ms=%lu\n",
+                (unsigned long)max_ms);
+            fflush(stderr);
+        }
+    } else {
+        fprintf(
+            stderr,
+            "WASM_HOST_TEARDOWN_SUSPEND_FAILED hr=0x%08lX ok=0\n",
+            (unsigned long)hr);
+        fflush(stderr);
     }
     browser_exit_signal_release(sig);
     ICoreWebView2_3_Release(webview3);
@@ -5464,7 +5493,12 @@ cleanup:
     }
 
     bool had_browser = (ctx.controller != NULL || ctx.browser_proc != NULL);
-    bool clean_teardown = (!ctx.timed_out && !ctx.load_failed && !ctx.renderer_crashed);
+    bool clean_teardown = (fail_msg == NULL
+                           && !ctx.timed_out
+                           && !ctx.load_failed
+                           && !ctx.renderer_crashed
+                           && (ctx.return_code == X0X_WASM_OK
+                               || (ctx.self_test && ctx.return_code == X0X_WASM_ERR_SELF_TEST_FAILED)));
 
     /* Sever slot->ctx before any teardown barriers, closing controller, or
      * detaching handlers so no late/queued COM callback can mutate ctx or log
@@ -5477,8 +5511,10 @@ cleanup:
     /* Compute single overall graceful teardown budget anchored to cleanup_start
      * (so stdin-watcher join time is accounted for) and shared across pre-Close
      * storage barriers, BrowserProcessExited, browser_proc exit, and surviving
-     * UDF child process drain (stays comfortably within the parent's 4500 ms
-     * WINDOWS_HOST_GRACEFUL_SHUTDOWN_MS window). */
+     * UDF child process drain. With up to 250 ms post-event browser_proc handle
+     * drain (normal mode) and 200 ms fallback TerminateProcess wait, bounded
+     * worst-case cleanup is <= 3950 ms inside the parent's 4500 ms
+     * WINDOWS_HOST_GRACEFUL_SHUTDOWN_MS window. */
     DWORD graceful_wait_ms = 350u;
     if (clean_teardown) {
         graceful_wait_ms = 3500u;
@@ -5572,7 +5608,11 @@ cleanup:
                 : (WaitForSingleObject(wait_h, 0u) == WAIT_OBJECT_0));
         if (exited_cleanly && ctx.browser_proc != NULL && wait_h != ctx.browser_proc) {
             DWORD proc_rem = remaining_ms_until(teardown_deadline);
-            if (clean_teardown && proc_rem < 250u) {
+            /* In normal mode (ctx.timeout_ms == 0), allow up to 250 ms after
+             * BrowserProcessExited for the kernel process handle to signal so we
+             * don't unnecessarily TerminateProcess an already-exiting browser.
+             * Under explicit --timeout-ms, stay strictly inside teardown_deadline. */
+            if (clean_teardown && ctx.timeout_ms == 0u && proc_rem < 250u) {
                 proc_rem = 250u;
             }
             if (proc_rem > 0u) {
