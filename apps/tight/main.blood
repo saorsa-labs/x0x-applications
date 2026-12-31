@@ -6,7 +6,9 @@ enum Reading {
     NowMs(u64)
     ActivityScopes(Vec<(str, u64)>)
     Persons(Vec<x0x_tight.identity.PersonNode>)
+    GroupInfo { group_id: str, info: x0x_tight.mls.GroupInfo }
     GroupMembers { group_id: str, members: Vec<x0x_tight.live_v2.GroupMember> }
+    InviteReady { group_id: str, invite_link: str }
     CallProbe(x0x_tight.live_v2.CallProbeResult)
     MediaProbe(x0x_tight.media.MediaState)
     CallStarted { call_id: str }
@@ -14,7 +16,7 @@ enum Reading {
     KanbanCard(x0x_tight.kanban.BoardCard)
     GroupMsgs { group_id: str, msgs: Vec<x0x_tight.live.GroupMessage> }
     DirectMsgs { peer: str, lines: Vec<x0x_tight.live.DirectLine> }
-    SendDone { ok: bool, note: str, refresh_group: Option<str> }
+    SendDone { ok: bool, note: str, refresh_group: Option<str>, restore_draft: Option<(bool, str)> }
     Offline(str)
 }
 
@@ -23,6 +25,19 @@ struct StoredDoc {
     pub id: str = ""
     pub title: str = ""
     pub body: str = ""
+}
+
+priv fn resolve_endpoint(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    data_dir: str,
+) -> Option<x0x_base.daemon.Endpoint> needs { std.sys.Fs } {
+    if !data_dir.trim().is_empty() {
+        match try x0x_base.daemon.locate(data_dir) {
+            .Ok(e) => return .Some(move e)
+            .Err(_) => {}
+        }
+    }
+    ep_opt.clone()
 }
 
 priv fn poll_once(
@@ -106,18 +121,30 @@ priv fn poll_once(
                     let _ = feed.try_send(.CallProbe(x0x_tight.live_v2.probe_calls(ep)))
                     let _ = feed.try_send(.MediaProbe(x0x_tight.media.probe_capabilities(ep)))
 
-                    // Poll messages & members for each Space.
+                    // Hydrate group metadata (`GET /groups/:id`). For MLS-encrypted Spaces,
+                    // NEVER call `GET /groups/:id/messages` (400s on MlsEncrypted) and NEVER
+                    // poll `/history` on a timer — encrypted updates flow strictly via `/ws` push
+                    // and explicit resyncs.
                     for gid in gids {
                         let stop = try { std.tasks.sleep(std.time.millis(0))?; false } catch { std.tasks.Cancelled {} => true }
                         if stop { return me }
-                        match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
-                            .Ok(msgs) => {
-                                let _ = feed.try_send(.GroupMsgs { group_id: gid.clone(), msgs: move msgs })
+                        match x0x_tight.mls.fetch_group_info(ep, gid.clone()) {
+                            .Ok(info) => {
+                                let is_mls = x0x_tight.mls.is_mls_encrypted(info.clone())
+                                let _ = feed.try_send(.GroupInfo { group_id: gid.clone(), info: move info })
+                                if !is_mls {
+                                    match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
+                                        .Ok(msgs) => {
+                                            let _ = feed.try_send(.GroupMsgs { group_id: gid.clone(), msgs: move msgs })
+                                        }
+                                        .Err(_) => {}
+                                    }
+                                    let mems = x0x_tight.live_v2.fetch_group_members(ep, gid.clone())
+                                    let _ = feed.try_send(.GroupMembers { group_id: gid.clone(), members: move mems })
+                                }
                             }
                             .Err(_) => {}
                         }
-                        let mems = x0x_tight.live_v2.fetch_group_members(ep, gid.clone())
-                        let _ = feed.try_send(.GroupMembers { group_id: gid.clone(), members: move mems })
                     }
 
                     // Poll direct messages (newest first).
@@ -146,6 +173,7 @@ priv fn watch(
     ep_opt: Option<x0x_base.daemon.Endpoint>,
     feed: std.sync.Channel<Reading>,
     sent: std.sync.Channel<str>,
+    refresh_spaces: std.sync.Channel<bool>,
     demo_env: bool,
 ) needs { http.Client, voice_box.Native, picture_box.Native, std.tasks.Tasks, std.sys.Clock } {
     if demo_env { return }
@@ -157,6 +185,11 @@ priv fn watch(
             while sent.try_recv() is .Ok(peer) {
                 if ep_opt.clone() is .Some(ep) { read_direct(ep, me, peer, feed) }
             }
+            let do_refresh = false
+            while refresh_spaces.try_recv() is .Ok(_) {
+                do_refresh = true
+            }
+            if do_refresh { break }
         }
     }
 }
@@ -166,6 +199,8 @@ priv fn execute_action(
     move act: x0x_tight.view.PendingAction,
     feed: std.sync.Channel<Reading>,
     files_feed: std.sync.Channel<x0x_tight.files.FileReading>,
+    mls_cmds: std.sync.Channel<x0x_tight.mls.MlsCommand>,
+    refresh_spaces: std.sync.Channel<bool>,
     data_dir: str,
     transfers_dir: str,
     win_root: str,
@@ -196,20 +231,13 @@ priv fn execute_action(
             }
             return
         }
+        .ResyncEncryptedSpace { group_id, stable_group_id } => {
+            let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id })
+            return
+        }
         _ => {}
     }
-    let fresh_ep: Option<x0x_base.daemon.Endpoint> = if !data_dir.trim().is_empty() {
-        match try x0x_base.daemon.locate(data_dir.clone()) {
-            .Ok(e) => .Some(move e)
-            .Err(_) => .None
-        }
-    } else {
-        .None
-    }
-    let ep_resolved: Option<x0x_base.daemon.Endpoint> = match fresh_ep {
-        .Some(e) => .Some(e)
-        .None => ep_opt.clone()
-    }
+    let ep_resolved = resolve_endpoint(ep_opt.clone(), data_dir.clone())
     let ep = match ep_resolved {
         .Some(e) => e
         .None => {
@@ -221,7 +249,7 @@ priv fn execute_action(
                     let _ = files_feed.try_send(.ActionDone { transfer_id, ok: false, note: "x0xd not found" })
                 }
                 _ => {
-                    let _ = feed.try_send(.SendDone { ok: false, note: "x0xd not found", refresh_group: .None })
+                    let _ = feed.try_send(.SendDone { ok: false, note: "x0xd not found", refresh_group: .None, restore_draft: .None })
                 }
             }
             return
@@ -230,102 +258,293 @@ priv fn execute_action(
     match move act {
         .CreateSpace { name, encrypted } => {
             match x0x_tight.live_v2.create_space(ep, name, "", encrypted) {
-                .Ok(gid) => { let _ = feed.try_send(.SendDone { ok: true, note: "Created space ${x0x_tight.identity.short_hex(gid)}", refresh_group: .None }) }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                .Ok(gid) => {
+                    let note = if encrypted {
+                        "Created encrypted MLS Space ${x0x_tight.identity.short_hex(gid.clone())}"
+                    } else {
+                        "Created public Space ${x0x_tight.identity.short_hex(gid.clone())}"
+                    }
+                    let _ = feed.try_send(.SendDone { ok: true, note, refresh_group: .None, restore_draft: .None })
+                    let _ = refresh_spaces.try_send(true)
+                    if encrypted {
+                        let _ = mls_cmds.try_send(.ResyncGroup { group_id: gid, stable_group_id: "" })
+                    }
+                }
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
             }
         }
-        .AddMember { group_id, agent_id } => {
-            match x0x_tight.live_v2.add_group_member(ep, group_id.clone(), agent_id) {
-                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Member added", refresh_group: .Some(group_id) }) }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+        .JoinSpace { invite, display_name } => {
+            match x0x_tight.mls.join_space_by_invite(ep, invite, display_name) {
+                .Ok(resp) => {
+                    let st = (resp.status ?? "pending").clone()
+                    let _ = feed.try_send(.SendDone {
+                        ok: true
+                        note: "Joining space ($st)…"
+                        refresh_group: .None
+                        restore_draft: .None
+                    })
+                    let _ = refresh_spaces.try_send(true)
+                    match resp.group_id {
+                        .Some(gid) => {
+                            if x0x_base.dm.is_64_lower_hex(gid.clone()) {
+                                let _ = mls_cmds.try_send(.ResyncGroup {
+                                    group_id: gid
+                                    stable_group_id: (resp.stable_group_id ?? "").clone()
+                                })
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .Err(e) => {
+                    let _ = feed.try_send(.SendDone { ok: false, note: "Join failed: $e", refresh_group: .None, restore_draft: .None })
+                }
+            }
+        }
+        .GenerateInvite { group_id } => {
+            match x0x_tight.mls.create_invite(ep, group_id.clone(), x0x_tight.mls.DEFAULT_INVITE_EXPIRY_SECS) {
+                .Ok(link) => {
+                    let _ = feed.try_send(.InviteReady { group_id, invite_link: link })
+                    let _ = feed.try_send(.SendDone {
+                        ok: true
+                        note: "TreeKEM invite link generated (valid 7 days)"
+                        refresh_group: .None
+                        restore_draft: .None
+                    })
+                }
+                .Err(e) => {
+                    let _ = feed.try_send(.SendDone { ok: false, note: "Invite failed: $e", refresh_group: .None, restore_draft: .None })
+                }
+            }
+        }
+        .SendInviteDm { group_id, agent_id, invite_link } => {
+            let _ = group_id
+            match try x0x_tight.live.send_direct_message(ep, agent_id, "You're invited to join an encrypted Tight Space:\n$invite_link") {
+                .Ok(outcome) => {
+                    let _ = feed.try_send(.SendDone {
+                        ok: true
+                        note: "Invite sent via DM ($outcome)"
+                        refresh_group: .None
+                        restore_draft: .None
+                    })
+                }
+                .Err(x0x_tight.daemon.Trouble { why }) => {
+                    let _ = feed.try_send(.SendDone {
+                        ok: false
+                        note: "DM invite failed: $why"
+                        refresh_group: .None
+                        restore_draft: .None
+                    })
+                }
+            }
+        }
+        .AddMember { group_id, agent_id, display_name, key_package_b64 } => {
+            match x0x_tight.mls.add_member_with_key_package(ep, group_id.clone(), agent_id, display_name, key_package_b64) {
+                .Ok(_) => {
+                    let _ = feed.try_send(.SendDone { ok: true, note: "Member added", refresh_group: .Some(group_id.clone()), restore_draft: .None })
+                    let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id: "" })
+                }
+                .Err(e) => {
+                    let _ = feed.try_send(.SendDone { ok: false, note: "Add member failed: $e", refresh_group: .None, restore_draft: .None })
+                }
             }
         }
         .SetMemberRole { group_id, agent_id, role } => {
             match x0x_tight.live_v2.set_member_role(ep, group_id.clone(), agent_id, role.clone()) {
-                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Role set to $role", refresh_group: .Some(group_id) }) }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                .Ok(_) => {
+                    let _ = feed.try_send(.SendDone { ok: true, note: "Role set to $role", refresh_group: .Some(group_id.clone()), restore_draft: .None })
+                    let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id: "" })
+                }
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
             }
         }
         .RemoveMember { group_id, agent_id } => {
             match x0x_tight.live_v2.remove_group_member(ep, group_id.clone(), agent_id) {
-                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Member removed", refresh_group: .Some(group_id) }) }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                .Ok(_) => {
+                    let _ = feed.try_send(.SendDone { ok: true, note: "Member removed", refresh_group: .Some(group_id.clone()), restore_draft: .None })
+                    let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id: "" })
+                }
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
+            }
+        }
+        .BanMember { group_id, agent_id } => {
+            match x0x_tight.mls.ban_group_member(ep, group_id.clone(), agent_id) {
+                .Ok(_) => {
+                    let _ = feed.try_send(.SendDone {
+                        ok: true
+                        note: "Member banned & TreeKEM epoch rotated"
+                        refresh_group: .Some(group_id.clone())
+                        restore_draft: .None
+                    })
+                    let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id: "" })
+                }
+                .Err(e) => {
+                    let _ = feed.try_send(.SendDone { ok: false, note: "Ban failed: $e", refresh_group: .None, restore_draft: .None })
+                }
+            }
+        }
+        .SealGroupState { group_id } => {
+            match x0x_tight.mls.seal_group_state(ep, group_id.clone()) {
+                .Ok(resp) => {
+                    let ep_num = resp.secret_epoch ?? 0u64
+                    let rev_num = resp.state_revision ?? 0u64
+                    let _ = feed.try_send(.SendDone {
+                        ok: true
+                        note: "State sealed (epoch $ep_num, rev $rev_num)"
+                        refresh_group: .Some(group_id.clone())
+                        restore_draft: .None
+                    })
+                    let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id: "" })
+                }
+                .Err(e) => {
+                    let _ = feed.try_send(.SendDone { ok: false, note: "Rekey / seal failed: $e", refresh_group: .None, restore_draft: .None })
+                }
             }
         }
         .LeaveSpace { group_id, admin_withdraw } => {
             match x0x_tight.live_v2.withdraw_or_leave_space(ep, group_id, admin_withdraw) {
-                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: if admin_withdraw { "Space deleted" } else { "Left space" }, refresh_group: .None }) }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                .Ok(_) => {
+                    let _ = feed.try_send(.SendDone {
+                        ok: true
+                        note: if admin_withdraw { "Space deleted" } else { "Left space" }
+                        refresh_group: .None
+                        restore_draft: .None
+                    })
+                    let _ = refresh_spaces.try_send(true)
+                }
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
             }
         }
-        .SaveDoc { group_id, key, title, body } => {
-            match x0x_tight.live_v2.open_group_store(ep, group_id, "tight-docs") {
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
-                .Ok(topic) => {
-                    let payload = std.json.encode<StoredDoc>(StoredDoc { id: key.clone(), title, body })
-                    match x0x_tight.live_v2.put_store_value(ep, topic, key, payload) {
-                        .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Doc saved", refresh_group: .None }) }
-                        .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+        .SaveDoc { group_id, is_mls, key, title, body, updated_ms } => {
+            if is_mls {
+                match x0x_tight.mls.encode_doc_upsert(key, title, body, updated_ms) {
+                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
+                    .Ok(frame) => {
+                        match x0x_tight.mls.send_secure_message(ep, group_id.clone(), frame) {
+                            .Ok(_) => {
+                                let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id: "" })
+                                let _ = feed.try_send(.SendDone { ok: true, note: "Encrypted doc saved", refresh_group: .None, restore_draft: .None })
+                            }
+                            .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: "Encrypted doc save failed: $e", refresh_group: .None, restore_draft: .None }) }
+                        }
+                    }
+                }
+            } else {
+                let _ = updated_ms
+                match x0x_tight.live_v2.open_group_store(ep, group_id, "tight-docs") {
+                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
+                    .Ok(topic) => {
+                        let payload = std.json.encode<StoredDoc>(StoredDoc { id: key.clone(), title, body })
+                        match x0x_tight.live_v2.put_store_value(ep, topic, key, payload) {
+                            .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Doc saved", refresh_group: .None, restore_draft: .None }) }
+                            .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
+                        }
                     }
                 }
             }
         }
-        .DeleteDoc { group_id, key } => {
-            match x0x_tight.live_v2.open_group_store(ep, group_id, "tight-docs") {
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
-                .Ok(topic) => {
-                    match x0x_tight.live_v2.delete_store_value(ep, topic, key) {
-                        .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Doc deleted", refresh_group: .None }) }
-                        .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+        .DeleteDoc { group_id, is_mls, key, updated_ms } => {
+            if is_mls {
+                match x0x_tight.mls.encode_doc_delete(key, updated_ms) {
+                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
+                    .Ok(frame) => {
+                        match x0x_tight.mls.send_secure_message(ep, group_id.clone(), frame) {
+                            .Ok(_) => {
+                                let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id: "" })
+                                let _ = feed.try_send(.SendDone { ok: true, note: "Encrypted doc deleted", refresh_group: .None, restore_draft: .None })
+                            }
+                            .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: "Encrypted doc delete failed: $e", refresh_group: .None, restore_draft: .None }) }
+                        }
+                    }
+                }
+            } else {
+                let _ = updated_ms
+                match x0x_tight.live_v2.open_group_store(ep, group_id, "tight-docs") {
+                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
+                    .Ok(topic) => {
+                        match x0x_tight.live_v2.delete_store_value(ep, topic, key) {
+                            .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Doc deleted", refresh_group: .None, restore_draft: .None }) }
+                            .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
+                        }
                     }
                 }
             }
         }
-        .PutCard { group_id, card } => {
-            match x0x_tight.live_v2.open_group_store(ep, group_id, x0x_tight.kanban.STORE_NAME) {
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
-                .Ok(topic) => {
-                    let key = x0x_tight.kanban.card_key(card.id.clone())
-                    match x0x_tight.kanban.encode_card(card) {
-                        .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
-                        .Ok(json) => {
-                            match x0x_tight.live_v2.put_store_value(ep, topic, key, json) {
-                                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Card synced", refresh_group: .None }) }
-                                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+        .PutCard { group_id, is_mls, card } => {
+            if is_mls {
+                match x0x_tight.mls.encode_board_upsert(card.id, card.title, card.col, card.assignee, card.updated_at_ms) {
+                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
+                    .Ok(frame) => {
+                        match x0x_tight.mls.send_secure_message(ep, group_id.clone(), frame) {
+                            .Ok(_) => {
+                                let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id: "" })
+                                let _ = feed.try_send(.SendDone { ok: true, note: "Encrypted card synced", refresh_group: .None, restore_draft: .None })
+                            }
+                            .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: "Encrypted card sync failed: $e", refresh_group: .None, restore_draft: .None }) }
+                        }
+                    }
+                }
+            } else {
+                match x0x_tight.live_v2.open_group_store(ep, group_id, x0x_tight.kanban.STORE_NAME) {
+                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
+                    .Ok(topic) => {
+                        let key = x0x_tight.kanban.card_key(card.id.clone())
+                        match x0x_tight.kanban.encode_card(card) {
+                            .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
+                            .Ok(json) => {
+                                match x0x_tight.live_v2.put_store_value(ep, topic, key, json) {
+                                    .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Card synced", refresh_group: .None, restore_draft: .None }) }
+                                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        .DeleteCard { group_id, card } => {
-            match x0x_tight.live_v2.open_group_store(ep, group_id, x0x_tight.kanban.STORE_NAME) {
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
-                .Ok(topic) => {
-                    let key = x0x_tight.kanban.card_key(card.id.clone())
-                    match x0x_tight.live_v2.delete_store_value(ep, topic, key) {
-                        .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Card deleted", refresh_group: .None }) }
-                        .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+        .DeleteCard { group_id, is_mls, card } => {
+            if is_mls {
+                match x0x_tight.mls.encode_board_delete(card.id, card.updated_at_ms) {
+                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
+                    .Ok(frame) => {
+                        match x0x_tight.mls.send_secure_message(ep, group_id.clone(), frame) {
+                            .Ok(_) => {
+                                let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id: "" })
+                                let _ = feed.try_send(.SendDone { ok: true, note: "Encrypted card deleted", refresh_group: .None, restore_draft: .None })
+                            }
+                            .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: "Encrypted card delete failed: $e", refresh_group: .None, restore_draft: .None }) }
+                        }
+                    }
+                }
+            } else {
+                match x0x_tight.live_v2.open_group_store(ep, group_id, x0x_tight.kanban.STORE_NAME) {
+                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
+                    .Ok(topic) => {
+                        let key = x0x_tight.kanban.card_key(card.id.clone())
+                        match x0x_tight.live_v2.delete_store_value(ep, topic, key) {
+                            .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Card deleted", refresh_group: .None, restore_draft: .None }) }
+                            .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
+                        }
                     }
                 }
             }
         }
         .SetContactLabel { agent_id, label } => {
             match x0x_tight.live_v2.set_contact_label(ep, agent_id, label) {
-                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Nickname saved", refresh_group: .None }) }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Nickname saved", refresh_group: .None, restore_draft: .None }) }
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
             }
         }
         .UpdateProfile { human_name, display_name, machine_name } => {
             match x0x_tight.live_v2.update_profile(ep, human_name, display_name, machine_name) {
-                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Profile saved", refresh_group: .None }) }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Profile saved", refresh_group: .None, restore_draft: .None }) }
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
             }
         }
         .CreateUserKey { human_name, publish_in_announces } => {
             match x0x_tight.live_v2.create_user_key(ep, human_name, publish_in_announces) {
-                .Ok(uid) => { let _ = feed.try_send(.SendDone { ok: true, note: "Owner key bound: ${x0x_tight.identity.short_hex(uid)}", refresh_group: .None }) }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                .Ok(uid) => { let _ = feed.try_send(.SendDone { ok: true, note: "Owner key bound: ${x0x_tight.identity.short_hex(uid)}", refresh_group: .None, restore_draft: .None }) }
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
             }
         }
         .SendReaction { is_direct, target_id, parent_id, emoji } => {
@@ -334,10 +553,10 @@ priv fn execute_action(
                     .Ok(env) => {
                         match try x0x_tight.live.send_direct_message(ep, target_id, env) {
                             .Ok(_) => {}
-                            .Err(x0x_tight.daemon.Trouble { why }) => { let _ = feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None }) }
+                            .Err(x0x_tight.daemon.Trouble { why }) => { let _ = feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, restore_draft: .None }) }
                         }
                     }
-                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
                 }
             }
         }
@@ -347,9 +566,9 @@ priv fn execute_action(
                     stop_flag.with_mutex({ mut s => s = false })
                     let _ = audio_cmd.try_send(cid.clone())
                     let _ = feed.try_send(.CallStarted { call_id: cid })
-                    let _ = feed.try_send(.SendDone { ok: true, note: if with_video { "Video call started" } else { "Voice call started" }, refresh_group: .None })
+                    let _ = feed.try_send(.SendDone { ok: true, note: if with_video { "Video call started" } else { "Voice call started" }, refresh_group: .None, restore_draft: .None })
                 }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
             }
         }
         .AcceptCall { call_id, with_video } => {
@@ -357,23 +576,23 @@ priv fn execute_action(
                 .Ok(_) => {
                     stop_flag.with_mutex({ mut s => s = false })
                     let _ = audio_cmd.try_send(call_id)
-                    let _ = feed.try_send(.SendDone { ok: true, note: "Call connected", refresh_group: .None })
+                    let _ = feed.try_send(.SendDone { ok: true, note: "Call connected", refresh_group: .None, restore_draft: .None })
                 }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
             }
         }
         .RejectCall { call_id } => {
             match x0x_tight.media.reject_call(ep, call_id) {
-                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Call declined", refresh_group: .None }) }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Call declined", refresh_group: .None, restore_draft: .None }) }
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
             }
         }
         .HangUpCall { call_id } => {
             stop_flag.with_mutex({ mut s => s = true })
             let _ = audio_cmd.try_send("")
             match x0x_tight.media.hang_up(ep, call_id) {
-                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Call ended", refresh_group: .None }) }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Call ended", refresh_group: .None, restore_draft: .None }) }
+                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, restore_draft: .None }) }
             }
         }
         .SetMuted(on) => {
@@ -382,11 +601,11 @@ priv fn execute_action(
         }
         .SetCamera(on) => {
             let why = x0x_tight.media.set_camera(on)
-            if !why.is_empty() { let _ = feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None }) }
+            if !why.is_empty() { let _ = feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, restore_draft: .None }) }
         }
         .SetScreenShare(on) => {
             let why = x0x_tight.media.set_screen(on)
-            if !why.is_empty() { let _ = feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None }) }
+            if !why.is_empty() { let _ = feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, restore_draft: .None }) }
         }
         .AcceptFileOffer { transfer_id, kind } => {
             match x0x_tight.files.send_offer_decision(ep, kind, true, transfer_id.clone()) {
@@ -402,6 +621,7 @@ priv fn execute_action(
         }
         .OpenReceivedFile { .. } => {}
         .RevealReceivedFile { .. } => {}
+        .ResyncEncryptedSpace { .. } => {}
     }
 }
 
@@ -410,6 +630,8 @@ priv fn action_worker(
     actions: std.sync.Channel<x0x_tight.view.PendingAction>,
     feed: std.sync.Channel<Reading>,
     files_feed: std.sync.Channel<x0x_tight.files.FileReading>,
+    mls_cmds: std.sync.Channel<x0x_tight.mls.MlsCommand>,
+    refresh_spaces: std.sync.Channel<bool>,
     data_dir: str,
     transfers_dir: str,
     win_root: str,
@@ -421,7 +643,20 @@ priv fn action_worker(
     if demo_env { return }
     loop {
         while actions.try_recv() is .Ok(act) {
-            execute_action(ep_opt.clone(), move act, feed, files_feed, data_dir.clone(), transfers_dir.clone(), win_root.clone(), muted_flag, stop_flag, audio_cmd)
+            execute_action(
+                ep_opt.clone(),
+                move act,
+                feed,
+                files_feed,
+                mls_cmds,
+                refresh_spaces,
+                data_dir.clone(),
+                transfers_dir.clone(),
+                win_root.clone(),
+                muted_flag,
+                stop_flag,
+                audio_cmd,
+            )
         }
         let done = try { std.tasks.sleep(std.time.millis(120))?; false } catch { std.tasks.Cancelled {} => true }
         if done { return }
@@ -444,7 +679,7 @@ priv fn audio_worker(
             if ep_opt.clone() is .Some(ep) {
                 let note = x0x_tight.media.run_audio_bridge(ep, cid, muted_flag, stop_flag)
                 if !note.is_empty() {
-                    let _ = feed.try_send(.SendDone { ok: false, note: note, refresh_group: .None })
+                    let _ = feed.try_send(.SendDone { ok: false, note: note, refresh_group: .None, restore_draft: .None })
                 }
             }
         }
@@ -453,24 +688,64 @@ priv fn audio_worker(
 
 priv fn run_send(
     ep_opt: Option<x0x_base.daemon.Endpoint>,
-    is_dir: bool,
-    target: str,
-    body: str,
-    thread_root: Option<str>,
-    thread_parent: Option<str>,
-) -> Reading needs { http.Client } {
-    match ep_opt {
-        .None => Reading.SendDone { ok: false, note: "Send failed — x0xd not found", refresh_group: .None }
+    data_dir: str,
+    job: x0x_tight.view.PendingSend,
+) -> Reading needs { http.Client, std.sys.Fs } {
+    match resolve_endpoint(ep_opt, data_dir) {
+        .None => Reading.SendDone {
+            ok: false
+            note: "Send failed — x0xd not found"
+            refresh_group: .None
+            restore_draft: .Some((job.is_thread, job.body.clone()))
+        }
         .Some(ep) => {
-            if is_dir {
-                match try x0x_tight.live.send_direct_message(ep, target, body) {
-                    .Ok(outcome) => Reading.SendDone { ok: true, note: "DM $outcome", refresh_group: .None }
-                    .Err(x0x_tight.daemon.Trouble { why }) => Reading.SendDone { ok: false, note: "DM failed: $why", refresh_group: .None }
+            if job.is_direct {
+                match try x0x_tight.live.send_direct_message(ep, job.target_id.clone(), job.body.clone()) {
+                    .Ok(outcome) => Reading.SendDone {
+                        ok: true
+                        note: "DM $outcome"
+                        refresh_group: .None
+                        restore_draft: .None
+                    }
+                    .Err(x0x_tight.daemon.Trouble { why }) => Reading.SendDone {
+                        ok: false
+                        note: "DM failed: $why"
+                        refresh_group: .None
+                        restore_draft: .Some((job.is_thread, job.body.clone()))
+                    }
+                }
+            } else if job.is_mls {
+                match x0x_tight.mls.send_secure_message(ep, job.target_id.clone(), job.body.clone()) {
+                    .Ok(resp) => {
+                        let ep_num = resp.secret_epoch ?? 0u64
+                        Reading.SendDone {
+                            ok: true
+                            note: "Sent encrypted (epoch $ep_num)"
+                            refresh_group: .Some(job.target_id.clone())
+                            restore_draft: .None
+                        }
+                    }
+                    .Err(why) => Reading.SendDone {
+                        ok: false
+                        note: "Encrypted send failed: $why"
+                        refresh_group: .None
+                        restore_draft: .Some((job.is_thread, job.body.clone()))
+                    }
                 }
             } else {
-                match try x0x_tight.live.send_group_message(ep, target.clone(), body, thread_root, thread_parent) {
-                    .Ok(_) => Reading.SendDone { ok: true, note: "Sent to space", refresh_group: .Some(target.clone()) }
-                    .Err(x0x_tight.daemon.Trouble { why }) => Reading.SendDone { ok: false, note: "Send failed: $why", refresh_group: .None }
+                match try x0x_tight.live.send_group_message(ep, job.target_id.clone(), job.body.clone(), job.thread_root.clone(), job.thread_parent.clone()) {
+                    .Ok(_) => Reading.SendDone {
+                        ok: true
+                        note: "Sent to space"
+                        refresh_group: .Some(job.target_id.clone())
+                        restore_draft: .None
+                    }
+                    .Err(x0x_tight.daemon.Trouble { why }) => Reading.SendDone {
+                        ok: false
+                        note: "Send failed: $why"
+                        refresh_group: .None
+                        restore_draft: .Some((job.is_thread, job.body.clone()))
+                    }
                 }
             }
         }
@@ -490,6 +765,12 @@ pub fn main() -> u8 needs { std.sys.Host } {
         defer std.sync.Channel.release(move feed)
         let files_feed = std.sync.Channel.new<x0x_tight.files.FileReading>(256)
         defer std.sync.Channel.release(move files_feed)
+        let mls_feed = std.sync.Channel.new<x0x_tight.mls.MlsReading>(256)
+        defer std.sync.Channel.release(move mls_feed)
+        let mls_cmds = std.sync.Channel.new<x0x_tight.mls.MlsCommand>(32)
+        defer std.sync.Channel.release(move mls_cmds)
+        let refresh_spaces = std.sync.Channel.new<bool>(8)
+        defer std.sync.Channel.release(move refresh_spaces)
         let sent = std.sync.Channel.new<str>(8)
         defer std.sync.Channel.release(move sent)
         let actions = std.sync.Channel.new<x0x_tight.view.PendingAction>(32)
@@ -501,14 +782,16 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let stop_flag = std.sync.Shared.new_mutex<bool>(false)
         defer std.sync.Shared.release_mutex(move stop_flag)
         scope {
-            let reader = fork { watch(ep_opt.clone(), feed, sent, demo_env) }
-            let worker = fork { action_worker(ep_opt.clone(), actions, feed, files_feed, data_dir.clone(), transfers_dir.clone(), win_root.clone(), muted_flag, stop_flag, audio_cmd, demo_env) }
+            let reader = fork { watch(ep_opt.clone(), feed, sent, refresh_spaces, demo_env) }
+            let worker = fork { action_worker(ep_opt.clone(), actions, feed, files_feed, mls_cmds, refresh_spaces, data_dir.clone(), transfers_dir.clone(), win_root.clone(), muted_flag, stop_flag, audio_cmd, demo_env) }
             let audio = fork { audio_worker(ep_opt.clone(), audio_cmd, muted_flag, stop_flag, feed, demo_env) }
             let files_ws = fork { x0x_tight.files.run_files_ws_loop(.None, data_dir.clone(), transfers_dir.clone(), files_feed, demo_env) }
+            let mls_ws = fork { x0x_tight.mls.run_mls_ws_loop(.None, data_dir.clone(), mls_cmds, mls_feed, demo_env) }
             let r = ui.app.Runner.open<ui.app.Main, x0x_tight.view.Msg>()
             defer r.close()
             let s = if demo_env { x0x_tight.view.State.starter() } else { x0x_tight.view.State.live() }
             if !demo_env { s.files = x0x_tight.files.FilesState.live(transfers_dir.clone()) }
+            s.ws.now_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000u64
             s.app_version = "0.3.1"
             s.app_update = lifecycle.update
             s.system_dark = x0x_base.palette.detect_system_dark()
@@ -522,6 +805,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 { _, s, mut v => x0x_tight.view.draw(s, mut v) },
                 { mut s, move msg, mut cmds =>
                     if msg is .Tick {
+                        s.ws.now_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000u64
                         while feed.try_recv() is .Ok(got) {
                             match move got {
                                 .Snapshot(snap) => {
@@ -565,10 +849,19 @@ pub fn main() -> u8 needs { std.sys.Host } {
                                         s.ws.persons = move tree
                                     }
                                 }
+                                .GroupInfo { group_id, info } => {
+                                    if s.ws.data_mode == .Live {
+                                        s.ws.apply_group_info(group_id, info)
+                                    }
+                                }
                                 .GroupMembers { group_id, members } => {
                                     if s.ws.current_room() is .Some(rm) && rm.id == group_id {
                                         s.ws.group_members = move members
                                     }
+                                }
+                                .InviteReady { group_id, invite_link } => {
+                                    s.ws.generated_invite_group_id = x0x_tight.model.clean_line_to(group_id, 64)
+                                    s.ws.generated_invite_link = x0x_tight.model.clean_line_to(invite_link, 8192)
                                 }
                                 .CallProbe(cp) => {
                                     s.ws.call_available = cp.available
@@ -627,14 +920,87 @@ pub fn main() -> u8 needs { std.sys.Host } {
                                         s.ws.apply_live_direct(peer, lines)
                                     }
                                 }
-                                .SendDone { ok, note, .. } => {
-                                    s.ws.status_banner = x0x_tight.model.clean_line_to(note, 100)
-                                    let _ = ok
+                                .SendDone { ok, note, restore_draft, .. } => {
+                                    s.ws.set_status(note, !ok)
+                                    if !ok {
+                                        match restore_draft {
+                                            .Some(pair) => {
+                                                let (is_thread, body) = pair
+                                                if is_thread {
+                                                    if s.ws.thread_draft.is_empty() { s.ws.thread_draft = body }
+                                                } else {
+                                                    if s.ws.composer_draft.is_empty() { s.ws.composer_draft = body }
+                                                }
+                                            }
+                                            .None => {}
+                                        }
+                                    }
                                 }
                                 .Offline(why) => {
                                     if s.ws.data_mode == .Live {
                                         s.ws.conn_status = .Fallback { why: x0x_tight.model.clean_line_to(why.clone(), 80) }
-                                        s.ws.status_banner = "x0xd offline — ${x0x_tight.model.clean_line_to(why, 80)}"
+                                        s.ws.set_status("x0xd offline — ${x0x_tight.model.clean_line_to(why, 80)}", true)
+                                    }
+                                }
+                            }
+                        }
+                        while mls_feed.try_recv() is .Ok(mgot) {
+                            if s.ws.data_mode == .Live {
+                                match move mgot {
+                                    .GroupInfoHydrated { group_id, info } => {
+                                        s.ws.apply_group_info(group_id, info)
+                                    }
+                                    .SpaceHistoryFolded { group_id, stable_group_id, folded } => {
+                                        s.ws.apply_folded_space_history(group_id, stable_group_id, folded)
+                                    }
+                                    .GroupMembersUpdated { group_id, members } => {
+                                        let mcount = members.len()
+                                        let matched_id = group_id.clone()
+                                        for i in 0..s.ws.rooms.len() {
+                                            let rid = s.ws.rooms[i].id.clone()
+                                            let rstab = s.ws.rooms[i].stable_group_id.clone()
+                                            if rid == group_id || (!rstab.is_empty() && rstab == group_id) {
+                                                s.ws.rooms[i].member_count = mcount
+                                                s.ws.rooms[i].online = mcount > 1
+                                                matched_id = rid
+                                                break
+                                            }
+                                        }
+                                        if s.ws.current_room() is .Some(rm) && (rm.id == matched_id || rm.id == group_id || (!rm.stable_group_id.is_empty() && rm.stable_group_id == group_id)) {
+                                            s.ws.group_members = move members
+                                        }
+                                    }
+                                    .EpochNotice { group_id, secret_epoch, state_revision } => {
+                                        s.ws.apply_mls_epoch(group_id, secret_epoch, state_revision)
+                                    }
+                                    .KeysReadyNotice { group_id, secret_epoch } => {
+                                        s.ws.apply_mls_keys_ready(group_id, secret_epoch)
+                                    }
+                                    .JoinStatusNotice { group_id, status, detail } => {
+                                        let _ = group_id
+                                        let st = x0x_tight.model.clean_line_to(status, 40)
+                                        let det = x0x_tight.model.clean_line_to(detail, 100)
+                                        let is_err = st == "rejected" || st == "failed" || st == "error" || st == "denied"
+                                        let note = if !det.is_empty() && !st.is_empty() {
+                                            "Join status ($st): $det"
+                                        } else if !st.is_empty() {
+                                            if st == "active" || st == "ready" || st == "joined" || st == "accepted" {
+                                                "Joined space ($st)"
+                                            } else {
+                                                "Join status: $st"
+                                            }
+                                        } else if !det.is_empty() {
+                                            "Join status: $det"
+                                        } else {
+                                            "Space join status updated"
+                                        }
+                                        s.ws.set_status(note, is_err)
+                                        if st == "active" || st == "ready" || st == "joined" || st == "accepted" {
+                                            let _ = refresh_spaces.try_send(true)
+                                        }
+                                    }
+                                    .RequestSpacesRefresh => {
+                                        let _ = refresh_spaces.try_send(true)
                                     }
                                 }
                             }
@@ -650,9 +1016,19 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     s.open_update_requested = false
                     let url = x0x_base.self_upgrade.update_url(s.app_update.clone())
                     if x0x_base.self_upgrade.open_release_url(url) {
-                        s.ws.status_banner = "Opened release page in browser"
+                        s.ws.set_status("Opened release page in browser", false)
                     } else {
-                        s.ws.status_banner = "Could not open release page"
+                        s.ws.set_status("Could not open release page", true)
+                    }
+                }
+                if s.pending_copy.clone() is .Some(clip_text) {
+                    s.pending_copy = .None
+                    let ok = false
+                    let _ = r.with_window(ui.app.MAIN, { mut win => ok = win.clipboard_write(clip_text.clone()) })
+                    if ok {
+                        s.ws.set_status("Copied invite link to clipboard", false)
+                    } else {
+                        s.ws.set_status("Clipboard unavailable — select & copy link from field", true)
                     }
                 }
                 if !s.pending_actions.is_empty() {
@@ -676,24 +1052,34 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 }
                 if s.pending_send.clone() is .Some(job) {
                     s.pending_send = .None
-                    let (is_dir, target, body, tr, tp) = job
-                    let res = run_send(ep_opt.clone(), is_dir, target.clone(), body, tr, tp)
-                    if res.clone() is .SendDone { refresh_group: .Some(gid), .. } {
-                        if ep_opt.clone() is .Some(ep) {
-                            match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
-                                .Ok(msgs) => {
-                                    let _ = feed.try_send(.GroupMsgs { group_id: gid, msgs: move msgs })
+                    let res = run_send(ep_opt.clone(), data_dir.clone(), job.clone())
+                    if job.is_mls {
+                        if res.clone() is .SendDone { ok: true, .. } {
+                            let _ = mls_cmds.try_send(.ResyncGroup {
+                                group_id: job.target_id.clone()
+                                stable_group_id: job.stable_group_id.clone()
+                            })
+                        }
+                    } else if !job.is_direct {
+                        if res.clone() is .SendDone { refresh_group: .Some(gid), .. } {
+                            if resolve_endpoint(ep_opt.clone(), data_dir.clone()) is .Some(ep) {
+                                match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
+                                    .Ok(msgs) => {
+                                        let _ = feed.try_send(.GroupMsgs { group_id: gid, msgs: move msgs })
+                                    }
+                                    .Err(_) => {}
                                 }
-                                .Err(_) => {}
                             }
                         }
+                    } else if res.clone() is .SendDone { ok: true, .. } {
+                        let _ = sent.try_send(job.target_id.clone())
                     }
-                    if is_dir && res.clone() is .SendDone { ok: true, .. } { let _ = sent.try_send(target) }
                     let _ = feed.try_send(move res)
                 }
             }
             stop_flag.with_mutex({ mut s => s = true })
             x0x_tight.media.close_all_media()
+            std.tasks.Task.cancel(move mls_ws)
             std.tasks.Task.cancel(move files_ws)
             std.tasks.Task.cancel(move audio)
             std.tasks.Task.cancel(move worker)
