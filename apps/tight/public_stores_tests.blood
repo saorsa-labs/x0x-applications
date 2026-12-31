@@ -334,6 +334,44 @@ test "decode_stored_card enforces writer provenance, sanitizes BiDi/controls, ca
     assert decode_stored_card("card-leg-del", legacy_tomb, true, WRITER_A, 5000u64).is_none()
 }
 
+test "decode_stored_doc and decode_stored_card use authoritative store key and require card- prefix" {
+    // Doc: store key overrides forged JSON `id`
+    let forged_doc = r#"{"id":"doc-forged","title":"T","body":"B","updated_ms":100}"#
+    match decode_stored_doc("doc-real", forged_doc, true, WRITER_A, 500u64) {
+        .Some(d) => {
+            assert d.id == "doc-real"
+            assert d.title == "T"
+            assert d.body == "B"
+            assert d.updated_ms == 100u64
+        }
+        .None => assert false
+    }
+
+    // Card (canonical JSON): store key suffix overrides forged JSON `id`
+    let forged_card = make_card_json("forged", "Real Card", "todo", 2u64, 500u64, false)
+    match decode_stored_card("card-real", forged_card.clone(), true, WRITER_A, 900u64) {
+        .Some(c) => {
+            assert c.id == "real"
+            assert c.title == "Real Card"
+        }
+        .None => assert false
+    }
+
+    // Card (legacy JSON): store key suffix overrides forged JSON `id`
+    let forged_legacy = r#"{"id":"forged","title":"Legacy Real","col":"backlog"}"#
+    match decode_stored_card("card-real", forged_legacy, true, WRITER_A, 900u64) {
+        .Some(c) => {
+            assert c.id == "real"
+            assert c.title == "Legacy Real"
+        }
+        .None => assert false
+    }
+
+    // Non-`card-` key or empty suffix returns .None
+    assert decode_stored_card("other-key", forged_card.clone(), true, WRITER_A, 900u64).is_none()
+    assert decode_stored_card("card-", forged_card, true, WRITER_A, 900u64).is_none()
+}
+
 // ── 3. Fail-Closed Space Verification & Snapshot Readers (`http.Client.Stub`) ──
 
 test "verify_signed_public_group allows signed_public and refuses mls_encrypted, unknown policy, invalid id, and HTTP errors" {
@@ -512,6 +550,144 @@ test "read_docs_snapshot and read_board_snapshot fail closed on HTTP 500 and ski
     }
 }
 
+test "get_store_value_detailed distinguishes NotFound, Error, and per-entry InvalidContent" {
+    let ep = stub_ep()
+    let enc_docs = x0x_tight.live_v2.encode_store_id(DOCS_TOPIC_A)
+
+    // HTTP 404 -> .NotFound
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/stores/$enc_docs/k404", 404u16, r#"{"ok":false,"error":"not found"}"#)
+        assert x0x_tight.live_v2.get_store_value_detailed(ep, DOCS_TOPIC_A, "k404") == .NotFound
+    }
+
+    // HTTP 500 -> .Error(_)
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/stores/$enc_docs/k500", 500u16, r#"{"ok":false,"error":"backend down"}"#)
+        match x0x_tight.live_v2.get_store_value_detailed(ep, DOCS_TOPIC_A, "k500") {
+            .Error(msg) => assert msg == "backend down"
+            _ => assert false
+        }
+    }
+
+    // HTTP 200 with {"ok":false,"error":"..."} -> .Error(_)
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/stores/$enc_docs/kfalse", 200u16, r#"{"ok":false,"error":"permission denied"}"#)
+        match x0x_tight.live_v2.get_store_value_detailed(ep, DOCS_TOPIC_A, "kfalse") {
+            .Error(msg) => assert msg == "permission denied"
+            _ => assert false
+        }
+    }
+
+    // Missing `value` ({"ok":true}) -> .InvalidContent(_)
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/stores/$enc_docs/kmissing", 200u16, r#"{"ok":true}"#)
+        match x0x_tight.live_v2.get_store_value_detailed(ep, DOCS_TOPIC_A, "kmissing") {
+            .InvalidContent(_) => {}
+            _ => assert false
+        }
+    }
+
+    // Base64 > 45000 chars -> .InvalidContent(_)
+    let huge_b64 = repeat_ascii(65u8, 45004u64)
+    assert huge_b64.len() > 45000u64
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/stores/$enc_docs/kb64big", 200u16, "{\"ok\":true,\"value\":\"$huge_b64\"}")
+        match x0x_tight.live_v2.get_store_value_detailed(ep, DOCS_TOPIC_A, "kb64big") {
+            .InvalidContent(_) => {}
+            _ => assert false
+        }
+    }
+
+    // Decoded > 32 KiB (32769 bytes -> 43692 base64 chars <= 45000) -> .InvalidContent(_)
+    let over_32k_b64 = b64(repeat_ascii(97u8, 32769u64))
+    assert over_32k_b64.len() == 43692u64
+    assert over_32k_b64.len() <= 45000u64
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/stores/$enc_docs/k32k", 200u16, "{\"ok\":true,\"value\":\"$over_32k_b64\"}")
+        match x0x_tight.live_v2.get_store_value_detailed(ep, DOCS_TOPIC_A, "k32k") {
+            .InvalidContent(_) => {}
+            _ => assert false
+        }
+    }
+
+    // Invalid base64 -> .InvalidContent(_)
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/stores/$enc_docs/kbadb64", 200u16, r#"{"ok":true,"value":"!!!not-base64!!!"}"#)
+        match x0x_tight.live_v2.get_store_value_detailed(ep, DOCS_TOPIC_A, "kbadb64") {
+            .InvalidContent(_) => {}
+            _ => assert false
+        }
+    }
+
+    // Non-UTF-8 bytes (valid base64 of [0xff, 0xfe, 0x80] == "//6A") -> .InvalidContent(_)
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/stores/$enc_docs/kbin", 200u16, r#"{"ok":true,"value":"//6A"}"#)
+        match x0x_tight.live_v2.get_store_value_detailed(ep, DOCS_TOPIC_A, "kbin") {
+            .InvalidContent(_) => {}
+            _ => assert false
+        }
+    }
+}
+
+test "read_docs_snapshot and read_board_snapshot skip per-entry InvalidContent without wedging" {
+    let ep = stub_ep()
+    let enc_docs = x0x_tight.live_v2.encode_store_id(DOCS_TOPIC_A)
+    let enc_board = x0x_tight.live_v2.encode_store_id(BOARD_TOPIC_A)
+    let over_32k_b64 = b64(repeat_ascii(97u8, 32769u64))
+
+    // Docs snapshot: oversized, non-UTF-8, invalid base64, missing value beside one good doc
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/stores/$enc_docs/keys",
+            200u16,
+            r#"{"ok":true,"keys":[{"key":"doc-huge","size":32769,"updated_at":1000},{"key":"doc-bin","size":3,"updated_at":1100},{"key":"doc-badb64","size":16,"updated_at":1200},{"key":"doc-missing","size":0,"updated_at":1300},{"key":"doc-good","size":60,"updated_at":2000}]}"#,
+        )
+        http.ClientStubCtrl.on_get("/stores/$enc_docs/doc-huge", 200u16, "{\"ok\":true,\"value\":\"$over_32k_b64\"}")
+        http.ClientStubCtrl.on_get("/stores/$enc_docs/doc-bin", 200u16, r#"{"ok":true,"value":"//6A"}"#)
+        http.ClientStubCtrl.on_get("/stores/$enc_docs/doc-badb64", 200u16, r#"{"ok":true,"value":"!!!not-base64!!!"}"#)
+        http.ClientStubCtrl.on_get("/stores/$enc_docs/doc-missing", 200u16, r#"{"ok":true}"#)
+        http.ClientStubCtrl.on_get(
+            "/stores/$enc_docs/doc-good",
+            200u16,
+            store_value_json(make_doc_json("doc-good", "Surviving Doc", "Still works", 2000u64), true, WRITER_A, 2000u64),
+        )
+        match read_docs_snapshot(ep, DOCS_TOPIC_A) {
+            .Ok(docs) => {
+                assert docs.len() == 1u64
+                assert docs[0].id == "doc-good"
+                assert docs[0].title == "Surviving Doc"
+                assert docs[0].writer_verified
+            }
+            .Err(_) => assert false
+        }
+    }
+
+    // Board snapshot: oversized and non-UTF-8 beside one good card
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/stores/$enc_board/keys",
+            200u16,
+            r#"{"ok":true,"keys":[{"key":"card-huge","size":32769,"updated_at":1000},{"key":"card-bin","size":3,"updated_at":1100},{"key":"card-good","size":60,"updated_at":2100}]}"#,
+        )
+        http.ClientStubCtrl.on_get("/stores/$enc_board/card-huge", 200u16, "{\"ok\":true,\"value\":\"$over_32k_b64\"}")
+        http.ClientStubCtrl.on_get("/stores/$enc_board/card-bin", 200u16, r#"{"ok":true,"value":"//6A"}"#)
+        http.ClientStubCtrl.on_get(
+            "/stores/$enc_board/card-good",
+            200u16,
+            store_value_json(make_card_json("good", "Surviving Card", "todo", 1u64, 2100u64, false), true, WRITER_B, 2100u64),
+        )
+        match read_board_snapshot(ep, BOARD_TOPIC_A) {
+            .Ok(cards) => {
+                assert cards.len() == 1u64
+                assert cards[0].id == "good"
+                assert cards[0].title == "Surviving Card"
+                assert cards[0].writer_verified
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
 // ── 4. Loopback Fake-Daemon Push-Loop Integration Tests ─────────────────────
 
 @derive(std.Json)
@@ -536,9 +712,11 @@ priv struct FakeKvDaemonState {
     group_replies: Vec<(str, u16, str)> = []
     group_get_counts: Vec<(str, u64)> = []
     store_topics: Vec<(str, str, str)> = []
+    open_store_fail_replies: Vec<(str, str, u16, str)> = []
     open_store_calls: Vec<(str, str)> = []
     keys_get_counts: Vec<(str, u64)> = []
     entries: Vec<FakeStoreEntry> = []
+    raw_value_replies: Vec<(str, str, u16, str)> = []
     pending_ws_frames: Vec<str> = []
     close_active_ws: bool = false
 }
@@ -652,14 +830,49 @@ priv fn find_topic_by_encoded(st: FakeKvDaemonState, enc_topic: str) -> Option<s
     .None
 }
 
-priv fn build_keys_json(entries: Vec<FakeStoreEntry>, topic: str) -> str {
+priv fn set_fake_group_reply(mut replies: Vec<(str, u16, str)>, gid: str, code: u16, body: str) {
+    for i in 0..replies.len() {
+        let (g, _, _) = replies[i].clone()
+        if g == gid {
+            replies[i] = (gid.clone(), code, body.clone())
+            return
+        }
+    }
+    replies.push((gid.clone(), code, body.clone()))
+}
+
+priv fn build_keys_json(
+    entries: Vec<FakeStoreEntry>,
+    raw_replies: Vec<(str, str, u16, str)>,
+    topic: str,
+) -> str {
     let out = "{\"ok\":true,\"keys\":["
     let first = true
+    let emitted: Vec<str> = []
     for e in entries {
         if e.topic == topic {
             if !first { out = "$out," }
             first = false
             out = "$out{\"key\":\"${e.key}\",\"size\":${e.raw_utf8.len()},\"updated_at\":${e.updated_at}}"
+            emitted.push(e.key.clone())
+        }
+    }
+    for rr in raw_replies {
+        let (rt, rk, _, rb) = rr
+        if rt == topic {
+            let seen = false
+            for ek in emitted {
+                if ek == rk {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                if !first { out = "$out," }
+                first = false
+                out = "$out{\"key\":\"$rk\",\"size\":${rb.len()},\"updated_at\":1000}"
+                emitted.push(rk.clone())
+            }
         }
     }
     "$out]}"
@@ -765,19 +978,30 @@ priv fn serve_kv_daemon(
                                 .Err(_) => ""
                             }
                             st.open_store_calls.push((gid.clone(), store_name.clone()))
-                            let topic = ""
-                            for triple in st.store_topics {
-                                let (tg, tn, tt) = triple
-                                if tg == gid && tn == store_name {
-                                    topic = tt.clone()
+                            let fail_replied = false
+                            for fr in st.open_store_fail_replies {
+                                let (fg, fname, fcode, fbody) = fr
+                                if fg == gid && fname == store_name {
+                                    conns[i].tx.push_str(http_json_reply(fcode, fbody.clone()))
+                                    fail_replied = true
                                     break
                                 }
                             }
-                            if !topic.is_empty() {
-                                let resp = "{\"ok\":true,\"id\":\"$topic\",\"topic\":\"$topic\",\"policy\":\"public\"}"
-                                conns[i].tx.push_str(http_json_reply(200u16, resp))
-                            } else {
-                                conns[i].tx.push_str(http_json_reply(404u16, r#"{"ok":false,"error":"unknown store"}"#))
+                            if !fail_replied {
+                                let topic = ""
+                                for triple in st.store_topics {
+                                    let (tg, tn, tt) = triple
+                                    if tg == gid && tn == store_name {
+                                        topic = tt.clone()
+                                        break
+                                    }
+                                }
+                                if !topic.is_empty() {
+                                    let resp = "{\"ok\":true,\"id\":\"$topic\",\"topic\":\"$topic\",\"policy\":\"public\"}"
+                                    conns[i].tx.push_str(http_json_reply(200u16, resp))
+                                } else {
+                                    conns[i].tx.push_str(http_json_reply(404u16, r#"{"ok":false,"error":"unknown store"}"#))
+                                }
                             }
                             conns[i].done = true
                         } else if method == "GET" && target.starts_with("/stores/") && target.ends_with("/keys") {
@@ -789,7 +1013,7 @@ priv fn serve_kv_daemon(
                             match find_topic_by_encoded(st.clone(), enc_topic) {
                                 .Some(topic) => {
                                     bump_counter(mut st.keys_get_counts, topic.clone())
-                                    let resp = build_keys_json(st.entries.clone(), topic)
+                                    let resp = build_keys_json(st.entries.clone(), st.raw_value_replies.clone(), topic)
                                     conns[i].tx.push_str(http_json_reply(200u16, resp))
                                 }
                                 .None => {
@@ -806,12 +1030,22 @@ priv fn serve_kv_daemon(
                                     match find_topic_by_encoded(st.clone(), enc_topic) {
                                         .Some(topic) => {
                                             let found = false
-                                            for e in st.entries {
-                                                if e.topic == topic && x0x_tight.live_v2.encode_store_key(e.key.clone()) == enc_key {
-                                                    let resp = store_value_json(e.raw_utf8.clone(), e.writer_verified, e.writer_agent.clone(), e.updated_at)
-                                                    conns[i].tx.push_str(http_json_reply(200u16, resp))
+                                            for rr in st.raw_value_replies {
+                                                let (rt, rk, rcode, rbody) = rr
+                                                if rt == topic && x0x_tight.live_v2.encode_store_key(rk.clone()) == enc_key {
+                                                    conns[i].tx.push_str(http_json_reply(rcode, rbody.clone()))
                                                     found = true
                                                     break
+                                                }
+                                            }
+                                            if !found {
+                                                for e in st.entries {
+                                                    if e.topic == topic && x0x_tight.live_v2.encode_store_key(e.key.clone()) == enc_key {
+                                                        let resp = store_value_json(e.raw_utf8.clone(), e.writer_verified, e.writer_agent.clone(), e.updated_at)
+                                                        conns[i].tx.push_str(http_json_reply(200u16, resp))
+                                                        found = true
+                                                        break
+                                                    }
                                                 }
                                             }
                                             if !found {
@@ -982,6 +1216,7 @@ test "run_public_stores_ws_loop opens public Space stores once over WS-first wit
                                 assert topic == BOARD_TOPIC_A
                                 got_board = .Some(move cards)
                             }
+                            .SyncError { .. } => assert false
                         }
                     }
                     let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
@@ -1093,6 +1328,7 @@ test "run_public_stores_ws_loop ignores unrelated kv:changed and triggers ONE ta
                         match r {
                             .DocsLoaded { .. } => initial_docs_seen = true
                             .BoardLoaded { .. } => initial_board_seen = true
+                            .SyncError { .. } => assert false
                         }
                     }
                     let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
@@ -1144,6 +1380,7 @@ test "run_public_stores_ws_loop ignores unrelated kv:changed and triggers ONE ta
                         match move r {
                             .DocsLoaded { docs, .. } => updated_docs = .Some(move docs)
                             .BoardLoaded { .. } => unexpected_board_rereads += 1u64
+                            .SyncError { .. } => assert false
                         }
                     }
                     let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
@@ -1156,6 +1393,7 @@ test "run_public_stores_ws_loop ignores unrelated kv:changed and triggers ONE ta
                         match r {
                             .BoardLoaded { .. } => unexpected_board_rereads += 1u64
                             .DocsLoaded { .. } => {}
+                            .SyncError { .. } => assert false
                         }
                     }
                     let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
@@ -1236,6 +1474,7 @@ test "run_public_stores_ws_loop lagged event re-reads ALL open stores once" {
                         match r {
                             .DocsLoaded { .. } => init_docs = true
                             .BoardLoaded { .. } => init_board = true
+                            .SyncError { .. } => assert false
                         }
                     }
                     let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
@@ -1271,6 +1510,7 @@ test "run_public_stores_ws_loop lagged event re-reads ALL open stores once" {
                         match move r {
                             .DocsLoaded { docs, .. } => lagged_docs = .Some(move docs)
                             .BoardLoaded { cards, .. } => lagged_board = .Some(move cards)
+                            .SyncError { .. } => assert false
                         }
                     }
                     let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
@@ -1351,6 +1591,7 @@ test "run_public_stores_ws_loop reconnects WS-first after close and re-reads all
                         match r {
                             .DocsLoaded { .. } => init_docs = true
                             .BoardLoaded { .. } => init_board = true
+                            .SyncError { .. } => assert false
                         }
                     }
                     let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
@@ -1387,6 +1628,7 @@ test "run_public_stores_ws_loop reconnects WS-first after close and re-reads all
                         match move r {
                             .DocsLoaded { docs, .. } => reconn_docs = .Some(move docs)
                             .BoardLoaded { cards, .. } => reconn_board = .Some(move cards)
+                            .SyncError { .. } => assert false
                         }
                     }
                     let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
@@ -1464,7 +1706,9 @@ test "run_public_stores_ws_loop NEVER calls POST /groups/:id/stores for MLS, Unk
 
         let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: STUB_TOKEN }
 
-        let readings_received: u64 = 0u64
+        let snapshot_readings: u64 = 0u64
+        let err_sync_errors: u64 = 0u64
+        let other_sync_errors: u64 = 0u64
 
         let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         provide { http.ClientFetch(cfg) } {
@@ -1484,7 +1728,18 @@ test "run_public_stores_ws_loop NEVER calls POST /groups/:id/stores for MLS, Unk
                             && get_counter(st.group_get_counts.clone(), UNKNOWN_GID) >= 1u64
                             && get_counter(st.group_get_counts.clone(), ERR_GID) >= 1u64
                     })
-                    while out_ch.try_recv() is .Ok(_) { readings_received += 1u64 }
+                    while out_ch.try_recv() is .Ok(reading) {
+                        match reading {
+                            .DocsLoaded { .. } | .BoardLoaded { .. } => snapshot_readings += 1u64
+                            .SyncError { group_id, .. } => {
+                                if group_id == ERR_GID {
+                                    err_sync_errors += 1u64
+                                } else {
+                                    other_sync_errors += 1u64
+                                }
+                            }
+                        }
+                    }
                     if all_checked { break }
                     let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
                 }
@@ -1492,7 +1747,18 @@ test "run_public_stores_ws_loop NEVER calls POST /groups/:id/stores for MLS, Unk
                 // Settle briefly to ensure no store opens happen afterward.
                 let settle = std.sys.Clock.now() + 250_000_000u64
                 while std.sys.Clock.now() < settle {
-                    while out_ch.try_recv() is .Ok(_) { readings_received += 1u64 }
+                    while out_ch.try_recv() is .Ok(reading) {
+                        match reading {
+                            .DocsLoaded { .. } | .BoardLoaded { .. } => snapshot_readings += 1u64
+                            .SyncError { group_id, .. } => {
+                                if group_id == ERR_GID {
+                                    err_sync_errors += 1u64
+                                } else {
+                                    other_sync_errors += 1u64
+                                }
+                            }
+                        }
+                    }
                     let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
                 }
 
@@ -1515,7 +1781,703 @@ test "run_public_stores_ws_loop NEVER calls POST /groups/:id/stores for MLS, Unk
         assert unk_gets >= 1u64
         assert err_gets >= 1u64
         assert open_calls_count == 0u64
-        assert readings_received == 0u64
+        assert snapshot_readings == 0u64
+        assert err_sync_errors >= 1u64
+        assert other_sync_errors == 0u64
+    }
+}
+
+@timeout(ms: 30000)
+test "run_public_stores_ws_loop skips per-entry invalid content without wedging and fails closed on entry HTTP 500" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.SystemFs, http.DnsLookup, std.tasks.PoolTasks } {
+        let over_32k_b64 = b64(repeat_ascii(97u8, 32769u64))
+
+        // Part A: per-entry InvalidContent entries beside one good doc and one good card
+        {
+            let listen_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(listen_fd, true)
+            let port = std.sys.Net.local_port(listen_fd) ?? 0
+            assert port > 0
+            let door_raw = std.os.into_raw(move listen_fd)
+
+            let init_state = FakeKvDaemonState {
+                group_replies: [
+                    (PUB_GID_A, 200u16, group_info_json(PUB_GID_A, .Some("signed_public")))
+                ]
+                store_topics: [
+                    (PUB_GID_A, DOCS_STORE_NAME, DOCS_TOPIC_A)
+                    (PUB_GID_A, BOARD_STORE_NAME, BOARD_TOPIC_A)
+                ]
+                entries: [
+                    FakeStoreEntry {
+                        topic: DOCS_TOPIC_A
+                        key: "doc-good"
+                        raw_utf8: make_doc_json("doc-good", "Good Doc", "Readable body", 2000u64)
+                        writer_verified: true
+                        writer_agent: WRITER_A
+                        updated_at: 2000u64
+                    }
+                    FakeStoreEntry {
+                        topic: BOARD_TOPIC_A
+                        key: "card-good"
+                        raw_utf8: make_card_json("good", "Good Card", "todo", 1u64, 2100u64, false)
+                        writer_verified: true
+                        writer_agent: WRITER_B
+                        updated_at: 2100u64
+                    }
+                ]
+                raw_value_replies: [
+                    (DOCS_TOPIC_A, "doc-huge", 200u16, "{\"ok\":true,\"value\":\"$over_32k_b64\"}")
+                    (DOCS_TOPIC_A, "doc-bin", 200u16, r#"{"ok":true,"value":"//6A"}"#)
+                    (DOCS_TOPIC_A, "doc-badb64", 200u16, r#"{"ok":true,"value":"!!!not-base64!!!"}"#)
+                    (DOCS_TOPIC_A, "doc-missing", 200u16, r#"{"ok":true}"#)
+                    (BOARD_TOPIC_A, "card-huge", 200u16, "{\"ok\":true,\"value\":\"$over_32k_b64\"}")
+                    (BOARD_TOPIC_A, "card-bin", 200u16, r#"{"ok":true,"value":"//6A"}"#)
+                ]
+            }
+            let daemon_state = std.sync.Shared.new_mutex<FakeKvDaemonState>(move init_state)
+            defer std.sync.Shared.release_mutex(move daemon_state)
+            let server_state = std.sync.Shared.share(daemon_state)
+            defer std.sync.Shared.release_mutex(move server_state)
+
+            let cmd_ch = std.sync.Channel.new<PublicStoreCmd>(32)
+            defer std.sync.Channel.release(move cmd_ch)
+            let out_ch = std.sync.Channel.new<PublicStoreReading>(64)
+            defer std.sync.Channel.release(move out_ch)
+
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: STUB_TOKEN }
+            let got_docs: Option<Vec<x0x_tight.model.DocItem>> = .None
+            let got_board: Option<Vec<x0x_tight.kanban.BoardCard>> = .None
+            let sync_errors: u64 = 0u64
+
+            let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            provide { http.ClientFetch(cfg) } {
+                scope {
+                    let srv = fork { serve_kv_daemon(door_raw, server_state) }
+                    let worker = fork { run_public_stores_ws_loop(.Some(ep.clone()), "", cmd_ch, out_ch, false) }
+
+                    let _ = cmd_ch.try_send(.OpenSpace { group_id: PUB_GID_A })
+
+                    let d1 = std.sys.Clock.now() + 10_000_000_000u64
+                    while std.sys.Clock.now() < d1 && (got_docs.is_none() || got_board.is_none()) {
+                        while out_ch.try_recv() is .Ok(r) {
+                            match move r {
+                                .DocsLoaded { docs, .. } => got_docs = .Some(move docs)
+                                .BoardLoaded { cards, .. } => got_board = .Some(move cards)
+                                .SyncError { .. } => sync_errors += 1u64
+                            }
+                        }
+                        let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                    }
+
+                    std.tasks.Task.cancel(move worker)
+                    std.sync.Shared.with_mutex(daemon_state, { mut st => st.stop = true })
+                    srv.join()
+                }
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+            assert sync_errors == 0u64
+            match got_docs {
+                .Some(docs) => {
+                    assert docs.len() == 1u64
+                    assert docs[0].id == "doc-good"
+                    assert docs[0].title == "Good Doc"
+                }
+                .None => assert false
+            }
+            match got_board {
+                .Some(cards) => {
+                    assert cards.len() == 1u64
+                    assert cards[0].id == "good"
+                    assert cards[0].title == "Good Card"
+                }
+                .None => assert false
+            }
+        }
+
+        // Part B: HTTP 500 on a single entry fails closed -> emits SyncError and ZERO DocsLoaded/BoardLoaded
+        {
+            let listen_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(listen_fd, true)
+            let port = std.sys.Net.local_port(listen_fd) ?? 0
+            assert port > 0
+            let door_raw = std.os.into_raw(move listen_fd)
+
+            let init_state = FakeKvDaemonState {
+                group_replies: [
+                    (PUB_GID_A, 200u16, group_info_json(PUB_GID_A, .Some("signed_public")))
+                ]
+                store_topics: [
+                    (PUB_GID_A, DOCS_STORE_NAME, DOCS_TOPIC_A)
+                    (PUB_GID_A, BOARD_STORE_NAME, BOARD_TOPIC_A)
+                ]
+                entries: [
+                    FakeStoreEntry {
+                        topic: DOCS_TOPIC_A
+                        key: "doc-good"
+                        raw_utf8: make_doc_json("doc-good", "Good Doc", "Readable body", 2000u64)
+                        writer_verified: true
+                        writer_agent: WRITER_A
+                        updated_at: 2000u64
+                    }
+                    FakeStoreEntry {
+                        topic: BOARD_TOPIC_A
+                        key: "card-good"
+                        raw_utf8: make_card_json("good", "Good Card", "todo", 1u64, 2100u64, false)
+                        writer_verified: true
+                        writer_agent: WRITER_B
+                        updated_at: 2100u64
+                    }
+                ]
+                raw_value_replies: [
+                    (DOCS_TOPIC_A, "doc-500", 500u16, r#"{"ok":false,"error":"storage fault"}"#)
+                    (BOARD_TOPIC_A, "card-500", 500u16, r#"{"ok":false,"error":"board fault"}"#)
+                ]
+            }
+            let daemon_state = std.sync.Shared.new_mutex<FakeKvDaemonState>(move init_state)
+            defer std.sync.Shared.release_mutex(move daemon_state)
+            let server_state = std.sync.Shared.share(daemon_state)
+            defer std.sync.Shared.release_mutex(move server_state)
+
+            let cmd_ch = std.sync.Channel.new<PublicStoreCmd>(32)
+            defer std.sync.Channel.release(move cmd_ch)
+            let out_ch = std.sync.Channel.new<PublicStoreReading>(64)
+            defer std.sync.Channel.release(move out_ch)
+
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: STUB_TOKEN }
+            let snapshot_count: u64 = 0u64
+            let sync_errors: u64 = 0u64
+
+            let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            provide { http.ClientFetch(cfg) } {
+                scope {
+                    let srv = fork { serve_kv_daemon(door_raw, server_state) }
+                    let worker = fork { run_public_stores_ws_loop(.Some(ep.clone()), "", cmd_ch, out_ch, false) }
+
+                    let _ = cmd_ch.try_send(.OpenSpace { group_id: PUB_GID_A })
+
+                    let d1 = std.sys.Clock.now() + 10_000_000_000u64
+                    while std.sys.Clock.now() < d1 && sync_errors < 2u64 {
+                        while out_ch.try_recv() is .Ok(r) {
+                            match r {
+                                .DocsLoaded { .. } | .BoardLoaded { .. } => snapshot_count += 1u64
+                                .SyncError { group_id, .. } => {
+                                    assert group_id == PUB_GID_A
+                                    sync_errors += 1u64
+                                }
+                            }
+                        }
+                        let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                    }
+
+                    let settle = std.sys.Clock.now() + 250_000_000u64
+                    while std.sys.Clock.now() < settle {
+                        while out_ch.try_recv() is .Ok(r) {
+                            match r {
+                                .DocsLoaded { .. } | .BoardLoaded { .. } => snapshot_count += 1u64
+                                .SyncError { .. } => sync_errors += 1u64
+                            }
+                        }
+                        let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                    }
+
+                    std.tasks.Task.cancel(move worker)
+                    std.sync.Shared.with_mutex(daemon_state, { mut st => st.stop = true })
+                    srv.join()
+                }
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+            assert snapshot_count == 0u64
+            assert sync_errors == 2u64
+        }
+    }
+}
+
+test "PublicSpaceSyncTracker enforces transition-only opens, no Chat startup open, policy/room/tab transitions, and request_open dedupe" {
+    let ch = std.sync.Channel.new<PublicStoreCmd>(16)
+    defer std.sync.Channel.release(move ch)
+
+    // 1. Startup on .Chat tab with SignedPublic Space -> ZERO commands
+    let t1 = PublicSpaceSyncTracker.new()
+    assert !t1.sync_current(true, PUB_GID_A, true, .Chat, ch)
+    assert ch.try_recv().is_err()
+
+    // 2. Startup already on .Docs -> sends OpenSpace ONCE; repeated ticks send ZERO
+    let t2 = PublicSpaceSyncTracker.new()
+    assert t2.sync_current(true, PUB_GID_A, true, .Docs, ch)
+    assert ch.try_recv() == .Ok(.OpenSpace { group_id: PUB_GID_A })
+    for _ in 0..5u64 {
+        assert !t2.sync_current(true, PUB_GID_A, true, .Docs, ch)
+    }
+    assert ch.try_recv().is_err()
+
+    // Startup already on .Board -> sends OpenSpace ONCE; repeated ticks send ZERO
+    let t_board = PublicSpaceSyncTracker.new()
+    assert t_board.sync_current(true, PUB_GID_A, true, .Board, ch)
+    assert ch.try_recv() == .Ok(.OpenSpace { group_id: PUB_GID_A })
+    assert !t_board.sync_current(true, PUB_GID_A, true, .Board, ch)
+    assert ch.try_recv().is_err()
+
+    // 3. Policy transition: on .Docs while is_public_signed == false -> 0 cmds; flip to true -> OpenSpace ONCE; further ticks -> 0
+    let t3 = PublicSpaceSyncTracker.new()
+    assert !t3.sync_current(true, PUB_GID_A, false, .Docs, ch)
+    assert !t3.sync_current(true, PUB_GID_A, false, .Docs, ch)
+    assert ch.try_recv().is_err()
+    assert t3.sync_current(true, PUB_GID_A, true, .Docs, ch)
+    assert ch.try_recv() == .Ok(.OpenSpace { group_id: PUB_GID_A })
+    assert !t3.sync_current(true, PUB_GID_A, true, .Docs, ch)
+    assert !t3.sync_current(true, PUB_GID_A, true, .Docs, ch)
+    assert ch.try_recv().is_err()
+
+    // 4. Room switch (PUB_GID_A -> PUB_GID_B on .Docs) -> OpenSpace(PUB_GID_B) ONCE
+    assert t3.sync_current(true, PUB_GID_B, true, .Docs, ch)
+    assert ch.try_recv() == .Ok(.OpenSpace { group_id: PUB_GID_B })
+    assert !t3.sync_current(true, PUB_GID_B, true, .Docs, ch)
+    assert ch.try_recv().is_err()
+
+    // 5. Tab switch (.Docs -> .Chat -> .Docs on PUB_GID_A) -> .Chat sends nothing, return to .Docs sends OpenSpace ONCE
+    let t5 = PublicSpaceSyncTracker.new()
+    assert t5.sync_current(true, PUB_GID_A, true, .Docs, ch)
+    assert ch.try_recv() == .Ok(.OpenSpace { group_id: PUB_GID_A })
+    assert !t5.sync_current(true, PUB_GID_A, true, .Chat, ch)
+    assert ch.try_recv().is_err()
+    assert t5.sync_current(true, PUB_GID_A, true, .Docs, ch)
+    assert ch.try_recv() == .Ok(.OpenSpace { group_id: PUB_GID_A })
+    assert !t5.sync_current(true, PUB_GID_A, true, .Docs, ch)
+    assert ch.try_recv().is_err()
+
+    // 6. request_open + sync_current dedupe
+    let t6 = PublicSpaceSyncTracker.new()
+    assert t6.request_open(PUB_GID_A, .Docs, ch)
+    assert ch.try_recv() == .Ok(.OpenSpace { group_id: PUB_GID_A })
+    assert !t6.sync_current(true, PUB_GID_A, true, .Docs, ch)
+    assert !t6.request_open(PUB_GID_A, .Docs, ch)
+    assert ch.try_recv().is_err()
+}
+
+test "PublicSpaceSyncTracker never silently drops CloseSpace when command channel is full" {
+    let ch = std.sync.Channel.new<PublicStoreCmd>(2)
+    defer std.sync.Channel.release(move ch)
+
+    let tracker = PublicSpaceSyncTracker.new()
+    assert ch.try_send(.OpenSpace { group_id: PUB_GID_A }).is_ok()
+    assert ch.try_send(.OpenSpace { group_id: PUB_GID_B }).is_ok()
+
+    // Channel is full (2/2): request_close MUST queue in pending_closes instead of dropping
+    tracker.request_close(PUB_GID_A, ch)
+    assert tracker.pending_closes.len() == 1u64
+    assert tracker.pending_closes[0] == PUB_GID_A
+
+    // Calling sync_current or request_open for PUB_GID_B while close is pending MUST NOT bypass it
+    assert !tracker.sync_current(true, PUB_GID_B, true, .Docs, ch)
+    assert !tracker.request_open(PUB_GID_B, .Docs, ch)
+    assert tracker.pending_closes.len() == 1u64
+    assert tracker.pending_closes[0] == PUB_GID_A
+
+    // Drain one slot from channel and flush -> delivers CloseSpace and empties pending_closes
+    assert ch.try_recv() == .Ok(.OpenSpace { group_id: PUB_GID_A })
+    assert tracker.flush_pending_closes(ch)
+    assert tracker.pending_closes.is_empty()
+    assert ch.try_recv() == .Ok(.OpenSpace { group_id: PUB_GID_B })
+    assert ch.try_recv() == .Ok(.CloseSpace { group_id: PUB_GID_A })
+    assert ch.try_recv().is_err()
+
+    // Also verify sync_current flushes pending_closes BEFORE sending OpenSpace when capacity returns
+    assert ch.try_send(.OpenSpace { group_id: PUB_GID_A }).is_ok()
+    assert ch.try_send(.OpenSpace { group_id: PUB_GID_A }).is_ok()
+    tracker.request_close(PUB_GID_A, ch)
+    assert tracker.pending_closes == [PUB_GID_A]
+    assert ch.try_recv().is_ok()
+    assert ch.try_recv().is_ok()
+    assert tracker.sync_current(true, PUB_GID_B, true, .Docs, ch)
+    assert tracker.pending_closes.is_empty()
+    assert ch.try_recv() == .Ok(.CloseSpace { group_id: PUB_GID_A })
+    assert ch.try_recv() == .Ok(.OpenSpace { group_id: PUB_GID_B })
+    assert ch.try_recv().is_err()
+}
+
+@timeout(ms: 30000)
+test "run_public_stores_ws_loop degraded store open emits SyncError with zero timer retries and recovers once on reconnect" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.SystemFs, http.DnsLookup, std.tasks.PoolTasks } {
+        let listen_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let _ = try std.sys.Net.set_nonblocking(listen_fd, true)
+        let port = std.sys.Net.local_port(listen_fd) ?? 0
+        assert port > 0
+        let door_raw = std.os.into_raw(move listen_fd)
+
+        let init_state = make_initial_public_daemon_state()
+        init_state.open_store_fail_replies.push((
+            PUB_GID_A,
+            BOARD_STORE_NAME,
+            500u16,
+            r#"{"ok":false,"error":"kanban store temporarily unavailable"}"#,
+        ))
+        let daemon_state = std.sync.Shared.new_mutex<FakeKvDaemonState>(move init_state)
+        defer std.sync.Shared.release_mutex(move daemon_state)
+        let server_state = std.sync.Shared.share(daemon_state)
+        defer std.sync.Shared.release_mutex(move server_state)
+
+        let cmd_ch = std.sync.Channel.new<PublicStoreCmd>(32)
+        defer std.sync.Channel.release(move cmd_ch)
+        let out_ch = std.sync.Channel.new<PublicStoreReading>(64)
+        defer std.sync.Channel.release(move out_ch)
+
+        let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: STUB_TOKEN }
+
+        let init_docs = false
+        let init_sync_err = false
+        let unexpected_init_board: u64 = 0u64
+        let idle_readings: u64 = 0u64
+        let gets_before_idle: u64 = 0u64
+        let opens_before_idle: u64 = 0u64
+        let gets_after_idle: u64 = 0u64
+        let opens_after_idle: u64 = 0u64
+        let reconn_docs: Option<Vec<x0x_tight.model.DocItem>> = .None
+        let reconn_board: Option<Vec<x0x_tight.kanban.BoardCard>> = .None
+        let reconn_sync_errors: u64 = 0u64
+
+        let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.ClientFetch(cfg) } {
+            scope {
+                let srv = fork { serve_kv_daemon(door_raw, server_state) }
+                let worker = fork { run_public_stores_ws_loop(.Some(ep.clone()), "", cmd_ch, out_ch, false) }
+
+                let _ = cmd_ch.try_send(.OpenSpace { group_id: PUB_GID_A })
+
+                // Wait for initial DocsLoaded + SyncError (kanban failed HTTP 500).
+                let d1 = std.sys.Clock.now() + 10_000_000_000u64
+                while std.sys.Clock.now() < d1 && !(init_docs && init_sync_err) {
+                    while out_ch.try_recv() is .Ok(r) {
+                        match r {
+                            .DocsLoaded { .. } => init_docs = true
+                            .BoardLoaded { .. } => unexpected_init_board += 1u64
+                            .SyncError { group_id, .. } => {
+                                assert group_id == PUB_GID_A
+                                init_sync_err = true
+                            }
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                }
+                assert init_docs && init_sync_err
+
+                let (g0, o0) = std.sync.Shared.with_mutex(daemon_state, { st =>
+                    (get_counter(st.group_get_counts.clone(), PUB_GID_A), st.open_store_calls.len())
+                })
+                gets_before_idle = g0
+                opens_before_idle = o0
+
+                // Wait 400ms idle (> 200ms WS slice) and verify ZERO timer retries.
+                let idle_end = std.sys.Clock.now() + 400_000_000u64
+                while std.sys.Clock.now() < idle_end {
+                    while out_ch.try_recv() is .Ok(_) { idle_readings += 1u64 }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+
+                let (g1, o1) = std.sync.Shared.with_mutex(daemon_state, { st =>
+                    (get_counter(st.group_get_counts.clone(), PUB_GID_A), st.open_store_calls.len())
+                })
+                gets_after_idle = g1
+                opens_after_idle = o1
+
+                // Fix kanban store open reply and close active WS to trigger ONE reconnect.
+                std.sync.Shared.with_mutex(daemon_state, { mut st =>
+                    st.open_store_fail_replies.clear()
+                    st.close_active_ws = true
+                })
+
+                let d2 = std.sys.Clock.now() + 12_000_000_000u64
+                while std.sys.Clock.now() < d2 && (reconn_docs.is_none() || reconn_board.is_none()) {
+                    while out_ch.try_recv() is .Ok(r) {
+                        match move r {
+                            .DocsLoaded { docs, .. } => reconn_docs = .Some(move docs)
+                            .BoardLoaded { cards, .. } => reconn_board = .Some(move cards)
+                            .SyncError { .. } => reconn_sync_errors += 1u64
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+
+                let settle = std.sys.Clock.now() + 250_000_000u64
+                while std.sys.Clock.now() < settle {
+                    while out_ch.try_recv() is .Ok(r) {
+                        match r {
+                            .SyncError { .. } => reconn_sync_errors += 1u64
+                            _ => {}
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+
+                std.tasks.Task.cancel(move worker)
+                std.sync.Shared.with_mutex(daemon_state, { mut st => st.stop = true })
+                srv.join()
+            }
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+        assert unexpected_init_board == 0u64
+        assert idle_readings == 0u64
+        assert gets_before_idle == 1u64
+        assert opens_before_idle == 2u64
+        assert gets_after_idle == gets_before_idle
+        assert opens_after_idle == opens_before_idle
+        assert reconn_sync_errors == 0u64
+
+        match reconn_docs {
+            .Some(docs) => assert docs.len() == 2u64
+            .None => assert false
+        }
+        match reconn_board {
+            .Some(cards) => {
+                assert cards.len() == 1u64
+                assert cards[0].id == "c1"
+            }
+            .None => assert false
+        }
+
+        let (ws_cnt, open_calls_final, docs_keys, board_keys) = std.sync.Shared.with_mutex(daemon_state, { st =>
+            (
+                st.ws_count,
+                st.open_store_calls.len(),
+                get_counter(st.keys_get_counts.clone(), DOCS_TOPIC_A),
+                get_counter(st.keys_get_counts.clone(), BOARD_TOPIC_A),
+            )
+        })
+        assert ws_cnt == 2u64
+        assert open_calls_final == 3u64
+        assert docs_keys == 2u64
+        assert board_keys == 1u64
+    }
+}
+
+@timeout(ms: 30000)
+test "run_public_stores_ws_loop RefreshSpace performs targeted re-reads and fails closed if Space policy flips" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.SystemFs, http.DnsLookup, std.tasks.PoolTasks } {
+        let listen_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let _ = try std.sys.Net.set_nonblocking(listen_fd, true)
+        let port = std.sys.Net.local_port(listen_fd) ?? 0
+        assert port > 0
+        let door_raw = std.os.into_raw(move listen_fd)
+
+        let daemon_state = std.sync.Shared.new_mutex<FakeKvDaemonState>(make_initial_public_daemon_state())
+        defer std.sync.Shared.release_mutex(move daemon_state)
+        let server_state = std.sync.Shared.share(daemon_state)
+        defer std.sync.Shared.release_mutex(move server_state)
+
+        let cmd_ch = std.sync.Channel.new<PublicStoreCmd>(32)
+        defer std.sync.Channel.release(move cmd_ch)
+        let out_ch = std.sync.Channel.new<PublicStoreReading>(64)
+        defer std.sync.Channel.release(move out_ch)
+
+        let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: STUB_TOKEN }
+
+        let init_docs = false
+        let init_board = false
+        let refreshed_docs: Option<Vec<x0x_tight.model.DocItem>> = .None
+        let refreshed_board: Option<Vec<x0x_tight.kanban.BoardCard>> = .None
+        let unexpected_during_docs_refresh: u64 = 0u64
+        let unexpected_during_board_refresh: u64 = 0u64
+        let readings_after_flip: u64 = 0u64
+
+        let gets_after_docs_refresh: u64 = 0u64
+        let opens_after_docs_refresh: u64 = 0u64
+        let docs_keys_after_docs_refresh: u64 = 0u64
+        let board_keys_after_docs_refresh: u64 = 0u64
+
+        let gets_after_board_refresh: u64 = 0u64
+        let opens_after_board_refresh: u64 = 0u64
+        let docs_keys_after_board_refresh: u64 = 0u64
+        let board_keys_after_board_refresh: u64 = 0u64
+
+        let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.ClientFetch(cfg) } {
+            scope {
+                let srv = fork { serve_kv_daemon(door_raw, server_state) }
+                let worker = fork { run_public_stores_ws_loop(.Some(ep.clone()), "", cmd_ch, out_ch, false) }
+
+                let _ = cmd_ch.try_send(.OpenSpace { group_id: PUB_GID_A })
+
+                let d1 = std.sys.Clock.now() + 10_000_000_000u64
+                while std.sys.Clock.now() < d1 && !(init_docs && init_board) {
+                    while out_ch.try_recv() is .Ok(r) {
+                        match r {
+                            .DocsLoaded { .. } => init_docs = true
+                            .BoardLoaded { .. } => init_board = true
+                            .SyncError { .. } => assert false
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                }
+                assert init_docs && init_board
+
+                // Update doc-1 WITHOUT pushing any WS kv:changed frame, then send RefreshSpace(.Docs).
+                std.sync.Shared.with_mutex(daemon_state, { mut st =>
+                    upsert_fake_entry(
+                        mut st.entries,
+                        DOCS_TOPIC_A,
+                        "doc-1",
+                        make_doc_json("doc-1", "Refreshed Doc", "Targeted refresh body", 5000u64),
+                        true,
+                        WRITER_B,
+                        5000u64,
+                    )
+                })
+                let _ = cmd_ch.try_send(.RefreshSpace { group_id: PUB_GID_A, target: .Docs })
+
+                let d2 = std.sys.Clock.now() + 10_000_000_000u64
+                while std.sys.Clock.now() < d2 && refreshed_docs.is_none() {
+                    while out_ch.try_recv() is .Ok(r) {
+                        match move r {
+                            .DocsLoaded { docs, .. } => refreshed_docs = .Some(move docs)
+                            .BoardLoaded { .. } | .SyncError { .. } => unexpected_during_docs_refresh += 1u64
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                }
+                let settle1 = std.sys.Clock.now() + 200_000_000u64
+                while std.sys.Clock.now() < settle1 {
+                    while out_ch.try_recv() is .Ok(_) { unexpected_during_docs_refresh += 1u64 }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                let (gd, od, dkd, bkd) = std.sync.Shared.with_mutex(daemon_state, { st =>
+                    (
+                        get_counter(st.group_get_counts.clone(), PUB_GID_A),
+                        st.open_store_calls.len(),
+                        get_counter(st.keys_get_counts.clone(), DOCS_TOPIC_A),
+                        get_counter(st.keys_get_counts.clone(), BOARD_TOPIC_A),
+                    )
+                })
+                gets_after_docs_refresh = gd
+                opens_after_docs_refresh = od
+                docs_keys_after_docs_refresh = dkd
+                board_keys_after_docs_refresh = bkd
+
+                // Update card-c1 WITHOUT pushing kv:changed, then send RefreshSpace(.Board).
+                std.sync.Shared.with_mutex(daemon_state, { mut st =>
+                    upsert_fake_entry(
+                        mut st.entries,
+                        BOARD_TOPIC_A,
+                        "card-c1",
+                        make_card_json("c1", "Refreshed Card", "done", 4u64, 5100u64, false),
+                        true,
+                        WRITER_B,
+                        5100u64,
+                    )
+                })
+                let _ = cmd_ch.try_send(.RefreshSpace { group_id: PUB_GID_A, target: .Board })
+
+                let d3 = std.sys.Clock.now() + 10_000_000_000u64
+                while std.sys.Clock.now() < d3 && refreshed_board.is_none() {
+                    while out_ch.try_recv() is .Ok(r) {
+                        match move r {
+                            .BoardLoaded { cards, .. } => refreshed_board = .Some(move cards)
+                            .DocsLoaded { .. } | .SyncError { .. } => unexpected_during_board_refresh += 1u64
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                }
+                let settle2 = std.sys.Clock.now() + 200_000_000u64
+                while std.sys.Clock.now() < settle2 {
+                    while out_ch.try_recv() is .Ok(_) { unexpected_during_board_refresh += 1u64 }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                let (gb, ob, dkb, bkb) = std.sync.Shared.with_mutex(daemon_state, { st =>
+                    (
+                        get_counter(st.group_get_counts.clone(), PUB_GID_A),
+                        st.open_store_calls.len(),
+                        get_counter(st.keys_get_counts.clone(), DOCS_TOPIC_A),
+                        get_counter(st.keys_get_counts.clone(), BOARD_TOPIC_A),
+                    )
+                })
+                gets_after_board_refresh = gb
+                opens_after_board_refresh = ob
+                docs_keys_after_board_refresh = dkb
+                board_keys_after_board_refresh = bkb
+
+                // Flip PUB_GID_A to mls_encrypted and send RefreshSpace(.Docs) -> fail closed & remove from open_stores.
+                std.sync.Shared.with_mutex(daemon_state, { mut st =>
+                    set_fake_group_reply(
+                        mut st.group_replies,
+                        PUB_GID_A,
+                        200u16,
+                        group_info_json(PUB_GID_A, .Some("mls_encrypted")),
+                    )
+                })
+                let _ = cmd_ch.try_send(.RefreshSpace { group_id: PUB_GID_A, target: .Docs })
+
+                let d4 = std.sys.Clock.now() + 10_000_000_000u64
+                while std.sys.Clock.now() < d4 {
+                    let checked = std.sync.Shared.with_mutex(daemon_state, { st =>
+                        get_counter(st.group_get_counts.clone(), PUB_GID_A) >= 4u64
+                    })
+                    while out_ch.try_recv() is .Ok(_) { readings_after_flip += 1u64 }
+                    if checked { break }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                }
+
+                // Subsequent kv:changed on DOCS_TOPIC_A MUST be ignored (removed from open_stores).
+                std.sync.Shared.with_mutex(daemon_state, { mut st =>
+                    st.pending_ws_frames.push(
+                        "{\"type\":\"kv:changed\",\"data\":{\"store_id\":\"$DOCS_TOPIC_A\",\"origins\":[\"remote\"]}}",
+                    )
+                })
+                let settle3 = std.sys.Clock.now() + 300_000_000u64
+                while std.sys.Clock.now() < settle3 {
+                    while out_ch.try_recv() is .Ok(_) { readings_after_flip += 1u64 }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+
+                std.tasks.Task.cancel(move worker)
+                std.sync.Shared.with_mutex(daemon_state, { mut st => st.stop = true })
+                srv.join()
+            }
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+        assert unexpected_during_docs_refresh == 0u64
+        assert gets_after_docs_refresh == 2u64
+        assert opens_after_docs_refresh == 2u64
+        assert docs_keys_after_docs_refresh == 2u64
+        assert board_keys_after_docs_refresh == 1u64
+        match refreshed_docs {
+            .Some(docs) => {
+                assert docs.len() == 2u64
+                assert docs[0].id == "doc-1"
+                assert docs[0].title == "Refreshed Doc"
+                assert docs[0].body == "Targeted refresh body"
+            }
+            .None => assert false
+        }
+
+        assert unexpected_during_board_refresh == 0u64
+        assert gets_after_board_refresh == 3u64
+        assert opens_after_board_refresh == 2u64
+        assert docs_keys_after_board_refresh == 2u64
+        assert board_keys_after_board_refresh == 2u64
+        match refreshed_board {
+            .Some(cards) => {
+                assert cards.len() == 1u64
+                assert cards[0].id == "c1"
+                assert cards[0].title == "Refreshed Card"
+                assert cards[0].col == "done"
+            }
+            .None => assert false
+        }
+
+        let (gets_final, docs_keys_final, board_keys_final) = std.sync.Shared.with_mutex(daemon_state, { st =>
+            (
+                get_counter(st.group_get_counts.clone(), PUB_GID_A),
+                get_counter(st.keys_get_counts.clone(), DOCS_TOPIC_A),
+                get_counter(st.keys_get_counts.clone(), BOARD_TOPIC_A),
+            )
+        })
+        assert gets_final == 4u64
+        assert docs_keys_final == 2u64
+        assert board_keys_final == 2u64
+        assert readings_after_flip == 0u64
     }
 }
 
@@ -1720,6 +2682,61 @@ test "apply_public_docs_snapshot and apply_public_board_snapshot fail closed on 
     assert s.ws.select_room_by_id(UNKNOWN_GID)
     s.ws.apply_public_docs_snapshot(UNKNOWN_GID, "x0x/group/unk/kv/tight-docs", [injected_doc])
     s.ws.apply_public_board_snapshot(UNKNOWN_GID, "x0x/group/unk/kv/tight-kanban", [injected_card])
+    assert s.ws.docs.is_empty()
+    assert s.ws.docs_store_topic == ""
+    assert s.ws.board.cards.is_empty()
+    assert s.ws.board.store_id == ""
+}
+
+test "apply_public_docs_snapshot preserves selected doc identity when doc index shifts" {
+    let s = setup_mixed_spaces_state()
+    assert s.ws.select_room_by_id(PUB_GID_A)
+
+    let doc1 = x0x_tight.model.DocItem {
+        id: "doc-1", title: "Doc One", body: "b1", writer_label: "abcdef01", writer_verified: true, updated_ms: 3000u64
+    }
+    let doc2 = x0x_tight.model.DocItem {
+        id: "doc-2", title: "Doc Two", body: "b2", writer_label: "abcdef01", writer_verified: true, updated_ms: 2000u64
+    }
+    let doc3 = x0x_tight.model.DocItem {
+        id: "doc-3", title: "Doc Three", body: "b3", writer_label: "abcdef01", writer_verified: true, updated_ms: 1000u64
+    }
+
+    s.ws.apply_public_docs_snapshot(PUB_GID_A, DOCS_TOPIC_A, [doc1.clone(), doc2.clone(), doc3.clone()])
+    // Select doc-2 at index 1
+    s.ws.selected_doc = 1u64
+    s.ws.selected_doc_id = "doc-2"
+
+    // New snapshot reorders to [doc-3, doc-1, doc-2] so doc-2 moves to index 2
+    s.ws.apply_public_docs_snapshot(PUB_GID_A, DOCS_TOPIC_A, [doc3, doc1, doc2])
+    assert s.ws.selected_doc == 2u64
+    assert s.ws.selected_doc_id == "doc-2"
+    assert s.ws.doc_draft_title == "Doc Two"
+    assert s.ws.doc_draft_body == "b2"
+}
+
+test "apply_public_docs_snapshot and apply_public_board_snapshot fail closed when PublicSpace confidentiality is Unknown" {
+    let s = setup_mixed_spaces_state()
+    assert s.ws.select_room_by_id(PUB_GID_A)
+
+    // Clear cached group_confidentiality (simulating eviction/divergence) while room.kind stays .PublicSpace
+    s.ws.group_confidentiality = []
+    match s.ws.current_room() {
+        .Some(cur) => assert cur.kind == .PublicSpace
+        .None => assert false
+    }
+    assert s.ws.lookup_group_confidentiality(PUB_GID_A) == .Unknown
+
+    let doc_a = x0x_tight.model.DocItem {
+        id: "doc-blocked", title: "Blocked", body: "must not apply", writer_label: "abcdef01", writer_verified: true, updated_ms: 1000u64
+    }
+    let card_a = x0x_tight.kanban.BoardCard {
+        id: "card-blocked", title: "Blocked", col: "todo", rev: 1u64, updated_at_ms: 1000u64, writer_label: "abcdef01", writer_verified: true
+    }
+
+    s.ws.apply_public_docs_snapshot(PUB_GID_A, DOCS_TOPIC_A, [doc_a])
+    s.ws.apply_public_board_snapshot(PUB_GID_A, BOARD_TOPIC_A, [card_a])
+
     assert s.ws.docs.is_empty()
     assert s.ws.docs_store_topic == ""
     assert s.ws.board.cards.is_empty()

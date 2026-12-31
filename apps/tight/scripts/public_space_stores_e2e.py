@@ -7,10 +7,11 @@ Kanban Board (`tight-kanban`) flow against real `x0xd` daemons on loopback:
   with temp HOME/XDG/X0X_HOME dirs, per-node configs, and `--no-hard-coded-bootstrap`.
 - Explicitly refuses to touch port 12700 (the user's live owner daemon).
 - Connects Bob to Alice over loopback P2P, verifies `signed_public` policy on both nodes,
-  connects Bob's RFC 6455 `/ws` watcher FIRST (with `Authorization: Bearer` header, never
-  `?token=`), opens `tight-docs` and `tight-kanban` with `group_signed` policy & idempotency,
+  connects Bob's and Alice's RFC 6455 `/ws` watchers FIRST (with `Authorization: Bearer` header,
+  never `?token=`), opens `tight-docs` and `tight-kanban` with `group_signed` policy & idempotency,
   verifies Doc + Card create push sync (`kv:changed`), `writer.verified == True` and
-  `writer.agent == alice_agent_id`, and verifies delete propagation.
+  `writer.agent == alice_agent_id`, verifies delete propagation, and observes whether Alice's
+  `/ws` receives local `kv:changed` events with `"local"` in `origins`.
 - Uses Python 3 stdlib ONLY (zero third-party dependencies).
 - Intended to run on studio1 (multi-node E2E). Cleans up groups, WS, daemons, and temp dirs
   in a `finally` block.
@@ -44,6 +45,7 @@ FORBIDDEN_PORTS = {12700}
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WS_MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
 WS_TIMEOUT_S = 15.0
+LOCAL_WS_TIMEOUT_S = 5.0
 SYNC_SETTLE_S = 10.0
 
 
@@ -199,7 +201,13 @@ class WsWatcher:
     condition-variable queue for zero-poll waiting.
     """
 
-    def __init__(self, port: int, token: str, path: str = "/ws") -> None:
+    def __init__(
+        self,
+        port: int,
+        token: str,
+        path: str = "/ws",
+        name: str = "ws-watcher",
+    ) -> None:
         if port in FORBIDDEN_PORTS:
             raise RuntimeError(f"Refusing to open WebSocket to forbidden port {port}")
         if not token:
@@ -207,6 +215,7 @@ class WsWatcher:
         self._port = port
         self._token = token
         self._path = path
+        self.name = name
         self._sock: socket.socket | None = None
         self._buf = bytearray()
         self._send_lock = threading.Lock()
@@ -281,7 +290,7 @@ class WsWatcher:
         sock.settimeout(0.5)
         self._sock = sock
         self._buf = bytearray(leftover)
-        self._thread = threading.Thread(target=self._reader_loop, name="bob-ws-watcher", daemon=True)
+        self._thread = threading.Thread(target=self._reader_loop, name=self.name, daemon=True)
         self._thread.start()
 
         # Briefly wait for optional initial `connected` frame from x0xd.
@@ -495,13 +504,59 @@ class WsWatcher:
             self._thread.join(timeout=2.0)
 
 
+def extract_kv_origins(frame: dict[str, Any] | None) -> tuple[list[str] | None, bool]:
+    """Extracts `origins` from a `kv:changed` frame and reports whether `"local"` is included."""
+    if not isinstance(frame, dict):
+        return None, False
+    raw_origins: Any = None
+    data = frame.get("data")
+    if isinstance(data, dict) and data.get("origins") is not None:
+        raw_origins = data.get("origins")
+    elif frame.get("origins") is not None:
+        raw_origins = frame.get("origins")
+    if isinstance(raw_origins, list):
+        origins = [str(o) for o in raw_origins]
+        return origins, ("local" in origins)
+    if isinstance(raw_origins, str):
+        return [raw_origins], (raw_origins == "local")
+    return None, False
+
+
+def wait_and_record_alice_local_kv(
+    alice_ws: WsWatcher,
+    observations: list[dict[str, Any]],
+    label: str,
+    store_ids: set[str],
+    since: int,
+    timeout: float = LOCAL_WS_TIMEOUT_S,
+) -> tuple[dict[str, Any], str]:
+    """Waits briefly for Alice's `/ws` `kv:changed`, records it without failing, and formats detail."""
+    arrived, kind, frame = alice_ws.wait_for_kv_changed(store_ids, since=since, timeout=timeout)
+    received_kv = arrived and kind == "kv:changed"
+    origins, has_local = extract_kv_origins(frame) if received_kv else (None, False)
+    record: dict[str, Any] = {
+        "label": label,
+        "arrived": arrived,
+        "kind": kind,
+        "received_kv_changed": received_kv,
+        "origins": origins,
+        "has_local": has_local,
+    }
+    observations.append(record)
+    if received_kv:
+        detail = f"alice_ws=kv:changed(origins={origins!r}, has_local={has_local})"
+    else:
+        detail = f"alice_ws={kind}(has_local=False)"
+    return record, detail
+
+
 def format_ws_outcome(arrived: bool, kind: str, frame: dict[str, Any] | None) -> str:
     if not arrived:
         return f"ws={kind}"
     if kind == "kv:changed" and isinstance(frame, dict):
         data = frame.get("data") if isinstance(frame.get("data"), dict) else {}
         sid = data.get("store_id") or frame.get("store_id") or "?"
-        origins = data.get("origins")
+        origins, _ = extract_kv_origins(frame)
         short_sid = sid if len(str(sid)) <= 28 else f"{str(sid)[:25]}..."
         return f"ws=kv:changed(store_id={short_sid}, origins={origins})"
     return f"ws={kind}"
@@ -589,6 +644,8 @@ def main() -> int:
     log_files: list[Any] = []
     created_groups: list[tuple[int, str, str]] = []
     results: list[tuple[str, str, str]] = []
+    alice_local_observations: list[dict[str, Any]] = []
+    alice_ws: WsWatcher | None = None
     bob_ws: WsWatcher | None = None
 
     def spawn_daemon(name: str, home: Path, cfg_path: Path) -> subprocess.Popen[bytes]:
@@ -764,16 +821,26 @@ def main() -> int:
 
         run_step(results, "space.create_public_and_verify_policy", test_public_space_and_policy)
 
-        # 3. Start watching Bob's /ws FIRST (before opening stores, matching Tight's WS-first design)
+        # 3. Start watching Bob's and Alice's /ws FIRST (before opening stores, matching Tight's WS-first design)
         def test_bob_ws_connect_first() -> str:
             nonlocal bob_ws
-            bob_ws = WsWatcher(BOB_PORT, b_tok, path="/ws")
+            bob_ws = WsWatcher(BOB_PORT, b_tok, path="/ws", name="bob-ws-watcher")
             conn = bob_ws.connect(timeout=10.0)
             assert not bob_ws.closed, f"Bob /ws closed immediately: {bob_ws.error}"
             sess = conn.get("session_id") if isinstance(conn, dict) else None
             return f"connected via Authorization: Bearer (session_id={sess!r})"
 
         run_step(results, "ws.bob_connect_before_stores", test_bob_ws_connect_first)
+
+        def test_alice_ws_connect_first() -> str:
+            nonlocal alice_ws
+            alice_ws = WsWatcher(ALICE_PORT, a_tok, path="/ws", name="alice-ws-watcher")
+            conn = alice_ws.connect(timeout=10.0)
+            assert not alice_ws.closed, f"Alice /ws closed immediately: {alice_ws.error}"
+            sess = conn.get("session_id") if isinstance(conn, dict) else None
+            return f"connected via Authorization: Bearer (session_id={sess!r})"
+
+        run_step(results, "ws.alice_connect_before_stores", test_alice_ws_connect_first)
 
         # 4. Bob opens tight-docs & tight-kanban, asserts policy == group_signed and HTTP 200 idempotency
         bob_docs_topic = ""
@@ -833,10 +900,12 @@ def main() -> int:
 
         # 5. Alice opens tight-docs & tight-kanban and asserts derived store IDs match Bob's
         alice_docs_topic = ""
+        alice_docs_store_id = ""
         alice_board_topic = ""
+        alice_board_store_id = ""
 
         def test_alice_open_stores_match() -> str:
-            nonlocal alice_docs_topic, alice_board_topic
+            nonlocal alice_docs_topic, alice_docs_store_id, alice_board_topic, alice_board_store_id
             assert pub_gid and bob_docs_topic and bob_board_topic
 
             ca_d, ad = http_req(
@@ -844,6 +913,7 @@ def main() -> int:
             )
             assert ca_d in (200, 201) and isinstance(ad, dict), (ca_d, ad)
             alice_docs_topic = str(ad.get("id") or ad.get("topic") or "")
+            alice_docs_store_id = str(ad.get("store_id") or "")
             assert ad.get("policy") == "group_signed", ad
             assert alice_docs_topic == bob_docs_topic, (
                 f"tight-docs store id mismatch: alice={alice_docs_topic!r} bob={bob_docs_topic!r}"
@@ -854,6 +924,7 @@ def main() -> int:
             )
             assert ca_b in (200, 201) and isinstance(ab, dict), (ca_b, ab)
             alice_board_topic = str(ab.get("id") or ab.get("topic") or "")
+            alice_board_store_id = str(ab.get("store_id") or "")
             assert ab.get("policy") == "group_signed", ab
             assert alice_board_topic == bob_board_topic, (
                 f"tight-kanban store id mismatch: alice={alice_board_topic!r} bob={bob_board_topic!r}"
@@ -863,8 +934,12 @@ def main() -> int:
 
         run_step(results, "stores.alice_open_and_match_ids", test_alice_open_stores_match)
 
-        docs_ws_ids = {s for s in (bob_docs_topic, bob_docs_store_id) if s}
-        board_ws_ids = {s for s in (bob_board_topic, bob_board_store_id) if s}
+        docs_ws_ids = {
+            s for s in (bob_docs_topic, bob_docs_store_id, alice_docs_topic, alice_docs_store_id) if s
+        }
+        board_ws_ids = {
+            s for s in (bob_board_topic, bob_board_store_id, alice_board_topic, alice_board_store_id) if s
+        }
         enc_docs = urllib.parse.quote(bob_docs_topic, safe="")
         enc_board = urllib.parse.quote(bob_board_topic, safe="")
 
@@ -874,8 +949,9 @@ def main() -> int:
 
         # 6. Doc create & push sync
         def test_doc_create_push_sync() -> str:
-            assert bob_ws is not None and bob_docs_topic
+            assert bob_ws is not None and alice_ws is not None and bob_docs_topic
             ws_mark = bob_ws.mark()
+            alice_mark = alice_ws.mark()
             now_ms = int(time.time() * 1000)
             doc_obj = {
                 "id": doc_key,
@@ -897,6 +973,14 @@ def main() -> int:
                 docs_ws_ids, since=ws_mark, timeout=WS_TIMEOUT_S
             )
             ws_note = format_ws_outcome(ws_ok, ws_kind, ws_frame)
+            _, alice_note = wait_and_record_alice_local_kv(
+                alice_ws,
+                alice_local_observations,
+                "doc_put",
+                docs_ws_ids,
+                since=alice_mark,
+                timeout=LOCAL_WS_TIMEOUT_S,
+            )
 
             # Read keys on Bob (handling `keys` as list of objects `{"key": ...}`).
             keys: list[str] = []
@@ -930,14 +1014,18 @@ def main() -> int:
                 f"expected writer.agent == {a_id}, got {writer.get('agent')!r}"
             )
 
-            return f"{ws_note}; key={doc_key} title/body matched; writer.verified=True agent={a_id[:8]}"
+            return (
+                f"{ws_note}; {alice_note}; key={doc_key} title/body matched; "
+                f"writer.verified=True agent={a_id[:8]}"
+            )
 
         run_step(results, "docs.create_push_sync_and_writer_verify", test_doc_create_push_sync)
 
         # 7. Card create & push sync
         def test_card_create_push_sync() -> str:
-            assert bob_ws is not None and bob_board_topic
+            assert bob_ws is not None and alice_ws is not None and bob_board_topic
             ws_mark = bob_ws.mark()
+            alice_mark = alice_ws.mark()
             now_ms = int(time.time() * 1000)
             card_obj = {
                 "id": card_id,
@@ -964,6 +1052,14 @@ def main() -> int:
                 board_ws_ids, since=ws_mark, timeout=WS_TIMEOUT_S
             )
             ws_note = format_ws_outcome(ws_ok, ws_kind, ws_frame)
+            _, alice_note = wait_and_record_alice_local_kv(
+                alice_ws,
+                alice_local_observations,
+                "card_put",
+                board_ws_ids,
+                since=alice_mark,
+                timeout=LOCAL_WS_TIMEOUT_S,
+            )
 
             keys: list[str] = []
             settle_deadline = time.monotonic() + SYNC_SETTLE_S
@@ -1000,7 +1096,7 @@ def main() -> int:
             )
 
             return (
-                f"{ws_note}; key={card_key} title/col=backlog matched; "
+                f"{ws_note}; {alice_note}; key={card_key} title/col=backlog matched; "
                 f"writer.verified=True agent={a_id[:8]}"
             )
 
@@ -1008,8 +1104,9 @@ def main() -> int:
 
         # 8. Delete propagation (doc + card)
         def test_delete_propagation() -> str:
-            assert bob_ws is not None and bob_docs_topic and bob_board_topic
+            assert bob_ws is not None and alice_ws is not None and bob_docs_topic and bob_board_topic
             ws_mark = bob_ws.mark()
+            alice_mark = alice_ws.mark()
 
             c_dd, r_dd = http_req(
                 ALICE_PORT,
@@ -1037,6 +1134,24 @@ def main() -> int:
             d_note = format_ws_outcome(d_ok, d_kind, d_frame)
             b_note = format_ws_outcome(b_ok, b_kind, b_frame)
 
+            alice_deadline = time.monotonic() + LOCAL_WS_TIMEOUT_S
+            _, alice_d_note = wait_and_record_alice_local_kv(
+                alice_ws,
+                alice_local_observations,
+                "doc_delete",
+                docs_ws_ids,
+                since=alice_mark,
+                timeout=max(0.5, alice_deadline - time.monotonic()),
+            )
+            _, alice_b_note = wait_and_record_alice_local_kv(
+                alice_ws,
+                alice_local_observations,
+                "card_delete",
+                board_ws_ids,
+                since=alice_mark,
+                timeout=max(0.5, alice_deadline - time.monotonic()),
+            )
+
             docs_keys: list[str] = [doc_key]
             board_keys: list[str] = [card_key]
             settle_deadline = time.monotonic() + SYNC_SETTLE_S
@@ -1058,7 +1173,10 @@ def main() -> int:
                 f"deleted {card_key!r} still present in Bob's tight-kanban keys={board_keys} ({b_note})"
             )
 
-            return f"docs({d_note}) gone; board({b_note}) gone"
+            return (
+                f"docs({d_note}; {alice_d_note}) gone; "
+                f"board({b_note}; {alice_b_note}) gone"
+            )
 
         run_step(results, "stores.delete_propagation", test_delete_propagation)
 
@@ -1075,9 +1193,15 @@ def main() -> int:
         run_step(results, "space.withdraw_cleanup", test_withdraw_spaces)
 
     finally:
+        if alice_ws is not None:
+            print(
+                f"Alice WS watcher stats ({alice_ws.name}): kv:changed={alice_ws.kv_changed_count}, "
+                f"resync/lagged={alice_ws.resync_count}, pings_ponged={alice_ws.ping_count}"
+            )
+            alice_ws.close()
         if bob_ws is not None:
             print(
-                f"WS watcher stats: kv:changed={bob_ws.kv_changed_count}, "
+                f"Bob WS watcher stats ({bob_ws.name}): kv:changed={bob_ws.kv_changed_count}, "
                 f"resync/lagged={bob_ws.resync_count}, pings_ponged={bob_ws.ping_count}"
             )
             bob_ws.close()
@@ -1103,6 +1227,24 @@ def main() -> int:
             except Exception:
                 pass
         shutil.rmtree(root, ignore_errors=True)
+
+    if alice_local_observations:
+        obs_parts = [
+            (
+                f"{o['label']}=kv:changed(origins={o['origins']!r}, has_local={o['has_local']})"
+                if o["received_kv_changed"]
+                else f"{o['label']}={o['kind']}(has_local=False)"
+            )
+            for o in alice_local_observations
+        ]
+        received_cnt = sum(1 for o in alice_local_observations if o["received_kv_changed"])
+        local_cnt = sum(1 for o in alice_local_observations if o["has_local"])
+        print(
+            f"Alice local kv:changed summary: received={received_cnt}/{len(alice_local_observations)}, "
+            f"has_local={local_cnt}/{len(alice_local_observations)} | " + "; ".join(obs_parts)
+        )
+    else:
+        print("Alice local kv:changed summary: no observations recorded")
 
     failed = [r for r in results if r[1] == "FAIL"]
     print(f"\nSummary: {len(results) - len(failed)} passed, {len(failed)} failed")

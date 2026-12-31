@@ -79,7 +79,8 @@ pub fn encode_stored_doc(
 
 /// Decodes a doc record from a `tight-docs` KV entry, enforcing size caps, sanitizing
 /// untrusted text, tolerating legacy plain-text or `content`/`updated_at_ms` payloads,
-/// and attaching strictly daemon-verified writer provenance.
+/// using the store key as authoritative `id`, and attaching strictly daemon-verified
+/// writer provenance.
 pub fn decode_stored_doc(
     key: str,
     raw: str,
@@ -90,6 +91,8 @@ pub fn decode_stored_doc(
     if raw.len() > MAX_DOC_BYTES {
         return .None
     }
+    let key_id = x0x_tight.model.clean_line_to(key.clone(), 128u64)
+    if key_id.is_empty() { return .None }
     let verified = writer_verified && x0x_base.dm.is_64_lower_hex(writer_agent.clone())
     let writer_label = if verified {
         x0x_base.text.short_id(writer_agent, 8u64)
@@ -98,9 +101,6 @@ pub fn decode_stored_doc(
     }
     match try std.json.decode<StoredDoc>(raw.clone()) {
         .Ok(d) => {
-            let raw_id = if !d.id.trim().is_empty() { d.id } else { key }
-            let id = x0x_tight.model.clean_line_to(raw_id, 128u64)
-            if id.is_empty() { return .None }
             let title_clean0 = x0x_tight.model.clean_line_to(d.title, MAX_DOC_TITLE_CHARS)
             let title_clean = if title_clean0.is_empty() { "Untitled" } else { title_clean0 }
             let raw_body = if !d.body.is_empty() { d.body } else { d.content ?? "" }
@@ -114,7 +114,7 @@ pub fn decode_stored_doc(
                 store_updated_ms
             }
             .Some(x0x_tight.model.DocItem {
-                id
+                id: key_id
                 title: title_clean
                 body: body_clean
                 writer_label
@@ -123,14 +123,12 @@ pub fn decode_stored_doc(
             })
         }
         .Err(_) => {
-            let id = x0x_tight.model.clean_line_to(key, 128u64)
-            if id.is_empty() { return .None }
             let body_clean = x0x_tight.model.clean_to(raw, MAX_DOC_BODY_CHARS)
             if body_clean.trim().is_empty() { return .None }
-            let title_clean0 = x0x_tight.model.clean_line_to(id.clone(), MAX_DOC_TITLE_CHARS)
+            let title_clean0 = x0x_tight.model.clean_line_to(key_id.clone(), MAX_DOC_TITLE_CHARS)
             let title_clean = if title_clean0.is_empty() { "Untitled" } else { title_clean0 }
             .Some(x0x_tight.model.DocItem {
-                id
+                id: key_id
                 title: title_clean
                 body: body_clean
                 writer_label
@@ -142,8 +140,9 @@ pub fn decode_stored_doc(
 }
 
 /// Decodes a card record from a `tight-kanban` KV entry, hiding deleted tombstones,
-/// tolerating legacy cards missing `id`/`rev` (deriving `id` from the `card-` key suffix),
-/// and attaching strictly daemon-verified writer provenance.
+/// requiring the `card-` key prefix and using its suffix as authoritative `id`,
+/// tolerating legacy cards missing `id`/`rev`, and attaching strictly daemon-verified
+/// writer provenance.
 pub fn decode_stored_card(
     key: str,
     raw: str,
@@ -154,6 +153,12 @@ pub fn decode_stored_card(
     if raw.len() > x0x_tight.kanban.MAX_CARD_BYTES {
         return .None
     }
+    if !key.starts_with(x0x_tight.kanban.KEY_PREFIX) {
+        return .None
+    }
+    let suffix: view str = key[x0x_tight.kanban.KEY_PREFIX.len()..]
+    let key_id = x0x_tight.model.clean_line_to("$suffix", 128u64)
+    if key_id.is_empty() { return .None }
     let verified = writer_verified && x0x_base.dm.is_64_lower_hex(writer_agent.clone())
     let writer_label = if verified {
         x0x_base.text.short_id(writer_agent, 8u64)
@@ -163,6 +168,7 @@ pub fn decode_stored_card(
     if x0x_tight.kanban.decode_card(raw.clone(), verified, writer_label.clone()) is .Some(c) {
         let card = move c
         if card.deleted { return .None }
+        card.id = key_id.clone()
         if card.updated_at_ms == 0u64 && store_updated_ms > 0u64 {
             card.updated_at_ms = store_updated_ms
         }
@@ -173,21 +179,11 @@ pub fn decode_stored_card(
         .Err(_) => return .None
     }
     if leg.deleted { return .None }
-    let raw_id = if !leg.id.trim().is_empty() {
-        leg.id.clone()
-    } else if key.starts_with(x0x_tight.kanban.KEY_PREFIX) {
-        let suffix: view str = key[x0x_tight.kanban.KEY_PREFIX.len()..]
-        "$suffix"
-    } else {
-        key.clone()
-    }
-    let clean_id = x0x_tight.model.clean_line_to(raw_id, 128u64)
-    if clean_id.is_empty() { return .None }
     let clean_title = x0x_tight.model.clean_line_to(leg.title, x0x_tight.kanban.MAX_TITLE_CHARS)
     if clean_title.is_empty() { return .None }
     let ts = if leg.updated_at_ms > 0u64 { leg.updated_at_ms } else { store_updated_ms }
     .Some(x0x_tight.kanban.BoardCard {
-        id: clean_id
+        id: key_id
         title: clean_title
         body: x0x_tight.model.clean_to(leg.body, x0x_tight.kanban.MAX_BODY_CHARS)
         col: x0x_tight.kanban.col_wire_name(x0x_tight.kanban.col_from_wire(leg.col))
@@ -203,32 +199,51 @@ pub fn decode_stored_card(
 
 // ── Fail-Closed Verification & One-Shot Store Readers ───────────────────────
 
+@derive(Eq, Show)
+pub enum VerifySpaceResult {
+    SignedPublic
+    Refused(str)
+    TransientError(str)
+}
+
+/// Verifies via `GET /groups/:id` that `group_id` is explicitly `signed_public`,
+/// distinguishing permanent policy refusals from transient verification errors.
+pub fn verify_signed_public_group_detailed(
+    ep: x0x_base.daemon.Endpoint,
+    group_id: str,
+) -> VerifySpaceResult needs { http.Client } {
+    if !x0x_base.dm.is_64_lower_hex(group_id.clone()) {
+        return .Refused("invalid group_id")
+    }
+    match x0x_tight.mls.fetch_group_info(ep, group_id) {
+        .Ok(info) => {
+            if x0x_tight.mls.is_signed_public(info.clone()) {
+                .SignedPublic
+            } else if x0x_tight.mls.is_mls_encrypted(info) {
+                .Refused("Refused public store access on MLS-encrypted Space")
+            } else {
+                .Refused("Refused public store access — Space encryption policy unknown")
+            }
+        }
+        .Err(e) => .TransientError("Refused public store access — could not verify Space policy: $e")
+    }
+}
+
 /// Verifies via `GET /groups/:id` that `group_id` is explicitly `signed_public`.
 /// Refuses MLS-encrypted, unknown-policy, malformed, and unreachable Spaces fail-closed.
 pub fn verify_signed_public_group(
     ep: x0x_base.daemon.Endpoint,
     group_id: str,
 ) -> Result<(), str> needs { http.Client } {
-    if !x0x_base.dm.is_64_lower_hex(group_id.clone()) {
-        return .Err("invalid group_id")
-    }
-    match x0x_tight.mls.fetch_group_info(ep, group_id) {
-        .Ok(info) => {
-            if x0x_tight.mls.is_signed_public(info.clone()) {
-                .Ok(())
-            } else if x0x_tight.mls.is_mls_encrypted(info) {
-                .Err("Refused public store access on MLS-encrypted Space")
-            } else {
-                .Err("Refused public store access — Space encryption policy unknown")
-            }
-        }
-        .Err(e) => .Err("Refused public store access — could not verify Space policy: $e")
+    match verify_signed_public_group_detailed(ep, group_id) {
+        .SignedPublic => .Ok(())
+        .Refused(why) | .TransientError(why) => .Err(why)
     }
 }
 
 /// Reads a complete, deterministically sorted (`updated_ms` desc, `id` asc) snapshot of
-/// a `tight-docs` KV store. Skips 404s (concurrent deletes) and fails closed on any
-/// transport/server error so partial snapshots are never emitted.
+/// a `tight-docs` KV store. Skips 404s (concurrent deletes) and per-entry invalid content,
+/// and fails closed on any transport/server error so partial snapshots are never emitted.
 pub fn read_docs_snapshot(
     ep: x0x_base.daemon.Endpoint,
     store_topic: str,
@@ -248,7 +263,7 @@ pub fn read_docs_snapshot(
                     docs.push(move item)
                 }
             }
-            .NotFound => {}
+            .NotFound | .InvalidContent(_) => {}
             .Error(e) => return .Err(e)
         }
     }
@@ -262,8 +277,8 @@ pub fn read_docs_snapshot(
 }
 
 /// Reads a complete, deterministically sorted (`updated_at_ms` desc, `id` asc) snapshot of
-/// a `tight-kanban` KV store. Skips 404s and deleted tombstones, and fails closed on any
-/// transport/server error so partial snapshots are never emitted.
+/// a `tight-kanban` KV store. Skips 404s, per-entry invalid content, and deleted tombstones,
+/// and fails closed on any transport/server error so partial snapshots are never emitted.
 pub fn read_board_snapshot(
     ep: x0x_base.daemon.Endpoint,
     store_topic: str,
@@ -283,7 +298,7 @@ pub fn read_board_snapshot(
                     cards.push(move card)
                 }
             }
-            .NotFound => {}
+            .NotFound | .InvalidContent(_) => {}
             .Error(e) => return .Err(e)
         }
     }
@@ -384,15 +399,161 @@ pub fn parse_kv_ws_frame(raw: str) -> KvWsEvent {
 
 // ── Push-Driven Public Store Worker Loop ────────────────────────────────────
 
+@derive(Copy, Eq, Show)
+pub enum PublicStoreTarget {
+    Docs
+    Board
+    Both
+}
+
 @derive(Eq, Show)
 pub enum PublicStoreCmd {
     OpenSpace { group_id: str }
+    RefreshSpace { group_id: str, target: PublicStoreTarget }
     CloseSpace { group_id: str }
 }
 
 pub enum PublicStoreReading {
     DocsLoaded { group_id: str, topic: str, docs: Vec<x0x_tight.model.DocItem> }
     BoardLoaded { group_id: str, topic: str, cards: Vec<x0x_tight.kanban.BoardCard> }
+    SyncError { group_id: str, note: str }
+}
+
+pub struct PublicSpaceSyncTracker {
+    pub last_group_id: str = ""
+    pub last_tab: x0x_tight.model.SpaceTab = .Chat
+    pub was_eligible: bool = false
+    pub pending_closes: Vec<str> = []
+}
+
+pub fn PublicSpaceSyncTracker.new() -> PublicSpaceSyncTracker {
+    PublicSpaceSyncTracker {}
+}
+
+pub fn PublicSpaceSyncTracker.flush_pending_closes(
+    mut t: PublicSpaceSyncTracker,
+    cmds: std.sync.Channel<PublicStoreCmd>,
+) -> bool {
+    let remaining: Vec<str> = []
+    let blocked = false
+    for i in 0..t.pending_closes.len() {
+        let gid = t.pending_closes[i].clone()
+        if blocked {
+            remaining.push(move gid)
+            continue
+        }
+        match cmds.try_send(.CloseSpace { group_id: gid.clone() }) {
+            .Ok(()) => {}
+            .Err(std.sync.SendError.Full { .. }) => {
+                blocked = true
+                remaining.push(move gid)
+            }
+            .Err(std.sync.SendError.Closed { .. }) => {
+                remaining = []
+                break
+            }
+        }
+    }
+    t.pending_closes = move remaining
+    t.pending_closes.is_empty()
+}
+
+pub fn PublicSpaceSyncTracker.request_close(
+    mut t: PublicSpaceSyncTracker,
+    group_id: str,
+    cmds: std.sync.Channel<PublicStoreCmd>,
+) {
+    if group_id.trim().is_empty() { return }
+    if t.last_group_id == group_id {
+        t.was_eligible = false
+    }
+    let flushed = t.flush_pending_closes(cmds)
+    if flushed {
+        match cmds.try_send(.CloseSpace { group_id: group_id.clone() }) {
+            .Ok(()) => return
+            .Err(std.sync.SendError.Closed { .. }) => return
+            .Err(std.sync.SendError.Full { .. }) => {}
+        }
+    }
+    for i in 0..t.pending_closes.len() {
+        if t.pending_closes[i] == group_id { return }
+    }
+    t.pending_closes.push(group_id.clone())
+}
+
+pub fn PublicSpaceSyncTracker.request_open(
+    mut t: PublicSpaceSyncTracker,
+    group_id: str,
+    tab: x0x_tight.model.SpaceTab,
+    cmds: std.sync.Channel<PublicStoreCmd>,
+) -> bool {
+    let _ = t.flush_pending_closes(cmds)
+    if group_id.trim().is_empty() || (tab != .Docs && tab != .Board) { return false }
+    if t.was_eligible && t.last_group_id == group_id && t.last_tab == tab { return false }
+    if !t.pending_closes.is_empty() { return false }
+    match cmds.try_send(.OpenSpace { group_id: group_id.clone() }) {
+        .Ok(()) => {
+            t.was_eligible = true
+            t.last_group_id = group_id.clone()
+            t.last_tab = tab
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+pub fn PublicSpaceSyncTracker.sync_current(
+    mut t: PublicSpaceSyncTracker,
+    is_live_ready: bool,
+    room_id: str,
+    is_public_signed: bool,
+    tab: x0x_tight.model.SpaceTab,
+    cmds: std.sync.Channel<PublicStoreCmd>,
+) -> bool {
+    let _ = t.flush_pending_closes(cmds)
+    let eligible = is_live_ready && !room_id.trim().is_empty() && is_public_signed && (tab == .Docs || tab == .Board)
+    if !eligible {
+        t.was_eligible = false
+        t.last_group_id = room_id.clone()
+        t.last_tab = tab
+        return false
+    }
+    if t.was_eligible && t.last_group_id == room_id && t.last_tab == tab {
+        return false
+    }
+    if !t.pending_closes.is_empty() {
+        return false
+    }
+    match cmds.try_send(.OpenSpace { group_id: room_id.clone() }) {
+        .Ok(()) => {
+            t.was_eligible = true
+            t.last_group_id = room_id.clone()
+            t.last_tab = tab
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+pub fn send_cmd_reliable(
+    cmds: std.sync.Channel<PublicStoreCmd>,
+    move cmd: PublicStoreCmd,
+) -> bool needs { std.tasks.Tasks } {
+    let cur = move cmd
+    for i in 0..50u64 {
+        match cmds.try_send(move cur) {
+            .Ok(()) => return true
+            .Err(std.sync.SendError.Full { item }) => {
+                cur = move item
+                if std.tasks.scope_cancelled() { return false }
+                if i + 1u64 < 50u64 {
+                    if !sleep_cancelable_ms(10u64) { return false }
+                }
+            }
+            .Err(std.sync.SendError.Closed { .. }) => return false
+        }
+    }
+    false
 }
 
 struct OpenPublicSpace {
@@ -500,6 +661,9 @@ priv fn drain_offline_cmds(
             .OpenSpace { group_id } => {
                 push_unique_space(mut desired_spaces, group_id)
             }
+            .RefreshSpace { group_id, .. } => {
+                push_unique_space(mut desired_spaces, group_id)
+            }
             .CloseSpace { group_id } => {
                 remove_space_id(mut desired_spaces, group_id.clone())
                 remove_open_space(mut open_stores, group_id)
@@ -532,24 +696,47 @@ priv fn verify_open_and_read_space(
     mut open_stores: Vec<OpenPublicSpace>,
     out: std.sync.Channel<PublicStoreReading>,
 ) needs { http.Client, std.tasks.Tasks } {
-    if verify_signed_public_group(ep, group_id.clone()) is .Err(_) {
-        remove_space_id(mut desired_spaces, group_id.clone())
-        remove_open_space(mut open_stores, group_id)
-        return
+    match verify_signed_public_group_detailed(ep, group_id.clone()) {
+        .Refused(_) => {
+            remove_space_id(mut desired_spaces, group_id.clone())
+            remove_open_space(mut open_stores, group_id)
+            return
+        }
+        .TransientError(why) => {
+            remove_open_space(mut open_stores, group_id.clone())
+            let _ = send_reading(out, .SyncError {
+                group_id: group_id.clone()
+                note: why
+            })
+            return
+        }
+        .SignedPublic => {}
     }
     let existing = find_open_space(open_stores.clone(), group_id.clone())
     let docs_topic = match existing.clone() {
         .Some(e) if !e.docs_topic.is_empty() => e.docs_topic
         _ => match x0x_tight.live_v2.open_group_store(ep, group_id.clone(), DOCS_STORE_NAME) {
             .Ok(t) => t
-            .Err(_) => ""
+            .Err(e) => {
+                let _ = send_reading(out, .SyncError {
+                    group_id: group_id.clone()
+                    note: "Could not open public Space docs store: $e"
+                })
+                ""
+            }
         }
     }
     let board_topic = match existing {
         .Some(e) if !e.board_topic.is_empty() => e.board_topic
         _ => match x0x_tight.live_v2.open_group_store(ep, group_id.clone(), BOARD_STORE_NAME) {
             .Ok(t) => t
-            .Err(_) => ""
+            .Err(e) => {
+                let _ = send_reading(out, .SyncError {
+                    group_id: group_id.clone()
+                    note: "Could not open public Space board store: $e"
+                })
+                ""
+            }
         }
     }
     if !docs_topic.is_empty() || !board_topic.is_empty() {
@@ -560,21 +747,138 @@ priv fn verify_open_and_read_space(
         })
     }
     if !docs_topic.is_empty() {
-        if read_docs_snapshot(ep, docs_topic.clone()) is .Ok(docs) {
-            let _ = send_reading(out, .DocsLoaded {
-                group_id: group_id.clone()
-                topic: docs_topic
-                docs: move docs
-            })
+        match read_docs_snapshot(ep, docs_topic.clone()) {
+            .Ok(docs) => {
+                let _ = send_reading(out, .DocsLoaded {
+                    group_id: group_id.clone()
+                    topic: docs_topic
+                    docs: move docs
+                })
+            }
+            .Err(e) => {
+                let _ = send_reading(out, .SyncError {
+                    group_id: group_id.clone()
+                    note: "Could not read public Space docs: $e"
+                })
+            }
         }
     }
     if !board_topic.is_empty() {
-        if read_board_snapshot(ep, board_topic.clone()) is .Ok(cards) {
-            let _ = send_reading(out, .BoardLoaded {
+        match read_board_snapshot(ep, board_topic.clone()) {
+            .Ok(cards) => {
+                let _ = send_reading(out, .BoardLoaded {
+                    group_id: group_id.clone()
+                    topic: board_topic
+                    cards: move cards
+                })
+            }
+            .Err(e) => {
+                let _ = send_reading(out, .SyncError {
+                    group_id: group_id.clone()
+                    note: "Could not read public Space board: $e"
+                })
+            }
+        }
+    }
+}
+
+priv fn refresh_public_space(
+    ep: x0x_base.daemon.Endpoint,
+    group_id: str,
+    target: PublicStoreTarget,
+    mut desired_spaces: Vec<str>,
+    mut open_stores: Vec<OpenPublicSpace>,
+    out: std.sync.Channel<PublicStoreReading>,
+) needs { http.Client, std.tasks.Tasks } {
+    if !x0x_base.dm.is_64_lower_hex(group_id.clone()) { return }
+    match verify_signed_public_group_detailed(ep, group_id.clone()) {
+        .Refused(_) => {
+            remove_space_id(mut desired_spaces, group_id.clone())
+            remove_open_space(mut open_stores, group_id)
+            return
+        }
+        .TransientError(why) => {
+            let _ = send_reading(out, .SyncError {
                 group_id: group_id.clone()
-                topic: board_topic
-                cards: move cards
+                note: why
             })
+            return
+        }
+        .SignedPublic => {}
+    }
+    push_unique_space(mut desired_spaces, group_id.clone())
+    let existing = find_open_space(open_stores.clone(), group_id.clone())
+    let docs_topic = match existing.clone() {
+        .Some(e) => e.docs_topic
+        .None => ""
+    }
+    let board_topic = match existing {
+        .Some(e) => e.board_topic
+        .None => ""
+    }
+    let want_docs = target == .Docs || target == .Both
+    let want_board = target == .Board || target == .Both
+    if want_docs && docs_topic.is_empty() {
+        match x0x_tight.live_v2.open_group_store(ep, group_id.clone(), DOCS_STORE_NAME) {
+            .Ok(t) => { docs_topic = t }
+            .Err(e) => {
+                let _ = send_reading(out, .SyncError {
+                    group_id: group_id.clone()
+                    note: "Could not open public Space docs store: $e"
+                })
+            }
+        }
+    }
+    if want_board && board_topic.is_empty() {
+        match x0x_tight.live_v2.open_group_store(ep, group_id.clone(), BOARD_STORE_NAME) {
+            .Ok(t) => { board_topic = t }
+            .Err(e) => {
+                let _ = send_reading(out, .SyncError {
+                    group_id: group_id.clone()
+                    note: "Could not open public Space board store: $e"
+                })
+            }
+        }
+    }
+    if !docs_topic.is_empty() || !board_topic.is_empty() {
+        upsert_open_space(mut open_stores, OpenPublicSpace {
+            group_id: group_id.clone()
+            docs_topic: docs_topic.clone()
+            board_topic: board_topic.clone()
+        })
+    }
+    if want_docs && !docs_topic.is_empty() {
+        match read_docs_snapshot(ep, docs_topic.clone()) {
+            .Ok(docs) => {
+                let _ = send_reading(out, .DocsLoaded {
+                    group_id: group_id.clone()
+                    topic: docs_topic
+                    docs: move docs
+                })
+            }
+            .Err(e) => {
+                let _ = send_reading(out, .SyncError {
+                    group_id: group_id.clone()
+                    note: "Could not refresh public Space docs: $e"
+                })
+            }
+        }
+    }
+    if want_board && !board_topic.is_empty() {
+        match read_board_snapshot(ep, board_topic.clone()) {
+            .Ok(cards) => {
+                let _ = send_reading(out, .BoardLoaded {
+                    group_id: group_id.clone()
+                    topic: board_topic
+                    cards: move cards
+                })
+            }
+            .Err(e) => {
+                let _ = send_reading(out, .SyncError {
+                    group_id: group_id.clone()
+                    note: "Could not refresh public Space board: $e"
+                })
+            }
         }
     }
 }
@@ -587,21 +891,37 @@ priv fn reread_all_open_stores(
     for entry in open_stores {
         if std.tasks.scope_cancelled() { return }
         if !entry.docs_topic.is_empty() {
-            if read_docs_snapshot(ep, entry.docs_topic.clone()) is .Ok(docs) {
-                let _ = send_reading(out, .DocsLoaded {
-                    group_id: entry.group_id.clone()
-                    topic: entry.docs_topic.clone()
-                    docs: move docs
-                })
+            match read_docs_snapshot(ep, entry.docs_topic.clone()) {
+                .Ok(docs) => {
+                    let _ = send_reading(out, .DocsLoaded {
+                        group_id: entry.group_id.clone()
+                        topic: entry.docs_topic.clone()
+                        docs: move docs
+                    })
+                }
+                .Err(e) => {
+                    let _ = send_reading(out, .SyncError {
+                        group_id: entry.group_id.clone()
+                        note: "Could not refresh public Space docs: $e"
+                    })
+                }
             }
         }
         if !entry.board_topic.is_empty() {
-            if read_board_snapshot(ep, entry.board_topic.clone()) is .Ok(cards) {
-                let _ = send_reading(out, .BoardLoaded {
-                    group_id: entry.group_id.clone()
-                    topic: entry.board_topic.clone()
-                    cards: move cards
-                })
+            match read_board_snapshot(ep, entry.board_topic.clone()) {
+                .Ok(cards) => {
+                    let _ = send_reading(out, .BoardLoaded {
+                        group_id: entry.group_id.clone()
+                        topic: entry.board_topic.clone()
+                        cards: move cards
+                    })
+                }
+                .Err(e) => {
+                    let _ = send_reading(out, .SyncError {
+                        group_id: entry.group_id.clone()
+                        note: "Could not refresh public Space board: $e"
+                    })
+                }
             }
         }
     }
@@ -615,22 +935,38 @@ priv fn handle_store_changed(
 ) needs { http.Client, std.tasks.Tasks } {
     for entry in open_stores {
         if !entry.docs_topic.is_empty() && entry.docs_topic == store_id {
-            if read_docs_snapshot(ep, entry.docs_topic.clone()) is .Ok(docs) {
-                let _ = send_reading(out, .DocsLoaded {
-                    group_id: entry.group_id.clone()
-                    topic: entry.docs_topic.clone()
-                    docs: move docs
-                })
+            match read_docs_snapshot(ep, entry.docs_topic.clone()) {
+                .Ok(docs) => {
+                    let _ = send_reading(out, .DocsLoaded {
+                        group_id: entry.group_id.clone()
+                        topic: entry.docs_topic.clone()
+                        docs: move docs
+                    })
+                }
+                .Err(e) => {
+                    let _ = send_reading(out, .SyncError {
+                        group_id: entry.group_id.clone()
+                        note: "Could not refresh public Space docs: $e"
+                    })
+                }
             }
             return
         }
         if !entry.board_topic.is_empty() && entry.board_topic == store_id {
-            if read_board_snapshot(ep, entry.board_topic.clone()) is .Ok(cards) {
-                let _ = send_reading(out, .BoardLoaded {
-                    group_id: entry.group_id.clone()
-                    topic: entry.board_topic.clone()
-                    cards: move cards
-                })
+            match read_board_snapshot(ep, entry.board_topic.clone()) {
+                .Ok(cards) => {
+                    let _ = send_reading(out, .BoardLoaded {
+                        group_id: entry.group_id.clone()
+                        topic: entry.board_topic.clone()
+                        cards: move cards
+                    })
+                }
+                .Err(e) => {
+                    let _ = send_reading(out, .SyncError {
+                        group_id: entry.group_id.clone()
+                        note: "Could not refresh public Space board: $e"
+                    })
+                }
             }
             return
         }
@@ -728,6 +1064,9 @@ pub fn run_public_stores_ws_loop(
                         if !already_open {
                             verify_open_and_read_space(ep, group_id, mut desired_spaces, mut open_stores, out)
                         }
+                    }
+                    .RefreshSpace { group_id, target } => {
+                        refresh_public_space(ep, group_id, target, mut desired_spaces, mut open_stores, out)
                     }
                     .CloseSpace { group_id } => {
                         remove_space_id(mut desired_spaces, group_id.clone())
