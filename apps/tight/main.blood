@@ -29,8 +29,8 @@ enum Reading {
     CallActionError { call_id: str, note: str }
     MediaOpFailed { attempt_seq: u64, note: str }
     AudioEnded { call_id: str, note: str }
-    DocsLoaded { topic: str, docs: Vec<x0x_tight.model.DocItem> }
-    KanbanCard(x0x_tight.kanban.BoardCard)
+    DocsLoaded { group_id: str, topic: str, docs: Vec<x0x_tight.model.DocItem> }
+    BoardLoaded { group_id: str, topic: str, cards: Vec<x0x_tight.kanban.BoardCard> }
     GroupMsgs { group_id: str, msgs: Vec<x0x_tight.live.GroupMessage> }
     DirectMsgs { peer: str, lines: Vec<x0x_tight.live.DirectLine> }
     ReactionSendDone {
@@ -59,13 +59,6 @@ enum OwnerKeyReading {
 struct SendJob {
     pub job: x0x_tight.view.PendingSend
     pub seq: u64
-}
-
-@derive(std.Json)
-struct StoredDoc {
-    pub id: str = ""
-    pub title: str = ""
-    pub body: str = ""
 }
 
 priv fn resolve_endpoint(
@@ -107,21 +100,22 @@ priv fn is_known_signed_public(
     false
 }
 
-priv fn verify_signed_public_group(
-    ep: x0x_base.daemon.Endpoint,
-    group_id: str,
-) -> Result<(), str> needs { http.Client } {
-    match x0x_tight.mls.fetch_group_info(ep, group_id) {
-        .Ok(info) => {
-            if x0x_tight.mls.is_signed_public(info.clone()) {
-                .Ok(())
-            } else if x0x_tight.mls.is_mls_encrypted(info) {
-                .Err("Refused public store write on MLS-encrypted Space")
-            } else {
-                .Err("Refused public store write — Space encryption policy unknown")
-            }
+priv fn maybe_sync_current_public_space(
+    s: x0x_tight.view.State,
+    mut startup_synced: bool,
+    public_stores_cmds: std.sync.Channel<x0x_tight.public_stores.PublicStoreCmd>,
+) {
+    if s.ws.data_mode != .Live || s.ws.is_send_blocked() { return }
+    if s.ws.current_room() is .Some(rm)
+        && rm.kind == .PublicSpace
+        && s.ws.lookup_group_confidentiality(rm.id.clone()) == .SignedPublic
+    {
+        if !startup_synced {
+            startup_synced = true
+            let _ = public_stores_cmds.try_send(.OpenSpace { group_id: rm.id.clone() })
+        } else if s.ws.space_tab == .Docs || s.ws.space_tab == .Board {
+            let _ = public_stores_cmds.try_send(.OpenSpace { group_id: rm.id.clone() })
         }
-        .Err(e) => .Err("Refused public store write — could not verify Space policy: $e")
     }
 }
 
@@ -555,6 +549,7 @@ priv fn execute_action(
     action_feed: std.sync.Channel<Reading>,
     files_feed: std.sync.Channel<x0x_tight.files.FileReading>,
     mls_cmds: std.sync.Channel<x0x_tight.mls.MlsCommand>,
+    public_stores_cmds: std.sync.Channel<x0x_tight.public_stores.PublicStoreCmd>,
     refresh_spaces: std.sync.Channel<bool>,
     media_ops: std.sync.Channel<x0x_tight.media.MediaOp>,
     media_seq: std.sync.Shared<std.sync.Mutex<u64>>,
@@ -595,6 +590,10 @@ priv fn execute_action(
         }
         .ResyncEncryptedSpace { group_id, stable_group_id } => {
             let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id })
+            return
+        }
+        .OpenPublicStores { group_id } => {
+            let _ = public_stores_cmds.try_send(.OpenSpace { group_id })
             return
         }
         .RevealOwnerKey => {
@@ -691,7 +690,7 @@ priv fn execute_action(
                 .CreateUserKey { .. } => {
                     let _ = owner_feed.try_send(.Created { ok: false, user_id: "", error: "x0xd not found", definite_failure: true })
                 }
-                .SendReaction { .. } | .RefreshSpaceHistory { .. } | .RefreshSpaceMeta { .. } => {}
+                .SendReaction { .. } | .RefreshSpaceHistory { .. } | .RefreshSpaceMeta { .. } | .OpenPublicStores { .. } => {}
                 _ => {
                     let _ = action_feed.try_send(.SendDone { ok: false, note: "x0xd not found", refresh_group: .None, draft_restore: .None })
                 }
@@ -856,8 +855,9 @@ priv fn execute_action(
             }
         }
         .LeaveSpace { group_id, admin_withdraw } => {
-            match x0x_tight.live_v2.withdraw_or_leave_space(ep, group_id, admin_withdraw) {
+            match x0x_tight.live_v2.withdraw_or_leave_space(ep, group_id.clone(), admin_withdraw) {
                 .Ok(_) => {
+                    let _ = public_stores_cmds.try_send(.CloseSpace { group_id })
                     let _ = action_feed.try_send(.SendDone {
                         ok: true
                         note: if admin_withdraw { "Space deleted" } else { "Left space" }
@@ -890,19 +890,25 @@ priv fn execute_action(
                     }
                 }
             } else {
-                let _ = updated_ms
-                match verify_signed_public_group(ep, group_id.clone()) {
+                match x0x_tight.public_stores.verify_signed_public_group(ep, group_id.clone()) {
                     .Err(why) => {
                         let _ = action_feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, draft_restore: doc_restore })
                     }
                     .Ok(_) => {
-                        match x0x_tight.live_v2.open_group_store(ep, group_id, "tight-docs") {
+                        match x0x_tight.live_v2.open_group_store(ep, group_id.clone(), x0x_tight.public_stores.DOCS_STORE_NAME) {
                             .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: doc_restore }) }
                             .Ok(topic) => {
-                                let payload = std.json.encode<StoredDoc>(StoredDoc { id: key.clone(), title, body })
-                                match x0x_tight.live_v2.put_store_value(ep, topic, key, payload) {
-                                    .Ok(_) => { let _ = action_feed.try_send(.SendDone { ok: true, note: "Doc saved", refresh_group: .None, draft_restore: doc_restore }) }
+                                match x0x_tight.public_stores.encode_stored_doc(key.clone(), title, body, updated_ms) {
                                     .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: doc_restore }) }
+                                    .Ok(payload) => {
+                                        match x0x_tight.live_v2.put_store_value(ep, topic, key, payload) {
+                                            .Ok(_) => {
+                                                let _ = public_stores_cmds.try_send(.OpenSpace { group_id })
+                                                let _ = action_feed.try_send(.SendDone { ok: true, note: "Doc saved", refresh_group: .None, draft_restore: doc_restore })
+                                            }
+                                            .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: doc_restore }) }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -926,16 +932,19 @@ priv fn execute_action(
                 }
             } else {
                 let _ = updated_ms
-                match verify_signed_public_group(ep, group_id.clone()) {
+                match x0x_tight.public_stores.verify_signed_public_group(ep, group_id.clone()) {
                     .Err(why) => {
                         let _ = action_feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, draft_restore: .None })
                     }
                     .Ok(_) => {
-                        match x0x_tight.live_v2.open_group_store(ep, group_id, "tight-docs") {
+                        match x0x_tight.live_v2.open_group_store(ep, group_id.clone(), x0x_tight.public_stores.DOCS_STORE_NAME) {
                             .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
                             .Ok(topic) => {
                                 match x0x_tight.live_v2.delete_store_value(ep, topic, key) {
-                                    .Ok(_) => { let _ = action_feed.try_send(.SendDone { ok: true, note: "Doc deleted", refresh_group: .None, draft_restore: .None }) }
+                                    .Ok(_) => {
+                                        let _ = public_stores_cmds.try_send(.OpenSpace { group_id })
+                                        let _ = action_feed.try_send(.SendDone { ok: true, note: "Doc deleted", refresh_group: .None, draft_restore: .None })
+                                    }
                                     .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
                                 }
                             }
@@ -980,12 +989,12 @@ priv fn execute_action(
                     }
                 }
             } else {
-                match verify_signed_public_group(ep, group_id.clone()) {
+                match x0x_tight.public_stores.verify_signed_public_group(ep, group_id.clone()) {
                     .Err(why) => {
                         let _ = action_feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, draft_restore: card_restore })
                     }
                     .Ok(_) => {
-                        match x0x_tight.live_v2.open_group_store(ep, group_id, x0x_tight.kanban.STORE_NAME) {
+                        match x0x_tight.live_v2.open_group_store(ep, group_id.clone(), x0x_tight.public_stores.BOARD_STORE_NAME) {
                             .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: card_restore }) }
                             .Ok(topic) => {
                                 let key = x0x_tight.kanban.card_key(card.id.clone())
@@ -993,7 +1002,10 @@ priv fn execute_action(
                                     .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: card_restore }) }
                                     .Ok(json) => {
                                         match x0x_tight.live_v2.put_store_value(ep, topic, key, json) {
-                                            .Ok(_) => { let _ = action_feed.try_send(.SendDone { ok: true, note: "Card synced", refresh_group: .None, draft_restore: .None }) }
+                                            .Ok(_) => {
+                                                let _ = public_stores_cmds.try_send(.OpenSpace { group_id })
+                                                let _ = action_feed.try_send(.SendDone { ok: true, note: "Card synced", refresh_group: .None, draft_restore: .None })
+                                            }
                                             .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: card_restore }) }
                                         }
                                     }
@@ -1026,17 +1038,20 @@ priv fn execute_action(
                     }
                 }
             } else {
-                match verify_signed_public_group(ep, group_id.clone()) {
+                match x0x_tight.public_stores.verify_signed_public_group(ep, group_id.clone()) {
                     .Err(why) => {
                         let _ = action_feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, draft_restore: card_restore })
                     }
                     .Ok(_) => {
-                        match x0x_tight.live_v2.open_group_store(ep, group_id, x0x_tight.kanban.STORE_NAME) {
+                        match x0x_tight.live_v2.open_group_store(ep, group_id.clone(), x0x_tight.public_stores.BOARD_STORE_NAME) {
                             .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: card_restore }) }
                             .Ok(topic) => {
                                 let key = x0x_tight.kanban.card_key(card.id.clone())
                                 match x0x_tight.live_v2.delete_store_value(ep, topic, key) {
-                                    .Ok(_) => { let _ = action_feed.try_send(.SendDone { ok: true, note: "Card deleted", refresh_group: .None, draft_restore: .None }) }
+                                    .Ok(_) => {
+                                        let _ = public_stores_cmds.try_send(.OpenSpace { group_id })
+                                        let _ = action_feed.try_send(.SendDone { ok: true, note: "Card deleted", refresh_group: .None, draft_restore: .None })
+                                    }
                                     .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: card_restore }) }
                                 }
                             }
@@ -1177,6 +1192,7 @@ priv fn execute_action(
         .OpenReceivedFile { .. } => {}
         .RevealReceivedFile { .. } => {}
         .ResyncEncryptedSpace { .. } => {}
+        .OpenPublicStores { .. } => {}
     }
 }
 
@@ -1186,6 +1202,7 @@ priv fn action_worker(
     action_feed: std.sync.Channel<Reading>,
     files_feed: std.sync.Channel<x0x_tight.files.FileReading>,
     mls_cmds: std.sync.Channel<x0x_tight.mls.MlsCommand>,
+    public_stores_cmds: std.sync.Channel<x0x_tight.public_stores.PublicStoreCmd>,
     refresh_spaces: std.sync.Channel<bool>,
     media_ops: std.sync.Channel<x0x_tight.media.MediaOp>,
     media_seq: std.sync.Shared<std.sync.Mutex<u64>>,
@@ -1205,6 +1222,7 @@ priv fn action_worker(
                 action_feed,
                 files_feed,
                 mls_cmds,
+                public_stores_cmds,
                 refresh_spaces,
                 media_ops,
                 media_seq,
@@ -1686,12 +1704,11 @@ priv fn apply_reading(mut s: x0x_tight.view.State, move got: Reading) {
         .AudioEnded { call_id, note } => {
             x0x_tight.view.apply_audio_ended(mut s, call_id, note)
         }
-        .DocsLoaded { topic, docs } => {
-            s.ws.docs_store_topic = topic
-            s.ws.docs = move docs
+        .DocsLoaded { group_id, topic, docs } => {
+            s.ws.apply_public_docs_snapshot(group_id, topic, docs)
         }
-        .KanbanCard(card) => {
-            let _ = s.ws.board.merge_card(card)
+        .BoardLoaded { group_id, topic, cards } => {
+            s.ws.apply_public_board_snapshot(group_id, topic, cards)
         }
         .GroupMsgs { group_id, msgs } => {
             apply_group_msgs(mut s, group_id, msgs)
@@ -1823,6 +1840,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
         defer std.sync.Channel.release(move mls_feed)
         let mls_cmds = std.sync.Channel.new<x0x_tight.mls.MlsCommand>(32)
         defer std.sync.Channel.release(move mls_cmds)
+        let public_stores_feed = std.sync.Channel.new<x0x_tight.public_stores.PublicStoreReading>(128)
+        defer std.sync.Channel.release(move public_stores_feed)
+        let public_stores_cmds = std.sync.Channel.new<x0x_tight.public_stores.PublicStoreCmd>(32)
+        defer std.sync.Channel.release(move public_stores_cmds)
         let refresh_spaces = std.sync.Channel.new<bool>(8)
         defer std.sync.Channel.release(move refresh_spaces)
         let known_mls_tx = std.sync.Channel.new<str>(64)
@@ -1860,14 +1881,16 @@ pub fn main() -> u8 needs { std.sys.Host } {
         scope {
             let reader = fork { watch(ep_opt.clone(), data_dir.clone(), feed, sent, refresh_spaces, known_mls_tx, topic_cmds, shared_known, demo_env) }
             let media_w = fork { media_worker(media_ops, media_seq, muted_flag, stop_flag, audio_gen, audio_cmd, action_feed, demo_env) }
-            let worker = fork { action_worker(ep_opt.clone(), actions, action_feed, files_feed, mls_cmds, refresh_spaces, media_ops, media_seq, owner_feed, data_dir.clone(), transfers_dir.clone(), owner_paths.clone(), win_root.clone(), demo_env) }
+            let worker = fork { action_worker(ep_opt.clone(), actions, action_feed, files_feed, mls_cmds, public_stores_cmds, refresh_spaces, media_ops, media_seq, owner_feed, data_dir.clone(), transfers_dir.clone(), owner_paths.clone(), win_root.clone(), demo_env) }
             let sender = fork { send_worker(ep_opt.clone(), data_dir.clone(), send_jobs, feed, action_feed, mls_cmds, sent, demo_env) }
             let rx_worker = fork { reaction_worker(ep_opt.clone(), data_dir.clone(), reaction_jobs, feed, action_feed, shared_known, demo_env) }
             let reactions_ws = fork { x0x_tight.reactions_ws.run_reactions_ws_loop(.None, data_dir.clone(), topic_cmds, reactions_feed, shared_known, demo_env) }
             let audio = fork { audio_worker(ep_opt.clone(), audio_cmd, muted_flag, stop_flag, audio_gen, data_dir.clone(), action_feed, demo_env) }
             let files_ws = fork { x0x_tight.files.run_files_ws_loop(.None, data_dir.clone(), transfers_dir.clone(), files_feed, demo_env) }
             let mls_ws = fork { x0x_tight.mls.run_mls_ws_loop(.None, data_dir.clone(), mls_cmds, mls_feed, demo_env) }
+            let public_stores_ws = fork { x0x_tight.public_stores.run_public_stores_ws_loop(.None, data_dir.clone(), public_stores_cmds, public_stores_feed, demo_env) }
             let calls_ws = fork { x0x_tight.media.run_calls_ws_loop(ep_opt.clone(), data_dir.clone(), calls_feed, demo_env) }
+            let startup_public_synced = false
             let r = ui.app.Runner.open<ui.app.Main, x0x_tight.view.Msg>()
             defer r.close()
             let s = if demo_env { x0x_tight.view.State.starter() } else { x0x_tight.view.State.live() }
@@ -1898,15 +1921,21 @@ pub fn main() -> u8 needs { std.sys.Host } {
                             if got.clone() is .GroupMeta { group_id, conf: .MlsEncrypted, .. } {
                                 let _ = known_mls_tx.try_send(group_id.clone())
                                 let _ = topic_cmds.try_send(.RefreshSpaceMeta { group_id: group_id.clone() })
+                                let _ = public_stores_cmds.try_send(.CloseSpace { group_id: group_id.clone() })
                                 let _ = mls_cmds.try_send(.ResyncGroup {
                                     group_id
                                     stable_group_id: ""
                                 })
                             }
                             apply_reading(mut s, move got)
+                            maybe_sync_current_public_space(s, mut startup_public_synced, public_stores_cmds)
                         }
                         while feed.try_recv() is .Ok(got) {
+                            if got.clone() is .GroupMeta { group_id, conf: .MlsEncrypted, .. } {
+                                let _ = public_stores_cmds.try_send(.CloseSpace { group_id })
+                            }
                             apply_reading(mut s, move got)
+                            maybe_sync_current_public_space(s, mut startup_public_synced, public_stores_cmds)
                         }
                         while owner_feed.try_recv() is .Ok(ogot) {
                             if s.ws.data_mode == .Live {
@@ -1928,12 +1957,14 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         while reactions_feed.try_recv() is .Ok(rgot) {
                             if rgot.clone() is .GroupMetaRefresh { group_id, conf: .MlsEncrypted, .. } {
                                 let _ = known_mls_tx.try_send(group_id.clone())
+                                let _ = public_stores_cmds.try_send(.CloseSpace { group_id: group_id.clone() })
                                 let _ = mls_cmds.try_send(.ResyncGroup {
                                     group_id
                                     stable_group_id: ""
                                 })
                             }
                             apply_topic_ws_reading(mut s, move rgot)
+                            maybe_sync_current_public_space(s, mut startup_public_synced, public_stores_cmds)
                         }
                         while mls_feed.try_recv() is .Ok(mgot) {
                             if s.ws.data_mode == .Live {
@@ -1942,6 +1973,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                                         if x0x_tight.mls.is_mls_encrypted(info.clone()) {
                                             let _ = known_mls_tx.try_send(group_id.clone())
                                             record_known_mls_shared(shared_known, group_id.clone())
+                                            let _ = public_stores_cmds.try_send(.CloseSpace { group_id: group_id.clone() })
                                             let was_public = s.ws.lookup_group_confidentiality(group_id.clone()) == .SignedPublic
                                             s.ws.set_group_meta(group_id.clone(), .MlsEncrypted, "")
                                             if was_public {
@@ -1949,6 +1981,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                                             }
                                         }
                                         s.ws.apply_group_info(group_id, info)
+                                        maybe_sync_current_public_space(s, mut startup_public_synced, public_stores_cmds)
                                     }
                                     .SpaceHistoryFolded { group_id, stable_group_id, folded } => {
                                         s.ws.apply_folded_space_history(group_id, stable_group_id, folded)
@@ -2039,6 +2072,18 @@ pub fn main() -> u8 needs { std.sys.Host } {
                                 }
                             }
                         }
+                        while public_stores_feed.try_recv() is .Ok(pgot) {
+                            if s.ws.data_mode == .Live {
+                                match move pgot {
+                                    .DocsLoaded { group_id, topic, docs } => {
+                                        s.ws.apply_public_docs_snapshot(group_id, topic, docs)
+                                    }
+                                    .BoardLoaded { group_id, topic, cards } => {
+                                        s.ws.apply_public_board_snapshot(group_id, topic, cards)
+                                    }
+                                }
+                            }
+                        }
                         while files_feed.try_recv() is .Ok(fgot) {
                             s.files.apply_reading(move fgot)
                         }
@@ -2092,6 +2137,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
                             }
                             .RefreshSpaceMeta { group_id } => {
                                 let _ = topic_cmds.try_send(.RefreshSpaceMeta { group_id })
+                            }
+                            .OpenPublicStores { group_id } => {
+                                let _ = public_stores_cmds.try_send(.OpenSpace { group_id })
                             }
                             .CreateUserKey { .. } => {
                                 create_key_actions.push(act.clone())
@@ -2153,6 +2201,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             x0x_tight.media.release_call_media(muted_flag, stop_flag, audio_gen, audio_cmd)
             std.tasks.Task.cancel(move media_w)
             std.tasks.Task.cancel(move calls_ws)
+            std.tasks.Task.cancel(move public_stores_ws)
             std.tasks.Task.cancel(move mls_ws)
             std.tasks.Task.cancel(move files_ws)
             std.tasks.Task.cancel(move audio)

@@ -1,0 +1,1814 @@
+/// Comprehensive unit, stub-HTTP, loopback TCP HTTP+WebSocket integration,
+/// model snapshot/scoping, and UI notice/trigger tests for Tight's push-driven
+/// public Space CRDT KV store sync (`tight-docs`, `tight-kanban`, Refs #98).
+namespace x0x_tight.public_stores
+
+const PUB_GID_A: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+const PUB_GID_B: str = "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+const MLS_GID: str = "2223456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+const UNKNOWN_GID: str = "3323456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+const ERR_GID: str = "4423456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+const WRITER_A: str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+const WRITER_B: str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+const ME_AGENT: str = "9988776655443322110099887766554433221100998877665544332211009988"
+
+const DOCS_TOPIC_A: str = "x0x/group/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/kv/tight-docs"
+const BOARD_TOPIC_A: str = "x0x/group/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/kv/tight-kanban"
+const DOCS_TOPIC_B: str = "x0x/group/1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/kv/tight-docs"
+const BOARD_TOPIC_B: str = "x0x/group/1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/kv/tight-kanban"
+
+const HEALTH_JSON: str = r#"{"ok":true,"status":"healthy","version":"0.73.0"}"#
+const STUB_TOKEN: str = "public-stores-test-tok-073"
+
+fn stub_ep() -> x0x_base.daemon.Endpoint {
+    x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: STUB_TOKEN }
+}
+
+fn b64(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    buf.push_str(s)
+    std.enc.base64_str(buf.view_of(), .Standard)
+}
+
+fn repeat_ascii(ch: u8, n: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        buf.push_byte(ch)
+    }
+    try { buf.into_str()? } catch { _ => "" }
+}
+
+fn group_info_json(gid: str, confidentiality: Option<str>) -> str {
+    match confidentiality {
+        .Some(conf) => "{\"group_id\":\"$gid\",\"name\":\"Space\",\"policy\":{\"confidentiality\":\"$conf\",\"discoverability\":\"public_directory\"}}"
+        .None => "{\"group_id\":\"$gid\",\"name\":\"Mystery Space\"}"
+    }
+}
+
+fn store_value_json(raw_utf8: str, verified: bool, agent: str, updated_at: u64) -> str {
+    let enc = b64(raw_utf8)
+    let v_str = if verified { "true" } else { "false" }
+    "{\"ok\":true,\"value\":\"$enc\",\"writer\":{\"verified\":$v_str,\"agent\":\"$agent\"},\"updated_at\":$updated_at}"
+}
+
+fn make_doc_json(id: str, title: str, body: str, updated_ms: u64) -> str {
+    match encode_stored_doc(id, title, body, updated_ms) {
+        .Ok(j) => j
+        .Err(_) => ""
+    }
+}
+
+fn make_card_json(id: str, title: str, col: str, rev: u64, updated_at_ms: u64, deleted: bool) -> str {
+    let c = x0x_tight.kanban.BoardCard {
+        id: id.clone()
+        title: title.clone()
+        body: "details"
+        col: col.clone()
+        assignee: ""
+        priority_high: false
+        rev
+        updated_at_ms
+        deleted
+        writer_label: ""
+        writer_verified: false
+    }
+    match x0x_tight.kanban.encode_card(c) {
+        .Ok(j) => j
+        .Err(_) => ""
+    }
+}
+
+// ── 1. Frame Parsing (`parse_kv_ws_frame`) ──────────────────────────────────
+
+test "parse_kv_ws_frame parses kv:changed StoreChanged, Lagged, ResyncBroadcast, and ignores others" {
+    let changed = parse_kv_ws_frame(
+        "{\"type\":\"kv:changed\",\"data\":{\"store_id\":\"$DOCS_TOPIC_A\",\"origins\":[\"remote\"]}}",
+    )
+    assert changed == .StoreChanged { store_id: DOCS_TOPIC_A, origins: ["remote"] }
+
+    // Supports `event` alias and top-level fields with sanitization of control/BiDi chars.
+    let changed_alt = parse_kv_ws_frame(
+        "{\"event\":\"kv:changed\",\"store_id\":\"$BOARD_TOPIC_A\",\"origins\":[\"local\",\"re\u{202e}mote\"]}",
+    )
+    match changed_alt {
+        .StoreChanged { store_id, origins } => {
+            assert store_id == BOARD_TOPIC_A
+            assert origins.len() == 2u64
+            assert origins[0] == "local"
+            assert origins[1] == "remote"
+        }
+        _ => assert false
+    }
+
+    // Missing/empty store_id without lagged flag is ignored.
+    assert parse_kv_ws_frame(r#"{"type":"kv:changed","data":{"store_id":"","origins":["remote"]}}"#) == .Ignore
+    assert parse_kv_ws_frame(r#"{"type":"kv:changed","data":{"store_id":null,"origins":["remote"]}}"#) == .Ignore
+
+    // Lagged frame (nested in data and top-level).
+    assert parse_kv_ws_frame(r#"{"type":"kv:changed","data":{"store_id":null,"lagged":true}}"#) == .Lagged
+    assert parse_kv_ws_frame(r#"{"type":"kv:changed","lagged":true}"#) == .Lagged
+
+    // Resync broadcast (explicit `"broadcast"` and omitted stream).
+    assert parse_kv_ws_frame(r#"{"type":"resync","stream":"broadcast"}"#) == .ResyncBroadcast
+    assert parse_kv_ws_frame(r#"{"type":"resync"}"#) == .ResyncBroadcast
+
+    // Non-broadcast resync, unrelated message events, malformed JSON, and oversized frames -> Ignore.
+    assert parse_kv_ws_frame(r#"{"type":"resync","stream":"direct"}"#) == .Ignore
+    assert parse_kv_ws_frame(r#"{"type":"message","topic":"x0x.groups.public.abc","payload":"hi"}"#) == .Ignore
+    assert parse_kv_ws_frame(r#"{"type":"connected","session_id":"s1"}"#) == .Ignore
+    assert parse_kv_ws_frame("not json at all") == .Ignore
+    assert parse_kv_ws_frame("") == .Ignore
+
+    let huge = "{\"type\":\"kv:changed\",\"data\":{\"store_id\":\"${repeat_ascii(97u8, 132_000u64)}\"}}"
+    assert huge.len() > 131_072u64
+    assert parse_kv_ws_frame(huge) == .Ignore
+}
+
+// ── 2. Store Codecs, Security & Legacy Format Tolerance ─────────────────────
+
+test "list_store_keys_result parses x0xd object array, legacy string array, and fails on HTTP 500 or malformed JSON" {
+    let ep = stub_ep()
+    let enc = x0x_tight.live_v2.encode_store_id(DOCS_TOPIC_A)
+
+    // 2a. Real x0xd metadata object array
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/stores/$enc/keys",
+            200u16,
+            r#"{"ok":true,"keys":[{"key":"doc-1","size":42,"updated_at":1000},{"key":"doc-2","size":18,"updated_at":2000}]}"#,
+        )
+        assert x0x_tight.live_v2.list_store_keys_result(ep, DOCS_TOPIC_A) == .Ok(["doc-1", "doc-2"])
+    }
+
+    // 2b. Legacy string array
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/stores/$enc/keys",
+            200u16,
+            r#"{"keys":["doc-legacy-1","doc-legacy-2"]}"#,
+        )
+        assert x0x_tight.live_v2.list_store_keys_result(ep, DOCS_TOPIC_A) == .Ok(["doc-legacy-1", "doc-legacy-2"])
+    }
+
+    // 2c. HTTP 500 returns .Err
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/stores/$enc/keys",
+            500u16,
+            r#"{"ok":false,"error":"store read failed"}"#,
+        )
+        assert x0x_tight.live_v2.list_store_keys_result(ep, DOCS_TOPIC_A) == .Err("store read failed")
+    }
+
+    // 2d. Malformed JSON returns .Err
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/stores/$enc/keys", 200u16, "{broken-json")
+        assert x0x_tight.live_v2.list_store_keys_result(ep, DOCS_TOPIC_A).is_err()
+    }
+
+    // 2e. Missing keys field or ok:false returns .Err
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/stores/$enc/keys", 200u16, r#"{"ok":true}"#)
+        assert x0x_tight.live_v2.list_store_keys_result(ep, DOCS_TOPIC_A).is_err()
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/stores/$enc/keys", 200u16, r#"{"ok":false,"error":"denied","keys":[]}"#)
+        assert x0x_tight.live_v2.list_store_keys_result(ep, DOCS_TOPIC_A) == .Err("denied")
+    }
+}
+
+test "decode_stored_doc enforces verified writer fail-closed, sanitizes controls/BiDi, caps size, and tolerates legacy records" {
+    // Verified 64-lowercase-hex writer -> short verified display
+    let encoded = match encode_stored_doc("doc-1", "Runbook", "Step 1\nStep 2", 5000u64) {
+        .Ok(j) => j
+        .Err(_) => { assert false; "" }
+    }
+    match decode_stored_doc("doc-1", encoded.clone(), true, WRITER_A, 9999u64) {
+        .Some(d) => {
+            assert d.id == "doc-1"
+            assert d.title == "Runbook"
+            assert d.body == "Step 1\nStep 2"
+            assert d.updated_ms == 5000u64
+            assert d.writer_verified
+            assert d.writer_label == "abcdef01"
+            assert d.writer_display() == "abcdef01"
+        }
+        .None => assert false
+    }
+
+    // Unverified writer (verified: false) fails closed even with valid 64-hex agent
+    match decode_stored_doc("doc-1", encoded.clone(), false, WRITER_A, 5000u64) {
+        .Some(d) => {
+            assert !d.writer_verified
+            assert d.writer_label == ""
+            assert d.writer_display() == "Unknown writer"
+        }
+        .None => assert false
+    }
+
+    // Non-64-hex or uppercase hex agent fails closed even if verified: true
+    let bad_agents = [
+        "",
+        "short-agent",
+        "ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        "${WRITER_A}0",
+    ]
+    for bad in bad_agents {
+        match decode_stored_doc("doc-1", encoded.clone(), true, bad, 5000u64) {
+            .Some(d) => {
+                assert !d.writer_verified
+                assert d.writer_label == ""
+                assert d.writer_display() == "Unknown writer"
+            }
+            .None => assert false
+        }
+    }
+
+    // Strips control chars and BiDi override (\u{202e})
+    let dirty_json = "{\"id\":\"doc-bidi\",\"title\":\"Plan\\u0007\\u202eEvil\",\"body\":\"Line1\\u0000\\u202eLine2\",\"updated_ms\":1234}"
+    match decode_stored_doc("doc-bidi", dirty_json, true, WRITER_A, 0u64) {
+        .Some(d) => {
+            assert d.title == "PlanEvil"
+            assert d.body == "Line1Line2"
+            for c in d.title.chars() {
+                assert c != 0x202e && c >= 32
+            }
+            for c in d.body.chars() {
+                assert c != 0x202e && c != 0
+            }
+        }
+        .None => assert false
+    }
+
+    // Enforces > 32768 byte size limit
+    let oversized = repeat_ascii(120u8, MAX_DOC_BYTES + 1u64)
+    assert decode_stored_doc("doc-big", oversized, true, WRITER_A, 1000u64).is_none()
+
+    // Legacy StoredDoc JSON without updated_ms (falls back to store_updated_ms) and with `content` instead of `body`
+    let legacy_content_json = r#"{"title":"Old Notes","content":"Legacy body text"}"#
+    match decode_stored_doc("doc-old", legacy_content_json, true, WRITER_A, 7777u64) {
+        .Some(d) => {
+            assert d.id == "doc-old"
+            assert d.title == "Old Notes"
+            assert d.body == "Legacy body text"
+            assert d.updated_ms == 7777u64
+            assert d.writer_verified
+        }
+        .None => assert false
+    }
+
+    // Plain-text legacy record (non-JSON)
+    match decode_stored_doc("notes-plain", "Plain text body\u{202e}!", false, "", 8888u64) {
+        .Some(d) => {
+            assert d.id == "notes-plain"
+            assert d.title == "notes-plain"
+            assert d.body == "Plain text body!"
+            assert d.updated_ms == 8888u64
+            assert !d.writer_verified
+            assert d.writer_display() == "Unknown writer"
+        }
+        .None => assert false
+    }
+}
+
+test "decode_stored_card enforces writer provenance, sanitizes BiDi/controls, caps size, tolerates legacy cards, and hides tombstones" {
+    // Verified card
+    let card_json = make_card_json("c1", "Ship v0.3", "in_progress", 3u64, 4200u64, false)
+    match decode_stored_card("card-c1", card_json.clone(), true, WRITER_B, 9000u64) {
+        .Some(c) => {
+            assert c.id == "c1"
+            assert c.title == "Ship v0.3"
+            assert c.col == "in_progress"
+            assert c.rev == 3u64
+            assert c.updated_at_ms == 4200u64
+            assert c.writer_verified
+            assert x0x_tight.kanban.card_writer_display(c) == "fedcba98"
+        }
+        .None => assert false
+    }
+
+    // Unverified / invalid writer fails closed
+    match decode_stored_card("card-c1", card_json.clone(), false, WRITER_B, 4200u64) {
+        .Some(c) => {
+            assert !c.writer_verified
+            assert x0x_tight.kanban.card_writer_display(c) == "Unknown writer"
+        }
+        .None => assert false
+    }
+    match decode_stored_card("card-c1", card_json, true, "not-64-hex", 4200u64) {
+        .Some(c) => {
+            assert !c.writer_verified
+            assert x0x_tight.kanban.card_writer_display(c) == "Unknown writer"
+        }
+        .None => assert false
+    }
+
+    // Strips control chars and BiDi override
+    let dirty_card = "{\"title\":\"Fix\\u0007\\u202eBug\",\"body\":\"Body\\u202eClean\",\"col\":\"todo\",\"assignee\":\"Al\\u202eice\"}"
+    match decode_stored_card("card-leg-9", dirty_card, true, WRITER_A, 6100u64) {
+        .Some(c) => {
+            // Missing `id` and `rev` -> extracted id from `card-` suffix, default rev == 1, timestamp from store
+            assert c.id == "leg-9"
+            assert c.rev == 1u64
+            assert c.updated_at_ms == 6100u64
+            assert c.title == "FixBug"
+            assert c.body == "BodyClean"
+            assert c.assignee == "Alice"
+            assert c.col == "todo"
+            assert c.writer_verified
+            assert x0x_tight.kanban.card_writer_display(c) == "abcdef01"
+        }
+        .None => assert false
+    }
+
+    // Size limit > 32768 bytes rejected
+    let oversized_card = repeat_ascii(121u8, x0x_tight.kanban.MAX_CARD_BYTES + 1u64)
+    assert decode_stored_card("card-huge", oversized_card, true, WRITER_A, 1000u64).is_none()
+
+    // Deleted tombstones hidden (both canonical and legacy JSON)
+    let canon_tomb = make_card_json("c-del", "Removed", "done", 4u64, 5000u64, true)
+    assert decode_stored_card("card-c-del", canon_tomb, true, WRITER_A, 5000u64).is_none()
+
+    let legacy_tomb = r#"{"title":"Old Removed","deleted":true}"#
+    assert decode_stored_card("card-leg-del", legacy_tomb, true, WRITER_A, 5000u64).is_none()
+}
+
+// ── 3. Fail-Closed Space Verification & Snapshot Readers (`http.Client.Stub`) ──
+
+test "verify_signed_public_group allows signed_public and refuses mls_encrypted, unknown policy, invalid id, and HTTP errors" {
+    let ep = stub_ep()
+
+    // 3a. Succeeds for signed_public
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/groups/$PUB_GID_A",
+            200u16,
+            group_info_json(PUB_GID_A, .Some("signed_public")),
+        )
+        assert verify_signed_public_group(ep, PUB_GID_A) == .Ok(())
+    }
+
+    // 3b. Refuses mls_encrypted
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/groups/$MLS_GID",
+            200u16,
+            group_info_json(MLS_GID, .Some("mls_encrypted")),
+        )
+        match verify_signed_public_group(ep, MLS_GID) {
+            .Err(msg) => assert msg.contains("MLS-encrypted")
+            .Ok(()) => assert false
+        }
+    }
+
+    // 3c. Refuses missing policy (Unknown Space)
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/groups/$UNKNOWN_GID",
+            200u16,
+            group_info_json(UNKNOWN_GID, .None),
+        )
+        match verify_signed_public_group(ep, UNKNOWN_GID) {
+            .Err(msg) => assert msg.contains("unknown")
+            .Ok(()) => assert false
+        }
+    }
+
+    // 3d. Refuses unrecognized confidentiality string
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/groups/$UNKNOWN_GID",
+            200u16,
+            group_info_json(UNKNOWN_GID, .Some("experimental_opaque")),
+        )
+        assert verify_signed_public_group(ep, UNKNOWN_GID).is_err()
+    }
+
+    // 3e. Refuses HTTP 500 error
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/groups/$ERR_GID",
+            500u16,
+            r#"{"ok":false,"error":"daemon unavailable"}"#,
+        )
+        assert verify_signed_public_group(ep, ERR_GID).is_err()
+    }
+
+    // 3f. Refuses invalid group_id with zero HTTP requests
+    provide { http.Client.Stub(.empty()) } {
+        assert verify_signed_public_group(ep, "not-valid-hex") == .Err("invalid group_id")
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "read_docs_snapshot and read_board_snapshot fail closed on HTTP 500 and skip 404 keys cleanly" {
+    let ep = stub_ep()
+    let enc_docs = x0x_tight.live_v2.encode_store_id(DOCS_TOPIC_A)
+    let enc_board = x0x_tight.live_v2.encode_store_id(BOARD_TOPIC_A)
+
+    // 3g. Docs snapshot skips 404 (concurrent delete), verifies writer, sorts deterministically
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/stores/$enc_docs/keys",
+            200u16,
+            r#"{"ok":true,"keys":[{"key":"doc-older","size":40,"updated_at":1000},{"key":"doc-gone","size":10,"updated_at":1500},{"key":"doc-newer","size":50,"updated_at":2000}]}"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/stores/$enc_docs/doc-older",
+            200u16,
+            store_value_json(make_doc_json("doc-older", "Older", "v1", 1000u64), true, WRITER_A, 1000u64),
+        )
+        http.ClientStubCtrl.on_get("/stores/$enc_docs/doc-gone", 404u16, r#"{"ok":false,"error":"not found"}"#)
+        http.ClientStubCtrl.on_get(
+            "/stores/$enc_docs/doc-newer",
+            200u16,
+            store_value_json(make_doc_json("doc-newer", "Newer", "v2", 2000u64), false, WRITER_B, 2000u64),
+        )
+        match read_docs_snapshot(ep, DOCS_TOPIC_A) {
+            .Ok(docs) => {
+                assert docs.len() == 2u64
+                assert docs[0].id == "doc-newer"
+                assert !docs[0].writer_verified
+                assert docs[0].writer_display() == "Unknown writer"
+                assert docs[1].id == "doc-older"
+                assert docs[1].writer_verified
+                assert docs[1].writer_display() == "abcdef01"
+            }
+            .Err(_) => assert false
+        }
+    }
+
+    // 3h. Docs snapshot returns .Err on HTTP 500 on one key (never emits partial snapshot)
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/stores/$enc_docs/keys",
+            200u16,
+            r#"{"ok":true,"keys":[{"key":"doc-ok","size":40,"updated_at":1000},{"key":"doc-boom","size":40,"updated_at":2000}]}"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/stores/$enc_docs/doc-ok",
+            200u16,
+            store_value_json(make_doc_json("doc-ok", "OK", "body", 1000u64), true, WRITER_A, 1000u64),
+        )
+        http.ClientStubCtrl.on_get("/stores/$enc_docs/doc-boom", 500u16, r#"{"ok":false,"error":"io error"}"#)
+        match read_docs_snapshot(ep, DOCS_TOPIC_A) {
+            .Err(msg) => assert msg == "io error"
+            .Ok(_) => assert false
+        }
+    }
+
+    // 3i. Board snapshot skips 404 and tombstones cleanly
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/stores/$enc_board/keys",
+            200u16,
+            r#"{"ok":true,"keys":[{"key":"card-a","size":50,"updated_at":1000},{"key":"card-404","size":20,"updated_at":1100},{"key":"card-tomb","size":50,"updated_at":1200},{"key":"card-b","size":50,"updated_at":2000}]}"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/stores/$enc_board/card-a",
+            200u16,
+            store_value_json(make_card_json("a", "First", "todo", 1u64, 1000u64, false), true, WRITER_A, 1000u64),
+        )
+        http.ClientStubCtrl.on_get("/stores/$enc_board/card-404", 404u16, r#"{"ok":false,"error":"not found"}"#)
+        http.ClientStubCtrl.on_get(
+            "/stores/$enc_board/card-tomb",
+            200u16,
+            store_value_json(make_card_json("tomb", "Deleted", "done", 2u64, 1200u64, true), true, WRITER_A, 1200u64),
+        )
+        http.ClientStubCtrl.on_get(
+            "/stores/$enc_board/card-b",
+            200u16,
+            store_value_json(make_card_json("b", "Second", "review", 2u64, 2000u64, false), true, WRITER_B, 2000u64),
+        )
+        match read_board_snapshot(ep, BOARD_TOPIC_A) {
+            .Ok(cards) => {
+                assert cards.len() == 2u64
+                assert cards[0].id == "b"
+                assert cards[1].id == "a"
+            }
+            .Err(_) => assert false
+        }
+    }
+
+    // 3j. Board snapshot returns .Err on HTTP 500 on /keys or on an item (never partial)
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/stores/$enc_board/keys", 500u16, r#"{"ok":false,"error":"store down"}"#)
+        assert read_board_snapshot(ep, BOARD_TOPIC_A) == .Err("store down")
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/stores/$enc_board/keys",
+            200u16,
+            r#"{"ok":true,"keys":[{"key":"card-a","size":50,"updated_at":1000},{"key":"card-500","size":50,"updated_at":2000}]}"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/stores/$enc_board/card-a",
+            200u16,
+            store_value_json(make_card_json("a", "First", "todo", 1u64, 1000u64, false), true, WRITER_A, 1000u64),
+        )
+        http.ClientStubCtrl.on_get("/stores/$enc_board/card-500", 500u16, r#"{"ok":false,"error":"disk fault"}"#)
+        assert read_board_snapshot(ep, BOARD_TOPIC_A) == .Err("disk fault")
+    }
+}
+
+// ── 4. Loopback Fake-Daemon Push-Loop Integration Tests ─────────────────────
+
+@derive(std.Json)
+priv struct FakeOpenStoreReq {
+    name: str = ""
+}
+
+priv struct FakeStoreEntry {
+    topic: str
+    key: str
+    raw_utf8: str
+    writer_verified: bool
+    writer_agent: str
+    updated_at: u64
+}
+
+priv struct FakeKvDaemonState {
+    stop: bool = false
+    ws_count: u64 = 0
+    ws_auth_ok: bool = false
+    ws_open_before_first_store_call: bool = true
+    group_replies: Vec<(str, u16, str)> = []
+    group_get_counts: Vec<(str, u64)> = []
+    store_topics: Vec<(str, str, str)> = []
+    open_store_calls: Vec<(str, str)> = []
+    keys_get_counts: Vec<(str, u64)> = []
+    entries: Vec<FakeStoreEntry> = []
+    pending_ws_frames: Vec<str> = []
+    close_active_ws: bool = false
+}
+
+priv struct FakeKvConn {
+    fd: i32
+    is_ws: bool = false
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    done: bool = false
+}
+
+priv fn http_json_reply(status: u16, body: str) -> str {
+    let reason = if status == 200u16 { "OK" } else if status == 404u16 { "Not Found" } else { "Error" }
+    "HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn parse_u64_digits(raw: str) -> u64 {
+    let s = raw.trim()
+    let acc: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            acc = acc * 10u64 + (b - 48u8).to_u64()
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+priv fn parse_content_length(head: str) -> u64 {
+    for l in head.split("\r\n") {
+        let low = l.lower()
+        if low.starts_with("content-length:") {
+            return parse_u64_digits(l[15..].clone())
+        }
+    }
+    0u64
+}
+
+priv fn bump_counter(mut counts: Vec<(str, u64)>, key: str) {
+    for i in 0..counts.len() {
+        let (k, n) = counts[i].clone()
+        if k == key {
+            counts[i] = (k, n + 1u64)
+            return
+        }
+    }
+    counts.push((key.clone(), 1u64))
+}
+
+priv fn get_counter(counts: Vec<(str, u64)>, key: str) -> u64 {
+    for pair in counts {
+        let (k, n) = pair
+        if k == key { return n }
+    }
+    0u64
+}
+
+priv fn upsert_fake_entry(
+    mut entries: Vec<FakeStoreEntry>,
+    topic: str,
+    key: str,
+    raw_utf8: str,
+    writer_verified: bool,
+    writer_agent: str,
+    updated_at: u64,
+) {
+    for i in 0..entries.len() {
+        if entries[i].topic == topic && entries[i].key == key {
+            entries[i] = FakeStoreEntry {
+                topic: topic.clone()
+                key: key.clone()
+                raw_utf8: raw_utf8.clone()
+                writer_verified
+                writer_agent: writer_agent.clone()
+                updated_at
+            }
+            return
+        }
+    }
+    entries.push(FakeStoreEntry {
+        topic: topic.clone()
+        key: key.clone()
+        raw_utf8: raw_utf8.clone()
+        writer_verified
+        writer_agent: writer_agent.clone()
+        updated_at
+    })
+}
+
+priv fn delete_fake_entry(mut entries: Vec<FakeStoreEntry>, topic: str, key: str) {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].topic == topic && entries[i].key == key {
+            let _ = entries.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn find_topic_by_encoded(st: FakeKvDaemonState, enc_topic: str) -> Option<str> {
+    for triple in st.store_topics {
+        let (_, _, topic) = triple
+        if x0x_tight.live_v2.encode_store_id(topic.clone()) == enc_topic {
+            return .Some(topic.clone())
+        }
+    }
+    .None
+}
+
+priv fn build_keys_json(entries: Vec<FakeStoreEntry>, topic: str) -> str {
+    let out = "{\"ok\":true,\"keys\":["
+    let first = true
+    for e in entries {
+        if e.topic == topic {
+            if !first { out = "$out," }
+            first = false
+            out = "$out{\"key\":\"${e.key}\",\"size\":${e.raw_utf8.len()},\"updated_at\":${e.updated_at}}"
+        }
+    }
+    "$out]}"
+}
+
+priv fn serve_kv_daemon(
+    door_raw: i32,
+    state: std.sync.Shared<std.sync.Mutex<FakeKvDaemonState>>,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    let conns: Vec<FakeKvConn> = []
+    let t = http.SocketTransport { listener: 0 }
+    while !std.sync.Shared.with_mutex(state, { st => st.stop }) {
+        let door: std.os.Fd = std.os.from_raw(door_raw)
+        if (try std.sys.Net.accept_nonblocking(door)) is .Ok(fd) {
+            conns.push(FakeKvConn { fd: std.os.into_raw(move fd) })
+        }
+        let _ = std.os.into_raw(move door)
+
+        std.sync.Shared.with_mutex(state, { mut st =>
+            for i in 0..conns.len() {
+                if !conns[i].done {
+                    if t.read(conns[i].fd, mut conns[i].rx) is .Ended | .Failed {
+                        conns[i].done = true
+                    }
+                }
+                while !conns[i].done && !conns[i].rx.is_empty() {
+                    if !conns[i].is_ws {
+                        let text = conns[i].rx.to_str() ?? break
+                        let at = text.find("\r\n\r\n") ?? break
+                        let head = text[..at].clone()
+                        let content_len = parse_content_length(head.clone())
+                        let body_start = at + 4u64
+                        if text.len() < body_start + content_len {
+                            break
+                        }
+                        let body = text[body_start..(body_start + content_len)].clone()
+                        conns[i].rx.clear()
+
+                        let lines = head.split("\r\n")
+                        let first = lines[0].split(" ")
+                        let method = first[0].clone()
+                        let target = first[1].clone()
+                        let key = ""
+                        let web = ""
+                        for l in lines {
+                            let low = l.lower()
+                            if low.starts_with("authorization: bearer ") { key = l[22..].clone() }
+                            if low.starts_with("sec-websocket-key: ") { web = l[19..].clone() }
+                        }
+
+                        if target == "/health" {
+                            conns[i].tx.push_str(http_json_reply(200u16, HEALTH_JSON))
+                            conns[i].done = true
+                        } else if target == "/ws" {
+                            if key == STUB_TOKEN && !web.is_empty() {
+                                st.ws_auth_ok = true
+                                st.ws_count += 1u64
+                                let _ = http.write_websocket_upgrade(
+                                    mut conns[i].tx,
+                                    web,
+                                    "",
+                                    std.bytes.of_str("Thu, 31 Dec 2026 01:00:00 GMT"),
+                                )
+                                conns[i].is_ws = true
+                                http.ws_encode_frame_into(
+                                    mut conns[i].tx,
+                                    true,
+                                    http.WS_OPCODE_TEXT,
+                                    std.bytes.of_str("{\"type\":\"connected\",\"session_id\":\"s${st.ws_count}\",\"agent_id\":\"$WRITER_A\"}"),
+                                    .None,
+                                )
+                            } else {
+                                conns[i].tx.push_str(http_json_reply(401u16, r#"{"ok":false,"error":"unauthorized"}"#))
+                                conns[i].done = true
+                            }
+                        } else if key != STUB_TOKEN {
+                            conns[i].tx.push_str(http_json_reply(401u16, r#"{"ok":false,"error":"unauthorized"}"#))
+                            conns[i].done = true
+                        } else if method == "GET" && target.starts_with("/groups/") && !target.ends_with("/stores") {
+                            let gid = target[8..].clone()
+                            bump_counter(mut st.group_get_counts, gid.clone())
+                            let replied = false
+                            for gr in st.group_replies {
+                                let (g, code, reply_body) = gr
+                                if g == gid {
+                                    conns[i].tx.push_str(http_json_reply(code, reply_body.clone()))
+                                    replied = true
+                                    break
+                                }
+                            }
+                            if !replied {
+                                conns[i].tx.push_str(http_json_reply(404u16, r#"{"ok":false,"error":"group not found"}"#))
+                            }
+                            conns[i].done = true
+                        } else if method == "POST" && target.starts_with("/groups/") && target.ends_with("/stores") {
+                            if st.ws_count == 0u64 {
+                                st.ws_open_before_first_store_call = false
+                            }
+                            let gid_end = target.len() - 7u64
+                            let gid = target[8..gid_end].clone()
+                            let store_name = match try std.json.decode<FakeOpenStoreReq>(body) {
+                                .Ok(req) => req.name
+                                .Err(_) => ""
+                            }
+                            st.open_store_calls.push((gid.clone(), store_name.clone()))
+                            let topic = ""
+                            for triple in st.store_topics {
+                                let (tg, tn, tt) = triple
+                                if tg == gid && tn == store_name {
+                                    topic = tt.clone()
+                                    break
+                                }
+                            }
+                            if !topic.is_empty() {
+                                let resp = "{\"ok\":true,\"id\":\"$topic\",\"topic\":\"$topic\",\"policy\":\"public\"}"
+                                conns[i].tx.push_str(http_json_reply(200u16, resp))
+                            } else {
+                                conns[i].tx.push_str(http_json_reply(404u16, r#"{"ok":false,"error":"unknown store"}"#))
+                            }
+                            conns[i].done = true
+                        } else if method == "GET" && target.starts_with("/stores/") && target.ends_with("/keys") {
+                            if st.ws_count == 0u64 {
+                                st.ws_open_before_first_store_call = false
+                            }
+                            let enc_end = target.len() - 5u64
+                            let enc_topic = target[8..enc_end].clone()
+                            match find_topic_by_encoded(st.clone(), enc_topic) {
+                                .Some(topic) => {
+                                    bump_counter(mut st.keys_get_counts, topic.clone())
+                                    let resp = build_keys_json(st.entries.clone(), topic)
+                                    conns[i].tx.push_str(http_json_reply(200u16, resp))
+                                }
+                                .None => {
+                                    conns[i].tx.push_str(http_json_reply(404u16, r#"{"ok":false,"error":"store not found"}"#))
+                                }
+                            }
+                            conns[i].done = true
+                        } else if method == "GET" && target.starts_with("/stores/") {
+                            let rest = target[8..].clone()
+                            match try rest.find("/") {
+                                .Ok(slash) => {
+                                    let enc_topic = rest[..slash].clone()
+                                    let enc_key = rest[(slash + 1u64)..].clone()
+                                    match find_topic_by_encoded(st.clone(), enc_topic) {
+                                        .Some(topic) => {
+                                            let found = false
+                                            for e in st.entries {
+                                                if e.topic == topic && x0x_tight.live_v2.encode_store_key(e.key.clone()) == enc_key {
+                                                    let resp = store_value_json(e.raw_utf8.clone(), e.writer_verified, e.writer_agent.clone(), e.updated_at)
+                                                    conns[i].tx.push_str(http_json_reply(200u16, resp))
+                                                    found = true
+                                                    break
+                                                }
+                                            }
+                                            if !found {
+                                                conns[i].tx.push_str(http_json_reply(404u16, r#"{"ok":false,"error":"key not found"}"#))
+                                            }
+                                        }
+                                        .None => {
+                                            conns[i].tx.push_str(http_json_reply(404u16, r#"{"ok":false,"error":"store not found"}"#))
+                                        }
+                                    }
+                                }
+                                .Err(_) => {
+                                    conns[i].tx.push_str(http_json_reply(404u16, r#"{"ok":false,"error":"bad path"}"#))
+                                }
+                            }
+                            conns[i].done = true
+                        } else {
+                            conns[i].tx.push_str(http_json_reply(404u16, r#"{"ok":false,"error":"not found"}"#))
+                            conns[i].done = true
+                        }
+                        break
+                    } else {
+                        match http.ws_decode_frame(conns[i].rx, 65_536) {
+                            .Frame { frame, consumed } => {
+                                conns[i].rx.consume(consumed)
+                                if frame.opcode == http.WS_OPCODE_CLOSE {
+                                    conns[i].done = true
+                                }
+                            }
+                            .Incomplete => break
+                            _ => { conns[i].done = true; break }
+                        }
+                    }
+                }
+            }
+
+            // Deliver any queued WS frames and handle test-requested WS close on the active WS connection.
+            for i in 0..conns.len() {
+                if conns[i].is_ws && !conns[i].done {
+                    while st.pending_ws_frames.try_remove(0) is .Some(frame_txt) {
+                        http.ws_encode_frame_into(
+                            mut conns[i].tx,
+                            true,
+                            http.WS_OPCODE_TEXT,
+                            std.bytes.of_str(frame_txt),
+                            .None,
+                        )
+                    }
+                    if st.close_active_ws {
+                        st.close_active_ws = false
+                        http.ws_encode_frame_into(
+                            mut conns[i].tx,
+                            true,
+                            http.WS_OPCODE_CLOSE,
+                            [(1000u16 >> 8).to_u8(), 1000u16.to_u8()],
+                            .None,
+                        )
+                        conns[i].done = true
+                    }
+                    break
+                }
+            }
+
+            for i in 0..conns.len() {
+                if conns[i].fd < 0 { continue }
+                if !conns[i].tx.is_empty() {
+                    if t.write(conns[i].fd, conns[i].tx, 0) is .Moved { n } {
+                        conns[i].tx.consume(n)
+                    }
+                }
+                if conns[i].done && conns[i].tx.is_empty() {
+                    t.close(conns[i].fd)
+                    conns[i].fd = -1
+                }
+            }
+            conns.retain({ c => c.fd >= 0 })
+        })
+
+        if (try std.tasks.sleep(std.time.millis(1))).is_err() { break }
+    }
+    for c in conns {
+        if c.fd >= 0 { t.close(c.fd) }
+    }
+}
+
+priv fn make_initial_public_daemon_state() -> FakeKvDaemonState {
+    FakeKvDaemonState {
+        group_replies: [
+            (PUB_GID_A, 200u16, group_info_json(PUB_GID_A, .Some("signed_public")))
+        ]
+        store_topics: [
+            (PUB_GID_A, DOCS_STORE_NAME, DOCS_TOPIC_A)
+            (PUB_GID_A, BOARD_STORE_NAME, BOARD_TOPIC_A)
+        ]
+        entries: [
+            FakeStoreEntry {
+                topic: DOCS_TOPIC_A
+                key: "doc-1"
+                raw_utf8: make_doc_json("doc-1", "Initial Doc", "Hello public world", 1000u64)
+                writer_verified: true
+                writer_agent: WRITER_A
+                updated_at: 1000u64
+            }
+            FakeStoreEntry {
+                topic: DOCS_TOPIC_A
+                key: "doc-2"
+                raw_utf8: make_doc_json("doc-2", "Second Doc", "To be deleted later", 900u64)
+                writer_verified: true
+                writer_agent: WRITER_B
+                updated_at: 900u64
+            }
+            FakeStoreEntry {
+                topic: BOARD_TOPIC_A
+                key: "card-c1"
+                raw_utf8: make_card_json("c1", "Initial Card", "todo", 1u64, 1000u64, false)
+                writer_verified: true
+                writer_agent: WRITER_A
+                updated_at: 1000u64
+            }
+        ]
+    }
+}
+
+@timeout(ms: 30000)
+test "run_public_stores_ws_loop opens public Space stores once over WS-first with zero polling" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.SystemFs, http.DnsLookup, std.tasks.PoolTasks } {
+        let listen_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let _ = try std.sys.Net.set_nonblocking(listen_fd, true)
+        let port = std.sys.Net.local_port(listen_fd) ?? 0
+        assert port > 0
+        let door_raw = std.os.into_raw(move listen_fd)
+
+        let daemon_state = std.sync.Shared.new_mutex<FakeKvDaemonState>(make_initial_public_daemon_state())
+        defer std.sync.Shared.release_mutex(move daemon_state)
+        let server_state = std.sync.Shared.share(daemon_state)
+        defer std.sync.Shared.release_mutex(move server_state)
+
+        let cmd_ch = std.sync.Channel.new<PublicStoreCmd>(32)
+        defer std.sync.Channel.release(move cmd_ch)
+        let out_ch = std.sync.Channel.new<PublicStoreReading>(64)
+        defer std.sync.Channel.release(move out_ch)
+
+        let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: STUB_TOKEN }
+
+        let got_docs: Option<Vec<x0x_tight.model.DocItem>> = .None
+        let got_board: Option<Vec<x0x_tight.kanban.BoardCard>> = .None
+        let extra_readings: u64 = 0u64
+
+        let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.ClientFetch(cfg) } {
+            scope {
+                let srv = fork { serve_kv_daemon(door_raw, server_state) }
+                let worker = fork { run_public_stores_ws_loop(.Some(ep.clone()), "", cmd_ch, out_ch, false) }
+
+                let _ = cmd_ch.try_send(.OpenSpace { group_id: PUB_GID_A })
+
+                let deadline = std.sys.Clock.now() + 10_000_000_000u64
+                while std.sys.Clock.now() < deadline && (got_docs.is_none() || got_board.is_none()) {
+                    while out_ch.try_recv() is .Ok(reading) {
+                        match move reading {
+                            .DocsLoaded { group_id, topic, docs } => {
+                                assert group_id == PUB_GID_A
+                                assert topic == DOCS_TOPIC_A
+                                got_docs = .Some(move docs)
+                            }
+                            .BoardLoaded { group_id, topic, cards } => {
+                                assert group_id == PUB_GID_A
+                                assert topic == BOARD_TOPIC_A
+                                got_board = .Some(move cards)
+                            }
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                }
+
+                // Wait ~750ms with idle WS and confirm ZERO additional polling reads or store opens.
+                let idle_end = std.sys.Clock.now() + 750_000_000u64
+                while std.sys.Clock.now() < idle_end {
+                    while out_ch.try_recv() is .Ok(_) {
+                        extra_readings += 1u64
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+
+                std.tasks.Task.cancel(move worker)
+                std.sync.Shared.with_mutex(daemon_state, { mut st => st.stop = true })
+                srv.join()
+            }
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+        // Verify initial snapshots and daemon-verified writer provenance.
+        match got_docs {
+            .Some(docs) => {
+                assert docs.len() == 2u64
+                assert docs[0].id == "doc-1"
+                assert docs[0].writer_verified
+                assert docs[0].writer_display() == "abcdef01"
+                assert docs[1].id == "doc-2"
+                assert docs[1].writer_verified
+                assert docs[1].writer_display() == "fedcba98"
+            }
+            .None => assert false
+        }
+        match got_board {
+            .Some(cards) => {
+                assert cards.len() == 1u64
+                assert cards[0].id == "c1"
+                assert cards[0].writer_verified
+                assert x0x_tight.kanban.card_writer_display(cards[0].clone()) == "abcdef01"
+            }
+            .None => assert false
+        }
+
+        // Verify WS-first, exact one-shot reads, and ZERO polling.
+        let (ws_cnt, ws_auth, ws_first, open_calls, docs_keys, board_keys) = std.sync.Shared.with_mutex(daemon_state, { st =>
+            (
+                st.ws_count,
+                st.ws_auth_ok,
+                st.ws_open_before_first_store_call,
+                st.open_store_calls.clone(),
+                get_counter(st.keys_get_counts.clone(), DOCS_TOPIC_A),
+                get_counter(st.keys_get_counts.clone(), BOARD_TOPIC_A),
+            )
+        })
+        assert ws_cnt == 1u64
+        assert ws_auth
+        assert ws_first
+        assert open_calls.len() == 2u64
+        assert open_calls[0] == (PUB_GID_A, DOCS_STORE_NAME)
+        assert open_calls[1] == (PUB_GID_A, BOARD_STORE_NAME)
+        assert docs_keys == 1u64
+        assert board_keys == 1u64
+        assert extra_readings == 0u64
+    }
+}
+
+@timeout(ms: 30000)
+test "run_public_stores_ws_loop ignores unrelated kv:changed and triggers ONE targeted re-read for matching store" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.SystemFs, http.DnsLookup, std.tasks.PoolTasks } {
+        let listen_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let _ = try std.sys.Net.set_nonblocking(listen_fd, true)
+        let port = std.sys.Net.local_port(listen_fd) ?? 0
+        assert port > 0
+        let door_raw = std.os.into_raw(move listen_fd)
+
+        let daemon_state = std.sync.Shared.new_mutex<FakeKvDaemonState>(make_initial_public_daemon_state())
+        defer std.sync.Shared.release_mutex(move daemon_state)
+        let server_state = std.sync.Shared.share(daemon_state)
+        defer std.sync.Shared.release_mutex(move server_state)
+
+        let cmd_ch = std.sync.Channel.new<PublicStoreCmd>(32)
+        defer std.sync.Channel.release(move cmd_ch)
+        let out_ch = std.sync.Channel.new<PublicStoreReading>(64)
+        defer std.sync.Channel.release(move out_ch)
+
+        let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: STUB_TOKEN }
+
+        let initial_docs_seen = false
+        let initial_board_seen = false
+        let unrelated_extra_readings: u64 = 0u64
+        let updated_docs: Option<Vec<x0x_tight.model.DocItem>> = .None
+        let unexpected_board_rereads: u64 = 0u64
+        let docs_keys_after_unrelated: u64 = 0u64
+        let board_keys_after_unrelated: u64 = 0u64
+
+        let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.ClientFetch(cfg) } {
+            scope {
+                let srv = fork { serve_kv_daemon(door_raw, server_state) }
+                let worker = fork { run_public_stores_ws_loop(.Some(ep.clone()), "", cmd_ch, out_ch, false) }
+
+                let _ = cmd_ch.try_send(.OpenSpace { group_id: PUB_GID_A })
+
+                // Wait for initial load of both stores.
+                let d1 = std.sys.Clock.now() + 10_000_000_000u64
+                while std.sys.Clock.now() < d1 && !(initial_docs_seen && initial_board_seen) {
+                    while out_ch.try_recv() is .Ok(r) {
+                        match r {
+                            .DocsLoaded { .. } => initial_docs_seen = true
+                            .BoardLoaded { .. } => initial_board_seen = true
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                }
+                assert initial_docs_seen && initial_board_seen
+
+                // Push unrelated store kv:changed -> must trigger ZERO extra reads.
+                std.sync.Shared.with_mutex(daemon_state, { mut st =>
+                    st.pending_ws_frames.push(
+                        r#"{"type":"kv:changed","data":{"store_id":"x0x/group/unrelated999/kv/tight-docs","origins":["remote"]}}"#,
+                    )
+                })
+                let wait_unrel = std.sys.Clock.now() + 350_000_000u64
+                while std.sys.Clock.now() < wait_unrel {
+                    while out_ch.try_recv() is .Ok(_) {
+                        unrelated_extra_readings += 1u64
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                }
+                let (dk0, bk0) = std.sync.Shared.with_mutex(daemon_state, { st =>
+                    (
+                        get_counter(st.keys_get_counts.clone(), DOCS_TOPIC_A),
+                        get_counter(st.keys_get_counts.clone(), BOARD_TOPIC_A),
+                    )
+                })
+                docs_keys_after_unrelated = dk0
+                board_keys_after_unrelated = bk0
+
+                // Mutate docs store (update doc-1, delete doc-2) and push kv:changed for DOCS_TOPIC_A.
+                std.sync.Shared.with_mutex(daemon_state, { mut st =>
+                    upsert_fake_entry(
+                        mut st.entries,
+                        DOCS_TOPIC_A,
+                        "doc-1",
+                        make_doc_json("doc-1", "Updated Doc", "New push body", 2500u64),
+                        true,
+                        WRITER_B,
+                        2500u64,
+                    )
+                    delete_fake_entry(mut st.entries, DOCS_TOPIC_A, "doc-2")
+                    st.pending_ws_frames.push(
+                        "{\"type\":\"kv:changed\",\"data\":{\"store_id\":\"$DOCS_TOPIC_A\",\"origins\":[\"remote\"]}}",
+                    )
+                })
+
+                let d2 = std.sys.Clock.now() + 10_000_000_000u64
+                while std.sys.Clock.now() < d2 && updated_docs.is_none() {
+                    while out_ch.try_recv() is .Ok(r) {
+                        match move r {
+                            .DocsLoaded { docs, .. } => updated_docs = .Some(move docs)
+                            .BoardLoaded { .. } => unexpected_board_rereads += 1u64
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                }
+
+                // Settle briefly to ensure no extra reads follow.
+                let settle = std.sys.Clock.now() + 250_000_000u64
+                while std.sys.Clock.now() < settle {
+                    while out_ch.try_recv() is .Ok(r) {
+                        match r {
+                            .BoardLoaded { .. } => unexpected_board_rereads += 1u64
+                            .DocsLoaded { .. } => {}
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                }
+
+                std.tasks.Task.cancel(move worker)
+                std.sync.Shared.with_mutex(daemon_state, { mut st => st.stop = true })
+                srv.join()
+            }
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+        assert unrelated_extra_readings == 0u64
+        assert docs_keys_after_unrelated == 1u64
+        assert board_keys_after_unrelated == 1u64
+        assert unexpected_board_rereads == 0u64
+
+        match updated_docs {
+            .Some(docs) => {
+                assert docs.len() == 1u64
+                assert docs[0].id == "doc-1"
+                assert docs[0].title == "Updated Doc"
+                assert docs[0].body == "New push body"
+                assert docs[0].writer_verified
+                assert docs[0].writer_display() == "fedcba98"
+            }
+            .None => assert false
+        }
+
+        let (docs_keys_final, board_keys_final) = std.sync.Shared.with_mutex(daemon_state, { st =>
+            (
+                get_counter(st.keys_get_counts.clone(), DOCS_TOPIC_A),
+                get_counter(st.keys_get_counts.clone(), BOARD_TOPIC_A),
+            )
+        })
+        assert docs_keys_final == 2u64
+        assert board_keys_final == 1u64
+    }
+}
+
+@timeout(ms: 30000)
+test "run_public_stores_ws_loop lagged event re-reads ALL open stores once" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.SystemFs, http.DnsLookup, std.tasks.PoolTasks } {
+        let listen_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let _ = try std.sys.Net.set_nonblocking(listen_fd, true)
+        let port = std.sys.Net.local_port(listen_fd) ?? 0
+        assert port > 0
+        let door_raw = std.os.into_raw(move listen_fd)
+
+        let daemon_state = std.sync.Shared.new_mutex<FakeKvDaemonState>(make_initial_public_daemon_state())
+        defer std.sync.Shared.release_mutex(move daemon_state)
+        let server_state = std.sync.Shared.share(daemon_state)
+        defer std.sync.Shared.release_mutex(move server_state)
+
+        let cmd_ch = std.sync.Channel.new<PublicStoreCmd>(32)
+        defer std.sync.Channel.release(move cmd_ch)
+        let out_ch = std.sync.Channel.new<PublicStoreReading>(64)
+        defer std.sync.Channel.release(move out_ch)
+
+        let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: STUB_TOKEN }
+
+        let init_docs = false
+        let init_board = false
+        let lagged_docs: Option<Vec<x0x_tight.model.DocItem>> = .None
+        let lagged_board: Option<Vec<x0x_tight.kanban.BoardCard>> = .None
+
+        let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.ClientFetch(cfg) } {
+            scope {
+                let srv = fork { serve_kv_daemon(door_raw, server_state) }
+                let worker = fork { run_public_stores_ws_loop(.Some(ep.clone()), "", cmd_ch, out_ch, false) }
+
+                let _ = cmd_ch.try_send(.OpenSpace { group_id: PUB_GID_A })
+
+                let d1 = std.sys.Clock.now() + 10_000_000_000u64
+                while std.sys.Clock.now() < d1 && !(init_docs && init_board) {
+                    while out_ch.try_recv() is .Ok(r) {
+                        match r {
+                            .DocsLoaded { .. } => init_docs = true
+                            .BoardLoaded { .. } => init_board = true
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                }
+                assert init_docs && init_board
+
+                // Mutate BOTH stores and push a lagged frame.
+                std.sync.Shared.with_mutex(daemon_state, { mut st =>
+                    upsert_fake_entry(
+                        mut st.entries,
+                        DOCS_TOPIC_A,
+                        "doc-lag",
+                        make_doc_json("doc-lag", "After Lag Doc", "Synced via lag", 3000u64),
+                        true,
+                        WRITER_A,
+                        3000u64,
+                    )
+                    upsert_fake_entry(
+                        mut st.entries,
+                        BOARD_TOPIC_A,
+                        "card-c2",
+                        make_card_json("c2", "After Lag Card", "done", 2u64, 3100u64, false),
+                        true,
+                        WRITER_B,
+                        3100u64,
+                    )
+                    st.pending_ws_frames.push(r#"{"type":"kv:changed","data":{"store_id":null,"lagged":true}}"#)
+                })
+
+                let d2 = std.sys.Clock.now() + 10_000_000_000u64
+                while std.sys.Clock.now() < d2 && (lagged_docs.is_none() || lagged_board.is_none()) {
+                    while out_ch.try_recv() is .Ok(r) {
+                        match move r {
+                            .DocsLoaded { docs, .. } => lagged_docs = .Some(move docs)
+                            .BoardLoaded { cards, .. } => lagged_board = .Some(move cards)
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                }
+
+                std.tasks.Task.cancel(move worker)
+                std.sync.Shared.with_mutex(daemon_state, { mut st => st.stop = true })
+                srv.join()
+            }
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+        match lagged_docs {
+            .Some(docs) => {
+                assert docs.len() == 3u64
+                assert docs[0].id == "doc-lag"
+                assert docs[0].title == "After Lag Doc"
+            }
+            .None => assert false
+        }
+        match lagged_board {
+            .Some(cards) => {
+                assert cards.len() == 2u64
+                assert cards[0].id == "c2"
+                assert cards[0].title == "After Lag Card"
+            }
+            .None => assert false
+        }
+
+        let (docs_keys, board_keys) = std.sync.Shared.with_mutex(daemon_state, { st =>
+            (
+                get_counter(st.keys_get_counts.clone(), DOCS_TOPIC_A),
+                get_counter(st.keys_get_counts.clone(), BOARD_TOPIC_A),
+            )
+        })
+        assert docs_keys == 2u64
+        assert board_keys == 2u64
+    }
+}
+
+@timeout(ms: 30000)
+test "run_public_stores_ws_loop reconnects WS-first after close and re-reads all open stores once" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.SystemFs, http.DnsLookup, std.tasks.PoolTasks } {
+        let listen_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let _ = try std.sys.Net.set_nonblocking(listen_fd, true)
+        let port = std.sys.Net.local_port(listen_fd) ?? 0
+        assert port > 0
+        let door_raw = std.os.into_raw(move listen_fd)
+
+        let daemon_state = std.sync.Shared.new_mutex<FakeKvDaemonState>(make_initial_public_daemon_state())
+        defer std.sync.Shared.release_mutex(move daemon_state)
+        let server_state = std.sync.Shared.share(daemon_state)
+        defer std.sync.Shared.release_mutex(move server_state)
+
+        let cmd_ch = std.sync.Channel.new<PublicStoreCmd>(32)
+        defer std.sync.Channel.release(move cmd_ch)
+        let out_ch = std.sync.Channel.new<PublicStoreReading>(64)
+        defer std.sync.Channel.release(move out_ch)
+
+        let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: STUB_TOKEN }
+
+        let init_docs = false
+        let init_board = false
+        let reconn_docs: Option<Vec<x0x_tight.model.DocItem>> = .None
+        let reconn_board: Option<Vec<x0x_tight.kanban.BoardCard>> = .None
+
+        let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.ClientFetch(cfg) } {
+            scope {
+                let srv = fork { serve_kv_daemon(door_raw, server_state) }
+                let worker = fork { run_public_stores_ws_loop(.Some(ep.clone()), "", cmd_ch, out_ch, false) }
+
+                let _ = cmd_ch.try_send(.OpenSpace { group_id: PUB_GID_A })
+
+                let d1 = std.sys.Clock.now() + 10_000_000_000u64
+                while std.sys.Clock.now() < d1 && !(init_docs && init_board) {
+                    while out_ch.try_recv() is .Ok(r) {
+                        match r {
+                            .DocsLoaded { .. } => init_docs = true
+                            .BoardLoaded { .. } => init_board = true
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                }
+                assert init_docs && init_board
+
+                // Update both stores and close the first WS connection cleanly from the server side.
+                std.sync.Shared.with_mutex(daemon_state, { mut st =>
+                    upsert_fake_entry(
+                        mut st.entries,
+                        DOCS_TOPIC_A,
+                        "doc-1",
+                        make_doc_json("doc-1", "Post-Reconnect Doc", "Refreshed after drop", 4000u64),
+                        true,
+                        WRITER_A,
+                        4000u64,
+                    )
+                    upsert_fake_entry(
+                        mut st.entries,
+                        BOARD_TOPIC_A,
+                        "card-c1",
+                        make_card_json("c1", "Post-Reconnect Card", "review", 3u64, 4100u64, false),
+                        true,
+                        WRITER_B,
+                        4100u64,
+                    )
+                    st.close_active_ws = true
+                })
+
+                // Wait for WS reconnect (ws_count == 2) AND both updated snapshots.
+                let d2 = std.sys.Clock.now() + 12_000_000_000u64
+                while std.sys.Clock.now() < d2 && (reconn_docs.is_none() || reconn_board.is_none()) {
+                    while out_ch.try_recv() is .Ok(r) {
+                        match move r {
+                            .DocsLoaded { docs, .. } => reconn_docs = .Some(move docs)
+                            .BoardLoaded { cards, .. } => reconn_board = .Some(move cards)
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+
+                // Brief settle check so no duplicate reads occur.
+                let settle = std.sys.Clock.now() + 300_000_000u64
+                while std.sys.Clock.now() < settle {
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+
+                std.tasks.Task.cancel(move worker)
+                std.sync.Shared.with_mutex(daemon_state, { mut st => st.stop = true })
+                srv.join()
+            }
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+        match reconn_docs {
+            .Some(docs) => {
+                assert docs.len() == 2u64
+                assert docs[0].id == "doc-1"
+                assert docs[0].title == "Post-Reconnect Doc"
+            }
+            .None => assert false
+        }
+        match reconn_board {
+            .Some(cards) => {
+                assert cards.len() == 1u64
+                assert cards[0].id == "c1"
+                assert cards[0].title == "Post-Reconnect Card"
+                assert cards[0].col == "review"
+            }
+            .None => assert false
+        }
+
+        let (ws_cnt, docs_keys, board_keys) = std.sync.Shared.with_mutex(daemon_state, { st =>
+            (
+                st.ws_count,
+                get_counter(st.keys_get_counts.clone(), DOCS_TOPIC_A),
+                get_counter(st.keys_get_counts.clone(), BOARD_TOPIC_A),
+            )
+        })
+        assert ws_cnt == 2u64
+        assert docs_keys == 2u64
+        assert board_keys == 2u64
+    }
+}
+
+@timeout(ms: 30000)
+test "run_public_stores_ws_loop NEVER calls POST /groups/:id/stores for MLS, Unknown, or HTTP-500 Spaces" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.SystemFs, http.DnsLookup, std.tasks.PoolTasks } {
+        let listen_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let _ = try std.sys.Net.set_nonblocking(listen_fd, true)
+        let port = std.sys.Net.local_port(listen_fd) ?? 0
+        assert port > 0
+        let door_raw = std.os.into_raw(move listen_fd)
+
+        let init_state = FakeKvDaemonState {
+            group_replies: [
+                (MLS_GID, 200u16, group_info_json(MLS_GID, .Some("mls_encrypted")))
+                (UNKNOWN_GID, 200u16, group_info_json(UNKNOWN_GID, .None))
+                (ERR_GID, 500u16, r#"{"ok":false,"error":"internal error"}"#)
+            ]
+        }
+        let daemon_state = std.sync.Shared.new_mutex<FakeKvDaemonState>(move init_state)
+        defer std.sync.Shared.release_mutex(move daemon_state)
+        let server_state = std.sync.Shared.share(daemon_state)
+        defer std.sync.Shared.release_mutex(move server_state)
+
+        let cmd_ch = std.sync.Channel.new<PublicStoreCmd>(32)
+        defer std.sync.Channel.release(move cmd_ch)
+        let out_ch = std.sync.Channel.new<PublicStoreReading>(64)
+        defer std.sync.Channel.release(move out_ch)
+
+        let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: STUB_TOKEN }
+
+        let readings_received: u64 = 0u64
+
+        let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.ClientFetch(cfg) } {
+            scope {
+                let srv = fork { serve_kv_daemon(door_raw, server_state) }
+                let worker = fork { run_public_stores_ws_loop(.Some(ep.clone()), "", cmd_ch, out_ch, false) }
+
+                let _ = cmd_ch.try_send(.OpenSpace { group_id: MLS_GID })
+                let _ = cmd_ch.try_send(.OpenSpace { group_id: UNKNOWN_GID })
+                let _ = cmd_ch.try_send(.OpenSpace { group_id: ERR_GID })
+
+                // Wait until all three Spaces have been checked via GET /groups/:id.
+                let d1 = std.sys.Clock.now() + 10_000_000_000u64
+                while std.sys.Clock.now() < d1 {
+                    let all_checked = std.sync.Shared.with_mutex(daemon_state, { st =>
+                        get_counter(st.group_get_counts.clone(), MLS_GID) >= 1u64
+                            && get_counter(st.group_get_counts.clone(), UNKNOWN_GID) >= 1u64
+                            && get_counter(st.group_get_counts.clone(), ERR_GID) >= 1u64
+                    })
+                    while out_ch.try_recv() is .Ok(_) { readings_received += 1u64 }
+                    if all_checked { break }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                }
+
+                // Settle briefly to ensure no store opens happen afterward.
+                let settle = std.sys.Clock.now() + 250_000_000u64
+                while std.sys.Clock.now() < settle {
+                    while out_ch.try_recv() is .Ok(_) { readings_received += 1u64 }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+
+                std.tasks.Task.cancel(move worker)
+                std.sync.Shared.with_mutex(daemon_state, { mut st => st.stop = true })
+                srv.join()
+            }
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+        let (mls_gets, unk_gets, err_gets, open_calls_count) = std.sync.Shared.with_mutex(daemon_state, { st =>
+            (
+                get_counter(st.group_get_counts.clone(), MLS_GID),
+                get_counter(st.group_get_counts.clone(), UNKNOWN_GID),
+                get_counter(st.group_get_counts.clone(), ERR_GID),
+                st.open_store_calls.len(),
+            )
+        })
+        assert mls_gets >= 1u64
+        assert unk_gets >= 1u64
+        assert err_gets >= 1u64
+        assert open_calls_count == 0u64
+        assert readings_received == 0u64
+    }
+}
+
+// ── 5. Model Per-Space Scoping, Snapshot Replacement & Draft Preservation ───
+
+fn setup_mixed_spaces_state() -> x0x_tight.view.State {
+    let s = x0x_tight.view.State.live()
+    s.ws.apply_live_snapshot(
+        ME_AGENT,
+        "Maya",
+        4u64,
+        "0.73.0",
+        [
+            (PUB_GID_A, "Public A", "Open collab A", 3u64)
+            (PUB_GID_B, "Public B", "Open collab B", 2u64)
+            (MLS_GID, "Secret Vault", "Encrypted MLS", 2u64)
+            (UNKNOWN_GID, "Mystery Space", "Policy pending", 2u64)
+        ],
+        [(WRITER_A, "Alice", "Alice", true)],
+    )
+    s.ws.apply_group_info(
+        PUB_GID_A,
+        x0x_tight.mls.GroupInfo {
+            group_id: PUB_GID_A
+            policy: .Some(x0x_tight.mls.GroupPolicy {
+                confidentiality: .Some("signed_public")
+                discoverability: .Some("public_directory")
+            })
+        },
+    )
+    s.ws.apply_group_info(
+        PUB_GID_B,
+        x0x_tight.mls.GroupInfo {
+            group_id: PUB_GID_B
+            policy: .Some(x0x_tight.mls.GroupPolicy {
+                confidentiality: .Some("signed_public")
+                discoverability: .Some("public_directory")
+            })
+        },
+    )
+    s.ws.apply_group_info(
+        MLS_GID,
+        x0x_tight.mls.GroupInfo {
+            group_id: MLS_GID
+            policy: .Some(x0x_tight.mls.GroupPolicy {
+                confidentiality: .Some("mls_encrypted")
+                discoverability: .Some("hidden")
+            })
+            keys_state: .Some("ready")
+            membership_state: .Some("active")
+        },
+    )
+    s
+}
+
+test "apply_public_docs_snapshot and apply_public_board_snapshot replace deleted items and preserve drafts" {
+    let s = setup_mixed_spaces_state()
+    assert s.ws.select_room_by_id(PUB_GID_A)
+
+    let doc1 = x0x_tight.model.DocItem {
+        id: "doc-1", title: "Spec", body: "v1", writer_label: "abcdef01", writer_verified: true, updated_ms: 1000u64
+    }
+    let doc2 = x0x_tight.model.DocItem {
+        id: "doc-2", title: "Old Doc", body: "remove me", writer_label: "fedcba98", writer_verified: true, updated_ms: 900u64
+    }
+    s.ws.apply_public_docs_snapshot(PUB_GID_A, DOCS_TOPIC_A, [doc1.clone(), doc2.clone()])
+    assert s.ws.docs.len() == 2u64
+    assert s.ws.docs_store_topic == DOCS_TOPIC_A
+    assert s.ws.selected_doc_id == "doc-1"
+    assert s.ws.doc_draft_title == "Spec"
+    assert s.ws.doc_draft_body == "v1"
+
+    let card1 = x0x_tight.kanban.BoardCard {
+        id: "c1", title: "Keep Card", col: "todo", rev: 1u64, updated_at_ms: 1000u64, writer_label: "abcdef01", writer_verified: true
+    }
+    let card2 = x0x_tight.kanban.BoardCard {
+        id: "c2", title: "Gone Card", col: "done", rev: 1u64, updated_at_ms: 900u64, writer_label: "fedcba98", writer_verified: true
+    }
+    s.ws.apply_public_board_snapshot(PUB_GID_A, BOARD_TOPIC_A, [card1.clone(), card2.clone()])
+    assert s.ws.board.cards.len() == 2u64
+    assert s.ws.board.store_id == BOARD_TOPIC_A
+
+    // 5a. Snapshot replacement removes deleted docs & deleted cards (and clears stale selected_card_id)
+    s.ws.board.selected_card_id = "c2"
+    s.ws.board.draft_title = "Pending new card draft"
+    s.ws.apply_public_docs_snapshot(PUB_GID_A, DOCS_TOPIC_A, [doc1.clone()])
+    assert s.ws.docs.len() == 1u64
+    assert s.ws.docs[0].id == "doc-1"
+
+    s.ws.apply_public_board_snapshot(PUB_GID_A, BOARD_TOPIC_A, [card1.clone()])
+    assert s.ws.board.cards.len() == 1u64
+    assert s.ws.board.cards[0].id == "c1"
+    assert s.ws.board.selected_card_id == ""
+    // board.draft_title MUST survive snapshot refresh!
+    assert s.ws.board.draft_title == "Pending new card draft"
+
+    // 5b. Unsaved dirty doc draft survives remote update to the same doc
+    s.ws.doc_dirty = true
+    s.ws.doc_draft_title = "My Unsaved Title"
+    s.ws.doc_draft_body = "My Unsaved Body"
+    let doc1_remote = x0x_tight.model.DocItem {
+        id: "doc-1", title: "Spec v2", body: "remote edit", writer_label: "fedcba98", writer_verified: true, updated_ms: 2000u64
+    }
+    s.ws.apply_public_docs_snapshot(PUB_GID_A, DOCS_TOPIC_A, [doc1_remote.clone()])
+    assert s.ws.doc_dirty
+    assert s.ws.doc_draft_title == "My Unsaved Title"
+    assert s.ws.doc_draft_body == "My Unsaved Body"
+    assert s.ws.status_banner.contains("unsaved draft was preserved")
+
+    // 5c. Newly created unsaved_doc_id survives snapshot refresh that does not contain it yet
+    let local_new = x0x_tight.model.DocItem {
+        id: "doc-new-local", title: "Brand New", body: "WIP", writer_label: "me", writer_verified: false, updated_ms: 3000u64
+    }
+    s.ws.docs.push(local_new)
+    s.ws.selected_doc = s.ws.docs.len() - 1u64
+    s.ws.selected_doc_id = "doc-new-local"
+    s.ws.unsaved_doc_id = "doc-new-local"
+    s.ws.doc_draft_title = "Brand New"
+    s.ws.doc_draft_body = "WIP"
+    s.ws.doc_dirty = true
+
+    s.ws.apply_public_docs_snapshot(PUB_GID_A, DOCS_TOPIC_A, [doc1_remote])
+    assert s.ws.docs.len() == 2u64
+    assert s.ws.docs[0].id == "doc-1"
+    assert s.ws.docs[1].id == "doc-new-local"
+    assert s.ws.unsaved_doc_id == "doc-new-local"
+    assert s.ws.doc_dirty
+    assert s.ws.doc_draft_title == "Brand New"
+    assert s.ws.doc_draft_body == "WIP"
+}
+
+test "apply_public_docs_snapshot and apply_public_board_snapshot enforce per-Space scoping and room switching" {
+    let s = setup_mixed_spaces_state()
+    assert s.ws.select_room_by_id(PUB_GID_A)
+
+    let doc_a = x0x_tight.model.DocItem {
+        id: "doc-a", title: "Space A Doc", body: "A body", writer_label: "abcdef01", writer_verified: true, updated_ms: 1000u64
+    }
+    let card_a = x0x_tight.kanban.BoardCard {
+        id: "card-a", title: "Space A Card", col: "backlog", rev: 1u64, updated_at_ms: 1000u64, writer_label: "abcdef01", writer_verified: true
+    }
+    let doc_b = x0x_tight.model.DocItem {
+        id: "doc-b", title: "Space B Doc", body: "B body", writer_label: "fedcba98", writer_verified: true, updated_ms: 2000u64
+    }
+    let card_b = x0x_tight.kanban.BoardCard {
+        id: "card-b", title: "Space B Card", col: "in_progress", rev: 2u64, updated_at_ms: 2000u64, writer_label: "fedcba98", writer_verified: true
+    }
+
+    s.ws.apply_public_docs_snapshot(PUB_GID_A, DOCS_TOPIC_A, [doc_a])
+    s.ws.apply_public_board_snapshot(PUB_GID_A, BOARD_TOPIC_A, [card_a])
+
+    // Snapshot for Space B arrives while Space A is selected -> MUST NOT overwrite Space A's visible state.
+    s.ws.apply_public_docs_snapshot(PUB_GID_B, DOCS_TOPIC_B, [doc_b])
+    s.ws.apply_public_board_snapshot(PUB_GID_B, BOARD_TOPIC_B, [card_b])
+
+    assert s.ws.docs.len() == 1u64
+    assert s.ws.docs[0].id == "doc-a"
+    assert s.ws.docs_store_topic == DOCS_TOPIC_A
+    assert s.ws.board.cards.len() == 1u64
+    assert s.ws.board.cards[0].id == "card-a"
+    assert s.ws.board.store_id == BOARD_TOPIC_A
+
+    // Switching to Space B loads Space B's docs, cards, and topics cleanly.
+    assert s.ws.select_room_by_id(PUB_GID_B)
+    assert s.ws.docs.len() == 1u64
+    assert s.ws.docs[0].id == "doc-b"
+    assert s.ws.docs_store_topic == DOCS_TOPIC_B
+    assert s.ws.board.cards.len() == 1u64
+    assert s.ws.board.cards[0].id == "card-b"
+    assert s.ws.board.store_id == BOARD_TOPIC_B
+
+    // Switching back to Space A restores Space A cleanly.
+    assert s.ws.select_room_by_id(PUB_GID_A)
+    assert s.ws.docs.len() == 1u64
+    assert s.ws.docs[0].id == "doc-a"
+    assert s.ws.docs_store_topic == DOCS_TOPIC_A
+    assert s.ws.board.cards.len() == 1u64
+    assert s.ws.board.cards[0].id == "card-a"
+    assert s.ws.board.store_id == BOARD_TOPIC_A
+}
+
+test "apply_public_docs_snapshot and apply_public_board_snapshot fail closed on MlsPrivateSpace and UnknownSpace" {
+    let s = setup_mixed_spaces_state()
+
+    let injected_doc = x0x_tight.model.DocItem {
+        id: "injected-doc", title: "Should Not Land", body: "public leak", writer_label: "abcdef01", writer_verified: true, updated_ms: 5000u64
+    }
+    let injected_card = x0x_tight.kanban.BoardCard {
+        id: "injected-card", title: "Should Not Land", col: "todo", rev: 1u64, updated_at_ms: 5000u64, writer_label: "abcdef01", writer_verified: true
+    }
+
+    // Select MLS private Space -> public snapshots MUST be ignored completely.
+    assert s.ws.select_room_by_id(MLS_GID)
+    s.ws.apply_public_docs_snapshot(MLS_GID, "x0x/group/mls/kv/tight-docs", [injected_doc.clone()])
+    s.ws.apply_public_board_snapshot(MLS_GID, "x0x/group/mls/kv/tight-kanban", [injected_card.clone()])
+    assert s.ws.docs.is_empty()
+    assert s.ws.docs_store_topic == ""
+    assert s.ws.board.cards.is_empty()
+    assert s.ws.board.store_id == ""
+
+    // Select UnknownSpace -> public snapshots MUST be ignored completely.
+    assert s.ws.select_room_by_id(UNKNOWN_GID)
+    s.ws.apply_public_docs_snapshot(UNKNOWN_GID, "x0x/group/unk/kv/tight-docs", [injected_doc])
+    s.ws.apply_public_board_snapshot(UNKNOWN_GID, "x0x/group/unk/kv/tight-kanban", [injected_card])
+    assert s.ws.docs.is_empty()
+    assert s.ws.docs_store_topic == ""
+    assert s.ws.board.cards.is_empty()
+    assert s.ws.board.store_id == ""
+}
+
+// ── 6. UI Notice & View Trigger Tests ───────────────────────────────────────
+
+test "tabs_view public store notices and empty copy reflect Space confidentiality accurately" {
+    // should_show_public_store_notice is true ONLY for .PublicSpace
+    assert x0x_tight.tabs_view.should_show_public_store_notice(.PublicSpace)
+    assert !x0x_tight.tabs_view.should_show_public_store_notice(.MlsPrivateSpace)
+    assert !x0x_tight.tabs_view.should_show_public_store_notice(.UnknownSpace)
+    assert !x0x_tight.tabs_view.should_show_public_store_notice(.DirectHuman)
+    assert !x0x_tight.tabs_view.should_show_public_store_notice(.DirectAgent)
+
+    // Notice copy explicitly mentions public visibility and encrypted Spaces
+    let docs_notice = x0x_tight.tabs_view.public_docs_notice_text()
+    let board_notice = x0x_tight.tabs_view.public_board_notice_text()
+    assert docs_notice.contains("Public Space")
+    assert docs_notice.contains("anyone")
+    assert docs_notice.contains("encrypted Space")
+    assert board_notice.contains("Public Space")
+    assert board_notice.contains("anyone")
+    assert board_notice.contains("encrypted Space")
+
+    // Public Space docs empty copy must NOT claim "encrypted/signed"
+    let pub_empty = x0x_tight.tabs_view.docs_empty_copy(.PublicSpace)
+    assert !pub_empty.contains("encrypted/signed")
+    assert pub_empty.contains("public Space")
+    assert x0x_tight.tabs_view.docs_empty_copy(.MlsPrivateSpace).contains("encrypted Space")
+    assert x0x_tight.tabs_view.docs_empty_copy(.UnknownSpace).contains("Checking Space encryption policy")
+}
+
+test "view SetSpaceTab Docs/Board emits OpenPublicStores only for verified PublicSpace, RefreshSpaceMeta for UnknownSpace, and nothing for MLS or Direct" {
+    let s = setup_mixed_spaces_state()
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+
+    // 6a. PublicSpace (verified SignedPublic) -> OpenPublicStores on .Docs and .Board, nothing on .Chat
+    assert s.ws.select_room_by_id(PUB_GID_A)
+    s.pending_actions.clear()
+    x0x_tight.view.on(mut s, .SetSpaceTab(.Docs), mut cmds)
+    assert s.pending_actions.len() == 1u64
+    match s.pending_actions[0] {
+        .OpenPublicStores { group_id } => assert group_id == PUB_GID_A
+        _ => assert false
+    }
+
+    s.pending_actions.clear()
+    x0x_tight.view.on(mut s, .SetSpaceTab(.Board), mut cmds)
+    assert s.pending_actions.len() == 1u64
+    match s.pending_actions[0] {
+        .OpenPublicStores { group_id } => assert group_id == PUB_GID_A
+        _ => assert false
+    }
+
+    s.pending_actions.clear()
+    x0x_tight.view.on(mut s, .SetSpaceTab(.Chat), mut cmds)
+    assert s.pending_actions.is_empty()
+
+    // 6b. UnknownSpace -> RefreshSpaceMeta on .Docs and .Board (never OpenPublicStores)
+    assert s.ws.select_room_by_id(UNKNOWN_GID)
+    s.pending_actions.clear()
+    x0x_tight.view.on(mut s, .SetSpaceTab(.Docs), mut cmds)
+    assert s.pending_actions.len() == 1u64
+    match s.pending_actions[0] {
+        .RefreshSpaceMeta { group_id } => assert group_id == UNKNOWN_GID
+        _ => assert false
+    }
+
+    s.pending_actions.clear()
+    x0x_tight.view.on(mut s, .SetSpaceTab(.Board), mut cmds)
+    assert s.pending_actions.len() == 1u64
+    match s.pending_actions[0] {
+        .RefreshSpaceMeta { group_id } => assert group_id == UNKNOWN_GID
+        _ => assert false
+    }
+
+    // 6c. MlsPrivateSpace -> ZERO pending actions on .Docs and .Board
+    assert s.ws.select_room_by_id(MLS_GID)
+    s.pending_actions.clear()
+    x0x_tight.view.on(mut s, .SetSpaceTab(.Docs), mut cmds)
+    x0x_tight.view.on(mut s, .SetSpaceTab(.Board), mut cmds)
+    assert s.pending_actions.is_empty()
+
+    // 6d. Direct room -> ZERO pending actions on .Docs and .Board
+    assert s.ws.select_room_by_id("dm-$WRITER_A")
+    s.pending_actions.clear()
+    x0x_tight.view.on(mut s, .SetSpaceTab(.Docs), mut cmds)
+    x0x_tight.view.on(mut s, .SetSpaceTab(.Board), mut cmds)
+    assert s.pending_actions.is_empty()
+}
