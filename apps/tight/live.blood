@@ -4,6 +4,23 @@
 /// request, and IDs/payloads are validated before crossing the loopback boundary.
 namespace x0x_tight.live
 
+/// Confidentiality mode of a Space returned by `GET /groups/:id`.
+@derive(Copy, Eq, Show)
+pub enum GroupConfidentiality { SignedPublic, MlsEncrypted, Unknown }
+
+@derive(std.Json)
+struct GroupPolicy {
+    pub confidentiality: Option<str> = .None
+}
+
+@derive(std.Json)
+struct GroupDetail {
+    pub ok: Option<bool> = .None
+    pub group_id: Option<str> = .None
+    pub stable_group_id: Option<str> = .None
+    pub policy: Option<GroupPolicy> = .None
+}
+
 /// Wire summary of a contact returned by `GET /contacts`.
 @derive(std.Json, Eq, Show)
 pub struct ContactSummary {
@@ -91,6 +108,15 @@ pub struct DirectLine {
     pub sent_at_ms: u64
     /// What became of one that you sent, when it is not known to have arrived. Otherwise `""`.
     pub note: str
+    pub daemon_msg_id: str = ""
+}
+
+/// Result returned after sending or removing a reaction via `send_reaction`.
+@derive(Eq, Show)
+pub struct ReactionSendResp {
+    pub note: str
+    pub server_msg_id: str = ""
+    pub server_ts_ms: u64 = 0
 }
 
 /// What `x0xd` says of a message that has not, or not for sure, arrived.
@@ -132,6 +158,10 @@ priv fn default_timeouts() -> http.ClientTimeout {
     http.ClientTimeout { connect_ms: 1500, headers_ms: 4000, total_ms: 5000, idle_ms: 4000 }
 }
 
+priv fn dm_send_timeouts() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 2000, headers_ms: 50000, total_ms: 50000, idle_ms: 50000 }
+}
+
 priv fn get_auth_json<T: std.Json>(
     ep: x0x_base.daemon.Endpoint,
     path: str,
@@ -148,21 +178,30 @@ priv fn get_auth_json<T: std.Json>(
     }
 }
 
-priv fn post_auth_json(
+priv fn post_auth_json_with_timeout(
     ep: x0x_base.daemon.Endpoint,
     path: str,
     json_body: str,
+    timeouts: http.ClientTimeout,
 ) -> str needs { http.Client } fails { x0x_tight.daemon.Trouble } {
     let req = try { x0x_base.daemon.build_auth_request(ep, .Post, path)? } catch {
         x0x_base.daemon.Trouble { why } => fail x0x_tight.daemon.Trouble { why }
     }
-    let bounded = (move req).with_json_body(json_body).with_timeout(default_timeouts())
+    let bounded = (move req).with_json_body(json_body).with_timeout(timeouts)
     try {
         http.Client.execute(bounded)?.filter_status_ok()?.text()?
     } catch {
         http.ClientError.Request { .. } => fail x0x_tight.daemon.Trouble { why: "x0xd is not answering" }
         http.ClientError.Response { status, .. } => fail x0x_tight.daemon.Trouble { why: "x0xd refused $path with status $status" }
     }
+}
+
+priv fn post_auth_json(
+    ep: x0x_base.daemon.Endpoint,
+    path: str,
+    json_body: str,
+) -> str needs { http.Client } fails { x0x_tight.daemon.Trouble } {
+    post_auth_json_with_timeout(ep, path, json_body, default_timeouts())?
 }
 
 /// Probes unauthenticated `GET /health` first, verifies it looks like a real `x0xd`,
@@ -271,7 +310,7 @@ pub fn fetch_direct_messages(
             if body.trim().is_empty() || m.content_type.contains("x0x") { continue }
             let named = (m.author_agent ?? "").clone()
             let author = if named == (if m.direction == .Outbound { me } else { agent_id }) { named } else { "" }
-            out.push(DirectLine { id: "dm-${m.id}", author, body, sent_at_ms: std.num.max(m.sent_at_ms, 0).to_u64(), note: if m.direction == .Outbound { delivery_note(m.delivery_state ?? "") } else { "" } })
+            out.push(DirectLine { id: "dm-${m.id}", author, body, sent_at_ms: std.num.max(m.sent_at_ms, 0).to_u64(), note: if m.direction == .Outbound { delivery_note(m.delivery_state ?? "") } else { "" }, daemon_msg_id: m.msg_id.clone() })
         }
     }
     out.sort_by({ a, b => a.sent_at_ms.cmp(b.sent_at_ms) })
@@ -348,12 +387,110 @@ pub fn send_direct_message(
         agent_id: agent_id.clone()
         payload: move b64
     })
-    let raw = post_auth_json(ep, "/direct/send", payload)?
+    let raw = post_auth_json_with_timeout(ep, "/direct/send", payload, dm_send_timeouts())?
     match try std.json.decode<SendDirectResp>(raw) {
         .Ok(r) => match r.outcome {
             .Some(o) => x0x_base.text.clean(o, 64)
             .None => if r.ok == .Some(true) { "sent" } else { "accepted" }
         }
         .Err(_) => "sent"
+    }
+}
+
+/// Authoritatively queries `GET /groups/:id` to determine a Space's confidentiality mode.
+/// Returns `.Unknown` immediately (zero HTTP calls) if `group_id` is not 64 lowercase hex chars,
+/// or if the daemon call fails or omits a recognized confidentiality policy.
+pub fn fetch_group_confidentiality(
+    ep: x0x_base.daemon.Endpoint,
+    group_id: str,
+) -> GroupConfidentiality needs { http.Client } {
+    if !x0x_base.dm.is_64_lower_hex(group_id) {
+        return .Unknown
+    }
+    match try get_auth_json<GroupDetail>(ep, "/groups/$group_id") {
+        .Ok(detail) => match detail.policy {
+            .Some(pol) => match pol.confidentiality {
+                .Some("signed_public") => .SignedPublic
+                .Some("mls_encrypted") => .MlsEncrypted
+                _ => .Unknown
+            }
+            .None => .Unknown
+        }
+        .Err(_) => .Unknown
+    }
+}
+
+/// Encodes a `x0x.msg.v1` `kind: "text"` envelope and sends it over `POST /direct/send`.
+pub fn send_direct_text(
+    ep: x0x_base.daemon.Endpoint,
+    agent_id: str,
+    msg_id: str,
+    body: str,
+    parent_id: Option<str>,
+    ts_ms: u64,
+) -> str needs { http.Client } fails { x0x_tight.daemon.Trouble } {
+    if !x0x_base.dm.is_64_lower_hex(agent_id) {
+        fail x0x_tight.daemon.Trouble { why: "invalid agent_id: 64 lowercase hex characters required" }
+    }
+    let env_json = match x0x_tight.envelope.encode_text(msg_id, body, parent_id, ts_ms) {
+        .Ok(j) => j
+        .Err(e) => fail x0x_tight.daemon.Trouble { why: e }
+    }
+    send_direct_message(ep, agent_id, env_json)?
+}
+
+/// Sends or removes a `x0x.msg.v1` reaction over `POST /direct/send` (for DMs) or
+/// `POST /groups/:id/send` (only after verifying the Space is `signed_public`).
+/// Fails closed with zero sends if `target_id`/reaction inputs are invalid, or if a Space
+/// is `mls_encrypted` or its confidentiality cannot be verified.
+pub fn send_reaction(
+    ep: x0x_base.daemon.Endpoint,
+    is_direct: bool,
+    target_id: str,
+    rx_id: str,
+    parent_id: str,
+    emoji: str,
+    add: bool,
+    ts_ms: u64,
+) -> ReactionSendResp needs { http.Client } fails { x0x_tight.daemon.Trouble } {
+    if !x0x_base.dm.is_64_lower_hex(target_id) {
+        let kind_lbl = if is_direct { "agent_id" } else { "group_id" }
+        fail x0x_tight.daemon.Trouble { why: "invalid $kind_lbl: 64 lowercase hex characters required" }
+    }
+    let env_json = match x0x_tight.envelope.encode_reaction(rx_id.clone(), parent_id, emoji, add, ts_ms) {
+        .Ok(j) => j
+        .Err(e) => fail x0x_tight.daemon.Trouble { why: e }
+    }
+    if is_direct {
+        let _ = send_direct_message(ep, target_id, env_json)?
+        return ReactionSendResp {
+            note: if add { "Reaction sent" } else { "Reaction removed" }
+            server_msg_id: rx_id.clone()
+            server_ts_ms: ts_ms
+        }
+    }
+    match fetch_group_confidentiality(ep, target_id.clone()) {
+        .MlsEncrypted => {
+            fail x0x_tight.daemon.Trouble { why: "Reactions are not yet supported in encrypted Spaces (not sent)" }
+        }
+        .Unknown => {
+            fail x0x_tight.daemon.Trouble { why: "Could not verify Space confidentiality — reaction not sent" }
+        }
+        .SignedPublic => {
+            let resp = send_group_message(ep, target_id, env_json, .None, .None)?
+            let server_id = match resp.msg_id {
+                .Some(mid) if !mid.is_empty() => mid.clone()
+                _ => rx_id.clone()
+            }
+            let server_ts = match resp.timestamp {
+                .Some(t) => if t > 0u64 { t } else { ts_ms }
+                .None => ts_ms
+            }
+            ReactionSendResp {
+                note: if add { "Reaction sent" } else { "Reaction removed" }
+                server_msg_id: server_id
+                server_ts_ms: server_ts
+            }
+        }
     }
 }
