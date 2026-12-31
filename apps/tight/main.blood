@@ -32,6 +32,7 @@ enum Reading {
     CallActionError { call_id: str, note: str }
     MediaOpFailed { attempt_seq: u64, note: str }
     AudioEnded { call_id: str, attempt_seq: u64, note: str }
+    AudioClosedNormal { call_id: str, attempt_seq: u64 }
     DocsLoaded { topic: str, docs: Vec<x0x_tight.model.DocItem> }
     KanbanCard(x0x_tight.kanban.BoardCard)
     GroupMsgs { group_id: str, msgs: Vec<x0x_tight.live.GroupMessage> }
@@ -523,6 +524,7 @@ priv fn watch(
 priv fn media_worker(
     media_ops: std.sync.Channel<x0x_tight.media.MediaOp>,
     media_seq: std.sync.Shared<std.sync.Mutex<u64>>,
+    mic_opening_seq: std.sync.Shared<std.sync.Mutex<u64>>,
     muted_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     audio_gen: std.sync.Shared<std.sync.Mutex<u64>>,
@@ -543,7 +545,18 @@ priv fn media_worker(
                     .SetScreenShare { attempt_seq, .. } => attempt_seq
                     .Release { up_to_seq } => up_to_seq
                 }
+                let marked_mic_open = false
+                if op.clone() is .Open { call_id, attempt_seq, .. }
+                    && attempt_seq >= media_seq.with_mutex({ g => g })
+                    && x0x_base.dm.is_32_lower_hex(call_id)
+                {
+                    marked_mic_open = true
+                    mic_opening_seq.with_mutex({ mut g => g = attempt_seq })
+                }
                 let why = x0x_tight.media.apply_media_op(mut st, move op, media_seq, muted_flag, stop_flag, audio_gen, audio_cmd)
+                if marked_mic_open {
+                    mic_opening_seq.with_mutex({ mut g => if g == op_seq { g = 0u64 } })
+                }
                 if !why.is_empty() {
                     let _ = feed.try_send(.MediaOpFailed { attempt_seq: op_seq, note: why })
                 }
@@ -1223,9 +1236,9 @@ priv fn send_audio_reading(
     audio_gen: std.sync.Shared<std.sync.Mutex<u64>>,
     my_gen: u64,
 ) -> bool needs { std.tasks.Tasks } {
-    // 120 * 10ms = 1200ms spans >2 full 500ms UI `.Tick` drains of `action_feed`,
-    // aborting immediately on scope cancellation, hangup (`stop_flag`), or generation bump.
-    for i in 0..120 {
+    // Unbounded cancelable send to dedicated `audio_feed`: never silently drops audio lifecycle
+    // events if the UI stalls, while exiting immediately on cancellation, hangup, or gen bump.
+    loop {
         if feed.try_send(item.clone()) is .Ok(_) {
             return true
         }
@@ -1233,17 +1246,15 @@ priv fn send_audio_reading(
             || stop_flag.with_mutex({ s => s })
             || audio_gen.with_mutex({ g => g != my_gen })
         {
-            return false
+            break
         }
-        if i + 1 < 120 {
-            let ok = try {
-                std.tasks.sleep(std.time.millis(10))?
-                true
-            } catch {
-                std.tasks.Cancelled {} => false
-            }
-            if !ok { return false }
+        let ok = try {
+            std.tasks.sleep(std.time.millis(10))?
+            true
+        } catch {
+            std.tasks.Cancelled {} => false
         }
+        if !ok { break }
     }
     false
 }
@@ -1283,6 +1294,15 @@ priv fn audio_worker(
                                             )
                                             match x0x_tight.media.pump_audio_line(move line, gen, muted_flag, stop_flag, audio_gen) {
                                                 .Clean | .NotAccepted => {}
+                                                .NormalClose => {
+                                                    let _ = send_audio_reading(
+                                                        feed,
+                                                        .AudioClosedNormal { call_id: call_id.clone(), attempt_seq },
+                                                        stop_flag,
+                                                        audio_gen,
+                                                        gen,
+                                                    )
+                                                }
                                                 .Ended(note) => {
                                                     if !note.is_empty() {
                                                         let _ = send_audio_reading(
@@ -1797,6 +1817,9 @@ priv fn apply_reading(mut s: x0x_tight.view.State, move got: Reading) {
         .AudioEnded { call_id, attempt_seq, note } => {
             x0x_tight.view.apply_audio_ended(mut s, call_id, note, attempt_seq)
         }
+        .AudioClosedNormal { call_id, attempt_seq } => {
+            x0x_tight.view.apply_audio_closed_normal(mut s, call_id, attempt_seq)
+        }
         .DocsLoaded { topic, docs } => {
             s.ws.docs_store_topic = topic
             s.ws.docs = move docs
@@ -1940,6 +1963,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
         defer std.sync.Channel.release(move known_mls_tx)
         let calls_feed = std.sync.Channel.new<x0x_tight.media.CallReading>(128)
         defer std.sync.Channel.release(move calls_feed)
+        let audio_feed = std.sync.Channel.new<Reading>(64)
+        defer std.sync.Channel.release(move audio_feed)
         let owner_feed = std.sync.Channel.new<OwnerKeyReading>(16)
         defer std.sync.Channel.release(move owner_feed)
         let sent = std.sync.Channel.new<str>(8)
@@ -1960,6 +1985,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
         defer std.sync.Channel.release(move audio_cmd)
         let media_seq = std.sync.Shared.new_mutex<u64>(0u64)
         defer std.sync.Shared.release_mutex(move media_seq)
+        let mic_opening_seq = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move mic_opening_seq)
         let muted_flag = std.sync.Shared.new_mutex<bool>(false)
         defer std.sync.Shared.release_mutex(move muted_flag)
         let stop_flag = std.sync.Shared.new_mutex<bool>(false)
@@ -1970,12 +1997,12 @@ pub fn main() -> u8 needs { std.sys.Host } {
         defer std.sync.Shared.release_mutex(move shared_known)
         scope {
             let reader = fork { watch(ep_opt.clone(), data_dir.clone(), feed, sent, refresh_spaces, known_mls_tx, topic_cmds, shared_known, demo_env) }
-            let media_w = fork { media_worker(media_ops, media_seq, muted_flag, stop_flag, audio_gen, audio_cmd, action_feed, demo_env) }
+            let media_w = fork { media_worker(media_ops, media_seq, mic_opening_seq, muted_flag, stop_flag, audio_gen, audio_cmd, action_feed, demo_env) }
             let worker = fork { action_worker(ep_opt.clone(), actions, action_feed, files_feed, mls_cmds, refresh_spaces, owner_feed, data_dir.clone(), transfers_dir.clone(), owner_paths.clone(), win_root.clone(), demo_env) }
             let sender = fork { send_worker(ep_opt.clone(), data_dir.clone(), send_jobs, feed, action_feed, mls_cmds, sent, demo_env) }
             let rx_worker = fork { reaction_worker(ep_opt.clone(), data_dir.clone(), reaction_jobs, feed, action_feed, shared_known, demo_env) }
             let reactions_ws = fork { x0x_tight.reactions_ws.run_reactions_ws_loop(.None, data_dir.clone(), topic_cmds, reactions_feed, shared_known, demo_env) }
-            let audio = fork { audio_worker(ep_opt.clone(), audio_cmd, muted_flag, stop_flag, audio_gen, data_dir.clone(), action_feed, demo_env) }
+            let audio = fork { audio_worker(ep_opt.clone(), audio_cmd, muted_flag, stop_flag, audio_gen, data_dir.clone(), audio_feed, demo_env) }
             let files_ws = fork { x0x_tight.files.run_files_ws_loop(.None, data_dir.clone(), transfers_dir.clone(), files_feed, demo_env) }
             let mls_ws = fork { x0x_tight.mls.run_mls_ws_loop(.None, data_dir.clone(), mls_cmds, mls_feed, demo_env) }
             let calls_ws = fork { x0x_tight.media.run_calls_ws_loop(ep_opt.clone(), data_dir.clone(), calls_feed, demo_env) }
@@ -2004,6 +2031,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         s.ws.now_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000u64
                         while calls_feed.try_recv() is .Ok(cgot) {
                             x0x_tight.view.apply_call_reading(mut s, move cgot)
+                        }
+                        while audio_feed.try_recv() is .Ok(agot) {
+                            apply_reading(mut s, move agot)
                         }
                         while action_feed.try_recv() is .Ok(got) {
                             if got.clone() is .GroupMeta { group_id, conf: .MlsEncrypted, .. } {
@@ -2152,6 +2182,15 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         }
                         while files_feed.try_recv() is .Ok(fgot) {
                             s.files.apply_reading(move fgot)
+                        }
+                        if s.ws.data_mode == .Live {
+                            let opening_seq = mic_opening_seq.with_mutex({ g => g })
+                            s.ws.media.mic_permission_pending = opening_seq != 0u64
+                                && opening_seq == s.ws.media.call_attempt_seq
+                                && s.ws.media.phase == .Active
+                                && s.ws.media.local_media_armed
+                                && s.ws.media.media_opened_seq == s.ws.media.call_attempt_seq
+                                && !s.ws.media.audio_connected
                         }
                     }
                     x0x_tight.view.on(mut s, move msg, mut cmds)

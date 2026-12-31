@@ -4335,9 +4335,9 @@ test "loopback HTTP 409 call_not_accepted retries on pushed connecting/active, h
                     _ => std.test.fail_msg("expected fresh AudioCmd.Start for retry")
                 }
 
-                // 2nd attempt upgrades WebSocket (101) and closes cleanly (1000)
+                // 2nd attempt upgrades WebSocket (101) and closes cleanly (1000 -> NormalClose)
                 out2 = run_audio_bridge_outcome(ep, CALL_A, gen2, muted_flag, stop_flag, audio_gen)
-                assert out2 is .Clean
+                assert out2 is .NormalClose
 
                 std.sync.Shared.with_mutex(stub_state, { mut st => st.stop = true })
                 srv.join()
@@ -5844,5 +5844,767 @@ test "409 media_busy immediately releases media, stale connect_failed is no-op, 
         assert src.contains("reaction_worker")
         assert src.contains("reactions_ws")
         assert src.contains("owner_feed")
+    }
+}
+
+// ── 12. PR #128 Review Round 1 Regression Tests ──────────────────────────────
+
+priv fn count_any_hangup(actions: Vec<x0x_tight.view.PendingAction>) -> u64 {
+    let n: u64 = 0u64
+    for act in actions {
+        match act.clone() {
+            .HangUpCall { .. } | .HangUpOrphanCall { .. } => n += 1u64
+            _ => {}
+        }
+    }
+    n
+}
+
+priv fn count_orphan_hangup_for(actions: Vec<x0x_tight.view.PendingAction>, want_id: str) -> u64 {
+    let n: u64 = 0u64
+    for act in actions {
+        match act.clone() {
+            .HangUpOrphanCall { call_id } => if call_id == want_id { n += 1u64 }
+            _ => {}
+        }
+    }
+    n
+}
+
+priv fn make_connected_live_call(peer_id: str, call_id: str, with_video: bool = false) -> x0x_tight.view.State {
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+    let s = make_live_call_state(peer_id.clone())
+    if with_video {
+        x0x_tight.view.on(mut s, .StartVideoCall(peer_id.clone()), mut cmds)
+    } else {
+        x0x_tight.view.on(mut s, .StartCall(peer_id.clone()), mut cmds)
+    }
+    let seq = s.ws.media.call_attempt_seq
+    s.pending_actions = []
+    x0x_tight.view.apply_call_started(mut s, call_id.clone(), seq, with_video, false)
+    let f_conn = parse_call_ws_frame(ws_call_frame("call.state", call_json(call_id, peer_id, "outgoing", "connecting", "", 1000u64, 1200u64)))
+    x0x_tight.view.apply_call_reading(mut s, .Event(f_conn))
+    assert s.ws.media.phase == .Active
+    assert s.ws.media.call_connected
+    assert s.ws.media.media_opened_seq == seq
+    assert count_open_media(s.pending_actions) == 1u64
+    s.pending_actions = []
+    s
+}
+
+priv struct HangupHttpStubState {
+    expected_token: str = ""
+    expected_path: str = ""
+    health_count: u64 = 0u64
+    health_had_auth: bool = false
+    hangup_count: u64 = 0u64
+    hangup_method_post: bool = false
+    hangup_auth_ok: bool = false
+    hangup_had_origin: bool = false
+    stop: bool = false
+}
+
+priv fn serve_hangup_http_stub(
+    door_raw: i32,
+    state: std.sync.Shared<std.sync.Mutex<HangupHttpStubState>>,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    let conns: Vec<WsStubConn> = []
+    let t = http.SocketTransport { listener: 0 }
+    while !std.sync.Shared.with_mutex(state, { st => st.stop }) {
+        let door: std.os.Fd = std.os.from_raw(door_raw)
+        if (try std.sys.Net.accept_nonblocking(door)) is .Ok(fd) {
+            conns.push(WsStubConn { fd: std.os.into_raw(move fd) })
+        }
+        let _ = std.os.into_raw(move door)
+
+        std.sync.Shared.with_mutex(state, { mut st =>
+            for i in 0..conns.len() {
+                if !conns[i].done {
+                    if t.read(conns[i].fd, mut conns[i].rx) is .Ended | .Failed {
+                        conns[i].done = true
+                    }
+                }
+                while !conns[i].done && !conns[i].rx.is_empty() {
+                    let text = conns[i].rx.to_str() ?? break
+                    let at = text.find("\r\n\r\n") ?? break
+                    let head = text[..at].clone()
+                    conns[i].rx.clear()
+
+                    let lines = head.split("\r\n")
+                    let first = lines[0].split(" ")
+                    let method = first[0].clone()
+                    let target = first[1].clone()
+                    let key = ""
+                    let origin = false
+                    for l in lines {
+                        let low = l.lower()
+                        if low.starts_with("authorization: bearer ") { key = l[22..].clone() }
+                        if low.starts_with("origin:") { origin = true }
+                    }
+
+                    if target == "/health" {
+                        st.health_count += 1u64
+                        if !key.is_empty() { st.health_had_auth = true }
+                        conns[i].tx.push_str(http_json_reply(200u16, HEALTH_JSON))
+                        conns[i].done = true
+                    } else if target == st.expected_path {
+                        if method == "POST" { st.hangup_method_post = true }
+                        if key == st.expected_token { st.hangup_auth_ok = true }
+                        if origin { st.hangup_had_origin = true }
+                        if method == "POST" && key == st.expected_token {
+                            st.hangup_count += 1u64
+                            let ended_obj = call_json(CALL_A, PEER_A, "outgoing", "ended", "hangup", 1000u64, 2000u64)
+                            let body = "{\"ok\":true,\"call\":$ended_obj,\"delivered\":true}"
+                            conns[i].tx.push_str(http_json_reply(200u16, body))
+                        } else {
+                            conns[i].tx.push_str(http_json_reply(401u16, r#"{"ok":false,"error":"unauthorized"}"#))
+                        }
+                        conns[i].done = true
+                    } else {
+                        conns[i].tx.push_str(http_json_reply(404u16, r#"{"ok":false,"error":"not found"}"#))
+                        conns[i].done = true
+                    }
+                    break
+                }
+            }
+
+            for i in 0..conns.len() {
+                if conns[i].fd < 0 { continue }
+                if !conns[i].tx.is_empty() {
+                    if t.write(conns[i].fd, conns[i].tx, 0) is .Moved { n } {
+                        conns[i].tx.consume(n)
+                    }
+                }
+                if conns[i].done && conns[i].tx.is_empty() {
+                    t.close(conns[i].fd)
+                    conns[i].fd = -1
+                }
+            }
+            conns.retain({ c => c.fd >= 0 })
+        })
+
+        if (try std.tasks.sleep(std.time.millis(1))).is_err() { break }
+    }
+    for c in conns {
+        if c.fd >= 0 { t.close(c.fd) }
+    }
+}
+
+// Test A: All 4 local teardown paths queue remote hangup once (no double-hangup) and deliver POST /calls/:id/hangup over loopback
+@timeout(ms: 120000)
+test "PR #128 R1 Test A: all 4 local teardown paths queue remote hangup without double-hangup and deliver POST /calls/:id/hangup over loopback" {
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+    assert MEDIA_CONNECT_DEADLINE_MS == 15_000u64
+    assert MAX_AUDIO_CONNECT_RETRIES == 4u64
+
+    // Path 1: tick_media_connect_deadline (30 ticks * 500ms = 15s) -> ReleaseCallMedia + exactly 1 HangUpOrphanCall, no double-hangup
+    let s1 = make_connected_live_call(PEER_A, CALL_A, false)
+    let seq1 = s1.ws.media.call_attempt_seq
+    for _ in 0u64..29u64 {
+        x0x_tight.view.on(mut s1, .Tick, mut cmds)
+    }
+    assert s1.ws.media.phase == .Active
+    assert !has_release_media(s1.pending_actions)
+    assert count_any_hangup(s1.pending_actions) == 0u64
+
+    x0x_tight.view.on(mut s1, .Tick, mut cmds)
+    assert s1.ws.media.phase == .Idle
+    assert s1.ws.media.is_ended(CALL_A)
+    assert has_release_media_seq(s1.pending_actions, s1.ws.media.call_attempt_seq)
+    assert count_orphan_hangup_for(s1.pending_actions, CALL_A) == 1u64
+    assert count_any_hangup(s1.pending_actions) == 1u64
+
+    // End-to-end drain_pending_actions delivery onto `actions` (HangUpOrphanCall) + `media_ops` (Release)
+    let actions = std.sync.Channel.new<x0x_tight.view.PendingAction>(16)
+    defer std.sync.Channel.release(move actions)
+    let media_ops = std.sync.Channel.new<MediaOp>(16)
+    defer std.sync.Channel.release(move media_ops)
+    let media_seq = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex(move media_seq)
+    let muted_flag = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex(move muted_flag)
+    let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex(move stop_flag)
+    let audio_gen = std.sync.Shared.new_mutex<u64>(1u64)
+    defer std.sync.Shared.release_mutex(move audio_gen)
+    let audio_cmd = std.sync.Channel.new<AudioCmd>(16)
+    defer std.sync.Channel.release(move audio_cmd)
+
+    x0x_tight.view.drain_pending_actions(mut s1, actions, media_ops, media_seq, muted_flag, stop_flag, audio_gen, audio_cmd, false)
+    assert s1.pending_actions.is_empty()
+    assert media_ops.try_recv() == .Ok(.Release { up_to_seq: s1.ws.media.call_attempt_seq })
+    match actions.try_recv() {
+        .Ok(.HangUpOrphanCall { call_id }) => assert call_id == CALL_A
+        _ => std.test.fail_msg("expected HangUpOrphanCall for CALL_A on actions channel")
+    }
+    assert actions.try_recv().is_err()
+
+    // Subsequent ticks and duplicate teardown signals emit ZERO additional hangups
+    for _ in 0u64..5u64 {
+        x0x_tight.view.on(mut s1, .Tick, mut cmds)
+    }
+    x0x_tight.view.apply_audio_connect_failed(mut s1, CALL_A, seq1, "late busy")
+    x0x_tight.view.apply_audio_ended(mut s1, CALL_A, "Audio closed (1006)", seq1)
+    x0x_tight.view.apply_audio_not_accepted(mut s1, CALL_A, seq1, 0u64)
+    assert count_any_hangup(s1.pending_actions) == 0u64
+    assert s1.pending_actions.is_empty()
+
+    // Path 2: apply_audio_connect_failed (e.g. 409 media_busy) -> ReleaseCallMedia + exactly 1 HangUpOrphanCall, replay emits 0
+    let s2 = make_connected_live_call(PEER_A, CALL_A, false)
+    let seq2 = s2.ws.media.call_attempt_seq
+    x0x_tight.view.apply_audio_connect_failed(mut s2, CALL_A, seq2, calls.words.no(.Busy, "peer"))
+    assert s2.ws.media.phase == .Idle
+    assert s2.ws.media.is_ended(CALL_A)
+    assert has_release_media_seq(s2.pending_actions, s2.ws.media.call_attempt_seq)
+    assert count_orphan_hangup_for(s2.pending_actions, CALL_A) == 1u64
+    assert count_any_hangup(s2.pending_actions) == 1u64
+
+    s2.pending_actions = []
+    x0x_tight.view.apply_audio_connect_failed(mut s2, CALL_A, seq2, calls.words.no(.Busy, "peer"))
+    x0x_tight.view.apply_audio_ended(mut s2, CALL_A, "Audio closed (1006)", seq2)
+    x0x_tight.view.apply_audio_not_accepted(mut s2, CALL_A, seq2, 0u64)
+    x0x_tight.view.on(mut s2, .Tick, mut cmds)
+    assert count_any_hangup(s2.pending_actions) == 0u64
+    assert s2.pending_actions.is_empty()
+
+    // Path 3: apply_audio_not_accepted at retry cap (4 retries with 0 hangups, then 5th 409 queues ReleaseCallMedia + 1 HangUpOrphanCall)
+    let s3 = make_connected_live_call(PEER_A, CALL_A, false)
+    let seq3 = s3.ws.media.call_attempt_seq
+    for step in 0u64..MAX_AUDIO_CONNECT_RETRIES {
+        x0x_tight.view.apply_audio_not_accepted(mut s3, CALL_A, seq3, s3.ws.media.connected_event_seq)
+        assert s3.ws.media.phase == .Active
+        assert count_any_hangup(s3.pending_actions) == 0u64
+        assert !has_release_media(s3.pending_actions)
+        let f_act = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "active", "", 1000u64, 1500u64 + step * 100u64)))
+        x0x_tight.view.apply_call_reading(mut s3, .Event(f_act))
+        assert count_retry_audio(s3.pending_actions) == 1u64
+        assert count_any_hangup(s3.pending_actions) == 0u64
+        s3.pending_actions = []
+    }
+    x0x_tight.view.apply_audio_not_accepted(mut s3, CALL_A, seq3, s3.ws.media.connected_event_seq)
+    assert s3.ws.media.phase == .Idle
+    assert s3.ws.media.is_ended(CALL_A)
+    assert has_release_media_seq(s3.pending_actions, s3.ws.media.call_attempt_seq)
+    assert count_orphan_hangup_for(s3.pending_actions, CALL_A) == 1u64
+    assert count_any_hangup(s3.pending_actions) == 1u64
+
+    s3.pending_actions = []
+    x0x_tight.view.apply_audio_not_accepted(mut s3, CALL_A, seq3, 0u64)
+    x0x_tight.view.apply_audio_connect_failed(mut s3, CALL_A, seq3, "late")
+    x0x_tight.view.apply_audio_ended(mut s3, CALL_A, "Audio closed (1006)", seq3)
+    assert count_any_hangup(s3.pending_actions) == 0u64
+    assert s3.pending_actions.is_empty()
+
+    // Path 4: apply_audio_ended once media opened -> ReleaseCallMedia + 1 HangUpOrphanCall, replay emits 0
+    for note in ["Microphone permission denied", "Audio link interrupted", "Audio closed (1006)"] {
+        let s4 = make_connected_live_call(PEER_A, CALL_A, false)
+        let seq4 = s4.ws.media.call_attempt_seq
+        x0x_tight.view.apply_audio_connected(mut s4, CALL_A, seq4)
+        x0x_tight.view.apply_audio_ended(mut s4, CALL_A, note.clone(), seq4)
+        assert s4.ws.media.phase == .Idle
+        assert s4.ws.media.is_ended(CALL_A)
+        assert has_release_media_seq(s4.pending_actions, s4.ws.media.call_attempt_seq)
+        assert count_orphan_hangup_for(s4.pending_actions, CALL_A) == 1u64
+        assert count_any_hangup(s4.pending_actions) == 1u64
+
+        s4.pending_actions = []
+        x0x_tight.view.apply_audio_ended(mut s4, CALL_A, note, seq4)
+        assert count_any_hangup(s4.pending_actions) == 0u64
+        assert s4.pending_actions.is_empty()
+    }
+
+    // Banner-only apply_audio_ended (attempt_seq == 0u64, or adopted call where media not opened) queues ZERO hangups
+    let s4_banner = make_connected_live_call(PEER_A, CALL_A, false)
+    x0x_tight.view.apply_audio_ended(mut s4_banner, CALL_A, "Transient audio notice", 0u64)
+    assert s4_banner.ws.media.phase == .Active
+    assert s4_banner.ws.status_banner == "Transient audio notice"
+    assert count_any_hangup(s4_banner.pending_actions) == 0u64
+    assert !has_release_media(s4_banner.pending_actions)
+
+    let s4_adopt = make_live_call_state(PEER_A)
+    let f_adopt = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "incoming", "active", "", 1000u64, 1500u64)))
+    x0x_tight.view.apply_call_reading(mut s4_adopt, .Event(f_adopt))
+    s4_adopt.ws.media.call_attempt_seq = 5u64
+    assert s4_adopt.ws.media.phase == .Active && s4_adopt.ws.media.media_opened_seq == 0u64
+    s4_adopt.pending_actions = []
+    x0x_tight.view.apply_audio_ended(mut s4_adopt, CALL_A, "Audio closed (1006)", 5u64)
+    assert s4_adopt.ws.media.phase == .Active
+    assert count_any_hangup(s4_adopt.pending_actions) == 0u64
+    assert !has_release_media(s4_adopt.pending_actions)
+
+    // Real loopback HTTP POST /calls/$CALL_A/hangup with Authorization: Bearer token via hang_up_remote_only
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.SystemFs, http.DnsLookup, std.tasks.PoolTasks } {
+        let listen_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let _ = try std.sys.Net.set_nonblocking(listen_fd, true)
+        let port = std.sys.Net.local_port(listen_fd) ?? 0
+        assert port > 0
+        let door_raw = std.os.into_raw(move listen_fd)
+
+        let stub_state = std.sync.Shared.new_mutex<HangupHttpStubState>(HangupHttpStubState {
+            expected_token: STUB_TOKEN
+            expected_path: "/calls/$CALL_A/hangup"
+        })
+        defer std.sync.Shared.release_mutex(move stub_state)
+        let server_state = std.sync.Shared.share(stub_state)
+        defer std.sync.Shared.release_mutex(move server_state)
+
+        let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: STUB_TOKEN }
+        let hu_res: Result<(), str> = .Err("not run")
+        let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.ClientFetch(cfg) } {
+            scope {
+                let srv = fork { serve_hangup_http_stub(door_raw, server_state) }
+                hu_res = hang_up_remote_only(ep, CALL_A)
+                std.sync.Shared.with_mutex(stub_state, { mut st => st.stop = true })
+                srv.join()
+            }
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+        assert hu_res == .Ok(())
+        let (h_cnt, h_auth, hu_cnt, hu_post, hu_auth, hu_orig) = std.sync.Shared.with_mutex(stub_state, { st =>
+            (st.health_count, st.health_had_auth, st.hangup_count, st.hangup_method_post, st.hangup_auth_ok, st.hangup_had_origin)
+        })
+        assert h_cnt == 1u64 && !h_auth
+        assert hu_cnt == 1u64 && hu_post && hu_auth && !hu_orig
+    }
+
+    // After manual Msg.HangUpCall(CALL_A), late teardown signals and ticks MUST NOT queue any second hangup
+    let s_man = make_connected_live_call(PEER_A, CALL_A, false)
+    let seq_man = s_man.ws.media.call_attempt_seq
+    x0x_tight.view.on(mut s_man, .HangUpCall(CALL_A), mut cmds)
+    assert s_man.ws.media.phase == .Idle
+    assert has_release_media(s_man.pending_actions)
+    assert has_hangup_for(s_man.pending_actions, CALL_A)
+    assert count_any_hangup(s_man.pending_actions) == 1u64
+    assert count_orphan_hangup_for(s_man.pending_actions, CALL_A) == 0u64
+
+    s_man.pending_actions = []
+    x0x_tight.view.apply_audio_connect_failed(mut s_man, CALL_A, seq_man, "late connect fail")
+    x0x_tight.view.apply_audio_not_accepted(mut s_man, CALL_A, seq_man, 0u64)
+    x0x_tight.view.apply_audio_ended(mut s_man, CALL_A, "Audio closed (1006)", seq_man)
+    x0x_tight.view.apply_audio_closed_normal(mut s_man, CALL_A, seq_man)
+    for _ in 0u64..35u64 {
+        x0x_tight.view.on(mut s_man, .Tick, mut cmds)
+    }
+    assert count_any_hangup(s_man.pending_actions) == 0u64
+    assert s_man.pending_actions.is_empty()
+
+    // Waiting incoming Call B promoted during Call A deadline teardown: HangUpOrphanCall targets CALL_A, NEVER promoted CALL_B
+    let s_prom = make_connected_live_call(PEER_A, CALL_A, false)
+    let f_wait_b = parse_call_ws_frame(ws_call_frame("call.incoming", call_json(CALL_B, PEER_B, "incoming", "ringing", "", 2000u64, 2000u64)))
+    x0x_tight.view.apply_call_reading(mut s_prom, .Event(f_wait_b))
+    assert s_prom.ws.media.waiting_incoming.len() == 1u64
+    s_prom.pending_actions = []
+    for _ in 0u64..30u64 {
+        x0x_tight.view.on(mut s_prom, .Tick, mut cmds)
+    }
+    assert s_prom.ws.media.phase == .Incoming
+    assert s_prom.ws.media.active_call_id == CALL_B
+    assert s_prom.ws.media.active_peer_id == PEER_B
+    assert s_prom.ws.media.is_ended(CALL_A) && !s_prom.ws.media.is_ended(CALL_B)
+    assert has_release_media_seq(s_prom.pending_actions, s_prom.ws.media.call_attempt_seq)
+    assert count_orphan_hangup_for(s_prom.pending_actions, CALL_A) == 1u64
+    assert count_orphan_hangup_for(s_prom.pending_actions, CALL_B) == 0u64
+    assert count_any_hangup(s_prom.pending_actions) == 1u64
+}
+
+// Test B: Remote-ended/resync/start-accept-failed and Demo mode never hang up, and generation guards protect newer calls
+test "PR #128 R1 Test B: remote-ended/resync/start-accept-failed and Demo mode never hang up, and generation guards protect newer calls" {
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+
+    // 1. Remote ended WS frames across all reasons -> ReleaseCallMedia queued, ZERO HangUpCall / HangUpOrphanCall
+    for reason in ["remote_hangup", "remote_rejected", "missed", "failed", "not_verified", "hangup", "rejected", "refused"] {
+        let s_end = make_connected_live_call(PEER_A, CALL_A, false)
+        let f_end = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "ended", reason, 1000u64, 2000u64)))
+        x0x_tight.view.apply_call_reading(mut s_end, .Event(f_end))
+        assert s_end.ws.media.phase == .Idle
+        assert has_release_media(s_end.pending_actions)
+        assert count_any_hangup(s_end.pending_actions) == 0u64
+    }
+
+    // 2. apply_calls_resync ending an active call (.Ended(.RemoteHangup) AND .None missing from resync) -> ReleaseCallMedia, ZERO hangups
+    let s_res1 = make_connected_live_call(PEER_A, CALL_A, false)
+    x0x_tight.view.apply_call_reading(mut s_res1, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Ended(.RemoteHangup), created_at_ms: 1000u64, updated_at_ms: 2000u64 },
+    ]))
+    assert s_res1.ws.media.phase == .Idle
+    assert has_release_media(s_res1.pending_actions)
+    assert count_any_hangup(s_res1.pending_actions) == 0u64
+
+    let s_res2 = make_connected_live_call(PEER_A, CALL_A, false)
+    x0x_tight.view.apply_call_reading(mut s_res2, .Resync([]))
+    assert s_res2.ws.media.phase == .Idle
+    assert has_release_media(s_res2.pending_actions)
+    assert count_any_hangup(s_res2.pending_actions) == 0u64
+
+    // 3. apply_call_start_failed and apply_call_accept_failed -> ZERO hangups
+    let s_sf = make_live_call_state(PEER_A)
+    x0x_tight.view.on(mut s_sf, .StartCall(PEER_A), mut cmds)
+    let seq_sf = s_sf.ws.media.call_attempt_seq
+    s_sf.pending_actions = []
+    x0x_tight.view.apply_call_start_failed(mut s_sf, seq_sf, "peer unreachable")
+    assert s_sf.ws.media.phase == .Idle
+    assert has_release_media(s_sf.pending_actions)
+    assert count_any_hangup(s_sf.pending_actions) == 0u64
+
+    let s_af = make_live_call_state(PEER_A)
+    let f_inc = parse_call_ws_frame(ws_call_frame("call.incoming", call_json(CALL_A, PEER_A, "incoming", "ringing", "", 1000u64, 1000u64)))
+    x0x_tight.view.apply_call_reading(mut s_af, .Event(f_inc))
+    x0x_tight.view.on(mut s_af, .AcceptCall(CALL_A, false), mut cmds)
+    let seq_af = s_af.ws.media.call_attempt_seq
+    s_af.pending_actions = []
+    x0x_tight.view.apply_call_accept_failed(mut s_af, CALL_A, seq_af, "call already ended")
+    assert s_af.ws.media.phase == .Idle
+    assert has_release_media(s_af.pending_actions)
+    assert count_any_hangup(s_af.pending_actions) == 0u64
+
+    // 4. Demo mode (State.starter(), data_mode == .Demo): all 4 local teardown paths queue ZERO hangups,
+    // and drain_pending_actions drops any HangUpOrphanCall when data_mode == .Demo or demo_env == true
+    let s_demo = x0x_tight.view.State.starter()
+    assert s_demo.ws.data_mode == .Demo
+    s_demo.ws.media.phase = .Active
+    s_demo.ws.media.active_call_id = CALL_A
+    s_demo.ws.media.active_peer_id = PEER_A
+    s_demo.ws.media.local_media_armed = true
+    s_demo.ws.media.call_connected = true
+    s_demo.ws.media.call_attempt_seq = 1u64
+    s_demo.ws.media.media_opened_seq = 1u64
+    s_demo.ws.media.audio_connected = false
+    s_demo.ws.media.audio_retry_count = MAX_AUDIO_CONNECT_RETRIES
+    for _ in 0u64..35u64 {
+        x0x_tight.view.on(mut s_demo, .Tick, mut cmds)
+    }
+    x0x_tight.view.apply_audio_connect_failed(mut s_demo, CALL_A, 1u64, "media_busy")
+    x0x_tight.view.apply_audio_not_accepted(mut s_demo, CALL_A, 1u64, 0u64)
+    x0x_tight.view.apply_audio_ended(mut s_demo, CALL_A, "Audio closed (1006)", 1u64)
+    assert s_demo.ws.media.phase == .Active
+    assert count_any_hangup(s_demo.pending_actions) == 0u64
+    assert s_demo.pending_actions.is_empty()
+
+    let actions = std.sync.Channel.new<x0x_tight.view.PendingAction>(8)
+    defer std.sync.Channel.release(move actions)
+    let media_ops = std.sync.Channel.new<MediaOp>(8)
+    defer std.sync.Channel.release(move media_ops)
+    let media_seq = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex(move media_seq)
+    let muted_flag = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex(move muted_flag)
+    let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex(move stop_flag)
+    let audio_gen = std.sync.Shared.new_mutex<u64>(1u64)
+    defer std.sync.Shared.release_mutex(move audio_gen)
+    let audio_cmd = std.sync.Channel.new<AudioCmd>(8)
+    defer std.sync.Channel.release(move audio_cmd)
+
+    s_demo.pending_actions.push(.HangUpOrphanCall { call_id: CALL_A })
+    x0x_tight.view.drain_pending_actions(mut s_demo, actions, media_ops, media_seq, muted_flag, stop_flag, audio_gen, audio_cmd, false)
+    assert s_demo.pending_actions.is_empty()
+    assert actions.try_recv().is_err()
+
+    let s_demo_env = make_live_call_state(PEER_A)
+    s_demo_env.pending_actions.push(.HangUpOrphanCall { call_id: CALL_A })
+    x0x_tight.view.drain_pending_actions(mut s_demo_env, actions, media_ops, media_seq, muted_flag, stop_flag, audio_gen, audio_cmd, true)
+    assert s_demo_env.pending_actions.is_empty()
+    assert actions.try_recv().is_err()
+
+    // 5. Generation guard: Call A connects at seq_a -> ends -> Call B connects at seq_b;
+    // replaying stale seq_a teardown signals leaves Call B Active with ZERO hangups and ZERO releases
+    let s_gen = make_connected_live_call(PEER_A, CALL_A, false)
+    let seq_a = s_gen.ws.media.call_attempt_seq
+    x0x_tight.view.on(mut s_gen, .HangUpCall(CALL_A), mut cmds)
+    assert s_gen.ws.media.phase == .Idle
+    s_gen.pending_actions = []
+
+    x0x_tight.view.on(mut s_gen, .StartCall(PEER_B), mut cmds)
+    let seq_b = s_gen.ws.media.call_attempt_seq
+    assert seq_b > seq_a
+    s_gen.pending_actions = []
+    x0x_tight.view.apply_call_started(mut s_gen, CALL_B, seq_b, false, false)
+    let f_b_conn = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_B, PEER_B, "outgoing", "connecting", "", 3000u64, 3100u64)))
+    x0x_tight.view.apply_call_reading(mut s_gen, .Event(f_b_conn))
+    assert s_gen.ws.media.phase == .Active && s_gen.ws.media.active_call_id == CALL_B
+    s_gen.pending_actions = []
+
+    x0x_tight.view.apply_audio_connect_failed(mut s_gen, CALL_A, seq_a, "stale A")
+    x0x_tight.view.apply_audio_connect_failed(mut s_gen, CALL_B, seq_a, "stale B")
+    x0x_tight.view.apply_audio_not_accepted(mut s_gen, CALL_A, seq_a, 0u64)
+    x0x_tight.view.apply_audio_not_accepted(mut s_gen, CALL_B, seq_a, 0u64)
+    x0x_tight.view.apply_audio_ended(mut s_gen, CALL_A, "stale A", seq_a)
+    x0x_tight.view.apply_audio_ended(mut s_gen, CALL_B, "stale B", seq_a)
+    x0x_tight.view.apply_audio_closed_normal(mut s_gen, CALL_B, seq_a)
+
+    assert s_gen.ws.media.phase == .Active
+    assert s_gen.ws.media.active_call_id == CALL_B
+    assert s_gen.ws.media.call_attempt_seq == seq_b
+    assert s_gen.ws.media.media_opened_seq == seq_b
+    assert count_any_hangup(s_gen.pending_actions) == 0u64
+    assert !has_release_media(s_gen.pending_actions)
+    assert s_gen.pending_actions.is_empty()
+}
+
+// Test C: Slow mic permission pauses deadline, normal close (1000) releases without hangup, RetryAudio avoids reopen, and main.blood guardrails hold
+@timeout(ms: 120000)
+test "PR #128 R1 Test C: mic permission pauses deadline, normal close 1000 releases without hangup, RetryAudio avoids reopen, and main.blood guardrails hold" {
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+
+    // 1. Slow macOS mic permission prompt pauses connect deadline; clearing resumes 15s countdown; apply_audio_connected clears flag
+    let s_mic = make_connected_live_call(PEER_A, CALL_A, false)
+    s_mic.ws.media.mic_permission_pending = true
+    for _ in 0u64..60u64 {
+        x0x_tight.view.on(mut s_mic, .Tick, mut cmds)
+    }
+    assert s_mic.ws.media.phase == .Active
+    assert s_mic.ws.media.active_call_id == CALL_A
+    assert s_mic.ws.media.media_connect_elapsed_ms == 0u64
+    assert !has_release_media(s_mic.pending_actions)
+    assert count_any_hangup(s_mic.pending_actions) == 0u64
+    assert s_mic.pending_actions.is_empty()
+
+    s_mic.ws.media.mic_permission_pending = false
+    for _ in 0u64..29u64 {
+        x0x_tight.view.on(mut s_mic, .Tick, mut cmds)
+    }
+    assert s_mic.ws.media.phase == .Active
+    assert s_mic.ws.media.media_connect_elapsed_ms == MEDIA_CONNECT_DEADLINE_MS - 500u64
+    assert s_mic.pending_actions.is_empty()
+
+    x0x_tight.view.on(mut s_mic, .Tick, mut cmds)
+    assert s_mic.ws.media.phase == .Idle
+    assert s_mic.ws.media.is_ended(CALL_A)
+    assert has_release_media_seq(s_mic.pending_actions, s_mic.ws.media.call_attempt_seq)
+    assert count_orphan_hangup_for(s_mic.pending_actions, CALL_A) == 1u64
+    assert count_any_hangup(s_mic.pending_actions) == 1u64
+
+    let s_mic_clr = make_connected_live_call(PEER_B, CALL_B, false)
+    let seq_mic_clr = s_mic_clr.ws.media.call_attempt_seq
+    s_mic_clr.ws.media.mic_permission_pending = true
+    x0x_tight.view.apply_audio_connected(mut s_mic_clr, CALL_B, seq_mic_clr)
+    assert s_mic_clr.ws.media.audio_connected
+    assert !s_mic_clr.ws.media.mic_permission_pending
+
+    // 2. Post-connect normal close (1000) with lost ended event:
+    // 2a. Loopback WS close 1000 -> AudioBridgeOutcome.NormalClose (while run_audio_bridge returns ""),
+    //     whereas pre-set stop_flag = true or bumped audio_gen returns .Clean
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.SystemFs, http.DnsLookup, voice_box.Native, std.tasks.PoolTasks } {
+        let listen_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let _ = try std.sys.Net.set_nonblocking(listen_fd, true)
+        let port = std.sys.Net.local_port(listen_fd) ?? 0
+        assert port > 0
+        let door_raw = std.os.into_raw(move listen_fd)
+
+        let stub_state = std.sync.Shared.new_mutex<AudioWsStubState>(AudioWsStubState {
+            expected_token: STUB_TOKEN
+            expected_path: "/calls/$CALL_A/media?type=audio"
+            close_code: 1000u16
+        })
+        defer std.sync.Shared.release_mutex(move stub_state)
+        let server_state = std.sync.Shared.share(stub_state)
+        defer std.sync.Shared.release_mutex(move server_state)
+
+        let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: STUB_TOKEN }
+        let muted_flag = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move muted_flag)
+        let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move stop_flag)
+        let audio_gen = std.sync.Shared.new_mutex<u64>(1u64)
+        defer std.sync.Shared.release_mutex(move audio_gen)
+
+        let out_normal = AudioBridgeOutcome.Clean
+        let str_normal = "unset"
+        let out_stopped = AudioBridgeOutcome.NormalClose
+        let out_stale_gen = AudioBridgeOutcome.NormalClose
+
+        let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.ClientFetch(cfg) } {
+            scope {
+                let srv = fork { serve_audio_ws_stub(door_raw, server_state) }
+
+                out_normal = run_audio_bridge_outcome(ep.clone(), CALL_A, 1u64, muted_flag, stop_flag, audio_gen)
+                str_normal = run_audio_bridge(ep.clone(), CALL_A, 1u64, muted_flag, stop_flag, audio_gen)
+
+                stop_flag.with_mutex({ mut f => f = true })
+                out_stopped = run_audio_bridge_outcome(ep.clone(), CALL_A, 1u64, muted_flag, stop_flag, audio_gen)
+
+                stop_flag.with_mutex({ mut f => f = false })
+                audio_gen.with_mutex({ mut g => g = 2u64 })
+                out_stale_gen = run_audio_bridge_outcome(ep, CALL_A, 1u64, muted_flag, stop_flag, audio_gen)
+
+                std.sync.Shared.with_mutex(stub_state, { mut st => st.stop = true })
+                srv.join()
+            }
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+        assert out_normal is .NormalClose
+        assert str_normal == ""
+        assert out_stopped is .Clean
+        assert out_stale_gen is .Clean
+        let cnt = std.sync.Shared.with_mutex(stub_state, { st => st.ws_count })
+        assert cnt == 2u64
+    }
+
+    // 2b. apply_audio_closed_normal releases media, sets "Call ended", and queues ZERO hangups
+    let s_nc = make_connected_live_call(PEER_A, CALL_A, false)
+    let seq_nc = s_nc.ws.media.call_attempt_seq
+    x0x_tight.view.apply_audio_connected(mut s_nc, CALL_A, seq_nc)
+    x0x_tight.view.apply_audio_closed_normal(mut s_nc, CALL_A, seq_nc)
+    assert s_nc.ws.media.phase == .Idle
+    assert s_nc.ws.media.is_ended(CALL_A)
+    assert s_nc.ws.status_banner == "Call ended"
+    assert has_release_media_seq(s_nc.pending_actions, s_nc.ws.media.call_attempt_seq)
+    assert count_any_hangup(s_nc.pending_actions) == 0u64
+
+    // 2c. If call.state(ended: remote_hangup) arrived first, apply_audio_closed_normal is a strict no-op preserving "Peer hung up"
+    let s_rh = make_connected_live_call(PEER_A, CALL_A, false)
+    let seq_rh = s_rh.ws.media.call_attempt_seq
+    x0x_tight.view.apply_audio_connected(mut s_rh, CALL_A, seq_rh)
+    let f_rh = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "ended", "remote_hangup", 1000u64, 2000u64)))
+    x0x_tight.view.apply_call_reading(mut s_rh, .Event(f_rh))
+    assert s_rh.ws.status_banner == "Peer hung up"
+    s_rh.pending_actions = []
+    let before_rh = s_rh.ws.media.clone()
+    x0x_tight.view.apply_audio_closed_normal(mut s_rh, CALL_A, seq_rh)
+    assert s_rh.ws.media == before_rh
+    assert s_rh.ws.status_banner == "Peer hung up"
+    assert s_rh.pending_actions.is_empty()
+
+    // 2d. Stale attempt_seq and Demo mode are strict no-ops for apply_audio_closed_normal
+    let s_nc_st = make_connected_live_call(PEER_A, CALL_A, false)
+    let seq_nc_st = s_nc_st.ws.media.call_attempt_seq
+    let before_nc_st = s_nc_st.ws.media.clone()
+    x0x_tight.view.apply_audio_closed_normal(mut s_nc_st, CALL_A, 0u64)
+    x0x_tight.view.apply_audio_closed_normal(mut s_nc_st, CALL_A, seq_nc_st + 1u64)
+    x0x_tight.view.apply_audio_closed_normal(mut s_nc_st, CALL_B, seq_nc_st)
+    assert s_nc_st.ws.media == before_nc_st
+    assert s_nc_st.pending_actions.is_empty()
+
+    let s_nc_demo = x0x_tight.view.State.starter()
+    s_nc_demo.ws.media.phase = .Active
+    s_nc_demo.ws.media.active_call_id = CALL_A
+    s_nc_demo.ws.media.local_media_armed = true
+    s_nc_demo.ws.media.call_connected = true
+    s_nc_demo.ws.media.call_attempt_seq = 1u64
+    s_nc_demo.ws.media.media_opened_seq = 1u64
+    let before_nc_demo = s_nc_demo.ws.media.clone()
+    x0x_tight.view.apply_audio_closed_normal(mut s_nc_demo, CALL_A, 1u64)
+    assert s_nc_demo.ws.media == before_nc_demo
+    assert s_nc_demo.pending_actions.is_empty()
+
+    // 3. RetryAudio skips redundant voice_box reopen when already open, and reopens after voice_box.close()
+    provide { voice_box.Native, picture_box.Native } {
+        defer close_all_media()
+        let st = MediaWorkerState { pretend: true }
+        let latest_seq = std.sync.Shared.new_mutex<u64>(1u64)
+        defer std.sync.Shared.release_mutex(move latest_seq)
+        let muted_flag = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move muted_flag)
+        let stop_flag = std.sync.Shared.new_mutex<bool>(true)
+        defer std.sync.Shared.release_mutex(move stop_flag)
+        let audio_gen = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move audio_gen)
+        let audio_cmd = std.sync.Channel.new<AudioCmd>(8)
+        defer std.sync.Channel.release(move audio_cmd)
+
+        let _ = apply_media_op(
+            mut st,
+            .Open { call_id: CALL_A, with_video: false, attempt_seq: 1u64, seen_connected_seq: 1u64 },
+            latest_seq,
+            muted_flag,
+            stop_flag,
+            audio_gen,
+            audio_cmd,
+        )
+        assert st.opened_seq == 1u64
+        let gen1: u64 = 0u64
+        match audio_cmd.try_recv() {
+            .Ok(.Start { call_id, gen, attempt_seq, .. }) => {
+                assert call_id == CALL_A && attempt_seq == 1u64
+                gen1 = gen
+            }
+            _ => std.test.fail_msg("expected AudioCmd.Start after Open")
+        }
+        assert gen1 > 0u64
+        assert !(voice_box.take() is .Closed)
+
+        let _ = apply_media_op(
+            mut st,
+            .RetryAudio { call_id: CALL_A, attempt_seq: 1u64, seen_connected_seq: 2u64 },
+            latest_seq,
+            muted_flag,
+            stop_flag,
+            audio_gen,
+            audio_cmd,
+        )
+        assert st.opened_seq == 1u64
+        let gen2: u64 = 0u64
+        match audio_cmd.try_recv() {
+            .Ok(.Start { call_id, gen, attempt_seq, .. }) => {
+                assert call_id == CALL_A && attempt_seq == 1u64
+                gen2 = gen
+            }
+            _ => std.test.fail_msg("expected AudioCmd.Start after first RetryAudio")
+        }
+        assert gen2 > gen1
+        assert !(voice_box.take() is .Closed)
+
+        // Simulate 2s watchdog closing voice_box -> RetryAudio MUST reopen it
+        voice_box.close()
+        assert voice_box.take() is .Closed
+
+        let _ = apply_media_op(
+            mut st,
+            .RetryAudio { call_id: CALL_A, attempt_seq: 1u64, seen_connected_seq: 3u64 },
+            latest_seq,
+            muted_flag,
+            stop_flag,
+            audio_gen,
+            audio_cmd,
+        )
+        assert st.opened_seq == 1u64
+        let gen3: u64 = 0u64
+        match audio_cmd.try_recv() {
+            .Ok(.Start { call_id, gen, attempt_seq, .. }) => {
+                assert call_id == CALL_A && attempt_seq == 1u64
+                gen3 = gen
+            }
+            _ => std.test.fail_msg("expected AudioCmd.Start after watchdog-reopen RetryAudio")
+        }
+        assert gen3 > gen2
+        assert !(voice_box.take() is .Closed)
+    }
+
+    // 4. main.blood source guardrails
+    provide { std.sys.SystemFs } {
+        let src = read_tight_source("main.blood")?
+        assert !src.is_empty()
+        assert src.contains("let audio_feed = std.sync.Channel.new")
+        assert src.contains("AudioClosedNormal")
+        assert src.contains("apply_audio_closed_normal")
+
+        let tick_start = src.find("if msg is .Tick {") ?? 0u64
+        assert tick_start > 0u64
+        let tick_tail = src[tick_start..].clone()
+        let tick_len = tick_tail.find("x0x_tight.view.on(mut s, move msg, mut cmds)") ?? 0u64
+        assert tick_len > 0u64
+        let tick_src = tick_tail[..tick_len].clone()
+        let pos_calls = tick_src.find("calls_feed.try_recv()") ?? 999_999u64
+        let pos_audio = tick_src.find("audio_feed.try_recv()") ?? 999_999u64
+        let pos_action = tick_src.find("action_feed.try_recv()") ?? 999_999u64
+        assert pos_calls < pos_audio && pos_audio < pos_action && pos_action < 999_999u64
+        assert tick_src.contains("mic_opening_seq")
+        assert tick_src.contains("mic_permission_pending")
+
+        let mw_start = src.find("priv fn media_worker(") ?? 0u64
+        let mw_end = src.find("priv fn execute_action(") ?? 0u64
+        assert mw_start > 0u64 && mw_end > mw_start
+        let mw_src = src[mw_start..mw_end].clone()
+        assert mw_src.contains("mic_opening_seq")
+
+        let sar_start = src.find("priv fn send_audio_reading(") ?? 0u64
+        let sar_end = src.find("priv fn audio_worker(") ?? 0u64
+        assert sar_start > 0u64 && sar_end > sar_start
+        let sar_src = src[sar_start..sar_end].clone()
+        assert !sar_src.contains("0..120")
     }
 }
