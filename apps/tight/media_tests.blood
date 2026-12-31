@@ -1,0 +1,3654 @@
+namespace x0x_tight.media
+
+const CALL_A: str = "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c01"
+const CALL_B: str = "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c02"
+const CALL_C: str = "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c03"
+
+const PEER_A: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+const PEER_B: str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+const HEALTH_JSON: str = r#"{"ok":true,"status":"healthy","version":"0.73.0"}"#
+const STUB_TOKEN: str = "stub-call-token-073"
+
+// ── Test helpers ────────────────────────────────────────────────────────────
+
+priv fn call_json(
+    call_id: str,
+    peer: str,
+    direction: str,
+    state: str,
+    reason: str,
+    created_at_ms: u64,
+    updated_at_ms: u64,
+) -> str {
+    let reason_part = if reason.is_empty() { "" } else { ",\"reason\":\"$reason\"" }
+    "{\"call_id\":\"$call_id\",\"peer\":\"$peer\",\"direction\":\"$direction\",\"media\":{\"audio\":true,\"video\":false},\"state\":\"$state\"$reason_part,\"created_at_ms\":$created_at_ms,\"updated_at_ms\":$updated_at_ms}"
+}
+
+priv fn ws_call_frame(kind: str, call_obj: str) -> str {
+    "{\"type\":\"$kind\",\"call\":$call_obj}"
+}
+
+priv fn hex_nibble(v: u64) -> str {
+    match v & 0xfu64 {
+        0u64 => "0"
+        1u64 => "1"
+        2u64 => "2"
+        3u64 => "3"
+        4u64 => "4"
+        5u64 => "5"
+        6u64 => "6"
+        7u64 => "7"
+        8u64 => "8"
+        9u64 => "9"
+        10u64 => "a"
+        11u64 => "b"
+        12u64 => "c"
+        13u64 => "d"
+        14u64 => "e"
+        _ => "f"
+    }
+}
+
+priv fn hex32_for(n: u64) -> str {
+    let d3 = hex_nibble(n >> 12u64)
+    let d2 = hex_nibble(n >> 8u64)
+    let d1 = hex_nibble(n >> 4u64)
+    let d0 = hex_nibble(n)
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaa$d3$d2$d1$d0"
+}
+
+priv fn make_live_call_state(peer_id: str) -> x0x_tight.view.State {
+    let s = x0x_tight.view.State.live()
+    s.ws.conn_status = .Connected
+    s.ws.rooms = [
+        x0x_tight.model.Room {
+            id: "dm-$peer_id"
+            name: "Rowan"
+            kind: .DirectHuman
+            topic: "Direct conversation"
+            member_count: 2u64
+            online: true
+            unread: 0u64
+            peer_id: peer_id.clone()
+            peer_tier: .User
+        },
+    ]
+    s.ws.selected_room = 0u64
+    s.ws.space_tab = .Call
+    s.ws.call_available = true
+    s.ws.media.daemon_sound = true
+    s.ws.media.voice_hw = true
+    s.ws.media.video_hw = true
+    s.ws.media.camera_here = true
+    s.ws.media.screen_here = true
+    s
+}
+
+priv fn has_release_media(actions: Vec<x0x_tight.view.PendingAction>) -> bool {
+    for act in actions {
+        if act is .ReleaseCallMedia { .. } { return true }
+    }
+    false
+}
+
+priv fn has_release_media_seq(actions: Vec<x0x_tight.view.PendingAction>, want_seq: u64) -> bool {
+    for act in actions {
+        match act.clone() {
+            .ReleaseCallMedia { up_to_seq } => if up_to_seq == want_seq { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn make_temp_media_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let tmp_base = std.sys.temp_dir_for(flavor)
+    let (pid_i, seed) = std.sys.Fs.temp_seed(tag)
+    let pid_u: u64 = if pid_i < 0i32 { (0i64 - pid_i.to_i64()).to_u64() } else { pid_i.to_u64() }
+    let root = std.path.join_in(flavor, tmp_base, "x0x-tight-media-$tag-$pid_u-$seed")
+    std.sys.Fs.make_dir_all(root.clone())?
+    root
+}
+
+priv fn has_hangup_for(actions: Vec<x0x_tight.view.PendingAction>, want_id: str) -> bool {
+    for act in actions {
+        match act.clone() {
+            .HangUpCall { call_id } => if call_id == want_id { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn has_orphan_hangup_for(actions: Vec<x0x_tight.view.PendingAction>, want_id: str) -> bool {
+    for act in actions {
+        match act.clone() {
+            .HangUpOrphanCall { call_id } => if call_id == want_id { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn read_tight_source(rel_name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for cand in [
+        "apps/tight/$rel_name"
+        rel_name.clone()
+        "../../apps/tight/$rel_name"
+    ] {
+        if (std.sys.Fs.exists(cand.clone()) ?? false) {
+            return std.sys.Fs.read_text(cand)?
+        }
+    }
+    ""
+}
+
+// ── 1. WS Frame Parsing (real x0xd 0.73.0 JSON schemas) ────────────────────
+
+test "parse_call_ws_frame decodes call.incoming and call.state for all stages and EndReasons" {
+    let inc_json = ws_call_frame("call.incoming", call_json(CALL_A, PEER_A, "incoming", "ringing", "", 1000u64, 1500u64))
+    assert parse_call_ws_frame(inc_json) == .Incoming(CallSnapshot {
+        call_id: CALL_A
+        peer_id: PEER_A
+        incoming: true
+        stage: .Ringing
+        created_at_ms: 1000u64
+        updated_at_ms: 1500u64
+    })
+
+    // call.state ringing, connecting, active
+    assert parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "ringing", "", 100u64, 100u64)))
+        == .State(CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Ringing, created_at_ms: 100u64, updated_at_ms: 100u64 })
+    assert parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "connecting", "", 100u64, 250u64)))
+        == .State(CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Connecting, created_at_ms: 100u64, updated_at_ms: 250u64 })
+    assert parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "incoming", "active", "", 100u64, 400u64)))
+        == .State(CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: true, stage: .Active, created_at_ms: 100u64, updated_at_ms: 400u64 })
+
+    // call.state ended across ALL EndReasons + unknown/absent reason
+    let reasons: Vec<(str, CallEndReason)> = [
+        ("hangup", .Hangup)
+        ("remote_hangup", .RemoteHangup)
+        ("rejected", .Rejected)
+        ("remote_rejected", .RemoteRejected)
+        ("not_verified", .NotVerified)
+        ("missed", .Missed)
+        ("refused", .Refused)
+        ("failed", .Failed)
+        ("future_unknown_reason", .Other)
+        ("", .Other)
+    ]
+    for pair in reasons {
+        let (wire_reason, expected) = pair
+        let raw = ws_call_frame("call.state", call_json(CALL_B, PEER_B, "incoming", "ended", wire_reason, 1000u64, 2000u64))
+        assert parse_call_ws_frame(raw) == .State(CallSnapshot {
+            call_id: CALL_B
+            peer_id: PEER_B
+            incoming: true
+            stage: .Ended(expected)
+            created_at_ms: 1000u64
+            updated_at_ms: 2000u64
+        })
+        assert !expected.note().is_empty()
+    }
+    assert CallEndReason.RemoteHangup.note() == "Peer hung up"
+    assert CallEndReason.RemoteRejected.note() == "Call declined by peer"
+
+    // snapshot_from_told validates IDs and maps all calls.call.Stage variants
+    assert snapshot_from_told(calls.call.Told { id: CALL_A, agent: PEER_A, incoming: true, stage: .Ringing })
+        == .Some(CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: true, stage: .Ringing })
+    assert snapshot_from_told(calls.call.Told { id: CALL_A, agent: PEER_A, incoming: false, stage: .Accepted })
+        == .Some(CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Active })
+    assert snapshot_from_told(calls.call.Told { id: CALL_A, agent: PEER_A, incoming: true, stage: .Ended(.TheyHungUp) })
+        == .Some(CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: true, stage: .Ended(.RemoteHangup) })
+    assert snapshot_from_told(calls.call.Told { id: CALL_A, agent: PEER_A, incoming: false, stage: .Ended(.TheyRejected) })
+        == .Some(CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Ended(.RemoteRejected) })
+    assert snapshot_from_told(calls.call.Told { id: "../bad", agent: PEER_A, incoming: true, stage: .Ringing }).is_none()
+    assert snapshot_from_told(calls.call.Told { id: CALL_A, agent: "not-hex", incoming: true, stage: .Ringing }).is_none()
+}
+
+test "parse_call_ws_frame filters resync streams and rejects invalid IDs, oversized frames, malformed JSON, and unrelated events" {
+    // resync stream filtering
+    assert parse_call_ws_frame(r#"{"type":"resync","stream":"broadcast"}"#) == .ResyncNeeded
+    assert parse_call_ws_frame(r#"{"type":"resync"}"#) == .ResyncNeeded
+    assert parse_call_ws_frame(r#"{"type":"resync","stream":""}"#) == .ResyncNeeded
+    assert parse_call_ws_frame(r#"{"type":"resync","stream":"direct"}"#) == .Ignore
+    assert parse_call_ws_frame(r#"{"type":"resync","stream":"direct_message"}"#) == .Ignore
+    assert parse_call_ws_frame(r#"{"type":"resync","stream":"topic"}"#) == .Ignore
+
+    // Invalid call_id values
+    let bad_call_ids = [
+        ""
+        "short"
+        "0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C01"
+        "../admin"
+        "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c010"
+        "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0g"
+    ]
+    for bad_id in bad_call_ids {
+        assert parse_call_ws_frame(ws_call_frame("call.incoming", call_json(bad_id.clone(), PEER_A, "incoming", "ringing", "", 1u64, 1u64))) == .Ignore
+        assert parse_call_ws_frame(ws_call_frame("call.state", call_json(bad_id, PEER_A, "incoming", "active", "", 1u64, 1u64))) == .Ignore
+    }
+
+    // Invalid peer values
+    let bad_peers = [
+        ""
+        "short-peer"
+        "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
+        "../peer"
+        "${PEER_A}0"
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg"
+    ]
+    for bad_peer in bad_peers {
+        assert parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, bad_peer, "incoming", "ringing", "", 1u64, 1u64))) == .Ignore
+    }
+
+    // Invalid direction, state, or missing call object
+    assert parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "sideways", "ringing", "", 1u64, 1u64))) == .Ignore
+    assert parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "incoming", "dreaming", "", 1u64, 1u64))) == .Ignore
+    assert parse_call_ws_frame(r#"{"type":"call.state"}"#) == .Ignore
+    assert parse_call_ws_frame(r#"{"type":"call.incoming"}"#) == .Ignore
+
+    // Oversized frame (> MAX_WS_FRAME_BYTES == 65_536 bytes)
+    let pad = " ".repeat(MAX_WS_FRAME_BYTES + 16u64)
+    let huge = "$pad${ws_call_frame("call.state", call_json(CALL_A, PEER_A, "incoming", "active", "", 1u64, 2u64))}"
+    assert huge.len() > MAX_WS_FRAME_BYTES
+    assert parse_call_ws_frame(huge) == .Ignore
+
+    // Malformed JSON and unrelated frame types
+    for ignored in [
+        ""
+        "not json"
+        "{"
+        "[]"
+        "null"
+        r#"{"type":"connected","session_id":"s1","agent_id":"a1"}"#
+        r#"{"type":"pong"}"#
+        r#"{"type":"file:offer","data":{"transfer_id":"550e8400-e29b-41d4-a716-446655440000"}}"#
+    ] {
+        assert parse_call_ws_frame(ignored) == .Ignore
+    }
+}
+
+// ── 2. User Action -> PendingAction -> Real HTTP Request ────────────────────
+
+@timeout(ms: 60000)
+test "user call actions queue exact PendingActions and issue authenticated x0xd HTTP requests while rejecting invalid IDs" {
+    let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: "tok-calls" }
+    let sc = ui.Scene.open<x0x_tight.view.Msg>(512, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+
+    // 2a. Start Voice Call via ui.Scene button -> PendingAction.StartCall -> GET /health + POST /calls
+    let s = make_live_call_state(PEER_A)
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => x0x_tight.view.draw(s, mut v) })
+    let start_btn = ui.key("root")
+        .child("body")
+        .child("center")
+        .child("call_pane")
+        .child("call_card")
+        .child("cbtns")
+        .child("start_call")
+    sc.input_with(
+        mut s,
+        .Activate { id: start_btn },
+        { s, mut v => x0x_tight.view.draw(s, mut v) },
+        { mut s, move m, move c => x0x_tight.view.on(mut s, move m, mut c); move c },
+    )
+    assert s.ws.media.phase == .Outgoing
+    assert s.ws.media.active_peer_id == PEER_A
+    assert s.pending_actions.len() == 1u64
+    let started_seq: u64 = 0u64
+    match s.pending_actions[0].clone() {
+        .StartCall { peer_id, with_video, attempt_seq } => {
+            assert peer_id == PEER_A && !with_video && attempt_seq == 1u64
+            started_seq = attempt_seq
+        }
+        _ => std.test.fail_msg("expected PendingAction.StartCall")
+    }
+    assert started_seq == 1u64
+
+    provide { http.Client.Stub(.empty()), voice_box.Native, picture_box.Native } {
+        defer close_all_media()
+        http.ClientStubCtrl.on_get("/health", 200, HEALTH_JSON)
+        http.ClientStubCtrl.on_post("/calls", 201, "{\"ok\":true,\"call\":${call_json(CALL_A, PEER_A, "outgoing", "ringing", "", 1000u64, 1000u64)}}")
+        assert start_call(ep, PEER_A, false) == .Ok(CALL_A)
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].method == .Get && reqs[0].url.ends_with("/health")
+        assert !reqs[0].headers.contains("Authorization") && !reqs[0].headers.contains("authorization")
+        assert reqs[1].method == .Post && reqs[1].url.ends_with("/calls")
+        assert reqs[1].headers.get("Authorization") == .Some("Bearer tok-calls")
+        match reqs[1].body {
+            http.ClientBody.Json { data } => {
+                assert data.contains("\"agent_id\":\"$PEER_A\"")
+            }
+            _ => assert false
+        }
+    }
+
+    // 2b. Answer Voice -> PendingAction.AcceptCall -> POST /calls/<CALL_A>/accept
+    let s_inc = make_live_call_state(PEER_A)
+    s_inc.ws.media.phase = .Incoming
+    s_inc.ws.media.active_call_id = CALL_A
+    s_inc.ws.media.active_peer_id = PEER_A
+    let sc_inc = ui.Scene.open<x0x_tight.view.Msg>(512, 1280.0, 800.0)
+    let _ = sc_inc.step_with(s_inc, mut sh, ui.OutlineText {}, { s, mut v => x0x_tight.view.draw(s, mut v) })
+    let ans_btn = ui.key("root")
+        .child("body")
+        .child("center")
+        .child("call_pane")
+        .child("call_card")
+        .child("cinc_btns")
+        .child("ans_voice")
+    sc_inc.input_with(
+        mut s_inc,
+        .Activate { id: ans_btn },
+        { s, mut v => x0x_tight.view.draw(s, mut v) },
+        { mut s, move m, move c => x0x_tight.view.on(mut s, move m, mut c); move c },
+    )
+    assert s_inc.ws.media.phase == .Active
+    assert s_inc.ws.media.active_call_id == CALL_A
+    assert s_inc.pending_actions.len() == 1u64
+    let accept_ok = match s_inc.pending_actions[0].clone() {
+        .AcceptCall { call_id, with_video, attempt_seq } => {
+            call_id == CALL_A && !with_video && attempt_seq == s_inc.ws.media.call_attempt_seq && attempt_seq > 0u64
+        }
+        _ => false
+    }
+    assert accept_ok
+
+    provide { http.Client.Stub(.empty()), voice_box.Native, picture_box.Native } {
+        defer close_all_media()
+        http.ClientStubCtrl.on_get("/health", 200, HEALTH_JSON)
+        http.ClientStubCtrl.on_post("/calls/$CALL_A/accept", 200, "{\"ok\":true,\"call\":${call_json(CALL_A, PEER_A, "incoming", "connecting", "", 1000u64, 1200u64)},\"delivered\":true}")
+        assert accept_call(ep, CALL_A, false) == .Ok(())
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].method == .Get && reqs[0].url.ends_with("/health") && !reqs[0].headers.contains("Authorization")
+        assert reqs[1].method == .Post && reqs[1].url.ends_with("/calls/$CALL_A/accept")
+        assert reqs[1].headers.get("Authorization") == .Some("Bearer tok-calls")
+    }
+
+    // 2c. Decline -> resets to Idle + remembers CALL_A ended + PendingAction.RejectCall -> POST /calls/<CALL_A>/reject
+    let s_dec = make_live_call_state(PEER_A)
+    s_dec.ws.media.phase = .Incoming
+    s_dec.ws.media.active_call_id = CALL_A
+    s_dec.ws.media.active_peer_id = PEER_A
+    let sc_dec = ui.Scene.open<x0x_tight.view.Msg>(512, 1280.0, 800.0)
+    let _ = sc_dec.step_with(s_dec, mut sh, ui.OutlineText {}, { s, mut v => x0x_tight.view.draw(s, mut v) })
+    let dec_btn = ui.key("root")
+        .child("body")
+        .child("center")
+        .child("call_pane")
+        .child("call_card")
+        .child("cinc_btns")
+        .child("dec_call")
+    sc_dec.input_with(
+        mut s_dec,
+        .Activate { id: dec_btn },
+        { s, mut v => x0x_tight.view.draw(s, mut v) },
+        { mut s, move m, move c => x0x_tight.view.on(mut s, move m, mut c); move c },
+    )
+    assert s_dec.ws.media.phase == .Idle
+    assert s_dec.ws.media.active_call_id == ""
+    assert s_dec.ws.media.is_ended(CALL_A)
+    assert s_dec.pending_actions.len() == 1u64
+    let reject_ok = match s_dec.pending_actions[0].clone() {
+        .RejectCall { call_id } => call_id == CALL_A
+        _ => false
+    }
+    assert reject_ok
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/health", 200, HEALTH_JSON)
+        http.ClientStubCtrl.on_post("/calls/$CALL_A/reject", 200, "{\"ok\":true,\"call\":${call_json(CALL_A, PEER_A, "incoming", "ended", "rejected", 1000u64, 1300u64)},\"delivered\":true}")
+        assert reject_call(ep, CALL_A) == .Ok(())
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[1].method == .Post && reqs[1].url.ends_with("/calls/$CALL_A/reject")
+        assert reqs[1].headers.get("Authorization") == .Some("Bearer tok-calls")
+    }
+
+    // 2d. Hang Up -> resets all active media state + remembers CALL_A ended + PendingAction.HangUpCall -> POST /calls/<CALL_A>/hangup
+    let s_hu = make_live_call_state(PEER_A)
+    s_hu.ws.media.phase = .Active
+    s_hu.ws.media.active_call_id = CALL_A
+    s_hu.ws.media.active_peer_id = PEER_A
+    s_hu.ws.media.muted = true
+    s_hu.ws.media.camera_on = true
+    s_hu.ws.media.screen_on = true
+    s_hu.ws.media.mic_level = 0.7
+    s_hu.ws.media.peer_level = 0.6
+    let sc_hu = ui.Scene.open<x0x_tight.view.Msg>(512, 1280.0, 800.0)
+    let _ = sc_hu.step_with(s_hu, mut sh, ui.OutlineText {}, { s, mut v => x0x_tight.view.draw(s, mut v) })
+    let hu_btn = ui.key("root")
+        .child("body")
+        .child("center")
+        .child("call_pane")
+        .child("call_card")
+        .child("clive_btns")
+        .child("hangup_btn")
+    sc_hu.input_with(
+        mut s_hu,
+        .Activate { id: hu_btn },
+        { s, mut v => x0x_tight.view.draw(s, mut v) },
+        { mut s, move m, move c => x0x_tight.view.on(mut s, move m, mut c); move c },
+    )
+    assert s_hu.ws.media.phase == .Idle
+    assert s_hu.ws.media.active_call_id == ""
+    assert s_hu.ws.media.active_peer_id == ""
+    assert !s_hu.ws.media.muted && !s_hu.ws.media.camera_on && !s_hu.ws.media.screen_on
+    assert s_hu.ws.media.mic_level == 0.0 && s_hu.ws.media.peer_level == 0.0
+    assert s_hu.ws.media.is_ended(CALL_A)
+    assert has_release_media(s_hu.pending_actions)
+    assert has_hangup_for(s_hu.pending_actions, CALL_A)
+
+    provide { http.Client.Stub(.empty()), voice_box.Native, picture_box.Native } {
+        http.ClientStubCtrl.on_get("/health", 200, HEALTH_JSON)
+        http.ClientStubCtrl.on_post("/calls/$CALL_A/hangup", 200, "{\"ok\":true,\"call\":${call_json(CALL_A, PEER_A, "outgoing", "ended", "hangup", 1000u64, 2000u64)},\"delivered\":true}")
+        assert hang_up(ep, CALL_A) == .Ok(())
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[1].method == .Post && reqs[1].url.ends_with("/calls/$CALL_A/hangup")
+        assert reqs[1].headers.get("Authorization") == .Some("Bearer tok-calls")
+    }
+
+    // 2e. Invalid peer_id / call_id rejected before ANY HTTP request
+    provide { http.Client.Stub(.empty()), voice_box.Native, picture_box.Native } {
+        assert start_call(ep, "", false).is_err()
+        assert start_call(ep, "../agent", false).is_err()
+        assert start_call(ep, "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef", false).is_err()
+        assert accept_call(ep, "", false).is_err()
+        assert accept_call(ep, "../admin", false).is_err()
+        assert accept_call(ep, "0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C01", false).is_err()
+        assert reject_call(ep, "").is_err()
+        assert reject_call(ep, "../admin").is_err()
+        assert hang_up(ep, "../admin").is_ok()
+        assert hang_up(ep, "").is_ok()
+        assert http.ClientStubCtrl.requests().len() == 0u64
+    }
+
+    // 2f. fetch_calls_resync issues unauthenticated GET /health then authenticated GET /calls
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/health", 200, HEALTH_JSON)
+        http.ClientStubCtrl.on_get("/calls", 200, "{\"ok\":true,\"calls\":[${call_json(CALL_A, PEER_A, "incoming", "ringing", "", 1000u64, 1000u64)},${call_json(CALL_B, PEER_B, "outgoing", "ended", "remote_hangup", 500u64, 900u64)}],\"stats\":{}}")
+        match fetch_calls_resync(ep) {
+            .Ok(snaps) => {
+                assert snaps.len() == 2u64
+                assert snaps[0].call_id == CALL_A && snaps[0].stage == .Ringing && snaps[0].incoming
+                assert snaps[1].call_id == CALL_B && snaps[1].stage == .Ended(.RemoteHangup) && !snaps[1].incoming
+            }
+            .Err(e) => std.test.fail_msg("expected Ok from fetch_calls_resync, got Err($e)")
+        }
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].url.ends_with("/health") && !reqs[0].headers.contains("Authorization")
+        assert reqs[1].method == .Get && reqs[1].url.ends_with("/calls")
+        assert reqs[1].headers.get("Authorization") == .Some("Bearer tok-calls")
+    }
+}
+
+// ── 3. Received `/ws` Push Data -> UI State & Rendered Call Tab & Cleanup ───
+
+test "remote hangup push frame clears active call UI state, queues ReleaseCallMedia, and renders Ready Call tab" {
+    let s = make_live_call_state(PEER_A)
+    s.ws.media.phase = .Active
+    s.ws.media.active_call_id = CALL_A
+    s.ws.media.active_peer_id = PEER_A
+    s.ws.media.muted = true
+    s.ws.media.camera_on = true
+    s.ws.media.screen_on = true
+    s.ws.media.mic_level = 0.6
+    s.ws.media.peer_level = 0.5
+    s.ws.media.ws_live = true
+
+    let raw_json = "{\"type\":\"call.state\",\"call\":{\"call_id\":\"$CALL_A\",\"peer\":\"$PEER_A\",\"direction\":\"incoming\",\"media\":{\"audio\":true,\"video\":false},\"state\":\"ended\",\"reason\":\"remote_hangup\",\"created_at_ms\":1000,\"updated_at_ms\":2000}}"
+    let frame = parse_call_ws_frame(raw_json)
+    assert frame is .State(_)
+    x0x_tight.view.apply_call_reading(mut s, .Event(frame))
+
+    assert s.ws.media.phase == .Idle
+    assert s.ws.media.phase.label() == "Ready"
+    assert s.ws.media.active_call_id == ""
+    assert s.ws.media.active_peer_id == ""
+    assert !s.ws.media.muted && !s.ws.media.camera_on && !s.ws.media.screen_on
+    assert s.ws.media.mic_level == 0.0 && s.ws.media.peer_level == 0.0
+    assert s.ws.media.status_note == "Peer hung up"
+    assert s.ws.status_banner == "Peer hung up"
+    assert s.ws.media.is_ended(CALL_A)
+    assert has_release_media(s.pending_actions)
+
+    // Render Call tab via ui.Scene: verify Idle Ready view (no hangup/mute active controls; start_call button is live)
+    s.pending_actions = []
+    let sc = ui.Scene.open<x0x_tight.view.Msg>(512, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    s.theme = .Light
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => x0x_tight.view.draw(s, mut v) })
+    s.theme = .Dark
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => x0x_tight.view.draw(s, mut v) })
+
+    let hangup_btn = ui.key("root")
+        .child("body")
+        .child("center")
+        .child("call_pane")
+        .child("call_card")
+        .child("clive_btns")
+        .child("hangup_btn")
+    let mute_btn = ui.key("root")
+        .child("body")
+        .child("center")
+        .child("call_pane")
+        .child("call_card")
+        .child("clive_btns")
+        .child("mute_btn")
+    sc.input_with(
+        mut s,
+        .Activate { id: hangup_btn },
+        { s, mut v => x0x_tight.view.draw(s, mut v) },
+        { mut s, move m, move c => x0x_tight.view.on(mut s, move m, mut c); move c },
+    )
+    sc.input_with(
+        mut s,
+        .Activate { id: mute_btn },
+        { s, mut v => x0x_tight.view.draw(s, mut v) },
+        { mut s, move m, move c => x0x_tight.view.on(mut s, move m, mut c); move c },
+    )
+    assert s.ws.media.phase == .Idle && !s.ws.media.muted && s.pending_actions.is_empty()
+
+    let start_btn = ui.key("root")
+        .child("body")
+        .child("center")
+        .child("call_pane")
+        .child("call_card")
+        .child("cbtns")
+        .child("start_call")
+    sc.input_with(
+        mut s,
+        .Activate { id: start_btn },
+        { s, mut v => x0x_tight.view.draw(s, mut v) },
+        { mut s, move m, move c => x0x_tight.view.on(mut s, move m, mut c); move c },
+    )
+    assert s.ws.media.phase == .Outgoing && s.pending_actions.len() == 1u64
+}
+
+test "outgoing remote decline (bound and unbound) and incoming remote hangup or missed transition to Idle and queue ReleaseCallMedia" {
+    // Outgoing with active_call_id already bound
+    let s1 = make_live_call_state(PEER_A)
+    let _ = s1.ws.media.begin_outgoing(PEER_A, false)
+    s1.ws.media.active_call_id = CALL_A
+    let f1 = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "ended", "remote_rejected", 1000u64, 1500u64)))
+    x0x_tight.view.apply_call_reading(mut s1, .Event(f1))
+    assert s1.ws.media.phase == .Idle
+    assert s1.ws.media.active_call_id == ""
+    assert s1.ws.media.status_note == "Call declined by peer"
+    assert s1.ws.status_banner == "Call declined by peer"
+    assert s1.ws.media.is_ended(CALL_A)
+    assert has_release_media(s1.pending_actions)
+
+    // Outgoing while active_call_id is still empty (before CallStarted arrived)
+    let s2 = make_live_call_state(PEER_A)
+    let _ = s2.ws.media.begin_outgoing(PEER_A, false)
+    assert s2.ws.media.active_call_id == ""
+    let f2 = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_B, PEER_A, "outgoing", "ended", "remote_rejected", 2000u64, 2400u64)))
+    x0x_tight.view.apply_call_reading(mut s2, .Event(f2))
+    assert s2.ws.media.phase == .Idle
+    assert s2.ws.media.active_call_id == ""
+    assert s2.ws.media.status_note == "Call declined by peer"
+    assert s2.ws.media.is_ended(CALL_B)
+    assert has_release_media(s2.pending_actions)
+
+    // Incoming + remote_hangup
+    let s3 = make_live_call_state(PEER_A)
+    s3.ws.media.phase = .Incoming
+    s3.ws.media.active_call_id = CALL_A
+    s3.ws.media.active_peer_id = PEER_A
+    let f3 = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "incoming", "ended", "remote_hangup", 3000u64, 3500u64)))
+    x0x_tight.view.apply_call_reading(mut s3, .Event(f3))
+    assert s3.ws.media.phase == .Idle
+    assert s3.ws.media.status_note == "Peer hung up"
+    assert has_release_media(s3.pending_actions)
+
+    // Incoming + missed
+    let s4 = make_live_call_state(PEER_B)
+    s4.ws.media.phase = .Incoming
+    s4.ws.media.active_call_id = CALL_B
+    s4.ws.media.active_peer_id = PEER_B
+    let f4 = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_B, PEER_B, "incoming", "ended", "missed", 4000u64, 34000u64)))
+    x0x_tight.view.apply_call_reading(mut s4, .Event(f4))
+    assert s4.ws.media.phase == .Idle
+    assert s4.ws.media.status_note == CallEndReason.Missed.note()
+    assert has_release_media(s4.pending_actions)
+}
+
+test "release_call_media stops audio bridge, bumps audio_gen, resets muted_flag, sends AudioCmd.Stop, and closes native media" {
+    provide { voice_box.Native, picture_box.Native } {
+        let muted_flag = std.sync.Shared.new_mutex<bool>(true)
+        defer std.sync.Shared.release_mutex(move muted_flag)
+        let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move stop_flag)
+        let audio_gen = std.sync.Shared.new_mutex<u64>(7u64)
+        defer std.sync.Shared.release_mutex(move audio_gen)
+        let audio_cmd = std.sync.Channel.new<AudioCmd>(8)
+        defer std.sync.Channel.release(move audio_cmd)
+
+        release_call_media(muted_flag, stop_flag, audio_gen, audio_cmd)
+
+        assert stop_flag.with_mutex({ f => f }) == true
+        assert audio_gen.with_mutex({ g => g }) == 8u64
+        assert muted_flag.with_mutex({ m => m }) == false
+        assert audio_cmd.try_recv() is .Ok(.Stop)
+    }
+}
+
+// ── 4. Race & Isolation Guards (adversarial scenarios) ──────────────────────
+
+test "unrelated ended calls and late ended events from previous call never end current active call" {
+    // Active in CALL_A (PEER_A); unrelated CALL_B (remote_hangup) and CALL_C (refused) must not touch CALL_A
+    let s = make_live_call_state(PEER_A)
+    s.ws.media.phase = .Active
+    s.ws.media.active_call_id = CALL_A
+    s.ws.media.active_peer_id = PEER_A
+
+    let f_b = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_B, PEER_B, "incoming", "ended", "remote_hangup", 1000u64, 2000u64)))
+    let f_c = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_C, PEER_B, "outgoing", "ended", "refused", 1000u64, 2100u64)))
+    x0x_tight.view.apply_call_reading(mut s, .Event(f_b))
+    x0x_tight.view.apply_call_reading(mut s, .Event(f_c))
+
+    assert s.ws.media.phase == .Active
+    assert s.ws.media.active_call_id == CALL_A
+    assert s.ws.media.active_peer_id == PEER_A
+    assert s.pending_actions.is_empty()
+    assert s.ws.media.is_ended(CALL_B) && !s.ws.media.is_ended(CALL_C)
+
+    // End CALL_A, move to newer CALL_B, then deliver duplicate/late ended frame for CALL_A
+    let f_a_end = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "incoming", "ended", "remote_hangup", 1000u64, 2500u64)))
+    x0x_tight.view.apply_call_reading(mut s, .Event(f_a_end.clone()))
+    assert s.ws.media.phase == .Idle
+    s.pending_actions = []
+
+    let call_d = hex32_for(99u64)
+    let _ = s.ws.media.begin_accept(call_d.clone(), false)
+    s.ws.media.active_peer_id = PEER_B
+    assert s.ws.media.phase == .Active && s.ws.media.active_call_id == call_d
+
+    x0x_tight.view.apply_call_reading(mut s, .Event(f_a_end))
+    assert s.ws.media.phase == .Active
+    assert s.ws.media.active_call_id == call_d
+    assert s.pending_actions.is_empty()
+}
+
+test "ended calls cannot be resurrected by stale MediaProbe, CallResync, late WS frames, or late CallStarted" {
+    let s = make_live_call_state(PEER_A)
+    let seq = s.ws.media.begin_outgoing(PEER_A, false)
+    let out = s.ws.media.apply_call_started(CALL_A, seq)
+    assert out.accepted && !out.orphan_hangup && !out.release_media
+    s.ws.media.phase = .Active
+
+    // Remote hangup ends CALL_A
+    let end_a = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "ended", "remote_hangup", 1000u64, 2000u64)))
+    x0x_tight.view.apply_call_reading(mut s, .Event(end_a))
+    assert s.ws.media.phase == .Idle && s.ws.media.is_ended(CALL_A)
+    s.pending_actions = []
+
+    // Stale MediaProbe reporting CALL_A Active -> ignored (even when ws_live == false)
+    s.ws.media.ws_live = false
+    x0x_tight.view.apply_media_probe(mut s, MediaState {
+        voice_hw: true
+        daemon_sound: true
+        list_ok: true
+        phase: .Active
+        active_call_id: CALL_A
+        active_peer_id: PEER_A
+        calls_count: 1u64
+    })
+    assert s.ws.media.phase == .Idle && s.ws.media.active_call_id == ""
+
+    // Stale CallResync reporting CALL_A Active -> ignored
+    x0x_tight.view.apply_call_reading(mut s, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Active, created_at_ms: 1000u64, updated_at_ms: 2100u64 },
+    ]))
+    assert s.ws.media.phase == .Idle && s.ws.media.active_call_id == ""
+
+    // Late call.state(active) and call.incoming(ringing) for CALL_A -> ignored
+    let late_active = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "active", "", 1000u64, 2200u64)))
+    let late_ring = parse_call_ws_frame(ws_call_frame("call.incoming", call_json(CALL_A, PEER_A, "incoming", "ringing", "", 1000u64, 2300u64)))
+    x0x_tight.view.apply_call_reading(mut s, .Event(late_active))
+    x0x_tight.view.apply_call_reading(mut s, .Event(late_ring))
+    assert s.ws.media.phase == .Idle && s.ws.media.active_call_id == ""
+
+    // Late apply_call_started for CALL_A -> ignored
+    x0x_tight.view.apply_call_started(mut s, CALL_A, seq)
+    assert s.ws.media.phase == .Idle && s.ws.media.active_call_id == "" && s.pending_actions.is_empty()
+
+    // After local Hang Up on CALL_B: stale MediaProbe reporting CALL_B Active -> ignored
+    let s2 = make_live_call_state(PEER_B)
+    s2.ws.media.phase = .Active
+    s2.ws.media.active_call_id = CALL_B
+    s2.ws.media.active_peer_id = PEER_B
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+    x0x_tight.view.on(mut s2, .HangUpCall(CALL_B), mut cmds)
+    assert s2.ws.media.phase == .Idle && s2.ws.media.is_ended(CALL_B)
+    x0x_tight.view.apply_media_probe(mut s2, MediaState {
+        voice_hw: true
+        daemon_sound: true
+        list_ok: true
+        phase: .Active
+        active_call_id: CALL_B
+        active_peer_id: PEER_B
+        calls_count: 1u64
+    })
+    assert s2.ws.media.phase == .Idle && s2.ws.media.active_call_id == ""
+}
+
+test "local hangup while POST /calls is in flight cleans up orphan call and start failure checks attempt_seq" {
+    let s = make_live_call_state(PEER_A)
+    let seq1 = s.ws.media.begin_outgoing(PEER_A, false)
+    assert seq1 == 1u64
+    let _ = s.ws.media.local_hangup("")
+    assert s.ws.media.phase == .Idle
+
+    // In-flight POST /calls finishes after local hangup while Idle -> stays Idle, remembers CALL_A, queues HangUpOrphanCall + ReleaseCallMedia
+    x0x_tight.view.apply_call_started(mut s, CALL_A, seq1)
+    assert s.ws.media.phase == .Idle
+    assert s.ws.media.active_call_id == ""
+    assert s.ws.media.is_ended(CALL_A)
+    assert has_orphan_hangup_for(s.pending_actions, CALL_A)
+    assert !has_hangup_for(s.pending_actions, CALL_A)
+    assert has_release_media(s.pending_actions)
+
+    // StartCall failure clears current Outgoing attempt and queues ReleaseCallMedia
+    let s2 = make_live_call_state(PEER_A)
+    let seq_fail = s2.ws.media.begin_outgoing(PEER_A, false)
+    x0x_tight.view.apply_call_start_failed(mut s2, seq_fail, "Peer unreachable")
+    assert s2.ws.media.phase == .Idle
+    assert s2.ws.media.status_note == "Peer unreachable"
+    assert s2.ws.status_banner == "Peer unreachable"
+    assert has_release_media(s2.pending_actions)
+
+    // Stale CallStartFailed with an old attempt_seq MUST NOT clear a newer Outgoing call
+    s2.pending_actions = []
+    let seq_new = s2.ws.media.begin_outgoing(PEER_B, false)
+    assert seq_new > seq_fail
+    x0x_tight.view.apply_call_start_failed(mut s2, seq_fail, "stale error")
+    assert s2.ws.media.phase == .Outgoing
+    assert s2.ws.media.active_peer_id == PEER_B
+    assert s2.pending_actions.is_empty()
+}
+
+test "out-of-order timestamps, unrelated incoming calls, ws_live probe suppression, bounded ended IDs, and reconnect resync" {
+    // 1. Out-of-order updated_at_ms for same call: connecting@2000 then stale ringing@1000 stays Active@2000
+    let m = MediaState {}
+    let _ = m.apply_call_ws_frame(.State(CallSnapshot {
+        call_id: CALL_A
+        peer_id: PEER_A
+        incoming: false
+        stage: .Connecting
+        created_at_ms: 1000u64
+        updated_at_ms: 2000u64
+    }))
+    assert m.phase == .Active && m.active_updated_at_ms == 2000u64
+    let _ = m.apply_call_ws_frame(.State(CallSnapshot {
+        call_id: CALL_A
+        peer_id: PEER_A
+        incoming: false
+        stage: .Ringing
+        created_at_ms: 1000u64
+        updated_at_ms: 1000u64
+    }))
+    assert m.phase == .Active && m.active_updated_at_ms == 2000u64
+
+    // 2. Unrelated call.incoming while Active or Outgoing must NOT clobber current call
+    let tr_inc_active = m.apply_call_ws_frame(.Incoming(CallSnapshot {
+        call_id: CALL_B
+        peer_id: PEER_B
+        incoming: true
+        stage: .Ringing
+        created_at_ms: 3000u64
+        updated_at_ms: 3000u64
+    }))
+    assert !tr_inc_active.release_media
+    assert m.phase == .Active && m.active_call_id == CALL_A && m.active_peer_id == PEER_A
+
+    let m_out = MediaState {}
+    let _ = m_out.begin_outgoing(PEER_A, false)
+    let tr_inc_out = m_out.apply_call_ws_frame(.Incoming(CallSnapshot {
+        call_id: CALL_B
+        peer_id: PEER_B
+        incoming: true
+        stage: .Ringing
+        created_at_ms: 3000u64
+        updated_at_ms: 3000u64
+    }))
+    assert !tr_inc_out.release_media
+    assert m_out.phase == .Outgoing && m_out.active_peer_id == PEER_A && m_out.active_call_id == ""
+
+    // 3. ws_live suppresses stale MediaProbe phase overwrite while still updating hardware telemetry
+    let s_ws = make_live_call_state(PEER_A)
+    x0x_tight.view.apply_call_reading(mut s_ws, .Connected(true))
+    assert s_ws.ws.media.ws_live
+    s_ws.ws.media.phase = .Active
+    s_ws.ws.media.active_call_id = CALL_A
+    s_ws.ws.media.active_peer_id = PEER_A
+    s_ws.ws.media.voice_hw = false
+    s_ws.ws.media.mic_level = 0.0
+    x0x_tight.view.apply_media_probe(mut s_ws, MediaState {
+        voice_hw: true
+        video_hw: true
+        camera_here: true
+        screen_here: true
+        daemon_sound: true
+        list_ok: true
+        phase: .Idle
+        mic_level: 0.45
+        peer_level: 0.35
+        calls_count: 1u64
+    })
+    assert s_ws.ws.media.phase == .Active && s_ws.ws.media.active_call_id == CALL_A
+    assert s_ws.ws.media.voice_hw && s_ws.ws.media.mic_level == 0.45 && s_ws.ws.media.peer_level == 0.35
+    assert s_ws.pending_actions.is_empty()
+
+    // Also when Outgoing with ws_live == true, probe reporting Incoming for CALL_B must NOT overwrite Outgoing
+    s_ws.ws.media.phase = .Outgoing
+    s_ws.ws.media.active_call_id = ""
+    s_ws.ws.media.active_peer_id = PEER_A
+    x0x_tight.view.apply_media_probe(mut s_ws, MediaState {
+        voice_hw: true
+        daemon_sound: true
+        list_ok: true
+        phase: .Incoming
+        active_call_id: CALL_B
+        active_peer_id: PEER_B
+        calls_count: 1u64
+    })
+    assert s_ws.ws.media.phase == .Outgoing && s_ws.ws.media.active_peer_id == PEER_A
+
+    // 4. Bounded memory: remembering 150 distinct ended call IDs retains newest MAX_ENDED_CALL_IDS (64)
+    let m_mem = MediaState {}
+    for i in 0u64..150u64 {
+        m_mem.remember_ended(hex32_for(i))
+    }
+    assert m_mem.ended_call_ids.len() == MAX_ENDED_CALL_IDS
+    assert MAX_ENDED_CALL_IDS == 64u64
+    assert !m_mem.is_ended(hex32_for(0u64))
+    assert !m_mem.is_ended(hex32_for(85u64))
+    assert m_mem.is_ended(hex32_for(86u64))
+    assert m_mem.is_ended(hex32_for(149u64))
+
+    // 5a. Reconnect CallResync clears active call when listed as Ended(RemoteHangup)
+    let s_res1 = make_live_call_state(PEER_A)
+    s_res1.ws.media.phase = .Active
+    s_res1.ws.media.active_call_id = CALL_A
+    s_res1.ws.media.active_peer_id = PEER_A
+    x0x_tight.view.apply_call_reading(mut s_res1, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Ended(.RemoteHangup), created_at_ms: 1000u64, updated_at_ms: 5000u64 },
+    ]))
+    assert s_res1.ws.media.phase == .Idle
+    assert s_res1.ws.media.status_note == "Peer hung up"
+    assert s_res1.ws.media.is_ended(CALL_A)
+    assert has_release_media(s_res1.pending_actions)
+
+    // 5b. Reconnect CallResync clears active call when omitted from daemon list completely
+    let s_res2 = make_live_call_state(PEER_B)
+    s_res2.ws.media.phase = .Active
+    s_res2.ws.media.active_call_id = CALL_B
+    s_res2.ws.media.active_peer_id = PEER_B
+    x0x_tight.view.apply_call_reading(mut s_res2, .Resync([]))
+    assert s_res2.ws.media.phase == .Idle
+    assert s_res2.ws.media.is_ended(CALL_B)
+    assert has_release_media(s_res2.pending_actions)
+}
+
+// ── 5. Loopback TCP WebSocket End-to-End Test for `run_calls_ws_loop` ───────
+
+priv struct WsStubState {
+    stop: bool = false
+    ws_count: u64 = 0
+    calls_get_count: u64 = 0
+    ws_auth_ok: bool = false
+    ws_had_origin: bool = false
+    health_had_auth: bool = false
+    frames_pushed: bool = false
+}
+
+priv struct WsStubConn {
+    fd: i32
+    is_ws: bool = false
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    done: bool = false
+}
+
+priv fn http_json_reply(status: u16, body: str) -> str {
+    "HTTP/1.1 $status OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn serve_calls_ws_stub(
+    door_raw: i32,
+    state: std.sync.Shared<std.sync.Mutex<WsStubState>>,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    let conns: Vec<WsStubConn> = []
+    let t = http.SocketTransport { listener: 0 }
+    while !std.sync.Shared.with_mutex(state, { st => st.stop }) {
+        let door: std.os.Fd = std.os.from_raw(door_raw)
+        if (try std.sys.Net.accept_nonblocking(door)) is .Ok(fd) {
+            conns.push(WsStubConn { fd: std.os.into_raw(move fd) })
+        }
+        let _ = std.os.into_raw(move door)
+
+        std.sync.Shared.with_mutex(state, { mut st =>
+            for i in 0..conns.len() {
+                if !conns[i].done {
+                    if t.read(conns[i].fd, mut conns[i].rx) is .Ended | .Failed {
+                        conns[i].done = true
+                    }
+                }
+                while !conns[i].done && !conns[i].rx.is_empty() {
+                    if !conns[i].is_ws {
+                        let text = conns[i].rx.to_str() ?? break
+                        let at = text.find("\r\n\r\n") ?? break
+                        let head = text[..at].clone()
+                        conns[i].rx.clear()
+
+                        let lines = head.split("\r\n")
+                        let first = lines[0].split(" ")
+                        let method = first[0].clone()
+                        let target = first[1].clone()
+                        let key = ""
+                        let web = ""
+                        let origin = false
+                        for l in lines {
+                            let low = l.lower()
+                            if low.starts_with("authorization: bearer ") { key = l[22..].clone() }
+                            if low.starts_with("sec-websocket-key: ") { web = l[19..].clone() }
+                            if low.starts_with("origin:") { origin = true }
+                        }
+
+                        if target == "/health" {
+                            if !key.is_empty() { st.health_had_auth = true }
+                            conns[i].tx.push_str(http_json_reply(200u16, HEALTH_JSON))
+                            conns[i].done = true
+                        } else if target == "/ws" {
+                            if key == STUB_TOKEN { st.ws_auth_ok = true }
+                            if origin { st.ws_had_origin = true }
+                            if st.ws_count == 0u64 && key == STUB_TOKEN && !web.is_empty() {
+                                st.ws_count += 1u64
+                                let _ = http.write_websocket_upgrade(
+                                    mut conns[i].tx,
+                                    web,
+                                    "",
+                                    std.bytes.of_str("Thu, 31 Dec 2026 01:00:00 GMT"),
+                                )
+                                conns[i].is_ws = true
+                                http.ws_encode_frame_into(
+                                    mut conns[i].tx,
+                                    true,
+                                    http.WS_OPCODE_TEXT,
+                                    std.bytes.of_str("{\"type\":\"connected\",\"session_id\":\"s1\",\"agent_id\":\"$PEER_A\"}"),
+                                    .None,
+                                )
+                            } else {
+                                conns[i].tx.push_str(http_json_reply(503u16, r#"{"ok":false,"error":"done"}"#))
+                                conns[i].done = true
+                            }
+                        } else if target == "/calls" && method == "GET" {
+                            if key != STUB_TOKEN {
+                                conns[i].tx.push_str(http_json_reply(401u16, r#"{"ok":false,"error":"unauthorized"}"#))
+                            } else {
+                                st.calls_get_count += 1u64
+                                let body = "{\"ok\":true,\"calls\":[${call_json(CALL_A, PEER_A, "incoming", "ringing", "", 1000u64, 1000u64)}],\"stats\":{}}"
+                                conns[i].tx.push_str(http_json_reply(200u16, body))
+                            }
+                            conns[i].done = true
+                        } else {
+                            conns[i].tx.push_str(http_json_reply(404u16, r#"{"ok":false,"error":"not found"}"#))
+                            conns[i].done = true
+                        }
+                        break
+                    } else {
+                        match http.ws_decode_frame(conns[i].rx, 65_536) {
+                            .Frame { frame, consumed } => {
+                                conns[i].rx.consume(consumed)
+                                if frame.opcode == http.WS_OPCODE_CLOSE {
+                                    conns[i].done = true
+                                }
+                            }
+                            .Incomplete => break
+                            _ => { conns[i].done = true; break }
+                        }
+                    }
+                }
+            }
+
+            // Once the initial one-shot GET /calls resync has been served, push live call.state frames and close cleanly.
+            if st.calls_get_count >= 1u64 && !st.frames_pushed {
+                for i in 0..conns.len() {
+                    if conns[i].is_ws && !conns[i].done {
+                        st.frames_pushed = true
+                        let f_conn = ws_call_frame("call.state", call_json(CALL_A, PEER_A, "incoming", "connecting", "", 1000u64, 1500u64))
+                        let f_end = ws_call_frame("call.state", call_json(CALL_A, PEER_A, "incoming", "ended", "remote_hangup", 1000u64, 2000u64))
+                        http.ws_encode_frame_into(mut conns[i].tx, true, http.WS_OPCODE_TEXT, std.bytes.of_str(f_conn), .None)
+                        http.ws_encode_frame_into(mut conns[i].tx, true, http.WS_OPCODE_TEXT, std.bytes.of_str(f_end), .None)
+                        http.ws_encode_frame_into(
+                            mut conns[i].tx,
+                            true,
+                            http.WS_OPCODE_CLOSE,
+                            [(1000u16 >> 8).to_u8(), 1000u16.to_u8()],
+                            .None,
+                        )
+                        conns[i].done = true
+                        break
+                    }
+                }
+            }
+
+            for i in 0..conns.len() {
+                if conns[i].fd < 0 { continue }
+                if !conns[i].tx.is_empty() {
+                    if t.write(conns[i].fd, conns[i].tx, 0) is .Moved { n } {
+                        conns[i].tx.consume(n)
+                    }
+                }
+                if conns[i].done && conns[i].tx.is_empty() {
+                    t.close(conns[i].fd)
+                    conns[i].fd = -1
+                }
+            }
+            conns.retain({ c => c.fd >= 0 })
+        })
+
+        if (try std.tasks.sleep(std.time.millis(1))).is_err() { break }
+    }
+    for c in conns {
+        if c.fd >= 0 { t.close(c.fd) }
+    }
+}
+
+@timeout(ms: 30000)
+test "run_calls_ws_loop streams Connected, one-shot Resync, connecting, and ended/remote_hangup over loopback TCP WebSocket" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.SystemFs, http.DnsLookup, std.tasks.PoolTasks } {
+        let listen_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let _ = try std.sys.Net.set_nonblocking(listen_fd, true)
+        let port = std.sys.Net.local_port(listen_fd) ?? 0
+        assert port > 0
+        let door_raw = std.os.into_raw(move listen_fd)
+
+        let stub_state = std.sync.Shared.new_mutex<WsStubState>(WsStubState {})
+        defer std.sync.Shared.release_mutex(move stub_state)
+        let server_state = std.sync.Shared.share(stub_state)
+        defer std.sync.Shared.release_mutex(move server_state)
+
+        let calls_feed = std.sync.Channel.new<CallReading>(64)
+        defer std.sync.Channel.release(move calls_feed)
+
+        let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: STUB_TOKEN }
+
+        let saw_connected = false
+        let saw_resync = false
+        let saw_connecting = false
+        let saw_ended = false
+        let ui_state = make_live_call_state(PEER_A)
+
+        let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.ClientFetch(cfg) } {
+            scope {
+                let srv = fork { serve_calls_ws_stub(door_raw, server_state) }
+                let ws_loop = fork { run_calls_ws_loop(.Some(ep.clone()), "", calls_feed, false) }
+                let deadline = std.sys.Clock.now() + 10_000_000_000u64
+                while std.sys.Clock.now() < deadline && !(saw_connected && saw_resync && saw_connecting && saw_ended) {
+                    while calls_feed.try_recv() is .Ok(got) {
+                        match got.clone() {
+                            .Connected(true) => saw_connected = true
+                            .Resync(snaps) => {
+                                if snaps.len() == 1u64 && snaps[0].call_id == CALL_A && snaps[0].stage == .Ringing {
+                                    saw_resync = true
+                                }
+                            }
+                            .Event(.State(snap)) => {
+                                if snap.call_id == CALL_A && snap.stage == .Connecting {
+                                    saw_connecting = true
+                                }
+                                if snap.call_id == CALL_A && snap.stage == .Ended(.RemoteHangup) {
+                                    saw_ended = true
+                                }
+                            }
+                            _ => {}
+                        }
+                        x0x_tight.view.apply_call_reading(mut ui_state, move got)
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                }
+                std.tasks.Task.cancel(move ws_loop)
+                std.sync.Shared.with_mutex(stub_state, { mut st => st.stop = true })
+                srv.join()
+            }
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+        assert saw_connected
+        assert saw_resync
+        assert saw_connecting
+        assert saw_ended
+
+        // Verify WS headers and one-shot /calls resync (zero polling)
+        let (ws_ok, had_origin, health_auth, get_calls_cnt, ws_cnt) = std.sync.Shared.with_mutex(stub_state, { st =>
+            (st.ws_auth_ok, st.ws_had_origin, st.health_had_auth, st.calls_get_count, st.ws_count)
+        })
+        assert ws_ok
+        assert !had_origin
+        assert !health_auth
+        assert ws_cnt == 1u64
+        assert get_calls_cnt == 1u64
+
+        // Verify end-to-end UI state reconciled cleanly to Idle with ReleaseCallMedia queued
+        assert ui_state.ws.media.phase == .Idle
+        assert ui_state.ws.media.status_note == "Peer hung up"
+        assert ui_state.ws.media.is_ended(CALL_A)
+        assert has_release_media(ui_state.pending_actions)
+    }
+}
+
+// ── 6. Demo mode, Untrusted Text Sanitisation & No-Polling Guardrails ───────
+
+test "demo mode run_calls_ws_loop returns immediately with zero HTTP requests and apply_call_reading is a no-op" {
+    provide { http.Client.Stub(.empty()), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, std.tasks.PoolTasks } {
+        let calls_feed = std.sync.Channel.new<CallReading>(16)
+        defer std.sync.Channel.release(move calls_feed)
+        run_calls_ws_loop(.None, "", calls_feed, true)
+        assert http.ClientStubCtrl.requests().len() == 0u64
+        assert calls_feed.try_recv().is_err()
+    }
+
+    let demo_s = x0x_tight.view.State.starter()
+    assert demo_s.ws.data_mode == .Demo
+    let before_media = demo_s.ws.media.clone()
+    x0x_tight.view.apply_call_reading(mut demo_s, .Connected(true))
+    x0x_tight.view.apply_call_reading(mut demo_s, .Event(.Incoming(CallSnapshot {
+        call_id: CALL_A
+        peer_id: PEER_A
+        incoming: true
+        stage: .Ringing
+        created_at_ms: 1000u64
+        updated_at_ms: 1000u64
+    })))
+    x0x_tight.view.apply_call_reading(mut demo_s, .Resync([
+        CallSnapshot { call_id: CALL_B, peer_id: PEER_B, incoming: false, stage: .Active, created_at_ms: 1000u64, updated_at_ms: 2000u64 },
+    ]))
+    assert demo_s.ws.media == before_media
+    assert demo_s.pending_actions.is_empty()
+}
+
+test "untrusted call status text strips BiDi overrides and control chars and caps length" {
+    let m = MediaState {}
+    let dirty = "  Peer\u{202E}Error\nLine2\r\u{0000}\u{0007}End  "
+    m.reset_call_state(dirty.clone())
+    assert m.status_note == "PeerErrorLine2End"
+    assert !m.status_note.contains("\n") && !m.status_note.contains("\r") && !m.status_note.contains("\u{202E}")
+
+    let seq = m.begin_outgoing(PEER_A, false)
+    let filler = "a".repeat(200)
+    let long_dirty = "X\u{202E}\n\r\u{0000}$filler"
+    let tr = m.apply_call_start_failed(seq, long_dirty)
+    assert tr.release_media
+    assert !m.status_note.contains("\n") && !m.status_note.contains("\r") && !m.status_note.contains("\u{202E}")
+    assert !tr.status_banner.contains("\n") && !tr.status_banner.contains("\u{202E}")
+    let note_scalars: u64 = 0u64
+    for _ in m.status_note.chars() { note_scalars += 1u64 }
+    assert note_scalars <= 97u64
+}
+
+test "source guardrail: media.blood uses calls.line.news(ep) and never polls with every(" {
+    provide { std.sys.SystemFs } {
+        let src = read_tight_source("media.blood")?
+        assert !src.is_empty()
+        assert src.contains("calls.line.news(ep)")
+        assert !src.contains("every(")
+    }
+}
+
+// ── 7. Verification Audit Regression Tests ──────────────────────────────────
+
+test "orphan CallStarted while newer Call B is active queues HangUpOrphanCall without disturbing Call B and hang_up_remote_only hits daemon only" {
+    let s = make_live_call_state(PEER_A)
+    let seq_a = s.ws.media.begin_outgoing(PEER_A, false)
+    assert seq_a == 1u64
+    let _ = s.ws.media.local_hangup("")
+    assert s.ws.media.phase == .Idle
+
+    let seq_b = s.ws.media.begin_outgoing(PEER_B, false)
+    assert seq_b == 3u64
+    x0x_tight.view.apply_call_started(mut s, CALL_B, seq_b)
+    assert s.ws.media.phase == .Outgoing
+    assert s.ws.media.active_call_id == CALL_B
+    assert s.ws.media.active_peer_id == PEER_B
+    s.pending_actions = []
+
+    // Late CallStarted for abandoned CALL_A while Call B is Outgoing
+    x0x_tight.view.apply_call_started(mut s, CALL_A, seq_a)
+    assert s.ws.media.phase == .Outgoing
+    assert s.ws.media.active_call_id == CALL_B
+    assert s.ws.media.active_peer_id == PEER_B
+    assert s.ws.media.is_ended(CALL_A)
+    assert has_orphan_hangup_for(s.pending_actions, CALL_A)
+    assert !has_release_media(s.pending_actions)
+    assert !has_hangup_for(s.pending_actions, CALL_A)
+    assert !has_hangup_for(s.pending_actions, CALL_B)
+
+    // Promote Call B to Active; another late orphan CALL_C must also leave Call B Active without ReleaseCallMedia or HangUpCall
+    s.pending_actions = []
+    let f_b_active = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_B, PEER_B, "outgoing", "active", "", 1000u64, 1500u64)))
+    x0x_tight.view.apply_call_reading(mut s, .Event(f_b_active))
+    assert s.ws.media.phase == .Active && s.ws.media.active_call_id == CALL_B
+    s.pending_actions = []
+
+    x0x_tight.view.apply_call_started(mut s, CALL_C, seq_a)
+    assert s.ws.media.phase == .Active
+    assert s.ws.media.active_call_id == CALL_B
+    assert s.ws.media.is_ended(CALL_C)
+    assert has_orphan_hangup_for(s.pending_actions, CALL_C)
+    assert !has_release_media(s.pending_actions)
+    assert !has_hangup_for(s.pending_actions, CALL_C)
+
+    // hang_up_remote_only issues GET /health + POST /calls/<CALL_A>/hangup with auth
+    let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: "tok-orphan" }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/health", 200, HEALTH_JSON)
+        http.ClientStubCtrl.on_post("/calls/$CALL_A/hangup", 200, "{\"ok\":true,\"call\":${call_json(CALL_A, PEER_A, "outgoing", "ended", "hangup", 1000u64, 2000u64)},\"delivered\":true}")
+        assert hang_up_remote_only(ep.clone(), CALL_A) == .Ok(())
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].method == .Get && reqs[0].url.ends_with("/health")
+        assert !reqs[0].headers.contains("Authorization") && !reqs[0].headers.contains("authorization")
+        assert reqs[1].method == .Post && reqs[1].url.ends_with("/calls/$CALL_A/hangup")
+        assert reqs[1].headers.get("Authorization") == .Some("Bearer tok-orphan")
+    }
+
+    // hang_up_remote_only skips invalid call_ids with 0 HTTP requests (matching hang_up)
+    provide { http.Client.Stub(.empty()) } {
+        assert hang_up_remote_only(ep.clone(), "").is_ok()
+        assert hang_up_remote_only(ep.clone(), "../admin").is_ok()
+        assert hang_up_remote_only(ep, "0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C01").is_ok()
+        assert http.ClientStubCtrl.requests().len() == 0u64
+    }
+}
+
+test "unbound Outgoing whose call_id already appeared ended in CallResync clears to Idle and releases media on apply_call_started" {
+    let s = make_live_call_state(PEER_A)
+    let seq = s.ws.media.begin_outgoing(PEER_A, false)
+    assert s.ws.media.phase == .Outgoing && s.ws.media.active_call_id == ""
+
+    // CallResync observes CALL_A already Ended(RemoteRejected) before POST /calls returned
+    x0x_tight.view.apply_call_reading(mut s, .Resync([
+        CallSnapshot {
+            call_id: CALL_A
+            peer_id: PEER_A
+            incoming: false
+            stage: .Ended(.RemoteRejected)
+            created_at_ms: 1000u64
+            updated_at_ms: 1400u64
+        },
+    ]))
+    assert s.ws.media.is_ended(CALL_A)
+    s.pending_actions = []
+
+    // POST /calls now finishes with CALL_A for matching seq -> must clear Outgoing and release media (not wedge)
+    x0x_tight.view.apply_call_started(mut s, CALL_A, seq)
+    assert s.ws.media.phase == .Idle
+    assert s.ws.media.active_call_id == ""
+    assert s.ws.media.active_peer_id == ""
+    assert has_release_media(s.pending_actions)
+    assert !has_orphan_hangup_for(s.pending_actions, CALL_A)
+    assert !has_hangup_for(s.pending_actions, CALL_A)
+
+    // Direct MediaState check on CallStartedOutcome fields
+    let m = MediaState {}
+    let seq2 = m.begin_outgoing(PEER_B, true)
+    let _ = m.apply_calls_resync([
+        CallSnapshot {
+            call_id: CALL_B
+            peer_id: PEER_B
+            incoming: false
+            stage: .Ended(.RemoteRejected)
+            created_at_ms: 2000u64
+            updated_at_ms: 2200u64
+        },
+    ])
+    let out = m.apply_call_started(CALL_B, seq2)
+    assert !out.accepted
+    assert !out.orphan_hangup
+    assert out.release_media
+    assert m.phase == .Idle && m.active_call_id == "" && !m.camera_on
+}
+
+test "apply_call_accept_failed recovers UI to Idle, clears media, ignores stale attempt_seq, and is a no-op in Demo mode" {
+    let s = make_live_call_state(PEER_A)
+    s.ws.media.phase = .Incoming
+    s.ws.media.active_call_id = CALL_A
+    s.ws.media.active_peer_id = PEER_A
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+    x0x_tight.view.on(mut s, .AcceptCall(CALL_A, false), mut cmds)
+    assert s.ws.media.phase == .Active
+    assert s.ws.media.active_call_id == CALL_A
+    assert s.pending_actions.len() == 1u64
+
+    let accept_seq: u64 = 0u64
+    match s.pending_actions[0].clone() {
+        .AcceptCall { call_id, with_video, attempt_seq } => {
+            assert call_id == CALL_A && !with_video && attempt_seq > 0u64
+            accept_seq = attempt_seq
+        }
+        _ => std.test.fail_msg("expected PendingAction.AcceptCall")
+    }
+    s.ws.media.camera_on = true
+    s.pending_actions = []
+
+    x0x_tight.view.apply_call_accept_failed(mut s, CALL_A, accept_seq, "Not allowed")
+    assert s.ws.media.phase == .Idle
+    assert s.ws.media.active_call_id == ""
+    assert s.ws.media.active_peer_id == ""
+    assert !s.ws.media.camera_on
+    assert has_release_media(s.pending_actions)
+    assert s.ws.status_banner == "Not allowed"
+    assert s.ws.media.status_note == "Not allowed"
+
+    // Dirty note sanitization on video accept failure
+    let s_vid = make_live_call_state(PEER_B)
+    s_vid.ws.media.phase = .Incoming
+    s_vid.ws.media.active_call_id = CALL_B
+    s_vid.ws.media.active_peer_id = PEER_B
+    x0x_tight.view.on(mut s_vid, .AcceptCall(CALL_B, true), mut cmds)
+    assert s_vid.ws.media.camera_on
+    let vid_seq = s_vid.ws.media.call_attempt_seq
+    s_vid.pending_actions = []
+    x0x_tight.view.apply_call_accept_failed(mut s_vid, CALL_B, vid_seq, "Denied\n\r\u{202E}peer")
+    assert s_vid.ws.media.phase == .Idle && !s_vid.ws.media.camera_on
+    assert has_release_media(s_vid.pending_actions)
+    assert s_vid.ws.status_banner == "Deniedpeer"
+    assert !s_vid.ws.status_banner.contains("\n") && !s_vid.ws.status_banner.contains("\r") && !s_vid.ws.status_banner.contains("\u{202E}")
+
+    // Stale attempt_seq MUST NOT clear a newer call
+    s.pending_actions = []
+    let newer_seq = s.ws.media.begin_accept(CALL_C, true)
+    assert newer_seq > accept_seq
+    s.ws.media.active_peer_id = PEER_B
+    x0x_tight.view.apply_call_accept_failed(mut s, CALL_A, accept_seq, "stale old call")
+    x0x_tight.view.apply_call_accept_failed(mut s, CALL_C, accept_seq, "stale seq same id")
+    assert s.ws.media.phase == .Active
+    assert s.ws.media.active_call_id == CALL_C
+    assert s.ws.media.camera_on
+    assert s.pending_actions.is_empty()
+
+    // Demo mode ignores apply_call_accept_failed
+    let demo_s = x0x_tight.view.State.starter()
+    assert demo_s.ws.data_mode == .Demo
+    let demo_seq = demo_s.ws.media.begin_accept(CALL_A, true)
+    let before = demo_s.ws.media.clone()
+    x0x_tight.view.apply_call_accept_failed(mut demo_s, CALL_A, demo_seq, "Not allowed")
+    assert demo_s.ws.media == before
+    assert demo_s.pending_actions.is_empty()
+}
+
+test "start_call and accept_call return Err when daemon replies HTTP 201/200 with state ended" {
+    let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: "tok-ended" }
+
+    provide { http.Client.Stub(.empty()), voice_box.Native, picture_box.Native } {
+        defer close_all_media()
+        http.ClientStubCtrl.on_get("/health", 200, HEALTH_JSON)
+        http.ClientStubCtrl.on_post("/calls", 201, "{\"ok\":true,\"call\":${call_json(CALL_A, PEER_A, "outgoing", "ended", "remote_rejected", 1000u64, 1005u64)}}")
+        assert start_call(ep.clone(), PEER_A, false) == .Err("Call declined by peer")
+    }
+
+    provide { http.Client.Stub(.empty()), voice_box.Native, picture_box.Native } {
+        defer close_all_media()
+        http.ClientStubCtrl.on_get("/health", 200, HEALTH_JSON)
+        http.ClientStubCtrl.on_post("/calls/$CALL_A/accept", 200, "{\"ok\":true,\"call\":${call_json(CALL_A, PEER_A, "incoming", "ended", "remote_hangup", 1000u64, 1200u64)},\"delivered\":true}")
+        assert accept_call(ep, CALL_A, false) == .Err("Peer hung up")
+    }
+}
+
+test "repeated timer apply_media_probe never terminates Active/Outgoing calls or adopts incoming calls even when ws_live is false" {
+    let s = make_live_call_state(PEER_A)
+    s.ws.media.ws_live = false
+    s.ws.media.phase = .Active
+    s.ws.media.active_call_id = CALL_A
+    s.ws.media.active_peer_id = PEER_A
+    s.ws.media.voice_hw = false
+    s.ws.media.video_hw = false
+    s.ws.media.camera_here = false
+    s.ws.media.screen_here = false
+    s.ws.media.daemon_sound = false
+
+    // Repeated timer probes with list_ok=false, list_ok=true/Idle, or Incoming MUST NEVER terminate Active call
+    for probe in [
+        MediaState { voice_hw: true, video_hw: false, camera_here: false, screen_here: false, daemon_sound: true, list_ok: false, phase: .Idle, mic_level: 0.25, peer_level: 0.15 }
+        MediaState { voice_hw: true, video_hw: true, camera_here: true, screen_here: false, daemon_sound: true, list_ok: true, phase: .Idle, mic_level: 0.55, peer_level: 0.45 }
+        MediaState { voice_hw: true, video_hw: true, camera_here: true, screen_here: true, daemon_sound: true, list_ok: true, phase: .Incoming, active_call_id: CALL_B, active_peer_id: PEER_B, calls_count: 1u64, mic_level: 0.75, peer_level: 0.65 }
+    ] {
+        x0x_tight.view.apply_media_probe(mut s, probe)
+        assert s.ws.media.phase == .Active
+        assert s.ws.media.active_call_id == CALL_A
+        assert s.ws.media.active_peer_id == PEER_A
+        assert !s.ws.media.is_ended(CALL_A)
+        assert !has_release_media(s.pending_actions)
+        assert s.pending_actions.is_empty()
+    }
+    // Hardware/capability/level telemetry WAS updated
+    assert s.ws.media.voice_hw && s.ws.media.video_hw && s.ws.media.camera_here && s.ws.media.screen_here && s.ws.media.daemon_sound
+    assert s.ws.media.mic_level == 0.75 && s.ws.media.peer_level == 0.65
+
+    // Outgoing call while ws_live == false MUST also stay intact across repeated timer probes
+    let s_out = make_live_call_state(PEER_A)
+    s_out.ws.media.ws_live = false
+    let _ = s_out.ws.media.begin_outgoing(PEER_A, false)
+    for probe in [
+        MediaState { voice_hw: true, daemon_sound: true, list_ok: true, phase: .Idle }
+        MediaState { voice_hw: true, daemon_sound: true, list_ok: true, phase: .Incoming, active_call_id: CALL_B, active_peer_id: PEER_B, calls_count: 1u64 }
+    ] {
+        x0x_tight.view.apply_media_probe(mut s_out, probe)
+        assert s_out.ws.media.phase == .Outgoing
+        assert s_out.ws.media.active_peer_id == PEER_A
+        assert s_out.ws.media.active_call_id == ""
+        assert !has_release_media(s_out.pending_actions)
+        assert s_out.pending_actions.is_empty()
+    }
+
+    // Idle state while ws_live == false MUST NEVER adopt incoming calls from timer probes (even with valid IDs)
+    let s_idle = make_live_call_state(PEER_A)
+    s_idle.ws.media.ws_live = false
+    s_idle.ws.media.daemon_sound = false
+    for probe in [
+        MediaState { voice_hw: true, daemon_sound: true, list_ok: true, phase: .Incoming, active_call_id: CALL_B, active_peer_id: "", calls_count: 1u64 }
+        MediaState { voice_hw: true, daemon_sound: true, list_ok: true, phase: .Incoming, active_call_id: CALL_B, active_peer_id: PEER_B, calls_count: 1u64, mic_level: 0.2, peer_level: 0.1 }
+    ] {
+        x0x_tight.view.apply_media_probe(mut s_idle, probe)
+        assert s_idle.ws.media.phase == .Idle
+        assert s_idle.ws.media.active_call_id == ""
+        assert s_idle.ws.media.active_peer_id == ""
+        assert s_idle.pending_actions.is_empty()
+    }
+    assert s_idle.ws.media.daemon_sound && s_idle.ws.media.voice_hw && s_idle.ws.media.mic_level == 0.2 && s_idle.ws.media.peer_level == 0.1
+}
+
+test "apply_calls_resync enforces MAX_RESYNC_CALLS bound and refused spam cannot evict real ended CALL_A" {
+    assert MAX_RESYNC_CALLS == 128u64
+
+    // 200 ended snapshots in CallResync stay bounded (ended_call_ids <= MAX_ENDED_CALL_IDS)
+    let m = MediaState {}
+    let big_resync: Vec<CallSnapshot> = []
+    for i in 0u64..200u64 {
+        big_resync.push(CallSnapshot {
+            call_id: hex32_for(i)
+            peer_id: PEER_B
+            incoming: true
+            stage: .Ended(.RemoteHangup)
+            created_at_ms: 1000u64 + i
+            updated_at_ms: 2000u64 + i
+        })
+    }
+    let tr = m.apply_calls_resync(big_resync)
+    assert !tr.release_media
+    assert m.phase == .Idle
+    assert m.ended_call_ids.len() <= MAX_ENDED_CALL_IDS
+
+    // 80 call.state(ended, refused) frames from strangers must NOT evict real ended CALL_A
+    let m_spam = MediaState {}
+    m_spam.phase = .Active
+    m_spam.active_call_id = CALL_A
+    m_spam.active_peer_id = PEER_A
+    let end_a = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "incoming", "ended", "remote_hangup", 1000u64, 2000u64)))
+    let tr_a = m_spam.apply_call_ws_frame(end_a)
+    assert tr_a.release_media
+    assert m_spam.is_ended(CALL_A)
+
+    for i in 0u64..80u64 {
+        let spam_id = hex32_for(1000u64 + i)
+        let spam_frame = parse_call_ws_frame(ws_call_frame("call.state", call_json(spam_id, PEER_B, "incoming", "ended", "refused", 3000u64 + i, 3001u64 + i)))
+        let spam_tr = m_spam.apply_call_ws_frame(spam_frame)
+        assert !spam_tr.release_media
+    }
+    assert m_spam.is_ended(CALL_A)
+    assert m_spam.ended_call_ids.len() <= MAX_ENDED_CALL_IDS
+}
+
+test "headless no-hardware call path cleans up and renders cleanly, and non-loopback endpoints are rejected with zero HTTP requests" {
+    // Headless Linux no-hardware path
+    let s = make_live_call_state(PEER_A)
+    s.ws.media.voice_hw = false
+    s.ws.media.video_hw = false
+    s.ws.media.camera_here = false
+    s.ws.media.screen_here = false
+    s.ws.media.phase = .Active
+    s.ws.media.active_call_id = CALL_A
+    s.ws.media.active_peer_id = PEER_A
+
+    let sc = ui.Scene.open<x0x_tight.view.Msg>(512, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    s.theme = .Light
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => x0x_tight.view.draw(s, mut v) })
+
+    let end_f = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "incoming", "ended", "remote_hangup", 1000u64, 2000u64)))
+    x0x_tight.view.apply_call_reading(mut s, .Event(end_f))
+    assert s.ws.media.phase == .Idle
+    assert s.ws.media.active_call_id == ""
+    assert s.ws.media.status_note == "Peer hung up"
+    assert has_release_media(s.pending_actions)
+
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => x0x_tight.view.draw(s, mut v) })
+    s.theme = .Dark
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => x0x_tight.view.draw(s, mut v) })
+
+    provide { voice_box.Native, picture_box.Native } {
+        let muted_flag = std.sync.Shared.new_mutex<bool>(true)
+        defer std.sync.Shared.release_mutex(move muted_flag)
+        let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move stop_flag)
+        let audio_gen = std.sync.Shared.new_mutex<u64>(1u64)
+        defer std.sync.Shared.release_mutex(move audio_gen)
+        let audio_cmd = std.sync.Channel.new<AudioCmd>(4)
+        defer std.sync.Channel.release(move audio_cmd)
+
+        release_call_media(muted_flag, stop_flag, audio_gen, audio_cmd)
+        assert stop_flag.with_mutex({ f => f }) == true
+        assert audio_gen.with_mutex({ g => g }) == 2u64
+        assert muted_flag.with_mutex({ m => m }) == false
+        assert audio_cmd.try_recv() is .Ok(.Stop)
+    }
+
+    // Non-loopback endpoint rejected with 0 HTTP requests across all call operations
+    let evil_ep = x0x_base.daemon.Endpoint { base: "http://evil.example:12700", token: "tok-secret" }
+    provide { http.Client.Stub(.empty()), voice_box.Native, picture_box.Native } {
+        assert start_call(evil_ep.clone(), PEER_A, false).is_err()
+        assert accept_call(evil_ep.clone(), CALL_A, false).is_err()
+        assert reject_call(evil_ep.clone(), CALL_A).is_err()
+        assert hang_up(evil_ep.clone(), CALL_A).is_err()
+        assert hang_up_remote_only(evil_ep.clone(), CALL_A).is_err()
+        assert fetch_calls_resync(evil_ep).is_err()
+        assert http.ClientStubCtrl.requests().len() == 0u64
+    }
+}
+
+test "run_audio_bridge returns empty immediately with zero HTTP calls on pre-set stop_flag or mismatched audio_gen" {
+    let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: "tok-audio" }
+    provide { http.Client.Stub(.empty()), voice_box.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let muted_flag = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move muted_flag)
+        let stop_flag = std.sync.Shared.new_mutex<bool>(true)
+        defer std.sync.Shared.release_mutex(move stop_flag)
+        let audio_gen = std.sync.Shared.new_mutex<u64>(5u64)
+        defer std.sync.Shared.release_mutex(move audio_gen)
+
+        // Pre-set stop_flag == true
+        let note_stop = run_audio_bridge(ep.clone(), CALL_A, 5u64, muted_flag, stop_flag, audio_gen)
+        assert note_stop == ""
+        assert http.ClientStubCtrl.requests().len() == 0u64
+
+        // Mismatched audio_gen (my_gen=5 != current audio_gen=6) with stop_flag == false
+        stop_flag.with_mutex({ mut f => f = false })
+        audio_gen.with_mutex({ mut g => g = 6u64 })
+        let note_gen = run_audio_bridge(ep, CALL_A, 5u64, muted_flag, stop_flag, audio_gen)
+        assert note_gen == ""
+        assert http.ClientStubCtrl.requests().len() == 0u64
+    }
+}
+
+test "rendered Call tab sanitizes untrusted call_note and peer names across Light and Dark themes" {
+    let dirty_note = "501\n\r\u{202E}bad"
+    let clean_note = x0x_tight.model.clean_line_to(dirty_note.clone(), 96)
+    assert clean_note == "501bad"
+    assert !clean_note.contains("\n") && !clean_note.contains("\r") && !clean_note.contains("\u{202E}")
+
+    let dirty_peer = "Rowan\n\r\u{202E}\u{0007}spoof"
+    let clean_peer = x0x_tight.model.clean_line_to(dirty_peer.clone(), 40)
+    assert clean_peer == "Rowanspoof"
+    assert !clean_peer.contains("\n") && !clean_peer.contains("\r") && !clean_peer.contains("\u{202E}") && !clean_peer.contains("\u{0007}")
+
+    let s = make_live_call_state(PEER_A)
+    s.ws.rooms[0].name = dirty_peer.clone()
+    s.ws.call_available = false
+    s.ws.media.daemon_sound = false
+    s.ws.call_note = dirty_note
+
+    let sc = ui.Scene.open<x0x_tight.view.Msg>(512, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    s.theme = .Light
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => x0x_tight.view.draw(s, mut v) })
+    s.theme = .Dark
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => x0x_tight.view.draw(s, mut v) })
+
+    // Also render Incoming and Active states with untrusted peer name
+    s.ws.call_available = true
+    s.ws.media.daemon_sound = true
+    s.ws.media.phase = .Incoming
+    s.ws.media.active_call_id = CALL_A
+    s.ws.media.active_peer_id = PEER_A
+    s.theme = .Light
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => x0x_tight.view.draw(s, mut v) })
+    s.ws.media.phase = .Active
+    s.theme = .Dark
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => x0x_tight.view.draw(s, mut v) })
+}
+
+// ── 8. Round 2 Regression Tests (Findings 1–6) ──────────────────────────────
+
+// Finding 1: probe_capabilities issues ZERO GET /calls requests
+test "probe_capabilities makes zero GET /calls requests and returns hardware/capability telemetry without call lifecycle state" {
+    let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: "tok-probe" }
+    provide { http.Client.Stub(.empty()), voice_box.Native, picture_box.Native } {
+        http.ClientStubCtrl.on_get("/health", 200, HEALTH_JSON)
+        http.ClientStubCtrl.on_get("/calls/00000000000000000000000000000000/media", 404, r#"{"error":"call not found"}"#)
+        let ms = probe_capabilities(ep.clone())
+        assert ms.daemon_sound == true
+        assert ms.phase == .Idle
+        assert ms.active_call_id == ""
+        assert ms.active_peer_id == ""
+        assert ms.calls_count == 0u64
+        assert ms.list_ok == false
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].method == .Get && reqs[0].url.ends_with("/health")
+        assert !reqs[0].headers.contains("Authorization") && !reqs[0].headers.contains("authorization")
+        assert reqs[1].method == .Get && reqs[1].url.ends_with("/calls/00000000000000000000000000000000/media")
+        assert reqs[1].headers.get("Authorization") == .Some("Bearer tok-probe")
+        for r in reqs {
+            assert !r.url.ends_with("/calls")
+        }
+    }
+
+    // When sound probe returns 501, daemon_sound is false and still zero GET /calls requests
+    provide { http.Client.Stub(.empty()), voice_box.Native, picture_box.Native } {
+        http.ClientStubCtrl.on_get("/health", 200, HEALTH_JSON)
+        http.ClientStubCtrl.on_get("/calls/00000000000000000000000000000000/media", 501, r#"{"error":"not implemented"}"#)
+        let ms = probe_capabilities(ep)
+        assert ms.daemon_sound == false
+        assert ms.phase == .Idle && ms.active_call_id == "" && ms.calls_count == 0u64
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        for r in reqs {
+            assert !r.url.ends_with("/calls")
+        }
+    }
+}
+
+priv fn ep_is(ep: Option<x0x_base.daemon.Endpoint>, want_base: str, want_token: str) -> bool {
+    match ep {
+        .Some(e) => e.base == want_base && e.token == want_token
+        .None => false
+    }
+}
+
+// Finding 2: Non-default daemon location & unified endpoint resolution
+test "resolve_data_dir_from, transfers_dir_for, locate_daemon_in, and resolve_daemon_endpoint handle non-default daemon locations" {
+    assert x0x_tight.live.resolve_data_dir_from(["--data-dir", "/custom/x0x"], "/env/x0x", "/def/x0x") == "/custom/x0x"
+    assert x0x_tight.live.resolve_data_dir_from(["-psn_0_12345", "--data-dir", "/custom/after-psn"], "/env/x0x", "/def/x0x") == "/custom/after-psn"
+    assert x0x_tight.live.resolve_data_dir_from(["--data-dir=/custom/eq"], "/env/x0x", "/def/x0x") == "/custom/eq"
+    assert x0x_tight.live.resolve_data_dir_from(["-psn_0_98765", "/custom/positional"], "/env/x0x", "/def/x0x") == "/env/x0x"
+    assert x0x_tight.live.resolve_data_dir_from(["-psn_0_98765", "/custom/positional"], "", "/def/x0x") == "/def/x0x"
+    assert x0x_tight.live.resolve_data_dir_from(["--picture", "/tmp/out.png"], "/env/x0x", "/def/x0x") == "/env/x0x"
+    assert x0x_tight.live.resolve_data_dir_from(["--picture", "/tmp/out.png"], "", "/def/x0x") == "/def/x0x"
+    assert x0x_tight.live.resolve_data_dir_from(["-psn_0_98765"], "/env/x0x", "/def/x0x") == "/env/x0x"
+    assert x0x_tight.live.resolve_data_dir_from(["--data-dir"], "/env/x0x", "/def/x0x") == "/env/x0x"
+    assert x0x_tight.live.resolve_data_dir_from(["--data-dir", "--other-flag"], "/env/x0x", "/def/x0x") == "/env/x0x"
+    assert x0x_tight.live.resolve_data_dir_from(["--data-dir="], "/env/x0x", "/def/x0x") == "/env/x0x"
+    assert x0x_tight.live.resolve_data_dir_from([], "  /env/trimmed  ", "/def/x0x") == "/env/trimmed"
+    assert x0x_tight.live.resolve_data_dir_from(["-psn_0_55555"], "   ", " /def/x0x ") == "/def/x0x"
+    assert x0x_tight.live.resolve_data_dir_from([], "", "/def/x0x") == "/def/x0x"
+
+    assert x0x_tight.live.transfers_dir_for("") == ""
+    assert x0x_tight.live.transfers_dir_for("   ") == ""
+    assert x0x_tight.live.transfers_dir_for("/custom/x0x") == std.path.join("/custom/x0x", "transfers")
+
+    // locate_daemon_in & resolve_daemon_endpoint prefer live data_dir over stale ep_opt, and fall back when empty
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/custom-daemon")?
+        std.sys.write_text("/custom-daemon/api.port", "127.0.0.1:19876\n")?
+        std.sys.write_text("/custom-daemon/api-token", "tok-custom-dir\n")?
+
+        let located = x0x_tight.live.locate_daemon_in("/custom-daemon")
+        assert ep_is(located.clone(), "http://127.0.0.1:19876", "tok-custom-dir")
+        assert x0x_tight.live.locate_daemon_in("").is_none()
+        assert x0x_tight.live.locate_daemon_in("/nonexistent-dir").is_none()
+
+        let stale_ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: "tok-stale" }
+        assert ep_is(x0x_tight.live.resolve_daemon_endpoint(.Some(stale_ep.clone()), "/custom-daemon"), "http://127.0.0.1:19876", "tok-custom-dir")
+        assert ep_is(x0x_tight.live.resolve_daemon_endpoint(.Some(stale_ep.clone()), ""), "http://127.0.0.1:12700", "tok-stale")
+        assert ep_is(x0x_tight.live.resolve_daemon_endpoint(.Some(stale_ep), "/nonexistent-dir"), "http://127.0.0.1:12700", "tok-stale")
+    }
+}
+
+priv struct CustomWsStubState {
+    expected_token: str = ""
+    call_id: str = ""
+    peer_id: str = ""
+    direction: str = "incoming"
+    init_state: str = "active"
+    wait_for_allow_close: bool = false
+    allow_close: bool = false
+    stop: bool = false
+    ws_count: u64 = 0
+    calls_get_count: u64 = 0
+    ws_auth_ok: bool = false
+    ws_had_origin: bool = false
+    frames_pushed: bool = false
+    closed_sent: bool = false
+}
+
+priv fn serve_custom_ws_stub(
+    door_raw: i32,
+    state: std.sync.Shared<std.sync.Mutex<CustomWsStubState>>,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    let conns: Vec<WsStubConn> = []
+    let t = http.SocketTransport { listener: 0 }
+    while !std.sync.Shared.with_mutex(state, { st => st.stop }) {
+        let door: std.os.Fd = std.os.from_raw(door_raw)
+        if (try std.sys.Net.accept_nonblocking(door)) is .Ok(fd) {
+            conns.push(WsStubConn { fd: std.os.into_raw(move fd) })
+        }
+        let _ = std.os.into_raw(move door)
+
+        std.sync.Shared.with_mutex(state, { mut st =>
+            for i in 0..conns.len() {
+                if !conns[i].done {
+                    if t.read(conns[i].fd, mut conns[i].rx) is .Ended | .Failed {
+                        conns[i].done = true
+                    }
+                }
+                while !conns[i].done && !conns[i].rx.is_empty() {
+                    if !conns[i].is_ws {
+                        let text = conns[i].rx.to_str() ?? break
+                        let at = text.find("\r\n\r\n") ?? break
+                        let head = text[..at].clone()
+                        conns[i].rx.clear()
+
+                        let lines = head.split("\r\n")
+                        let first = lines[0].split(" ")
+                        let method = first[0].clone()
+                        let target = first[1].clone()
+                        let key = ""
+                        let web = ""
+                        let origin = false
+                        for l in lines {
+                            let low = l.lower()
+                            if low.starts_with("authorization: bearer ") { key = l[22..].clone() }
+                            if low.starts_with("sec-websocket-key: ") { web = l[19..].clone() }
+                            if low.starts_with("origin:") { origin = true }
+                        }
+
+                        if target == "/health" {
+                            conns[i].tx.push_str(http_json_reply(200u16, HEALTH_JSON))
+                            conns[i].done = true
+                        } else if target == "/ws" {
+                            if key == st.expected_token { st.ws_auth_ok = true }
+                            if origin { st.ws_had_origin = true }
+                            if st.ws_count == 0u64 && key == st.expected_token && !web.is_empty() {
+                                st.ws_count += 1u64
+                                let _ = http.write_websocket_upgrade(
+                                    mut conns[i].tx,
+                                    web,
+                                    "",
+                                    std.bytes.of_str("Thu, 31 Dec 2026 01:00:00 GMT"),
+                                )
+                                conns[i].is_ws = true
+                                http.ws_encode_frame_into(
+                                    mut conns[i].tx,
+                                    true,
+                                    http.WS_OPCODE_TEXT,
+                                    std.bytes.of_str("{\"type\":\"connected\",\"session_id\":\"s-custom\",\"agent_id\":\"${st.peer_id}\"}"),
+                                    .None,
+                                )
+                            } else {
+                                conns[i].tx.push_str(http_json_reply(503u16, r#"{"ok":false,"error":"done"}"#))
+                                conns[i].done = true
+                            }
+                        } else if target == "/calls" && method == "GET" {
+                            if key != st.expected_token {
+                                conns[i].tx.push_str(http_json_reply(401u16, r#"{"ok":false,"error":"unauthorized"}"#))
+                            } else {
+                                st.calls_get_count += 1u64
+                                let body = "{\"ok\":true,\"calls\":[${call_json(st.call_id.clone(), st.peer_id.clone(), st.direction.clone(), st.init_state.clone(), "", 1000u64, 1000u64)}],\"stats\":{}}"
+                                conns[i].tx.push_str(http_json_reply(200u16, body))
+                            }
+                            conns[i].done = true
+                        } else {
+                            conns[i].tx.push_str(http_json_reply(404u16, r#"{"ok":false,"error":"not found"}"#))
+                            conns[i].done = true
+                        }
+                        break
+                    } else {
+                        match http.ws_decode_frame(conns[i].rx, 65_536) {
+                            .Frame { frame, consumed } => {
+                                conns[i].rx.consume(consumed)
+                                if frame.opcode == http.WS_OPCODE_CLOSE {
+                                    conns[i].done = true
+                                }
+                            }
+                            .Incomplete => break
+                            _ => { conns[i].done = true; break }
+                        }
+                    }
+                }
+            }
+
+            if st.calls_get_count >= 1u64 && !st.frames_pushed {
+                for i in 0..conns.len() {
+                    if conns[i].is_ws && !conns[i].done {
+                        st.frames_pushed = true
+                        let f_end = ws_call_frame("call.state", call_json(st.call_id.clone(), st.peer_id.clone(), st.direction.clone(), "ended", "remote_hangup", 1000u64, 2000u64))
+                        http.ws_encode_frame_into(mut conns[i].tx, true, http.WS_OPCODE_TEXT, std.bytes.of_str(f_end), .None)
+                        break
+                    }
+                }
+            }
+
+            if st.frames_pushed && !st.closed_sent && (!st.wait_for_allow_close || st.allow_close) {
+                for i in 0..conns.len() {
+                    if conns[i].is_ws && !conns[i].done {
+                        st.closed_sent = true
+                        http.ws_encode_frame_into(
+                            mut conns[i].tx,
+                            true,
+                            http.WS_OPCODE_CLOSE,
+                            [(1000u16 >> 8).to_u8(), 1000u16.to_u8()],
+                            .None,
+                        )
+                        conns[i].done = true
+                        break
+                    }
+                }
+            }
+
+            for i in 0..conns.len() {
+                if conns[i].fd < 0 { continue }
+                if !conns[i].tx.is_empty() {
+                    if t.write(conns[i].fd, conns[i].tx, 0) is .Moved { n } {
+                        conns[i].tx.consume(n)
+                    }
+                }
+                if conns[i].done && conns[i].tx.is_empty() {
+                    t.close(conns[i].fd)
+                    conns[i].fd = -1
+                }
+            }
+            conns.retain({ c => c.fd >= 0 })
+        })
+
+        if (try std.tasks.sleep(std.time.millis(1))).is_err() { break }
+    }
+    for c in conns {
+        if c.fd >= 0 { t.close(c.fd) }
+    }
+}
+
+@timeout(ms: 30000)
+test "run_calls_ws_loop connects to non-default data_dir daemon and reconnects to updated api.port after restart" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.SystemFs, std.sys.SystemEnv, http.DnsLookup, std.tasks.PoolTasks } {
+        let custom_dir = make_temp_media_dir("nondef-ws")?
+        defer { let _ = try std.sys.Fs.remove_tree(custom_dir.clone()) }
+
+        let listen1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let _ = try std.sys.Net.set_nonblocking(listen1, true)
+        let port1 = std.sys.Net.local_port(listen1) ?? 0
+        assert port1 > 0
+        let door1_raw = std.os.into_raw(move listen1)
+
+        let listen2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let _ = try std.sys.Net.set_nonblocking(listen2, true)
+        let port2 = std.sys.Net.local_port(listen2) ?? 0
+        assert port2 > 0 && port2 != port1
+        let door2_raw = std.os.into_raw(move listen2)
+
+        let tok1 = "tok-nondef-port1"
+        let tok2 = "tok-nondef-port2"
+        std.sys.write_text(std.path.join(custom_dir.clone(), "api.port"), "127.0.0.1:$port1\n")?
+        std.sys.write_text(std.path.join(custom_dir.clone(), "api-token"), "$tok1\n")?
+
+        let ep_opt1 = x0x_tight.live.locate_daemon_in(custom_dir.clone())
+        assert ep_is(ep_opt1.clone(), "http://127.0.0.1:$port1", tok1)
+
+        let st1 = std.sync.Shared.new_mutex<CustomWsStubState>(CustomWsStubState {
+            expected_token: tok1
+            call_id: CALL_A
+            peer_id: PEER_A
+            direction: "incoming"
+            init_state: "active"
+            wait_for_allow_close: true
+        })
+        defer std.sync.Shared.release_mutex(move st1)
+        let srv1_st = std.sync.Shared.share(st1)
+        defer std.sync.Shared.release_mutex(move srv1_st)
+
+        let st2 = std.sync.Shared.new_mutex<CustomWsStubState>(CustomWsStubState {
+            expected_token: tok2.clone()
+            call_id: CALL_B
+            peer_id: PEER_B
+            direction: "incoming"
+            init_state: "ringing"
+            wait_for_allow_close: false
+        })
+        defer std.sync.Shared.release_mutex(move st2)
+        let srv2_st = std.sync.Shared.share(st2)
+        defer std.sync.Shared.release_mutex(move srv2_st)
+
+        let calls_feed = std.sync.Channel.new<CallReading>(64)
+        defer std.sync.Channel.release(move calls_feed)
+
+        let ui_state = make_live_call_state(PEER_A)
+        let saw_ended_1 = false
+        let switched_port = false
+        let saw_disconnect = false
+        let saw_resync_2 = false
+        let saw_ended_2 = false
+        let phase1_idle = false
+        let phase1_release = false
+
+        let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.ClientFetch(cfg) } {
+            scope {
+                let srv1 = fork { serve_custom_ws_stub(door1_raw, srv1_st) }
+                let srv2 = fork { serve_custom_ws_stub(door2_raw, srv2_st) }
+                let ws_loop = fork { run_calls_ws_loop(ep_opt1.clone(), custom_dir.clone(), calls_feed, false) }
+
+                let deadline = std.sys.Clock.now() + 15_000_000_000u64
+                while std.sys.Clock.now() < deadline && !(saw_ended_1 && saw_disconnect && saw_resync_2 && saw_ended_2) {
+                    while calls_feed.try_recv() is .Ok(got) {
+                        match got.clone() {
+                            .Connected(false) => {
+                                if switched_port { saw_disconnect = true }
+                            }
+                            .Resync(snaps) => {
+                                if snaps.len() == 1u64 && snaps[0].call_id == CALL_B && snaps[0].stage == .Ringing {
+                                    saw_resync_2 = true
+                                }
+                            }
+                            .Event(.State(snap)) => {
+                                if snap.call_id == CALL_A && snap.stage == .Ended(.RemoteHangup) {
+                                    saw_ended_1 = true
+                                }
+                                if snap.call_id == CALL_B && snap.stage == .Ended(.RemoteHangup) {
+                                    saw_ended_2 = true
+                                }
+                            }
+                            _ => {}
+                        }
+                        x0x_tight.view.apply_call_reading(mut ui_state, move got)
+                        if saw_ended_1 && !switched_port {
+                            phase1_idle = ui_state.ws.media.phase == .Idle && ui_state.ws.media.status_note == "Peer hung up"
+                            phase1_release = has_release_media(ui_state.pending_actions)
+                            ui_state.pending_actions = []
+                            // Simulate daemon restart on a new port + token in custom_dir, then close server 1
+                            let _ = try std.sys.write_text(std.path.join(custom_dir.clone(), "api.port"), "127.0.0.1:$port2\n")
+                            let _ = try std.sys.write_text(std.path.join(custom_dir.clone(), "api-token"), "$tok2\n")
+                            std.sync.Shared.with_mutex(st1, { mut s => s.allow_close = true })
+                            switched_port = true
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                }
+                std.tasks.Task.cancel(move ws_loop)
+                std.sync.Shared.with_mutex(st1, { mut s => s.stop = true })
+                std.sync.Shared.with_mutex(st2, { mut s => s.stop = true })
+                srv1.join()
+                srv2.join()
+            }
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(door1_raw))
+        std.sys.Net.close_quiet(std.os.from_raw(door2_raw))
+
+        assert saw_ended_1 && phase1_idle && phase1_release
+        assert switched_port && saw_disconnect && saw_resync_2 && saw_ended_2
+
+        let (ok1, orig1, ws1, get1) = std.sync.Shared.with_mutex(st1, { s => (s.ws_auth_ok, s.ws_had_origin, s.ws_count, s.calls_get_count) })
+        let (ok2, orig2, ws2, get2) = std.sync.Shared.with_mutex(st2, { s => (s.ws_auth_ok, s.ws_had_origin, s.ws_count, s.calls_get_count) })
+        assert ok1 && !orig1 && ws1 == 1u64 && get1 == 1u64
+        assert ok2 && !orig2 && ws2 == 1u64 && get2 == 1u64
+        assert ui_state.ws.media.phase == .Idle
+        assert ui_state.ws.media.is_ended(CALL_A) && ui_state.ws.media.is_ended(CALL_B)
+        assert has_release_media(ui_state.pending_actions)
+    }
+}
+
+// Finding 3: Prompt media release decoupled from blocked action queue + generation ordering + FIFO requeue
+test "drain_pending_actions delivers ReleaseCallMedia and halts audio bridge even when actions channel is full" {
+    let actions = std.sync.Channel.new<x0x_tight.view.PendingAction>(1)
+    defer std.sync.Channel.release(move actions)
+    // Completely saturate the actions channel (simulating a blocked HTTP action worker)
+    assert actions.try_send(.HangUpOrphanCall { call_id: CALL_C }).is_ok()
+    assert actions.try_send(.HangUpOrphanCall { call_id: CALL_B }).is_err()
+
+    let media_ops = std.sync.Channel.new<MediaOp>(8)
+    defer std.sync.Channel.release(move media_ops)
+    let media_seq = std.sync.Shared.new_mutex<u64>(2u64)
+    defer std.sync.Shared.release_mutex(move media_seq)
+    let muted_flag = std.sync.Shared.new_mutex<bool>(true)
+    defer std.sync.Shared.release_mutex(move muted_flag)
+    let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex(move stop_flag)
+    let audio_gen = std.sync.Shared.new_mutex<u64>(10u64)
+    defer std.sync.Shared.release_mutex(move audio_gen)
+    let audio_cmd = std.sync.Channel.new<AudioCmd>(8)
+    defer std.sync.Channel.release(move audio_cmd)
+
+    let s = make_live_call_state(PEER_A)
+    s.ws.media.call_attempt_seq = 2u64
+    s.pending_actions = [.ReleaseCallMedia { up_to_seq: 2u64 }]
+
+    x0x_tight.view.drain_pending_actions(mut s, actions, media_ops, media_seq, muted_flag, stop_flag, audio_gen, audio_cmd, false)
+
+    assert s.pending_actions.is_empty()
+    assert media_ops.try_recv() == .Ok(.Release { up_to_seq: 2u64 })
+    assert stop_flag.with_mutex({ f => f }) == true
+    assert audio_gen.with_mutex({ g => g }) == 11u64
+    assert muted_flag.with_mutex({ m => m }) == false
+    assert audio_cmd.try_recv() == .Ok(.Stop)
+
+    // Stale ReleaseCallMedia (up_to_seq < media_seq) must NOT prematurely halt newer call's audio bridge
+    stop_flag.with_mutex({ mut f => f = false })
+    s.ws.media.call_attempt_seq = 4u64
+    s.pending_actions = [.ReleaseCallMedia { up_to_seq: 2u64 }]
+    x0x_tight.view.drain_pending_actions(mut s, actions, media_ops, media_seq, muted_flag, stop_flag, audio_gen, audio_cmd, false)
+    assert s.pending_actions.is_empty()
+    assert stop_flag.with_mutex({ f => f }) == false
+    assert audio_gen.with_mutex({ g => g }) == 11u64
+    assert audio_cmd.try_recv().is_err()
+    assert media_ops.try_recv() == .Ok(.Release { up_to_seq: 2u64 })
+}
+
+@timeout(ms: 60000)
+test "apply_media_op enforces generation ordering, drains stale audio_cmd Stops on Open, and advances opened_seq on SetCamera/SetScreenShare" {
+    provide { voice_box.Native, picture_box.Native } {
+        defer close_all_media()
+        let st = MediaWorkerState {}
+        let latest_seq = std.sync.Shared.new_mutex<u64>(1u64)
+        defer std.sync.Shared.release_mutex(move latest_seq)
+        let muted_flag = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move muted_flag)
+        let stop_flag = std.sync.Shared.new_mutex<bool>(true)
+        defer std.sync.Shared.release_mutex(move stop_flag)
+        let audio_gen = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move audio_gen)
+        let audio_cmd = std.sync.Channel.new<AudioCmd>(2)
+        defer std.sync.Channel.release(move audio_cmd)
+
+        // Pre-fill audio_cmd with stale Stop messages so channel is full (Low #4)
+        assert audio_cmd.try_send(.Stop).is_ok()
+        assert audio_cmd.try_send(.Stop).is_ok()
+        assert audio_cmd.try_send(.Stop).is_err()
+
+        // 1. Open attempt_seq 1 drains stale Stops, opens media, and emits AudioCmd.Start
+        let _ = apply_media_op(mut st, .Open { call_id: CALL_A, with_video: false, attempt_seq: 1u64 }, latest_seq, muted_flag, stop_flag, audio_gen, audio_cmd)
+        assert st.opened_seq == 1u64
+        assert stop_flag.with_mutex({ f => f }) == false
+        assert audio_gen.with_mutex({ g => g }) == 1u64
+        assert audio_cmd.try_recv() == .Ok(.Start { call_id: CALL_A, gen: 1u64 })
+        assert audio_cmd.try_recv().is_err()
+
+        // 2. Release(up_to_seq: 2) closes opened_seq 1 EVEN WHEN latest_seq == 3
+        latest_seq.with_mutex({ mut g => g = 3u64 })
+        let _ = apply_media_op(mut st, .Release { up_to_seq: 2u64 }, latest_seq, muted_flag, stop_flag, audio_gen, audio_cmd)
+        assert st.opened_seq == 0u64
+        assert stop_flag.with_mutex({ f => f }) == true
+        assert audio_gen.with_mutex({ g => g }) == 2u64
+        assert audio_cmd.try_recv() == .Ok(.Stop)
+
+        // 3. Open attempt_seq 3 opens media
+        let _ = apply_media_op(mut st, .Open { call_id: CALL_B, with_video: false, attempt_seq: 3u64 }, latest_seq, muted_flag, stop_flag, audio_gen, audio_cmd)
+        assert st.opened_seq == 3u64
+        assert stop_flag.with_mutex({ f => f }) == false
+        assert audio_gen.with_mutex({ g => g }) == 3u64
+        assert audio_cmd.try_recv() == .Ok(.Start { call_id: CALL_B, gen: 3u64 })
+
+        // 4. Stale Release(up_to_seq: 2) after Open(3) MUST NOT close media
+        let _ = apply_media_op(mut st, .Release { up_to_seq: 2u64 }, latest_seq, muted_flag, stop_flag, audio_gen, audio_cmd)
+        assert st.opened_seq == 3u64
+        assert stop_flag.with_mutex({ f => f }) == false
+        assert audio_gen.with_mutex({ g => g }) == 3u64
+        assert audio_cmd.try_recv().is_err()
+
+        // 5. Stale Open(attempt_seq: 1) when latest_seq == 3 MUST NOT open media or emit AudioCmd.Start
+        let _ = apply_media_op(mut st, .Open { call_id: CALL_A, with_video: false, attempt_seq: 1u64 }, latest_seq, muted_flag, stop_flag, audio_gen, audio_cmd)
+        assert st.opened_seq == 3u64
+        assert audio_gen.with_mutex({ g => g }) == 3u64
+        assert audio_cmd.try_recv().is_err()
+
+        // 6. Stale SetMuted(attempt_seq: 1) is ignored; current SetMuted(attempt_seq: 3) applies
+        let _ = apply_media_op(mut st, .SetMuted { on: true, attempt_seq: 1u64 }, latest_seq, muted_flag, stop_flag, audio_gen, audio_cmd)
+        assert muted_flag.with_mutex({ m => m }) == false
+        let _ = apply_media_op(mut st, .SetMuted { on: true, attempt_seq: 3u64 }, latest_seq, muted_flag, stop_flag, audio_gen, audio_cmd)
+        assert muted_flag.with_mutex({ m => m }) == true
+
+        // 7. SetCamera(on: true) and SetScreenShare(on: true) advance st.opened_seq (Low #4)
+        latest_seq.with_mutex({ mut g => g = 4u64 })
+        let _ = apply_media_op(mut st, .SetCamera { on: true, attempt_seq: 4u64 }, latest_seq, muted_flag, stop_flag, audio_gen, audio_cmd)
+        assert st.opened_seq == 4u64
+
+        latest_seq.with_mutex({ mut g => g = 5u64 })
+        let _ = apply_media_op(mut st, .SetScreenShare { on: true, attempt_seq: 5u64 }, latest_seq, muted_flag, stop_flag, audio_gen, audio_cmd)
+        assert st.opened_seq == 5u64
+
+        // Stale Release(up_to_seq: 4) MUST NOT tear down seq 5 capture
+        let _ = apply_media_op(mut st, .Release { up_to_seq: 4u64 }, latest_seq, muted_flag, stop_flag, audio_gen, audio_cmd)
+        assert st.opened_seq == 5u64
+        assert stop_flag.with_mutex({ f => f }) == false
+    }
+}
+
+test "drain_pending_actions preserves FIFO order when media_ops or actions channels are full" {
+    let media_seq = std.sync.Shared.new_mutex<u64>(3u64)
+    defer std.sync.Shared.release_mutex(move media_seq)
+    let muted_flag = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex(move muted_flag)
+    let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex(move stop_flag)
+    let audio_gen = std.sync.Shared.new_mutex<u64>(1u64)
+    defer std.sync.Shared.release_mutex(move audio_gen)
+    let audio_cmd = std.sync.Channel.new<AudioCmd>(8)
+    defer std.sync.Channel.release(move audio_cmd)
+
+    // Case 1: media_ops full (cap 1 pre-filled) -> StartCall MUST NOT jump ahead into actions
+    let actions1 = std.sync.Channel.new<x0x_tight.view.PendingAction>(8)
+    defer std.sync.Channel.release(move actions1)
+    let media_ops1 = std.sync.Channel.new<MediaOp>(1)
+    defer std.sync.Channel.release(move media_ops1)
+    assert media_ops1.try_send(.Release { up_to_seq: 0u64 }).is_ok()
+
+    let s1 = make_live_call_state(PEER_A)
+    s1.ws.media.call_attempt_seq = 3u64
+    s1.pending_actions = [
+        .ReleaseCallMedia { up_to_seq: 2u64 }
+        .StartCall { peer_id: PEER_A, with_video: false, attempt_seq: 3u64 }
+    ]
+    x0x_tight.view.drain_pending_actions(mut s1, actions1, media_ops1, media_seq, muted_flag, stop_flag, audio_gen, audio_cmd, false)
+
+    assert actions1.try_recv().is_err()
+    assert s1.pending_actions.len() == 2u64
+    let first_is_rel = match s1.pending_actions[0].clone() {
+        .ReleaseCallMedia { up_to_seq } => up_to_seq == 2u64
+        _ => false
+    }
+    let second_is_start = match s1.pending_actions[1].clone() {
+        .StartCall { peer_id, with_video, attempt_seq } => peer_id == PEER_A && !with_video && attempt_seq == 3u64
+        _ => false
+    }
+    assert first_is_rel && second_is_start
+
+    // Once media_ops space opens, both drain in exact order
+    assert media_ops1.try_recv() == .Ok(.Release { up_to_seq: 0u64 })
+    x0x_tight.view.drain_pending_actions(mut s1, actions1, media_ops1, media_seq, muted_flag, stop_flag, audio_gen, audio_cmd, false)
+    assert s1.pending_actions.is_empty()
+    assert media_ops1.try_recv() == .Ok(.Release { up_to_seq: 2u64 })
+    let drained_start = match actions1.try_recv() {
+        .Ok(.StartCall { peer_id, with_video, attempt_seq }) => peer_id == PEER_A && !with_video && attempt_seq == 3u64
+        _ => false
+    }
+    assert drained_start
+
+    // Case 2: actions full (cap 1 pre-filled) -> [HangUpCall, StartCall] remain in exact FIFO order
+    let actions2 = std.sync.Channel.new<x0x_tight.view.PendingAction>(1)
+    defer std.sync.Channel.release(move actions2)
+    assert actions2.try_send(.RejectCall { call_id: CALL_C }).is_ok()
+    let media_ops2 = std.sync.Channel.new<MediaOp>(8)
+    defer std.sync.Channel.release(move media_ops2)
+
+    let s2 = make_live_call_state(PEER_A)
+    s2.ws.media.call_attempt_seq = 3u64
+    s2.pending_actions = [
+        .HangUpCall { call_id: CALL_A }
+        .StartCall { peer_id: PEER_A, with_video: false, attempt_seq: 3u64 }
+    ]
+    x0x_tight.view.drain_pending_actions(mut s2, actions2, media_ops2, media_seq, muted_flag, stop_flag, audio_gen, audio_cmd, false)
+
+    assert s2.pending_actions.len() == 2u64
+    let a0_hu = match s2.pending_actions[0].clone() {
+        .HangUpCall { call_id } => call_id == CALL_A
+        _ => false
+    }
+    let a1_st = match s2.pending_actions[1].clone() {
+        .StartCall { peer_id, with_video, attempt_seq } => peer_id == PEER_A && !with_video && attempt_seq == 3u64
+        _ => false
+    }
+    assert a0_hu && a1_st
+}
+
+// Finding 4: Start -> Hang Up -> Start to same peer
+test "Start -> Hang Up -> Start to same peer isolates Attempt #1 events and orphan unbinds stale speculative call_id" {
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+
+    // Scenario A1: pre-return WS ringing for CALL_1, stale CallStarted(CALL_1, seq1) -> HangUpOrphanCall(CALL_1), then CallStarted(CALL_2, seq2) -> Active
+    let s1 = make_live_call_state(PEER_A)
+    x0x_tight.view.on(mut s1, .StartCall(PEER_A), mut cmds)
+    let seq1 = s1.ws.media.call_attempt_seq
+    assert seq1 == 1u64 && s1.ws.media.phase == .Outgoing && s1.ws.media.active_call_id == ""
+
+    x0x_tight.view.on(mut s1, .HangUpCall(""), mut cmds)
+    assert s1.ws.media.phase == .Idle
+    assert has_release_media(s1.pending_actions)
+    s1.pending_actions = []
+
+    x0x_tight.view.on(mut s1, .StartCall(PEER_A), mut cmds)
+    let seq2 = s1.ws.media.call_attempt_seq
+    assert seq2 == 3u64 && s1.ws.media.phase == .Outgoing && s1.ws.media.active_call_id == ""
+    s1.pending_actions = []
+
+    // Pre-return WS ringing for CALL_1 MUST NOT speculatively bind to Attempt #2
+    let f1_ring = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "ringing", "", 1000u64, 1000u64)))
+    x0x_tight.view.apply_call_reading(mut s1, .Event(f1_ring))
+    assert s1.ws.media.phase == .Outgoing && s1.ws.media.active_call_id == ""
+
+    // Stale CallStarted(CALL_A, seq1) queues HangUpOrphanCall(CALL_A) without disturbing Attempt #2
+    x0x_tight.view.apply_call_started(mut s1, CALL_A, seq1)
+    assert s1.ws.media.phase == .Outgoing && s1.ws.media.active_call_id == ""
+    assert s1.ws.media.is_ended(CALL_A)
+    assert has_orphan_hangup_for(s1.pending_actions, CALL_A)
+    assert !has_release_media(s1.pending_actions)
+    s1.pending_actions = []
+
+    // CallStarted(CALL_B, seq2) binds CALL_B cleanly
+    x0x_tight.view.apply_call_started(mut s1, CALL_B, seq2)
+    assert s1.ws.media.phase == .Outgoing && s1.ws.media.active_call_id == CALL_B
+
+    // Late ended(CALL_A, hangup) is ignored; CALL_B stays live and transitions to Active
+    let f1_end = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "ended", "hangup", 1000u64, 1500u64)))
+    x0x_tight.view.apply_call_reading(mut s1, .Event(f1_end))
+    assert s1.ws.media.phase == .Outgoing && s1.ws.media.active_call_id == CALL_B && s1.pending_actions.is_empty()
+
+    let f2_act = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_B, PEER_A, "outgoing", "active", "", 2000u64, 2500u64)))
+    x0x_tight.view.apply_call_reading(mut s1, .Event(f2_act))
+    assert s1.ws.media.phase == .Active && s1.ws.media.active_call_id == CALL_B
+
+    // Scenario A2: CALL_1 remote_rejected arrives BEFORE CallStarted(CALL_1, seq1) -> Attempt #2 MUST NOT be killed
+    let s2 = make_live_call_state(PEER_A)
+    x0x_tight.view.on(mut s2, .StartCall(PEER_A), mut cmds)
+    let a2_seq1 = s2.ws.media.call_attempt_seq
+    x0x_tight.view.on(mut s2, .HangUpCall(""), mut cmds)
+    x0x_tight.view.on(mut s2, .StartCall(PEER_A), mut cmds)
+    let a2_seq2 = s2.ws.media.call_attempt_seq
+    s2.pending_actions = []
+
+    let f_a2_ring = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "ringing", "", 1000u64, 1000u64)))
+    let f_a2_rej = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "ended", "remote_rejected", 1000u64, 1200u64)))
+    x0x_tight.view.apply_call_reading(mut s2, .Event(f_a2_ring))
+    x0x_tight.view.apply_call_reading(mut s2, .Event(f_a2_rej))
+    assert s2.ws.media.phase == .Outgoing && s2.ws.media.active_call_id == "" && s2.pending_actions.is_empty()
+    assert s2.ws.media.is_ended(CALL_A)
+
+    x0x_tight.view.apply_call_started(mut s2, CALL_A, a2_seq1)
+    assert s2.ws.media.phase == .Outgoing && s2.ws.media.active_call_id == "" && !has_release_media(s2.pending_actions)
+
+    x0x_tight.view.apply_call_started(mut s2, CALL_B, a2_seq2)
+    assert s2.ws.media.phase == .Outgoing && s2.ws.media.active_call_id == CALL_B
+    let f_a2_act = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_B, PEER_A, "outgoing", "active", "", 2000u64, 2400u64)))
+    x0x_tight.view.apply_call_reading(mut s2, .Event(f_a2_act))
+    assert s2.ws.media.phase == .Active && s2.ws.media.active_call_id == CALL_B
+
+    // Scenario B: Explicit orphan unbind when active_call_id WAS speculatively bound to CALL_1 and promoted to Active
+    let s3 = make_live_call_state(PEER_A)
+    let b_seq1 = s3.ws.media.begin_outgoing(PEER_A, false)
+    let _ = s3.ws.media.local_hangup("")
+    let b_seq2 = s3.ws.media.begin_outgoing(PEER_A, false)
+    // Simulate CALL_A having been speculatively bound and promoted to Active by a stale Connecting frame
+    s3.ws.media.active_call_id = CALL_A
+    s3.ws.media.active_call_id_speculative = true
+    s3.ws.media.phase = .Active
+    assert s3.ws.media.active_is_outgoing_attempt
+
+    x0x_tight.view.apply_call_started(mut s3, CALL_A, b_seq1)
+    assert s3.ws.media.active_call_id == ""
+    assert s3.ws.media.phase == .Outgoing
+    assert !s3.ws.media.active_call_id_speculative
+    assert s3.ws.media.is_ended(CALL_A)
+    assert has_orphan_hangup_for(s3.pending_actions, CALL_A)
+    assert !has_release_media(s3.pending_actions)
+    s3.pending_actions = []
+
+    x0x_tight.view.apply_call_started(mut s3, CALL_B, b_seq2)
+    assert s3.ws.media.active_call_id == CALL_B
+    assert s3.ws.media.phase == .Outgoing
+    let f_b_act = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_B, PEER_A, "outgoing", "active", "", 3000u64, 3400u64)))
+    x0x_tight.view.apply_call_reading(mut s3, .Event(f_b_act))
+    assert s3.ws.media.phase == .Active && s3.ws.media.active_call_id == CALL_B
+}
+
+// Finding 5: Second incoming call during active call
+test "second incoming call during active call is retained, promoted on hangup, rendered in Call tab, reconciled on resync, and bounded" {
+    // 5a. Active CALL_A receives incoming CALL_B -> CALL_A ends via remote_hangup -> promotes CALL_B + renders Answer Voice & Decline
+    let s = make_live_call_state(PEER_A)
+    s.ws.media.phase = .Active
+    s.ws.media.active_call_id = CALL_A
+    s.ws.media.active_peer_id = PEER_A
+    s.ws.media.ws_live = true
+
+    let inc_b = parse_call_ws_frame(ws_call_frame("call.incoming", call_json(CALL_B, PEER_B, "incoming", "ringing", "", 2000u64, 2000u64)))
+    x0x_tight.view.apply_call_reading(mut s, .Event(inc_b.clone()))
+    assert s.ws.media.phase == .Active
+    assert s.ws.media.active_call_id == CALL_A
+    assert s.ws.media.active_peer_id == PEER_A
+    assert s.ws.media.waiting_incoming.len() == 1u64
+    assert s.ws.media.waiting_incoming[0].call_id == CALL_B
+    assert s.pending_actions.is_empty()
+
+    let end_a = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "ended", "remote_hangup", 1000u64, 3000u64)))
+    x0x_tight.view.apply_call_reading(mut s, .Event(end_a.clone()))
+    assert has_release_media(s.pending_actions)
+    assert s.ws.status_banner == "Peer hung up"
+    assert s.ws.media.phase == .Incoming
+    assert s.ws.media.active_call_id == CALL_B
+    assert s.ws.media.active_peer_id == PEER_B
+    assert s.ws.media.waiting_incoming.is_empty()
+
+    // Render Call tab via ui.Scene: verify Peer B's Answer Voice and Decline buttons work
+    s.pending_actions = []
+    let s_for_dec = s.clone()
+    let sh = ui.FakeShell {}
+    let sc_ans = ui.Scene.open<x0x_tight.view.Msg>(512, 1280.0, 800.0)
+    s.theme = .Light
+    let _ = sc_ans.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => x0x_tight.view.draw(s, mut v) })
+    s.theme = .Dark
+    let _ = sc_ans.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => x0x_tight.view.draw(s, mut v) })
+
+    let ans_btn = ui.key("root")
+        .child("body")
+        .child("center")
+        .child("call_pane")
+        .child("call_card")
+        .child("cinc_btns")
+        .child("ans_voice")
+    sc_ans.input_with(
+        mut s,
+        .Activate { id: ans_btn },
+        { s, mut v => x0x_tight.view.draw(s, mut v) },
+        { mut s, move m, move c => x0x_tight.view.on(mut s, move m, mut c); move c },
+    )
+    assert s.ws.media.phase == .Active && s.ws.media.active_call_id == CALL_B
+    let ans_b_ok = s.pending_actions.len() == 1u64 && match s.pending_actions[0].clone() {
+        .AcceptCall { call_id, with_video, .. } => call_id == CALL_B && !with_video
+        _ => false
+    }
+    assert ans_b_ok
+
+    let sc_dec = ui.Scene.open<x0x_tight.view.Msg>(512, 1280.0, 800.0)
+    let _ = sc_dec.step_with(s_for_dec, mut sh, ui.OutlineText {}, { s, mut v => x0x_tight.view.draw(s, mut v) })
+    let dec_btn = ui.key("root")
+        .child("body")
+        .child("center")
+        .child("call_pane")
+        .child("call_card")
+        .child("cinc_btns")
+        .child("dec_call")
+    sc_dec.input_with(
+        mut s_for_dec,
+        .Activate { id: dec_btn },
+        { s, mut v => x0x_tight.view.draw(s, mut v) },
+        { mut s, move m, move c => x0x_tight.view.on(mut s, move m, mut c); move c },
+    )
+    assert s_for_dec.ws.media.phase == .Idle && s_for_dec.ws.media.is_ended(CALL_B)
+    let dec_b_ok = s_for_dec.pending_actions.len() == 1u64 && match s_for_dec.pending_actions[0].clone() {
+        .RejectCall { call_id } => call_id == CALL_B
+        _ => false
+    }
+    assert dec_b_ok
+
+    // 5b. Local HangUpCall(CALL_A) promotes waiting CALL_B while queuing ReleaseCallMedia + HangUpCall(CALL_A)
+    let s_hu = make_live_call_state(PEER_A)
+    s_hu.ws.media.phase = .Active
+    s_hu.ws.media.active_call_id = CALL_A
+    s_hu.ws.media.active_peer_id = PEER_A
+    x0x_tight.view.apply_call_reading(mut s_hu, .Event(inc_b.clone()))
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+    x0x_tight.view.on(mut s_hu, .HangUpCall(CALL_A), mut cmds)
+    assert s_hu.ws.media.phase == .Incoming
+    assert s_hu.ws.media.active_call_id == CALL_B
+    assert s_hu.ws.media.active_peer_id == PEER_B
+    assert s_hu.ws.media.is_ended(CALL_A)
+    assert has_release_media(s_hu.pending_actions)
+    assert has_hangup_for(s_hu.pending_actions, CALL_A)
+
+    // 5c. Waiting CALL_B ends (missed) BEFORE CALL_A ends -> must NOT resurrect CALL_B when CALL_A ends
+    let s_miss = make_live_call_state(PEER_A)
+    s_miss.ws.media.phase = .Active
+    s_miss.ws.media.active_call_id = CALL_A
+    s_miss.ws.media.active_peer_id = PEER_A
+    x0x_tight.view.apply_call_reading(mut s_miss, .Event(inc_b))
+    assert s_miss.ws.media.waiting_incoming.len() == 1u64
+    let miss_b = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_B, PEER_B, "incoming", "ended", "missed", 2000u64, 2500u64)))
+    x0x_tight.view.apply_call_reading(mut s_miss, .Event(miss_b))
+    assert s_miss.ws.media.phase == .Active && s_miss.ws.media.active_call_id == CALL_A
+    assert s_miss.ws.media.waiting_incoming.is_empty() && s_miss.ws.media.is_ended(CALL_B)
+    x0x_tight.view.apply_call_reading(mut s_miss, .Event(end_a))
+    assert s_miss.ws.media.phase == .Idle && s_miss.ws.media.active_call_id == ""
+
+    // 5d. apply_calls_resync reconciles waiting_incoming and promotes remaining waiting call when active ends
+    let s_res = make_live_call_state(PEER_A)
+    s_res.ws.media.phase = .Active
+    s_res.ws.media.active_call_id = CALL_A
+    s_res.ws.media.active_peer_id = PEER_A
+    x0x_tight.view.apply_call_reading(mut s_res, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Active, created_at_ms: 1000u64, updated_at_ms: 1500u64 }
+        CallSnapshot { call_id: CALL_B, peer_id: PEER_B, incoming: true, stage: .Ringing, created_at_ms: 2000u64, updated_at_ms: 2000u64 }
+        CallSnapshot { call_id: CALL_C, peer_id: PEER_B, incoming: true, stage: .Ringing, created_at_ms: 2100u64, updated_at_ms: 2100u64 }
+    ]))
+    assert s_res.ws.media.waiting_incoming.len() == 2u64
+    // Next resync drops CALL_B, keeps CALL_C
+    x0x_tight.view.apply_call_reading(mut s_res, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Active, created_at_ms: 1000u64, updated_at_ms: 1600u64 }
+        CallSnapshot { call_id: CALL_C, peer_id: PEER_B, incoming: true, stage: .Ringing, created_at_ms: 2100u64, updated_at_ms: 2100u64 }
+    ]))
+    assert s_res.ws.media.waiting_incoming.len() == 1u64
+    assert s_res.ws.media.waiting_incoming[0].call_id == CALL_C
+    // Next resync ends CALL_A -> promotes CALL_C
+    x0x_tight.view.apply_call_reading(mut s_res, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Ended(.RemoteHangup), created_at_ms: 1000u64, updated_at_ms: 2500u64 }
+        CallSnapshot { call_id: CALL_C, peer_id: PEER_B, incoming: true, stage: .Ringing, created_at_ms: 2100u64, updated_at_ms: 2100u64 }
+    ]))
+    assert s_res.ws.media.phase == .Incoming && s_res.ws.media.active_call_id == CALL_C
+    assert has_release_media(s_res.pending_actions)
+
+    // 5e. MAX_WAITING_INCOMING cap (16)
+    assert MAX_WAITING_INCOMING == 16u64
+    let m_cap = MediaState { phase: .Active, active_call_id: CALL_A, active_peer_id: PEER_A }
+    for i in 0u64..25u64 {
+        let _ = m_cap.apply_call_ws_frame(.Incoming(CallSnapshot {
+            call_id: hex32_for(200u64 + i)
+            peer_id: PEER_B
+            incoming: true
+            stage: .Ringing
+            created_at_ms: 1000u64 + i
+            updated_at_ms: 1000u64 + i
+        }))
+    }
+    assert m_cap.waiting_incoming.len() == MAX_WAITING_INCOMING
+}
+
+// Finding 6: Suppress stale audio WS close banner + loopback run_audio_bridge close 1000 + dead flag guardrail
+priv struct AudioWsStubState {
+    expected_token: str = ""
+    expected_path: str = ""
+    close_code: u16 = 1000u16
+    stop: bool = false
+    ws_count: u64 = 0
+    ws_auth_ok: bool = false
+    ws_had_origin: bool = false
+}
+
+priv fn serve_audio_ws_stub(
+    door_raw: i32,
+    state: std.sync.Shared<std.sync.Mutex<AudioWsStubState>>,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    let conns: Vec<WsStubConn> = []
+    let t = http.SocketTransport { listener: 0 }
+    while !std.sync.Shared.with_mutex(state, { st => st.stop }) {
+        let door: std.os.Fd = std.os.from_raw(door_raw)
+        if (try std.sys.Net.accept_nonblocking(door)) is .Ok(fd) {
+            conns.push(WsStubConn { fd: std.os.into_raw(move fd) })
+        }
+        let _ = std.os.into_raw(move door)
+
+        std.sync.Shared.with_mutex(state, { mut st =>
+            for i in 0..conns.len() {
+                if !conns[i].done {
+                    if t.read(conns[i].fd, mut conns[i].rx) is .Ended | .Failed {
+                        conns[i].done = true
+                    }
+                }
+                while !conns[i].done && !conns[i].rx.is_empty() {
+                    if !conns[i].is_ws {
+                        let text = conns[i].rx.to_str() ?? break
+                        let at = text.find("\r\n\r\n") ?? break
+                        let head = text[..at].clone()
+                        conns[i].rx.clear()
+
+                        let lines = head.split("\r\n")
+                        let first = lines[0].split(" ")
+                        let target = first[1].clone()
+                        let key = ""
+                        let web = ""
+                        let origin = false
+                        for l in lines {
+                            let low = l.lower()
+                            if low.starts_with("authorization: bearer ") { key = l[22..].clone() }
+                            if low.starts_with("sec-websocket-key: ") { web = l[19..].clone() }
+                            if low.starts_with("origin:") { origin = true }
+                        }
+
+                        if target == "/health" {
+                            conns[i].tx.push_str(http_json_reply(200u16, HEALTH_JSON))
+                            conns[i].done = true
+                        } else if target == st.expected_path {
+                            if key == st.expected_token { st.ws_auth_ok = true }
+                            if origin { st.ws_had_origin = true }
+                            if key == st.expected_token && !web.is_empty() {
+                                st.ws_count += 1u64
+                                let _ = http.write_websocket_upgrade(
+                                    mut conns[i].tx,
+                                    web,
+                                    "",
+                                    std.bytes.of_str("Thu, 31 Dec 2026 01:00:00 GMT"),
+                                )
+                                conns[i].is_ws = true
+                                if st.close_code != 0u16 {
+                                    http.ws_encode_frame_into(
+                                        mut conns[i].tx,
+                                        true,
+                                        http.WS_OPCODE_CLOSE,
+                                        [(st.close_code >> 8).to_u8(), st.close_code.to_u8()],
+                                        .None,
+                                    )
+                                }
+                                conns[i].done = true
+                            } else {
+                                conns[i].tx.push_str(http_json_reply(401u16, r#"{"ok":false,"error":"unauthorized"}"#))
+                                conns[i].done = true
+                            }
+                        } else {
+                            conns[i].tx.push_str(http_json_reply(404u16, r#"{"ok":false,"error":"not found"}"#))
+                            conns[i].done = true
+                        }
+                        break
+                    } else {
+                        break
+                    }
+                }
+            }
+
+            for i in 0..conns.len() {
+                if conns[i].fd < 0 { continue }
+                if !conns[i].tx.is_empty() {
+                    if t.write(conns[i].fd, conns[i].tx, 0) is .Moved { n } {
+                        conns[i].tx.consume(n)
+                    }
+                }
+                if conns[i].done && conns[i].tx.is_empty() {
+                    t.close(conns[i].fd)
+                    conns[i].fd = -1
+                }
+            }
+            conns.retain({ c => c.fd >= 0 })
+        })
+
+        if (try std.tasks.sleep(std.time.millis(1))).is_err() { break }
+    }
+    for c in conns {
+        if c.fd >= 0 { t.close(c.fd) }
+    }
+}
+
+@timeout(ms: 30000)
+test "run_audio_bridge returns empty note on normal WS close 1000 and surfaces Audio closed (1006) on abnormal EOF" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.SystemFs, http.DnsLookup, voice_box.Native, std.tasks.PoolTasks } {
+        let listen_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let _ = try std.sys.Net.set_nonblocking(listen_fd, true)
+        let port = std.sys.Net.local_port(listen_fd) ?? 0
+        assert port > 0
+        let door_raw = std.os.into_raw(move listen_fd)
+
+        let stub_state = std.sync.Shared.new_mutex<AudioWsStubState>(AudioWsStubState {
+            expected_token: STUB_TOKEN
+            expected_path: "/calls/$CALL_A/media?type=audio"
+            close_code: 1000u16
+        })
+        defer std.sync.Shared.release_mutex(move stub_state)
+        let server_state = std.sync.Shared.share(stub_state)
+        defer std.sync.Shared.release_mutex(move server_state)
+
+        let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: STUB_TOKEN }
+        let muted_flag = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move muted_flag)
+        let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move stop_flag)
+        let audio_gen = std.sync.Shared.new_mutex<u64>(1u64)
+        defer std.sync.Shared.release_mutex(move audio_gen)
+
+        let note_1000 = "unset"
+        let note_1006 = "unset"
+
+        let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.ClientFetch(cfg) } {
+            scope {
+                let srv = fork { serve_audio_ws_stub(door_raw, server_state) }
+
+                // 1. Clean close code 1000 -> empty note ""
+                note_1000 = run_audio_bridge(ep.clone(), CALL_A, 1u64, muted_flag, stop_flag, audio_gen)
+
+                // 2. Abnormal close (EOF without close frame -> 1006) -> "Audio closed (1006)"
+                std.sync.Shared.with_mutex(stub_state, { mut st => st.close_code = 0u16 })
+                note_1006 = run_audio_bridge(ep, CALL_A, 1u64, muted_flag, stop_flag, audio_gen)
+
+                std.sync.Shared.with_mutex(stub_state, { mut st => st.stop = true })
+                srv.join()
+            }
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+        assert note_1000 == ""
+        assert note_1006 == "Audio closed (1006)"
+        let (auth_ok, had_orig, cnt) = std.sync.Shared.with_mutex(stub_state, { st => (st.ws_auth_ok, st.ws_had_origin, st.ws_count) })
+        assert auth_ok && !had_orig && cnt == 2u64
+    }
+}
+
+test "apply_audio_ended suppresses stale close notes after remote hangup/decline, surfaces live errors, and media.blood passes guardrails" {
+    // 1. After remote hangup ("Peer hung up"), stale audio close notes are suppressed
+    let s1 = make_live_call_state(PEER_A)
+    s1.ws.media.phase = .Active
+    s1.ws.media.active_call_id = CALL_A
+    s1.ws.media.active_peer_id = PEER_A
+    let end_hu = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "incoming", "ended", "remote_hangup", 1000u64, 2000u64)))
+    x0x_tight.view.apply_call_reading(mut s1, .Event(end_hu))
+    assert s1.ws.status_banner == "Peer hung up"
+
+    for stale_note in ["Call ended", "Audio closed (1006)", "Audio link interrupted"] {
+        x0x_tight.view.apply_audio_ended(mut s1, CALL_A, stale_note)
+        assert s1.ws.status_banner == "Peer hung up"
+    }
+
+    // Stale apply_call_started after remote hangup does NOT overwrite "Peer hung up"
+    x0x_tight.view.apply_call_started(mut s1, CALL_B, 0u64)
+    assert s1.ws.status_banner == "Peer hung up"
+
+    // 2. After remote decline ("Call declined by peer"), stale audio close notes and stale CallStartFailed are suppressed
+    let s2 = make_live_call_state(PEER_A)
+    let seq_dec = s2.ws.media.begin_outgoing(PEER_A, false)
+    let end_rej = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "ended", "remote_rejected", 1000u64, 1500u64)))
+    x0x_tight.view.apply_call_reading(mut s2, .Event(end_rej))
+    assert s2.ws.status_banner == "Call declined by peer"
+
+    for stale_note in ["Call ended", "Audio closed (1006)", "Audio link interrupted"] {
+        x0x_tight.view.apply_audio_ended(mut s2, CALL_A, stale_note)
+        assert s2.ws.status_banner == "Call declined by peer"
+    }
+    x0x_tight.view.apply_call_start_failed(mut s2, seq_dec, "Peer unreachable")
+    assert s2.ws.status_banner == "Call declined by peer"
+
+    // 3. While CALL_A is still Active, apply_audio_ended DOES surface "Audio closed (1006)" for CALL_A (and ignores CALL_B)
+    let s3 = make_live_call_state(PEER_A)
+    s3.ws.media.phase = .Active
+    s3.ws.media.active_call_id = CALL_A
+    s3.ws.media.active_peer_id = PEER_A
+    s3.ws.status_banner = "Call connected"
+    x0x_tight.view.apply_audio_ended(mut s3, CALL_B, "Audio closed (1006)")
+    assert s3.ws.status_banner == "Call connected"
+    x0x_tight.view.apply_audio_ended(mut s3, CALL_A, "Audio closed (1006)")
+    assert s3.ws.status_banner == "Audio closed (1006)"
+
+    // 4. Source guardrail: no dead initial_resync_ok flag, and probe_capabilities does not call calls.wire.list
+    provide { std.sys.SystemFs } {
+        let src = read_tight_source("media.blood")?
+        assert !src.is_empty()
+        assert !src.contains("initial_resync_ok")
+        let start = src.find("pub fn probe_capabilities(") ?? 0u64
+        let end = src.find("pub fn run_audio_bridge(") ?? 0u64
+        assert start > 0u64 && end > start
+        let probe_src = src[start..end].clone()
+        assert probe_src.contains("calls.wire.sound(ep)")
+        assert !probe_src.contains("calls.wire.list")
+    }
+}
+
+// ── 9. Round 2 Verification Review Regression Tests (5 Findings) ────────────
+
+// High #1: Speculative ringing + apply_call_start_failed, ended-branch on speculative ID, malformed ID cleanup
+test "speculative ringing plus apply_call_start_failed clears Outgoing, promotes waiting incoming, and cleans abandoned_unbound_outgoing on malformed ID" {
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+
+    // 1a. Start Voice Call -> pre-return WS ringing speculatively binds CALL_A -> POST /calls fails -> Idle (not stranded on "Calling…")
+    let s1 = make_live_call_state(PEER_A)
+    x0x_tight.view.on(mut s1, .StartCall(PEER_A), mut cmds)
+    let seq1 = s1.ws.media.call_attempt_seq
+    s1.pending_actions = []
+
+    let ring_a = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "ringing", "", 1000u64, 1000u64)))
+    x0x_tight.view.apply_call_reading(mut s1, .Event(ring_a.clone()))
+    assert s1.ws.media.phase == .Outgoing
+    assert s1.ws.media.active_call_id == CALL_A
+    assert s1.ws.media.active_call_id_speculative
+    assert s1.ws.media.active_is_outgoing_attempt
+
+    x0x_tight.view.apply_call_start_failed(mut s1, seq1, "invite not delivered")
+    assert s1.ws.media.phase == .Idle
+    assert s1.ws.media.phase.label() == "Ready"
+    assert s1.ws.media.active_call_id == ""
+    assert s1.ws.media.is_ended(CALL_A)
+    assert has_release_media_seq(s1.pending_actions, s1.ws.media.call_attempt_seq)
+    assert s1.ws.status_banner == "invite not delivered"
+    assert s1.ws.media.status_note == "invite not delivered"
+
+    // 1b. Same with a waiting incoming call CALL_B (and even after speculative Connecting promoted phase to Active) -> promotes CALL_B
+    let s2 = make_live_call_state(PEER_A)
+    x0x_tight.view.on(mut s2, .StartCall(PEER_A), mut cmds)
+    let seq2 = s2.ws.media.call_attempt_seq
+    s2.pending_actions = []
+
+    let conn_a = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "connecting", "", 1000u64, 1200u64)))
+    let inc_b = parse_call_ws_frame(ws_call_frame("call.incoming", call_json(CALL_B, PEER_B, "incoming", "ringing", "", 1300u64, 1300u64)))
+    x0x_tight.view.apply_call_reading(mut s2, .Event(conn_a))
+    x0x_tight.view.apply_call_reading(mut s2, .Event(inc_b))
+    assert s2.ws.media.phase == .Active && s2.ws.media.active_call_id == CALL_A && s2.ws.media.active_call_id_speculative
+    assert s2.ws.media.waiting_incoming.len() == 1u64
+
+    x0x_tight.view.apply_call_start_failed(mut s2, seq2, "invite not delivered")
+    assert s2.ws.media.phase == .Incoming
+    assert s2.ws.media.active_call_id == CALL_B
+    assert s2.ws.media.active_peer_id == PEER_B
+    assert s2.ws.media.waiting_incoming.is_empty()
+    assert s2.ws.media.is_ended(CALL_A)
+    assert has_release_media_seq(s2.pending_actions, s2.ws.media.call_attempt_seq)
+    assert s2.ws.status_banner == "invite not delivered"
+
+    // 1c. apply_call_started ended-branch when speculatively bound to another ID (CALL_B) clears Outgoing and releases media
+    let s3 = make_live_call_state(PEER_A)
+    x0x_tight.view.on(mut s3, .StartCall(PEER_A), mut cmds)
+    let seq3 = s3.ws.media.call_attempt_seq
+    s3.pending_actions = []
+
+    let ring_b_out = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_B, PEER_A, "outgoing", "ringing", "", 2000u64, 2000u64)))
+    x0x_tight.view.apply_call_reading(mut s3, .Event(ring_b_out))
+    assert s3.ws.media.active_call_id == CALL_B && s3.ws.media.active_call_id_speculative
+    s3.ws.media.remember_ended(CALL_A)
+
+    x0x_tight.view.apply_call_started(mut s3, CALL_A, seq3)
+    assert s3.ws.media.phase == .Idle
+    assert s3.ws.media.active_call_id == ""
+    assert s3.ws.media.is_ended(CALL_B)
+    assert has_release_media_seq(s3.pending_actions, s3.ws.media.call_attempt_seq)
+    assert s3.ws.status_banner == "Call ended"
+
+    // 1d. Malformed call_id in apply_call_started STILL removes abandoned_unbound_outgoing entry
+    let m4 = MediaState {}
+    let seq4 = m4.begin_outgoing(PEER_A, false)
+    let _ = m4.local_hangup("")
+    assert m4.abandoned_unbound_outgoing.len() == 1u64
+    let out_bad = m4.apply_call_started("not-valid-hex", seq4)
+    assert !out_bad.accepted && !out_bad.orphan_hangup && !out_bad.release_media
+    assert m4.abandoned_unbound_outgoing.is_empty()
+}
+
+// High #2: Guarded banners (apply_call_accepted, apply_media_op_failed, apply_call_action_error)
+test "guarded banners apply_call_accepted, apply_media_op_failed, and apply_call_action_error preserve remote end reasons and surface live errors" {
+    // 2a. After remote_hangup ("Peer hung up"), late guarded banners MUST NOT overwrite "Peer hung up"
+    let s1 = make_live_call_state(PEER_A)
+    let seq1 = s1.ws.media.begin_accept(CALL_A, false)
+    s1.ws.media.active_peer_id = PEER_A
+    let end_hu = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "incoming", "ended", "remote_hangup", 1000u64, 2000u64)))
+    x0x_tight.view.apply_call_reading(mut s1, .Event(end_hu))
+    assert s1.ws.status_banner == "Peer hung up"
+
+    x0x_tight.view.apply_call_accepted(mut s1, CALL_A, seq1)
+    assert s1.ws.status_banner == "Peer hung up"
+    x0x_tight.view.apply_media_op_failed(mut s1, seq1, "Camera denied")
+    assert s1.ws.status_banner == "Peer hung up"
+    x0x_tight.view.apply_call_action_error(mut s1, CALL_A, "x0xd not found")
+    assert s1.ws.status_banner == "Peer hung up"
+
+    // 2b. After remote_rejected ("Call declined by peer"), late guarded banners MUST NOT overwrite "Call declined by peer"
+    let s2 = make_live_call_state(PEER_A)
+    let seq2 = s2.ws.media.begin_outgoing(PEER_A, false)
+    let end_rej = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "ended", "remote_rejected", 1000u64, 1500u64)))
+    x0x_tight.view.apply_call_reading(mut s2, .Event(end_rej))
+    assert s2.ws.status_banner == "Call declined by peer"
+
+    x0x_tight.view.apply_call_accepted(mut s2, CALL_A, seq2)
+    assert s2.ws.status_banner == "Call declined by peer"
+    x0x_tight.view.apply_media_op_failed(mut s2, seq2, "Screen capture failed")
+    assert s2.ws.status_banner == "Call declined by peer"
+    x0x_tight.view.apply_call_action_error(mut s2, CALL_A, "x0xd not found")
+    assert s2.ws.status_banner == "Call declined by peer"
+
+    // 2c. While Active with matching attempt_seq, apply_call_accepted sets "Call connected" and apply_media_op_failed surfaces media errors
+    let s3 = make_live_call_state(PEER_A)
+    let seq3 = s3.ws.media.begin_accept(CALL_A, false)
+    s3.ws.media.active_peer_id = PEER_A
+    s3.ws.status_banner = "Answering call…"
+
+    // Stale seq / mismatched call_id ignored
+    x0x_tight.view.apply_call_accepted(mut s3, CALL_A, seq3 + 1u64)
+    x0x_tight.view.apply_call_accepted(mut s3, CALL_B, seq3)
+    assert s3.ws.status_banner == "Answering call…"
+
+    // Matching seq + call_id sets "Call connected"
+    x0x_tight.view.apply_call_accepted(mut s3, CALL_A, seq3)
+    assert s3.ws.status_banner == "Call connected"
+
+    // Stale seq in apply_media_op_failed ignored; matching seq surfaces camera/screen error
+    x0x_tight.view.apply_media_op_failed(mut s3, seq3 - 1u64, "Stale camera error")
+    assert s3.ws.status_banner == "Call connected"
+    x0x_tight.view.apply_media_op_failed(mut s3, seq3, "Camera busy")
+    assert s3.ws.status_banner == "Camera busy"
+
+    // 2d. apply_call_action_error does NOT overwrite Active or Incoming banner, and DOES show when Idle without remote end reason
+    x0x_tight.view.apply_call_action_error(mut s3, CALL_A, "Hangup failed")
+    assert s3.ws.status_banner == "Camera busy"
+
+    let s4 = make_live_call_state(PEER_A)
+    s4.ws.media.phase = .Incoming
+    s4.ws.media.active_call_id = CALL_B
+    s4.ws.media.active_peer_id = PEER_B
+    s4.ws.status_banner = "Incoming call"
+    x0x_tight.view.apply_call_action_error(mut s4, CALL_A, "Hangup failed")
+    assert s4.ws.status_banner == "Incoming call"
+
+    let s5 = make_live_call_state(PEER_A)
+    s5.ws.media.phase = .Idle
+    s5.ws.media.status_note = "Call ended"
+    s5.ws.status_banner = "Call ended"
+    x0x_tight.view.apply_call_action_error(mut s5, CALL_A, "x0xd not found")
+    assert s5.ws.status_banner == "x0xd not found"
+
+    // Demo mode ignores all three guarded banner helpers
+    let demo_s = x0x_tight.view.State.starter()
+    let dseq = demo_s.ws.media.begin_accept(CALL_A, false)
+    demo_s.ws.status_banner = "Demo"
+    x0x_tight.view.apply_call_accepted(mut demo_s, CALL_A, dseq)
+    x0x_tight.view.apply_media_op_failed(mut demo_s, dseq, "Camera denied")
+    demo_s.ws.media.phase = .Idle
+    x0x_tight.view.apply_call_action_error(mut demo_s, CALL_A, "x0xd not found")
+    assert demo_s.ws.status_banner == "Demo"
+}
+
+// Medium #3: Runtime-toggled Demo mode hardware guard
+test "runtime-toggled Demo mode suppresses hardware PendingActions on ToggleMute, ToggleCamera, and ToggleScreenShare" {
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+    let s = make_live_call_state(PEER_A)
+    s.ws.data_mode = .Demo
+    s.ws.media.phase = .Active
+    s.ws.media.active_call_id = CALL_A
+    s.ws.media.active_peer_id = PEER_A
+    s.ws.media.call_attempt_seq = 5u64
+    s.pending_actions = []
+
+    x0x_tight.view.on(mut s, .ToggleMute, mut cmds)
+    x0x_tight.view.on(mut s, .ToggleCamera, mut cmds)
+    x0x_tight.view.on(mut s, .ToggleScreenShare, mut cmds)
+
+    assert s.ws.media.muted && s.ws.media.camera_on && s.ws.media.screen_on
+    assert s.pending_actions.is_empty()
+
+    // In Live mode, the same toggles DO enqueue hardware PendingActions bound to call_attempt_seq
+    s.ws.data_mode = .Live
+    x0x_tight.view.on(mut s, .ToggleMute, mut cmds)
+    x0x_tight.view.on(mut s, .ToggleCamera, mut cmds)
+    x0x_tight.view.on(mut s, .ToggleScreenShare, mut cmds)
+    assert s.pending_actions.len() == 3u64
+    let ok0 = match s.pending_actions[0].clone() { .SetMuted { on, attempt_seq } => !on && attempt_seq == 5u64, _ => false }
+    let ok1 = match s.pending_actions[1].clone() { .SetCamera { on, attempt_seq } => !on && attempt_seq == 5u64, _ => false }
+    let ok2 = match s.pending_actions[2].clone() { .SetScreenShare { on, attempt_seq } => !on && attempt_seq == 5u64, _ => false }
+    assert ok0 && ok1 && ok2
+}
+
+// Low #5: macOS Cocoa two-token CLI flags (-Apple*, -NS*)
+test "resolve_data_dir_from skips macOS Cocoa two-token launch flags (-Apple*, -NS*)" {
+    assert x0x_tight.live.resolve_data_dir_from(
+        ["-AppleLanguages", "en", "-NSDocumentRevisionsDebugMode", "YES"],
+        "/env/x0x",
+        "/def/x0x",
+    ) == "/env/x0x"
+    assert x0x_tight.live.resolve_data_dir_from(
+        ["-AppleLanguages", "en", "-NSDocumentRevisionsDebugMode", "YES"],
+        "",
+        "/def/x0x",
+    ) == "/def/x0x"
+    assert x0x_tight.live.resolve_data_dir_from(
+        ["-AppleLanguages", "en", "-NSDocumentRevisionsDebugMode", "YES", "/custom/pos"],
+        "/env/x0x",
+        "/def/x0x",
+    ) == "/env/x0x"
+    assert x0x_tight.live.resolve_data_dir_from(
+        ["-AppleLanguages", "en", "-NSDocumentRevisionsDebugMode", "YES", "/custom/pos"],
+        "",
+        "/def/x0x",
+    ) == "/def/x0x"
+    assert x0x_tight.live.resolve_data_dir_from(
+        ["--picture", "/tmp/out.png"],
+        "/env/x0x",
+        "/def/x0x",
+    ) == "/env/x0x"
+    assert x0x_tight.live.resolve_data_dir_from(
+        ["--picture", "/tmp/out.png"],
+        "",
+        "/def/x0x",
+    ) == "/def/x0x"
+    assert x0x_tight.live.resolve_data_dir_from(
+        ["-NSDocumentRevisionsDebugMode", "YES", "--data-dir", "/custom/flag"],
+        "/env/x0x",
+        "/def/x0x",
+    ) == "/custom/flag"
+    assert x0x_tight.live.resolve_data_dir_from(
+        ["-NSDragAndDrop", "-AppleLanguages", "(en)", "--data-dir=/custom/eq"],
+        "/env/x0x",
+        "/def/x0x",
+    ) == "/custom/eq"
+}
+
+// ── 10. Round 3 Regression Tests ────────────────────────────────────────────
+
+// Round 3a: Abandoned unbound outgoing orphan WS frames while Idle are NOT adopted; genuine incoming rings immediately
+test "abandoned unbound outgoing orphan WS ringing while Idle is ignored, genuine incoming rings immediately, and stale CallStarted hangs up orphan" {
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+
+    // 1. End-to-end through view: StartCall -> HangUp("") -> WS outgoing ringing/connecting while Idle -> CallStarted(orphan, seq 1) -> ended(hangup)
+    let s = make_live_call_state(PEER_A)
+    x0x_tight.view.on(mut s, .StartCall(PEER_A), mut cmds)
+    assert s.ws.media.call_attempt_seq == 1u64
+    assert s.ws.media.phase == .Outgoing
+    assert s.ws.media.active_call_id == ""
+    assert s.ws.media.active_peer_id == PEER_A
+    s.pending_actions = []
+
+    x0x_tight.view.on(mut s, .HangUpCall(""), mut cmds)
+    assert s.ws.media.call_attempt_seq == 2u64
+    assert s.ws.media.phase == .Idle
+    assert s.ws.media.active_call_id == ""
+    assert s.ws.media.abandoned_unbound_outgoing.len() == 1u64
+    let (ab_seq, ab_peer) = s.ws.media.abandoned_unbound_outgoing[0].clone()
+    assert ab_seq == 1u64 && ab_peer == PEER_A
+    assert has_release_media_seq(s.pending_actions, 2u64)
+    s.pending_actions = []
+
+    // Outgoing ringing and connecting frames for orphan CALL_A (PEER_A) while Idle MUST NOT be adopted
+    let ring_orphan = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "ringing", "", 1000u64, 1000u64)))
+    x0x_tight.view.apply_call_reading(mut s, .Event(ring_orphan.clone()))
+    assert s.ws.media.phase == .Idle
+    assert s.ws.media.active_call_id == ""
+    assert s.ws.media.active_peer_id == ""
+    assert s.pending_actions.is_empty()
+
+    let conn_orphan = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "connecting", "", 1000u64, 1100u64)))
+    x0x_tight.view.apply_call_reading(mut s, .Event(conn_orphan))
+    assert s.ws.media.phase == .Idle
+    assert s.ws.media.active_call_id == ""
+    assert s.pending_actions.is_empty()
+
+    // Stale CallStarted(CALL_A, seq 1) stays Idle, queues HangUpOrphanCall(CALL_A) + ReleaseCallMedia, and clears abandoned entry
+    x0x_tight.view.apply_call_started(mut s, CALL_A, 1u64)
+    assert s.ws.media.phase == .Idle
+    assert s.ws.media.active_call_id == ""
+    assert s.ws.media.is_ended(CALL_A)
+    assert s.ws.media.abandoned_unbound_outgoing.is_empty()
+    assert has_orphan_hangup_for(s.pending_actions, CALL_A)
+    assert !has_hangup_for(s.pending_actions, CALL_A)
+    assert has_release_media_seq(s.pending_actions, s.ws.media.call_attempt_seq)
+    s.pending_actions = []
+
+    // Subsequent ended(hangup) frame for the orphan leaves state cleanly Idle with no extra actions
+    let end_orphan = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "ended", "hangup", 1000u64, 1500u64)))
+    x0x_tight.view.apply_call_reading(mut s, .Event(end_orphan.clone()))
+    assert s.ws.media.phase == .Idle
+    assert s.ws.media.active_call_id == ""
+    assert s.pending_actions.is_empty()
+
+    // 2. While Idle with abandoned (1, PEER_A), a genuine incoming call from PEER_A rings immediately (not stuck in waiting_incoming)
+    let s_inc_a = make_live_call_state(PEER_A)
+    x0x_tight.view.on(mut s_inc_a, .StartCall(PEER_A), mut cmds)
+    x0x_tight.view.on(mut s_inc_a, .HangUpCall(""), mut cmds)
+    s_inc_a.pending_actions = []
+
+    x0x_tight.view.apply_call_reading(mut s_inc_a, .Event(ring_orphan.clone()))
+    assert s_inc_a.ws.media.phase == .Idle && s_inc_a.ws.media.active_call_id == ""
+
+    let inc_from_a = parse_call_ws_frame(ws_call_frame("call.incoming", call_json(CALL_B, PEER_A, "incoming", "ringing", "", 2000u64, 2000u64)))
+    x0x_tight.view.apply_call_reading(mut s_inc_a, .Event(inc_from_a))
+    assert s_inc_a.ws.media.phase == .Incoming
+    assert s_inc_a.ws.media.active_call_id == CALL_B
+    assert s_inc_a.ws.media.active_peer_id == PEER_A
+    assert s_inc_a.ws.media.waiting_incoming.is_empty()
+
+    // Stale CallStarted(CALL_A, 1) hangs up orphan CALL_A without disturbing incoming CALL_B
+    x0x_tight.view.apply_call_started(mut s_inc_a, CALL_A, 1u64)
+    assert s_inc_a.ws.media.phase == .Incoming
+    assert s_inc_a.ws.media.active_call_id == CALL_B
+    assert s_inc_a.ws.media.is_ended(CALL_A)
+    assert has_orphan_hangup_for(s_inc_a.pending_actions, CALL_A)
+
+    // 3. While Idle with abandoned (1, PEER_A), a genuine incoming call from PEER_B also rings immediately
+    let s_inc_b = make_live_call_state(PEER_A)
+    x0x_tight.view.on(mut s_inc_b, .StartCall(PEER_A), mut cmds)
+    x0x_tight.view.on(mut s_inc_b, .HangUpCall(""), mut cmds)
+    s_inc_b.pending_actions = []
+
+    let inc_from_b = parse_call_ws_frame(ws_call_frame("call.incoming", call_json(CALL_B, PEER_B, "incoming", "ringing", "", 2100u64, 2100u64)))
+    x0x_tight.view.apply_call_reading(mut s_inc_b, .Event(inc_from_b))
+    assert s_inc_b.ws.media.phase == .Incoming
+    assert s_inc_b.ws.media.active_call_id == CALL_B
+    assert s_inc_b.ws.media.active_peer_id == PEER_B
+    assert s_inc_b.ws.media.waiting_incoming.is_empty()
+
+    // 4. Exact pure MediaState sequence: Start -> Hang Up("") -> ringing for orphan while Idle -> CallStarted(orphan, seq 1) -> ended(hangup)
+    let m = MediaState {}
+    let seq1 = m.begin_outgoing(PEER_A, false)
+    assert seq1 == 1u64 && m.phase == .Outgoing && m.active_call_id == ""
+    let seq2 = m.local_hangup("")
+    assert seq2 == 2u64 && m.phase == .Idle && m.abandoned_unbound_outgoing.len() == 1u64
+
+    let tr_ring = m.apply_call_ws_frame(ring_orphan)
+    assert !tr_ring.release_media && m.phase == .Idle && m.active_call_id == ""
+
+    let out = m.apply_call_started(CALL_A, seq1)
+    assert !out.accepted
+    assert out.orphan_hangup
+    assert out.release_media
+    assert out.release_seq == seq2
+    assert m.phase == .Idle && m.active_call_id == "" && m.is_ended(CALL_A) && m.abandoned_unbound_outgoing.is_empty()
+
+    let tr_end = m.apply_call_ws_frame(end_orphan)
+    assert !tr_end.release_media && m.phase == .Idle && m.active_call_id == ""
+}
+
+// Round 3b: Abandoned unbound outgoing orphan in CallResync is skipped while genuine incoming call is adopted
+test "abandoned unbound outgoing orphan in CallResync is not adopted while genuine incoming call is adopted immediately" {
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+
+    // 1. StartCall (seq 1, PEER_A) -> HangUp("") (seq 2, Idle) -> Resync with orphan outgoing ringing & active CALL_A -> stays Idle
+    let s1 = make_live_call_state(PEER_A)
+    x0x_tight.view.on(mut s1, .StartCall(PEER_A), mut cmds)
+    assert s1.ws.media.call_attempt_seq == 1u64
+    x0x_tight.view.on(mut s1, .HangUpCall(""), mut cmds)
+    assert s1.ws.media.call_attempt_seq == 2u64 && s1.ws.media.phase == .Idle
+    s1.pending_actions = []
+
+    x0x_tight.view.apply_call_reading(mut s1, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Ringing, created_at_ms: 1000u64, updated_at_ms: 1000u64 }
+    ]))
+    assert s1.ws.media.phase == .Idle
+    assert s1.ws.media.active_call_id == ""
+    assert s1.ws.media.active_peer_id == ""
+    assert s1.pending_actions.is_empty()
+
+    x0x_tight.view.apply_call_reading(mut s1, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Active, created_at_ms: 1000u64, updated_at_ms: 1200u64 }
+    ]))
+    assert s1.ws.media.phase == .Idle
+    assert s1.ws.media.active_call_id == ""
+    assert s1.ws.media.active_peer_id == ""
+    assert s1.pending_actions.is_empty()
+
+    x0x_tight.view.apply_call_started(mut s1, CALL_A, 1u64)
+    assert s1.ws.media.phase == .Idle
+    assert s1.ws.media.active_call_id == ""
+    assert s1.ws.media.is_ended(CALL_A)
+    assert has_orphan_hangup_for(s1.pending_actions, CALL_A)
+    assert has_release_media_seq(s1.pending_actions, s1.ws.media.call_attempt_seq)
+
+    // 2. Resync containing BOTH orphan outgoing CALL_A (ringing) AND genuine incoming ringing CALL_B (PEER_B) -> skips CALL_A, adopts CALL_B
+    let s2 = make_live_call_state(PEER_A)
+    x0x_tight.view.on(mut s2, .StartCall(PEER_A), mut cmds)
+    x0x_tight.view.on(mut s2, .HangUpCall(""), mut cmds)
+    s2.pending_actions = []
+
+    x0x_tight.view.apply_call_reading(mut s2, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Ringing, created_at_ms: 1000u64, updated_at_ms: 1000u64 }
+        CallSnapshot { call_id: CALL_B, peer_id: PEER_B, incoming: true, stage: .Ringing, created_at_ms: 1500u64, updated_at_ms: 1500u64 }
+    ]))
+    assert s2.ws.media.phase == .Incoming
+    assert s2.ws.media.active_call_id == CALL_B
+    assert s2.ws.media.active_peer_id == PEER_B
+    assert s2.ws.media.waiting_incoming.is_empty()
+
+    x0x_tight.view.apply_call_started(mut s2, CALL_A, 1u64)
+    assert s2.ws.media.phase == .Incoming
+    assert s2.ws.media.active_call_id == CALL_B
+    assert s2.ws.media.active_peer_id == PEER_B
+    assert s2.ws.media.is_ended(CALL_A)
+    assert has_orphan_hangup_for(s2.pending_actions, CALL_A)
+
+    // 3. Same even when orphan outgoing CALL_A is reported Active alongside genuine incoming CALL_B
+    let s3 = make_live_call_state(PEER_A)
+    x0x_tight.view.on(mut s3, .StartCall(PEER_A), mut cmds)
+    x0x_tight.view.on(mut s3, .HangUpCall(""), mut cmds)
+    s3.pending_actions = []
+
+    x0x_tight.view.apply_call_reading(mut s3, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Active, created_at_ms: 1000u64, updated_at_ms: 1300u64 }
+        CallSnapshot { call_id: CALL_B, peer_id: PEER_B, incoming: true, stage: .Ringing, created_at_ms: 1500u64, updated_at_ms: 1500u64 }
+    ]))
+    assert s3.ws.media.phase == .Incoming
+    assert s3.ws.media.active_call_id == CALL_B
+    assert s3.ws.media.active_peer_id == PEER_B
+    assert s3.ws.media.waiting_incoming.is_empty()
+
+    x0x_tight.view.apply_call_started(mut s3, CALL_A, 1u64)
+    assert s3.ws.media.phase == .Incoming
+    assert s3.ws.media.active_call_id == CALL_B
+    assert s3.ws.media.is_ended(CALL_A)
+    assert has_orphan_hangup_for(s3.pending_actions, CALL_A)
+
+    // 4. Same-peer genuine incoming CALL_B (PEER_A) alongside abandoned outgoing CALL_A (PEER_A) in Resync Idle -> skips CALL_A, adopts CALL_B
+    let s4 = make_live_call_state(PEER_A)
+    x0x_tight.view.on(mut s4, .StartCall(PEER_A), mut cmds)
+    x0x_tight.view.on(mut s4, .HangUpCall(""), mut cmds)
+    s4.pending_actions = []
+
+    x0x_tight.view.apply_call_reading(mut s4, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Active, created_at_ms: 1000u64, updated_at_ms: 1400u64 }
+        CallSnapshot { call_id: CALL_B, peer_id: PEER_A, incoming: true, stage: .Ringing, created_at_ms: 1600u64, updated_at_ms: 1600u64 }
+    ]))
+    assert s4.ws.media.phase == .Incoming
+    assert s4.ws.media.active_call_id == CALL_B
+    assert s4.ws.media.active_peer_id == PEER_A
+    assert s4.ws.media.waiting_incoming.is_empty()
+
+    x0x_tight.view.apply_call_started(mut s4, CALL_A, 1u64)
+    assert s4.ws.media.phase == .Incoming
+    assert s4.ws.media.active_call_id == CALL_B
+    assert s4.ws.media.active_peer_id == PEER_A
+    assert s4.ws.media.is_ended(CALL_A)
+    assert has_orphan_hangup_for(s4.pending_actions, CALL_A)
+}
+
+// Round 3c: Stale-attempt non-outgoing-attempt fallback path in apply_call_started
+@timeout(ms: 60000)
+test "stale CallStarted on non-outgoing-attempt adopted call resets state, advances seq, releases seq-2 media, and promotes waiting incoming" {
+    // 1a. Direct MediaState (phase = .Outgoing, active_is_outgoing_attempt = false, seq = 2) + stale apply_call_started(CALL_A, 1)
+    let m_out = MediaState {
+        phase: .Outgoing
+        active_call_id: CALL_A
+        active_peer_id: PEER_A
+        active_is_outgoing_attempt: false
+        call_attempt_seq: 2u64
+    }
+    let out_out = m_out.apply_call_started(CALL_A, 1u64)
+    assert !out_out.accepted
+    assert out_out.orphan_hangup
+    assert out_out.release_media
+    assert out_out.release_seq == 3u64
+    assert m_out.phase == .Idle
+    assert m_out.active_call_id == ""
+    assert m_out.active_peer_id == ""
+    assert m_out.call_attempt_seq == 3u64
+    assert m_out.is_ended(CALL_A)
+
+    // 1b. Direct MediaState (phase = .Active, active_is_outgoing_attempt = false, seq = 2) + stale apply_call_started(CALL_A, 1)
+    let m_act = MediaState {
+        phase: .Active
+        active_call_id: CALL_A
+        active_peer_id: PEER_A
+        active_is_outgoing_attempt: false
+        call_attempt_seq: 2u64
+    }
+    let out_act = m_act.apply_call_started(CALL_A, 1u64)
+    assert !out_act.accepted
+    assert out_act.orphan_hangup
+    assert out_act.release_media
+    assert out_act.release_seq == 3u64
+    assert m_act.phase == .Idle
+    assert m_act.active_call_id == ""
+    assert m_act.active_peer_id == ""
+    assert m_act.call_attempt_seq == 3u64
+    assert m_act.is_ended(CALL_A)
+
+    // 1c. Through view.apply_call_started (both Outgoing and Active)
+    let s_out = make_live_call_state(PEER_A)
+    s_out.ws.media.phase = .Outgoing
+    s_out.ws.media.active_call_id = CALL_A
+    s_out.ws.media.active_peer_id = PEER_A
+    s_out.ws.media.active_is_outgoing_attempt = false
+    s_out.ws.media.call_attempt_seq = 2u64
+    x0x_tight.view.apply_call_started(mut s_out, CALL_A, 1u64)
+    assert s_out.ws.media.phase == .Idle
+    assert s_out.ws.media.active_call_id == ""
+    assert s_out.ws.media.active_peer_id == ""
+    assert s_out.ws.media.call_attempt_seq == 3u64
+    assert s_out.ws.media.is_ended(CALL_A)
+    assert has_orphan_hangup_for(s_out.pending_actions, CALL_A)
+    assert has_release_media_seq(s_out.pending_actions, 3u64)
+
+    let s_act = make_live_call_state(PEER_A)
+    s_act.ws.media.phase = .Active
+    s_act.ws.media.active_call_id = CALL_A
+    s_act.ws.media.active_peer_id = PEER_A
+    s_act.ws.media.active_is_outgoing_attempt = false
+    s_act.ws.media.call_attempt_seq = 2u64
+    x0x_tight.view.apply_call_started(mut s_act, CALL_A, 1u64)
+    assert s_act.ws.media.phase == .Idle
+    assert s_act.ws.media.active_call_id == ""
+    assert s_act.ws.media.active_peer_id == ""
+    assert s_act.ws.media.call_attempt_seq == 3u64
+    assert s_act.ws.media.is_ended(CALL_A)
+    assert has_orphan_hangup_for(s_act.pending_actions, CALL_A)
+    assert has_release_media_seq(s_act.pending_actions, 3u64)
+
+    // 1d. Verify release_seq == 3u64 >= 2u64 releases media opened at seq 2 via apply_media_op
+    provide { voice_box.Native, picture_box.Native } {
+        defer close_all_media()
+        let st = MediaWorkerState {}
+        let latest_seq = std.sync.Shared.new_mutex<u64>(2u64)
+        defer std.sync.Shared.release_mutex(move latest_seq)
+        let muted_flag = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move muted_flag)
+        let stop_flag = std.sync.Shared.new_mutex<bool>(true)
+        defer std.sync.Shared.release_mutex(move stop_flag)
+        let audio_gen = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move audio_gen)
+        let audio_cmd = std.sync.Channel.new<AudioCmd>(4)
+        defer std.sync.Channel.release(move audio_cmd)
+
+        let _ = apply_media_op(mut st, .Open { call_id: CALL_A, with_video: false, attempt_seq: 2u64 }, latest_seq, muted_flag, stop_flag, audio_gen, audio_cmd)
+        assert st.opened_seq == 2u64
+        assert stop_flag.with_mutex({ f => f }) == false
+        assert audio_cmd.try_recv() == .Ok(.Start { call_id: CALL_A, gen: 1u64 })
+
+        latest_seq.with_mutex({ mut g => g = out_act.release_seq })
+        let _ = apply_media_op(mut st, .Release { up_to_seq: out_act.release_seq }, latest_seq, muted_flag, stop_flag, audio_gen, audio_cmd)
+        assert st.opened_seq == 0u64
+        assert stop_flag.with_mutex({ f => f }) == true
+        assert audio_cmd.try_recv() == .Ok(.Stop)
+    }
+
+    // 2. Sub-case with waiting incoming CALL_B (PEER_B) -> promotes CALL_B to Incoming with release_seq == 3
+    let m_wait = MediaState {
+        phase: .Active
+        active_call_id: CALL_A
+        active_peer_id: PEER_A
+        active_is_outgoing_attempt: false
+        call_attempt_seq: 2u64
+        waiting_incoming: [
+            CallSnapshot { call_id: CALL_B, peer_id: PEER_B, incoming: true, stage: .Ringing, created_at_ms: 2000u64, updated_at_ms: 2000u64 }
+        ]
+    }
+    let out_wait = m_wait.apply_call_started(CALL_A, 1u64)
+    assert !out_wait.accepted
+    assert out_wait.orphan_hangup
+    assert out_wait.release_media
+    assert out_wait.release_seq == 3u64
+    assert m_wait.phase == .Incoming
+    assert m_wait.active_call_id == CALL_B
+    assert m_wait.active_peer_id == PEER_B
+    assert m_wait.waiting_incoming.is_empty()
+    assert m_wait.call_attempt_seq == 3u64
+    assert m_wait.is_ended(CALL_A)
+
+    let s_wait = make_live_call_state(PEER_A)
+    s_wait.ws.media.phase = .Active
+    s_wait.ws.media.active_call_id = CALL_A
+    s_wait.ws.media.active_peer_id = PEER_A
+    s_wait.ws.media.active_is_outgoing_attempt = false
+    s_wait.ws.media.call_attempt_seq = 2u64
+    s_wait.ws.media.waiting_incoming = [
+        CallSnapshot { call_id: CALL_B, peer_id: PEER_B, incoming: true, stage: .Ringing, created_at_ms: 2000u64, updated_at_ms: 2000u64 }
+    ]
+    x0x_tight.view.apply_call_started(mut s_wait, CALL_A, 1u64)
+    assert s_wait.ws.media.phase == .Incoming
+    assert s_wait.ws.media.active_call_id == CALL_B
+    assert s_wait.ws.media.active_peer_id == PEER_B
+    assert s_wait.ws.media.waiting_incoming.is_empty()
+    assert has_orphan_hangup_for(s_wait.pending_actions, CALL_A)
+    assert has_release_media_seq(s_wait.pending_actions, 3u64)
+
+    // 3. Sub-case where CALL_A is ALREADY in ended_call_ids and active_call_id == CALL_A, active_is_outgoing_attempt == false, attempt_seq != call_attempt_seq
+    let m_end_idle = MediaState {
+        phase: .Active
+        active_call_id: CALL_A
+        active_peer_id: PEER_A
+        active_is_outgoing_attempt: false
+        call_attempt_seq: 2u64
+    }
+    m_end_idle.remember_ended(CALL_A)
+    assert m_end_idle.is_ended(CALL_A)
+    let out_end_idle = m_end_idle.apply_call_started(CALL_A, 1u64)
+    assert !out_end_idle.accepted
+    assert !out_end_idle.orphan_hangup
+    assert out_end_idle.release_media
+    assert m_end_idle.call_attempt_seq == 3u64
+    assert out_end_idle.release_seq == 3u64
+    assert m_end_idle.phase == .Idle
+    assert m_end_idle.active_call_id == ""
+    assert m_end_idle.active_peer_id == ""
+
+    let m_end_wait = MediaState {
+        phase: .Outgoing
+        active_call_id: CALL_A
+        active_peer_id: PEER_A
+        active_is_outgoing_attempt: false
+        call_attempt_seq: 2u64
+        waiting_incoming: [
+            CallSnapshot { call_id: CALL_B, peer_id: PEER_B, incoming: true, stage: .Ringing, created_at_ms: 2100u64, updated_at_ms: 2100u64 }
+        ]
+    }
+    m_end_wait.remember_ended(CALL_A)
+    let out_end_wait = m_end_wait.apply_call_started(CALL_A, 1u64)
+    assert !out_end_wait.accepted
+    assert !out_end_wait.orphan_hangup
+    assert out_end_wait.release_media
+    assert m_end_wait.call_attempt_seq == 3u64
+    assert out_end_wait.release_seq == 3u64
+    assert m_end_wait.phase == .Incoming
+    assert m_end_wait.active_call_id == CALL_B
+    assert m_end_wait.active_peer_id == PEER_B
+    assert m_end_wait.waiting_incoming.is_empty()
+
+    let s_end = make_live_call_state(PEER_A)
+    s_end.ws.media.phase = .Active
+    s_end.ws.media.active_call_id = CALL_A
+    s_end.ws.media.active_peer_id = PEER_A
+    s_end.ws.media.active_is_outgoing_attempt = false
+    s_end.ws.media.call_attempt_seq = 2u64
+    s_end.ws.media.remember_ended(CALL_A)
+    x0x_tight.view.apply_call_started(mut s_end, CALL_A, 1u64)
+    assert s_end.ws.media.phase == .Idle
+    assert s_end.ws.media.active_call_id == ""
+    assert s_end.ws.media.call_attempt_seq == 3u64
+    assert has_release_media_seq(s_end.pending_actions, 3u64)
+    assert !has_orphan_hangup_for(s_end.pending_actions, CALL_A)
+
+    // 3b. Contrast sub-case for is_ended(CALL_A): active_is_outgoing_attempt == true -> unbinds & reverts Active -> Outgoing without releasing media
+    let m_end_spec = MediaState {
+        phase: .Active
+        active_call_id: CALL_A
+        active_peer_id: PEER_A
+        active_call_id_speculative: true
+        active_is_outgoing_attempt: true
+        call_attempt_seq: 3u64
+    }
+    m_end_spec.remember_ended(CALL_A)
+    let out_end_spec = m_end_spec.apply_call_started(CALL_A, 1u64)
+    assert !out_end_spec.accepted
+    assert !out_end_spec.orphan_hangup
+    assert !out_end_spec.release_media
+    assert out_end_spec.release_seq == 0u64
+    assert m_end_spec.phase == .Outgoing
+    assert m_end_spec.active_call_id == ""
+    assert m_end_spec.active_peer_id == PEER_A
+    assert m_end_spec.active_is_outgoing_attempt
+    assert !m_end_spec.active_call_id_speculative
+    assert m_end_spec.call_attempt_seq == 3u64
+
+    let s_end_spec = make_live_call_state(PEER_A)
+    s_end_spec.ws.media.phase = .Active
+    s_end_spec.ws.media.active_call_id = CALL_A
+    s_end_spec.ws.media.active_peer_id = PEER_A
+    s_end_spec.ws.media.active_call_id_speculative = true
+    s_end_spec.ws.media.active_is_outgoing_attempt = true
+    s_end_spec.ws.media.call_attempt_seq = 3u64
+    s_end_spec.ws.media.remember_ended(CALL_A)
+    x0x_tight.view.apply_call_started(mut s_end_spec, CALL_A, 1u64)
+    assert s_end_spec.ws.media.phase == .Outgoing
+    assert s_end_spec.ws.media.active_call_id == ""
+    assert s_end_spec.ws.media.active_is_outgoing_attempt
+    assert !has_release_media(s_end_spec.pending_actions)
+    assert !has_orphan_hangup_for(s_end_spec.pending_actions, CALL_A)
+
+    // 4. Contrast sub-case: active_is_outgoing_attempt == true (newer attempt at seq 3 speculatively bound to CALL_A)
+    let m_spec = MediaState {
+        phase: .Active
+        active_call_id: CALL_A
+        active_peer_id: PEER_A
+        active_call_id_speculative: true
+        active_is_outgoing_attempt: true
+        call_attempt_seq: 3u64
+    }
+    let out_spec = m_spec.apply_call_started(CALL_A, 1u64)
+    assert !out_spec.accepted
+    assert out_spec.orphan_hangup
+    assert !out_spec.release_media
+    assert out_spec.release_seq == 0u64
+    assert m_spec.phase == .Outgoing
+    assert m_spec.active_call_id == ""
+    assert m_spec.active_peer_id == PEER_A
+    assert m_spec.active_is_outgoing_attempt
+    assert !m_spec.active_call_id_speculative
+    assert m_spec.call_attempt_seq == 3u64
+    assert m_spec.is_ended(CALL_A)
+
+    let s_spec = make_live_call_state(PEER_A)
+    s_spec.ws.media.phase = .Active
+    s_spec.ws.media.active_call_id = CALL_A
+    s_spec.ws.media.active_peer_id = PEER_A
+    s_spec.ws.media.active_call_id_speculative = true
+    s_spec.ws.media.active_is_outgoing_attempt = true
+    s_spec.ws.media.call_attempt_seq = 3u64
+    x0x_tight.view.apply_call_started(mut s_spec, CALL_A, 1u64)
+    assert s_spec.ws.media.phase == .Outgoing
+    assert s_spec.ws.media.active_call_id == ""
+    assert s_spec.ws.media.active_is_outgoing_attempt
+    assert has_orphan_hangup_for(s_spec.pending_actions, CALL_A)
+    assert !has_release_media(s_spec.pending_actions)
+}
+
+// Round 3d: Bound active call ended/refused frames
+test "bound active call ignores inbound ended/refused frames and resync entries while honoring matching outgoing refused and remote_hangup" {
+    // Setup bound active CALL_A (PEER_A) with waiting incoming CALL_B (PEER_B)
+    let s = make_live_call_state(PEER_A)
+    s.ws.media.phase = .Active
+    s.ws.media.active_call_id = CALL_A
+    s.ws.media.active_peer_id = PEER_A
+    s.ws.media.call_attempt_seq = 2u64
+    s.ws.media.waiting_incoming = [
+        CallSnapshot { call_id: CALL_B, peer_id: PEER_B, incoming: true, stage: .Ringing, created_at_ms: 2000u64, updated_at_ms: 2000u64 }
+    ]
+
+    // 1. Inbound call.state ended/refused reusing call_id = CALL_A (from PEER_B and from PEER_A) MUST be ignored
+    let in_ref_a_b = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_B, "incoming", "ended", "refused", 3000u64, 3001u64)))
+    x0x_tight.view.apply_call_reading(mut s, .Event(in_ref_a_b))
+    assert s.ws.media.phase == .Active
+    assert s.ws.media.active_call_id == CALL_A
+    assert s.ws.media.active_peer_id == PEER_A
+    assert !s.ws.media.is_ended(CALL_A)
+    assert !has_release_media(s.pending_actions)
+    assert s.pending_actions.is_empty()
+    assert s.ws.media.waiting_incoming.len() == 1u64 && s.ws.media.waiting_incoming[0].call_id == CALL_B
+
+    let in_ref_a_a = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "incoming", "ended", "refused", 3002u64, 3003u64)))
+    x0x_tight.view.apply_call_reading(mut s, .Event(in_ref_a_a))
+    assert s.ws.media.phase == .Active
+    assert s.ws.media.active_call_id == CALL_A
+    assert !s.ws.media.is_ended(CALL_A)
+    assert s.pending_actions.is_empty()
+    assert s.ws.media.waiting_incoming.len() == 1u64 && s.ws.media.waiting_incoming[0].call_id == CALL_B
+
+    // 2. Inbound call.state ended/refused reusing waiting call's call_id = CALL_B MUST NOT remove CALL_B from waiting_incoming
+    let in_ref_b_b = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_B, PEER_B, "incoming", "ended", "refused", 3004u64, 3005u64)))
+    let in_ref_b_a = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_B, PEER_A, "incoming", "ended", "refused", 3006u64, 3007u64)))
+    x0x_tight.view.apply_call_reading(mut s, .Event(in_ref_b_b))
+    x0x_tight.view.apply_call_reading(mut s, .Event(in_ref_b_a))
+    assert s.ws.media.phase == .Active
+    assert s.ws.media.active_call_id == CALL_A
+    assert !s.ws.media.is_ended(CALL_B)
+    assert s.ws.media.waiting_incoming.len() == 1u64 && s.ws.media.waiting_incoming[0].call_id == CALL_B
+    assert s.pending_actions.is_empty()
+
+    // 3. apply_calls_resync containing BOTH live CALL_A (Active) and inbound ended/refused with call_id = CALL_A (either order, either peer) keeps CALL_A active
+    x0x_tight.view.apply_call_reading(mut s, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Active, created_at_ms: 1000u64, updated_at_ms: 3100u64 }
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_B, incoming: true, stage: .Ended(.Refused), created_at_ms: 3101u64, updated_at_ms: 3102u64 }
+        CallSnapshot { call_id: CALL_B, peer_id: PEER_B, incoming: true, stage: .Ringing, created_at_ms: 2000u64, updated_at_ms: 2000u64 }
+        CallSnapshot { call_id: CALL_B, peer_id: PEER_A, incoming: true, stage: .Ended(.Refused), created_at_ms: 3103u64, updated_at_ms: 3104u64 }
+    ]))
+    assert s.ws.media.phase == .Active
+    assert s.ws.media.active_call_id == CALL_A
+    assert !s.ws.media.is_ended(CALL_A)
+    assert !s.ws.media.is_ended(CALL_B)
+    assert s.ws.media.waiting_incoming.len() == 1u64 && s.ws.media.waiting_incoming[0].call_id == CALL_B
+    assert s.pending_actions.is_empty()
+
+    x0x_tight.view.apply_call_reading(mut s, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: true, stage: .Ended(.Refused), created_at_ms: 3105u64, updated_at_ms: 3106u64 }
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Active, created_at_ms: 1000u64, updated_at_ms: 3110u64 }
+        CallSnapshot { call_id: CALL_B, peer_id: PEER_B, incoming: true, stage: .Ringing, created_at_ms: 2000u64, updated_at_ms: 2000u64 }
+    ]))
+    assert s.ws.media.phase == .Active
+    assert s.ws.media.active_call_id == CALL_A
+    assert !s.ws.media.is_ended(CALL_A)
+    assert s.ws.media.waiting_incoming.len() == 1u64 && s.ws.media.waiting_incoming[0].call_id == CALL_B
+    assert s.pending_actions.is_empty()
+
+    // 4. Outgoing ended/refused with different call_id (CALL_C) or different peer_id (PEER_B) MUST NOT end bound CALL_A (PEER_A) or poison CALL_C (WS & Resync)
+    let out_ref_other_id = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_C, PEER_A, "outgoing", "ended", "refused", 3200u64, 3201u64)))
+    let out_ref_other_peer = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_B, "outgoing", "ended", "refused", 3202u64, 3203u64)))
+    x0x_tight.view.apply_call_reading(mut s, .Event(out_ref_other_id))
+    x0x_tight.view.apply_call_reading(mut s, .Event(out_ref_other_peer))
+    assert s.ws.media.phase == .Active
+    assert s.ws.media.active_call_id == CALL_A
+    assert s.ws.media.active_peer_id == PEER_A
+    assert !s.ws.media.is_ended(CALL_A)
+    assert !s.ws.media.is_ended(CALL_C)
+    assert s.ws.media.waiting_incoming.len() == 1u64 && s.ws.media.waiting_incoming[0].call_id == CALL_B
+    assert s.pending_actions.is_empty()
+
+    x0x_tight.view.apply_call_reading(mut s, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_B, incoming: false, stage: .Ended(.Refused), created_at_ms: 3204u64, updated_at_ms: 3205u64 }
+        CallSnapshot { call_id: CALL_C, peer_id: PEER_A, incoming: false, stage: .Ended(.Refused), created_at_ms: 3206u64, updated_at_ms: 3207u64 }
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Active, created_at_ms: 1000u64, updated_at_ms: 3210u64 }
+        CallSnapshot { call_id: CALL_B, peer_id: PEER_B, incoming: true, stage: .Ringing, created_at_ms: 2000u64, updated_at_ms: 2000u64 }
+    ]))
+    assert s.ws.media.phase == .Active
+    assert s.ws.media.active_call_id == CALL_A
+    assert s.ws.media.active_peer_id == PEER_A
+    assert !s.ws.media.is_ended(CALL_A)
+    assert !s.ws.media.is_ended(CALL_C)
+    assert s.ws.media.waiting_incoming.len() == 1u64 && s.ws.media.waiting_incoming[0].call_id == CALL_B
+    assert s.pending_actions.is_empty()
+
+    // 4b. Bound Incoming (CALL_A, PEER_A) ignores non-incoming ended/refused (CALL_A, PEER_A, incoming: false) on BOTH WS and Resync
+    let s_inc = make_live_call_state(PEER_A)
+    s_inc.ws.media.phase = .Incoming
+    s_inc.ws.media.active_call_id = CALL_A
+    s_inc.ws.media.active_peer_id = PEER_A
+    s_inc.ws.media.call_attempt_seq = 2u64
+    let out_ref_a_ws = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "ended", "refused", 3220u64, 3221u64)))
+    x0x_tight.view.apply_call_reading(mut s_inc, .Event(out_ref_a_ws))
+    assert s_inc.ws.media.phase == .Incoming
+    assert s_inc.ws.media.active_call_id == CALL_A
+    assert s_inc.ws.media.active_peer_id == PEER_A
+    assert !s_inc.ws.media.is_ended(CALL_A)
+    assert s_inc.pending_actions.is_empty()
+
+    x0x_tight.view.apply_call_reading(mut s_inc, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Ended(.Refused), created_at_ms: 3222u64, updated_at_ms: 3223u64 }
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: true, stage: .Ringing, created_at_ms: 1000u64, updated_at_ms: 3225u64 }
+    ]))
+    assert s_inc.ws.media.phase == .Incoming
+    assert s_inc.ws.media.active_call_id == CALL_A
+    assert !s_inc.ws.media.is_ended(CALL_A)
+    assert s_inc.pending_actions.is_empty()
+
+    x0x_tight.view.apply_call_reading(mut s_inc, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: true, stage: .Ringing, created_at_ms: 1000u64, updated_at_ms: 3226u64 }
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Ended(.Refused), created_at_ms: 3227u64, updated_at_ms: 3228u64 }
+    ]))
+    assert s_inc.ws.media.phase == .Incoming
+    assert s_inc.ws.media.active_call_id == CALL_A
+    assert !s_inc.ws.media.is_ended(CALL_A)
+    assert s_inc.pending_actions.is_empty()
+
+    // 4c. Cross-peer call_id collision (Verification Finding 2): non-refused Ended(.NotVerified) & live Active for CALL_A from PEER_B, and RemoteHangup for waiting CALL_B from PEER_A
+    let ts_before = s.ws.media.active_updated_at_ms
+    let cross_end_in = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_B, "incoming", "ended", "not_verified", 4000u64, 4001u64)))
+    let cross_end_out = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_B, "outgoing", "ended", "not_verified", 4002u64, 4003u64)))
+    let cross_live = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_B, "incoming", "active", "", 4004u64, 9999u64)))
+    let cross_wait_hu = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_B, PEER_A, "incoming", "ended", "remote_hangup", 4005u64, 4006u64)))
+    x0x_tight.view.apply_call_reading(mut s, .Event(cross_end_in))
+    x0x_tight.view.apply_call_reading(mut s, .Event(cross_end_out))
+    x0x_tight.view.apply_call_reading(mut s, .Event(cross_live))
+    x0x_tight.view.apply_call_reading(mut s, .Event(cross_wait_hu))
+    assert s.ws.media.phase == .Active
+    assert s.ws.media.active_call_id == CALL_A
+    assert s.ws.media.active_peer_id == PEER_A
+    assert s.ws.media.active_updated_at_ms == ts_before
+    assert !s.ws.media.is_ended(CALL_A)
+    assert !s.ws.media.is_ended(CALL_B)
+    assert s.ws.media.waiting_incoming.len() == 1u64 && s.ws.media.waiting_incoming[0].call_id == CALL_B && s.ws.media.waiting_incoming[0].peer_id == PEER_B
+    assert s.pending_actions.is_empty()
+
+    // Same cross-peer collisions in Resync (both orderings: malicious entry first and live entry first)
+    x0x_tight.view.apply_call_reading(mut s, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_B, incoming: true, stage: .Ended(.NotVerified), created_at_ms: 4010u64, updated_at_ms: 9000u64 }
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_B, incoming: true, stage: .Active, created_at_ms: 4011u64, updated_at_ms: 9999u64 }
+        CallSnapshot { call_id: CALL_B, peer_id: PEER_A, incoming: true, stage: .Ended(.RemoteHangup), created_at_ms: 4012u64, updated_at_ms: 4013u64 }
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Active, created_at_ms: 1000u64, updated_at_ms: 3250u64 }
+        CallSnapshot { call_id: CALL_B, peer_id: PEER_B, incoming: true, stage: .Ringing, created_at_ms: 2000u64, updated_at_ms: 2000u64 }
+    ]))
+    assert s.ws.media.phase == .Active
+    assert s.ws.media.active_call_id == CALL_A
+    assert s.ws.media.active_peer_id == PEER_A
+    assert s.ws.media.active_updated_at_ms == 3250u64
+    assert !s.ws.media.is_ended(CALL_A)
+    assert !s.ws.media.is_ended(CALL_B)
+    assert s.ws.media.waiting_incoming.len() == 1u64 && s.ws.media.waiting_incoming[0].call_id == CALL_B && s.ws.media.waiting_incoming[0].peer_id == PEER_B
+    assert s.pending_actions.is_empty()
+
+    x0x_tight.view.apply_call_reading(mut s, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Active, created_at_ms: 1000u64, updated_at_ms: 3260u64 }
+        CallSnapshot { call_id: CALL_B, peer_id: PEER_B, incoming: true, stage: .Ringing, created_at_ms: 2000u64, updated_at_ms: 2000u64 }
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_B, incoming: true, stage: .Ended(.NotVerified), created_at_ms: 4020u64, updated_at_ms: 9100u64 }
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_B, incoming: true, stage: .Active, created_at_ms: 4021u64, updated_at_ms: 9999u64 }
+        CallSnapshot { call_id: CALL_B, peer_id: PEER_A, incoming: true, stage: .Ended(.RemoteHangup), created_at_ms: 4022u64, updated_at_ms: 4023u64 }
+    ]))
+    assert s.ws.media.phase == .Active
+    assert s.ws.media.active_call_id == CALL_A
+    assert s.ws.media.active_peer_id == PEER_A
+    assert s.ws.media.active_updated_at_ms == 3260u64
+    assert !s.ws.media.is_ended(CALL_A)
+    assert !s.ws.media.is_ended(CALL_B)
+    assert s.ws.media.waiting_incoming.len() == 1u64 && s.ws.media.waiting_incoming[0].call_id == CALL_B && s.ws.media.waiting_incoming[0].peer_id == PEER_B
+    assert s.pending_actions.is_empty()
+
+    // 5a. Matching non-incoming ended/refused (call_id = CALL_A, peer_id = PEER_A, incoming = false) while Outgoing ends CALL_A cleanly (WS & Resync)
+    let m_out_ref = MediaState {
+        phase: .Outgoing
+        active_call_id: CALL_A
+        active_peer_id: PEER_A
+        call_attempt_seq: 2u64
+    }
+    let out_ref_match = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "ended", "refused", 1000u64, 3300u64)))
+    let tr_out_ref = m_out_ref.apply_call_ws_frame(out_ref_match.clone())
+    assert tr_out_ref.release_media
+    assert tr_out_ref.release_seq == m_out_ref.call_attempt_seq
+    assert m_out_ref.phase == .Idle
+    assert m_out_ref.active_call_id == ""
+    assert m_out_ref.is_ended(CALL_A)
+    assert m_out_ref.status_note == CallEndReason.Refused.note()
+
+    let s_res_out_ref = make_live_call_state(PEER_A)
+    s_res_out_ref.ws.media.phase = .Outgoing
+    s_res_out_ref.ws.media.active_call_id = CALL_A
+    s_res_out_ref.ws.media.active_peer_id = PEER_A
+    s_res_out_ref.ws.media.call_attempt_seq = 2u64
+    x0x_tight.view.apply_call_reading(mut s_res_out_ref, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Ended(.Refused), created_at_ms: 1000u64, updated_at_ms: 3310u64 }
+    ]))
+    assert s_res_out_ref.ws.media.phase == .Idle
+    assert s_res_out_ref.ws.media.active_call_id == ""
+    assert s_res_out_ref.ws.media.is_ended(CALL_A)
+    assert s_res_out_ref.ws.media.status_note == CallEndReason.Refused.note()
+    assert has_release_media_seq(s_res_out_ref.pending_actions, s_res_out_ref.ws.media.call_attempt_seq)
+
+    // 5b. Matching non-incoming ended/refused while Active ends CALL_A cleanly and promotes waiting CALL_B (WS & Resync)
+    let s_act_ref = make_live_call_state(PEER_A)
+    s_act_ref.ws.media.phase = .Active
+    s_act_ref.ws.media.active_call_id = CALL_A
+    s_act_ref.ws.media.active_peer_id = PEER_A
+    s_act_ref.ws.media.call_attempt_seq = 2u64
+    s_act_ref.ws.media.waiting_incoming = [
+        CallSnapshot { call_id: CALL_B, peer_id: PEER_B, incoming: true, stage: .Ringing, created_at_ms: 2000u64, updated_at_ms: 2000u64 }
+    ]
+    x0x_tight.view.apply_call_reading(mut s_act_ref, .Event(out_ref_match))
+    assert s_act_ref.ws.media.phase == .Incoming
+    assert s_act_ref.ws.media.active_call_id == CALL_B
+    assert s_act_ref.ws.media.active_peer_id == PEER_B
+    assert s_act_ref.ws.media.is_ended(CALL_A)
+    assert has_release_media_seq(s_act_ref.pending_actions, s_act_ref.ws.media.call_attempt_seq)
+
+    let s_res_act_ref = make_live_call_state(PEER_A)
+    s_res_act_ref.ws.media.phase = .Active
+    s_res_act_ref.ws.media.active_call_id = CALL_A
+    s_res_act_ref.ws.media.active_peer_id = PEER_A
+    s_res_act_ref.ws.media.call_attempt_seq = 2u64
+    x0x_tight.view.apply_call_reading(mut s_res_act_ref, .Resync([
+        CallSnapshot { call_id: CALL_A, peer_id: PEER_A, incoming: false, stage: .Ended(.Refused), created_at_ms: 1000u64, updated_at_ms: 3320u64 }
+        CallSnapshot { call_id: CALL_B, peer_id: PEER_B, incoming: true, stage: .Ringing, created_at_ms: 2000u64, updated_at_ms: 2000u64 }
+    ]))
+    assert s_res_act_ref.ws.media.phase == .Incoming
+    assert s_res_act_ref.ws.media.active_call_id == CALL_B
+    assert s_res_act_ref.ws.media.active_peer_id == PEER_B
+    assert s_res_act_ref.ws.media.is_ended(CALL_A)
+    assert has_release_media_seq(s_res_act_ref.pending_actions, s_res_act_ref.ws.media.call_attempt_seq)
+
+    // 6. Genuine remote_hangup matching CALL_A still ends CALL_A, triggers ReleaseCallMedia, and promotes waiting CALL_B
+    let end_rh = parse_call_ws_frame(ws_call_frame("call.state", call_json(CALL_A, PEER_A, "outgoing", "ended", "remote_hangup", 1000u64, 3400u64)))
+    x0x_tight.view.apply_call_reading(mut s, .Event(end_rh))
+    assert s.ws.media.phase == .Incoming
+    assert s.ws.media.active_call_id == CALL_B
+    assert s.ws.media.active_peer_id == PEER_B
+    assert s.ws.media.waiting_incoming.is_empty()
+    assert s.ws.media.is_ended(CALL_A)
+    assert s.ws.status_banner == "Peer hung up"
+    assert has_release_media_seq(s.pending_actions, s.ws.media.call_attempt_seq)
+}
