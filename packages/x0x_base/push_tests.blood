@@ -104,6 +104,37 @@ test "stream_path allows only /ws and /ws/direct without token query, traversal,
     }
 }
 
+priv fn format_resync_streams(streams: Vec<ResyncStream>) -> str {
+    let out = "resync:"
+    for i in 0..streams.len() {
+        if i > 0 { out = "$out," }
+        let s = streams[i].stream.clone()
+        let t = streams[i].topic.clone()
+        if t.is_empty() {
+            out = "$out$s"
+        } else {
+            out = "$out$s@$t"
+        }
+    }
+    out
+}
+
+test "push_pending_resync preserves distinct streams and topics deduplicated without relabelling broadcast" {
+    let pending: Vec<ResyncStream> = []
+    push_pending_resync(mut pending, "group.join_request", "")
+    push_pending_resync(mut pending, "direct_message", "")
+    push_pending_resync(mut pending, "group.join_request", "")
+    push_pending_resync(mut pending, "topic", "x0x/groups/g1")
+    push_pending_resync(mut pending, "topic", "x0x/groups/g2")
+    push_pending_resync(mut pending, "topic", "x0x/groups/g1")
+
+    assert pending.len() == 4
+    assert pending[0] == ResyncStream { stream: "group.join_request", topic: "" }
+    assert pending[1] == ResyncStream { stream: "direct_message", topic: "" }
+    assert pending[2] == ResyncStream { stream: "topic", topic: "x0x/groups/g1" }
+    assert pending[3] == ResyncStream { stream: "topic", topic: "x0x/groups/g2" }
+}
+
 test "send_latest evicts oldest items on overflow so newest reading always wins" {
     let ch = std.sync.Channel.new<u64>(4)
     defer std.sync.Channel.release(move ch)
@@ -363,7 +394,7 @@ test "run_loop opens /ws first, resyncs once, stays idle with zero requests, rea
                         |e, reason| -> bool {
                             let tag = match reason {
                                 .Connected => "connected"
-                                .ResyncFrame(s) => "resync:$s"
+                                .ResyncFrame(streams) => format_resync_streams(streams)
                                 .EventTriggered(et) => "event:$et"
                                 .Requested => "requested"
                             }
@@ -495,7 +526,7 @@ test "run_loop default cooldown is trailing-edge: never drops resync right after
                         |e, reason| -> bool {
                             let tag = match reason {
                                 .Connected => "connected"
-                                .ResyncFrame(s) => "resync:$s"
+                                .ResyncFrame(streams) => format_resync_streams(streams)
                                 .EventTriggered(et) => "event:$et"
                                 .Requested => "requested"
                             }
@@ -531,12 +562,18 @@ test "run_loop default cooldown is trailing-edge: never drops resync right after
                 }
                 assert std.sync.Shared.with_mutex(resync_reasons, { mut v => v.len() == 2 && v[1] == "resync:direct.request" })
 
-                // 100 ms later (well inside the 2 s default cooldown), send a second resync for
-                // another stream ("broadcast"). It must be latched and fired late, never dropped.
+                // 100 ms later (well inside the 2 s default cooldown), send distinct streams
+                // ("group.join_request" and "direct_message", plus a duplicate) and two "topic"
+                // frames with distinct topic names. Every distinct (stream, topic) must reach the
+                // trailing-edge callback without being relabelled "broadcast".
                 let _: Option<()> = try std.tasks.sleep(std.time.millis(100))
                 std.sync.Shared.with_mutex(shared, { mut st =>
                     st.outgoing_ws.push(r#"{"type":"resync","stream":"group.join_request"}"#)
-                    st.outgoing_ws.push(r#"{"type":"resync","stream":"broadcast"}"#)
+                    st.outgoing_ws.push(r#"{"type":"resync","stream":"direct_message"}"#)
+                    st.outgoing_ws.push(r#"{"type":"resync","stream":"group.join_request"}"#)
+                    st.outgoing_ws.push(r#"{"type":"resync","stream":"topic","topic":"x0x/test/alpha"}"#)
+                    st.outgoing_ws.push(r#"{"type":"resync","stream":"topic","topic":"x0x/test/beta"}"#)
+                    st.outgoing_ws.push(r#"{"type":"resync","stream":"topic","topic":"x0x/test/alpha"}"#)
                 })
                 let dl3 = std.sys.Clock.now() + 5_000_000_000u64
                 while std.sys.Clock.now() < dl3 {
@@ -544,7 +581,9 @@ test "run_loop default cooldown is trailing-edge: never drops resync right after
                     let _: Option<()> = try std.tasks.sleep(std.time.millis(20))
                 }
                 let elapsed_ms = (std.sys.Clock.now() - t_first) / 1_000_000u64
-                assert std.sync.Shared.with_mutex(resync_reasons, { mut v => v.len() == 3 && v[2] == "resync:broadcast" })
+                assert std.sync.Shared.with_mutex(resync_reasons, { mut v =>
+                    v.len() == 3 && v[2] == "resync:group.join_request,direct_message,topic@x0x/test/alpha,topic@x0x/test/beta"
+                })
                 assert elapsed_ms >= 1_800u64
 
                 std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
@@ -670,7 +709,7 @@ test "run_loop services on_idle under steady 10ms traffic and coalesces event bu
                         |e, reason| -> bool {
                             let tag = match reason {
                                 .Connected => "connected"
-                                .ResyncFrame(s) => "resync:$s"
+                                .ResyncFrame(streams) => format_resync_streams(streams)
                                 .EventTriggered(et) => "event:$et"
                                 .Requested => "requested"
                             }
@@ -704,7 +743,11 @@ test "run_loop services on_idle under steady 10ms traffic and coalesces event bu
                     if std.sync.Shared.with_mutex(shared, { mut st => !st.client_texts.is_empty() }) { break }
                     let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
                 }
-                assert std.sync.Shared.with_mutex(shared, { mut st => st.client_texts.len() == 1 && st.client_texts[0].contains("x0x/test/topic") })
+                assert std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.client_texts.len() == 1
+                        && st.client_texts[0].contains(r#""type":"subscribe""#)
+                        && st.client_texts[0].contains("x0x/test/topic")
+                })
 
                 // Burst of 10 matching events pushed together must coalesce into <= 2 resync reads.
                 std.sync.Shared.with_mutex(shared, { mut st =>
