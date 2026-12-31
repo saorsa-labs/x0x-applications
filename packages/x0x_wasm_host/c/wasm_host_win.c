@@ -149,6 +149,22 @@ static const GUID X0X_FOLDERID_LocalAppData = {
     { 0x9Du, 0x55u, 0x7Bu, 0x8Eu, 0x7Fu, 0x15u, 0x70u, 0x91u }
 };
 
+/* Verified against c/vendor/WebView2.h */
+static const GUID X0X_IID_ICoreWebView2ExecuteScriptCompletedHandler = {
+    0x49511172u, 0xCC67u, 0x4BCAu,
+    { 0x99u, 0x23u, 0x13u, 0x71u, 0x12u, 0xF4u, 0xC4u, 0xCCu }
+};
+
+static const GUID X0X_IID_ICoreWebView2_3 = {
+    0xA0D6DF20u, 0x3B92u, 0x416Du,
+    { 0xAAu, 0x0Cu, 0x43u, 0x7Au, 0x9Cu, 0x72u, 0x78u, 0x57u }
+};
+
+static const GUID X0X_IID_ICoreWebView2TrySuspendCompletedHandler = {
+    0x00F206A7u, 0x9D17u, 0x4605u,
+    { 0x91u, 0xF6u, 0x4Eu, 0x8Eu, 0x4Du, 0xE1u, 0x92u, 0xE3u }
+};
+
 static bool guid_eq(const GUID *a, const GUID *b)
 {
     return a != NULL && b != NULL && memcmp(a, b, sizeof(GUID)) == 0;
@@ -1575,16 +1591,28 @@ static void stop_host_loop(X0xHostContext *ctx)
         KillTimer(ctx->hwnd, TIMER_SELFTEST);
         KillTimer(ctx->hwnd, TIMER_NAV_RETRY);
         ShowWindow(ctx->hwnd, SW_HIDE);
-    }
-    PostQuitMessage(0);
-    if (ctx->hwnd != NULL) {
         (void)PostMessageW(ctx->hwnd, WM_NULL, 0u, 0);
+    } else {
+        (void)PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0u, 0);
     }
+}
+
+static DWORD remaining_ms_until(ULONGLONG deadline)
+{
+    ULONGLONG now = GetTickCount64();
+    if (now >= deadline) {
+        return 0u;
+    }
+    ULONGLONG diff = deadline - now;
+    return (diff > (ULONGLONG)0xFFFFFFFFu) ? 0xFFFFFFFFu : (DWORD)diff;
 }
 
 static bool pump_sta_wait_handle(HANDLE wait_handle, DWORD max_ms)
 {
     if (wait_handle == NULL) {
+        return true;
+    }
+    if (WaitForSingleObject(wait_handle, 0u) == WAIT_OBJECT_0) {
         return true;
     }
     ULONGLONG deadline = GetTickCount64() + (ULONGLONG)max_ms;
@@ -4108,6 +4136,220 @@ static CONST_VTBL ICoreWebView2BrowserProcessExitedEventHandlerVtbl g_browser_ex
     browser_exited_invoke
 };
 
+/* 9c. Standalone refcounted Win32-event teardown barriers (independent of ctx/slot) */
+typedef struct {
+    ICoreWebView2ExecuteScriptCompletedHandler iface;
+    LONG ref_count;
+    X0xBrowserExitSignal *signal;
+} X0xTeardownExecScriptHandler;
+
+static HRESULT STDMETHODCALLTYPE teardown_exec_script_qi(
+    ICoreWebView2ExecuteScriptCompletedHandler *This, REFIID riid, void **ppv)
+{
+    if (ppv == NULL) return E_POINTER;
+    if (guid_eq(riid, &X0X_IID_IUnknown)
+        || guid_eq(riid, &X0X_IID_ICoreWebView2ExecuteScriptCompletedHandler)) {
+        *ppv = This;
+        ICoreWebView2ExecuteScriptCompletedHandler_AddRef(This);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE teardown_exec_script_addref(
+    ICoreWebView2ExecuteScriptCompletedHandler *This)
+{
+    X0xTeardownExecScriptHandler *self = (X0xTeardownExecScriptHandler *)This;
+    return (ULONG)InterlockedIncrement(&self->ref_count);
+}
+
+static ULONG STDMETHODCALLTYPE teardown_exec_script_release(
+    ICoreWebView2ExecuteScriptCompletedHandler *This)
+{
+    X0xTeardownExecScriptHandler *self = (X0xTeardownExecScriptHandler *)This;
+    ULONG r = (ULONG)InterlockedDecrement(&self->ref_count);
+    if (r == 0u) {
+        browser_exit_signal_release(self->signal);
+        free(self);
+    }
+    return r;
+}
+
+static HRESULT STDMETHODCALLTYPE teardown_exec_script_invoke(
+    ICoreWebView2ExecuteScriptCompletedHandler *This,
+    HRESULT errorCode,
+    LPCWSTR resultObjectAsJson)
+{
+    (void)errorCode;
+    (void)resultObjectAsJson;
+    X0xTeardownExecScriptHandler *self = (X0xTeardownExecScriptHandler *)This;
+    if (self->signal != NULL && self->signal->event != NULL) {
+        (void)SetEvent(self->signal->event);
+    }
+    return S_OK;
+}
+
+static CONST_VTBL ICoreWebView2ExecuteScriptCompletedHandlerVtbl g_teardown_exec_script_vtbl = {
+    teardown_exec_script_qi,
+    teardown_exec_script_addref,
+    teardown_exec_script_release,
+    teardown_exec_script_invoke
+};
+
+typedef struct {
+    ICoreWebView2TrySuspendCompletedHandler iface;
+    LONG ref_count;
+    X0xBrowserExitSignal *signal;
+} X0xTeardownSuspendHandler;
+
+static HRESULT STDMETHODCALLTYPE teardown_suspend_qi(
+    ICoreWebView2TrySuspendCompletedHandler *This, REFIID riid, void **ppv)
+{
+    if (ppv == NULL) return E_POINTER;
+    if (guid_eq(riid, &X0X_IID_IUnknown)
+        || guid_eq(riid, &X0X_IID_ICoreWebView2TrySuspendCompletedHandler)) {
+        *ppv = This;
+        ICoreWebView2TrySuspendCompletedHandler_AddRef(This);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE teardown_suspend_addref(
+    ICoreWebView2TrySuspendCompletedHandler *This)
+{
+    X0xTeardownSuspendHandler *self = (X0xTeardownSuspendHandler *)This;
+    return (ULONG)InterlockedIncrement(&self->ref_count);
+}
+
+static ULONG STDMETHODCALLTYPE teardown_suspend_release(
+    ICoreWebView2TrySuspendCompletedHandler *This)
+{
+    X0xTeardownSuspendHandler *self = (X0xTeardownSuspendHandler *)This;
+    ULONG r = (ULONG)InterlockedDecrement(&self->ref_count);
+    if (r == 0u) {
+        browser_exit_signal_release(self->signal);
+        free(self);
+    }
+    return r;
+}
+
+static HRESULT STDMETHODCALLTYPE teardown_suspend_invoke(
+    ICoreWebView2TrySuspendCompletedHandler *This,
+    HRESULT errorCode,
+    BOOL isSuccessful)
+{
+    if (FAILED(errorCode) || !isSuccessful) {
+        fprintf(
+            stderr,
+            "WASM_HOST_TEARDOWN_SUSPEND_FAILED hr=0x%08lX ok=%d\n",
+            (unsigned long)errorCode,
+            isSuccessful ? 1 : 0);
+        fflush(stderr);
+    }
+    X0xTeardownSuspendHandler *self = (X0xTeardownSuspendHandler *)This;
+    if (self->signal != NULL && self->signal->event != NULL) {
+        (void)SetEvent(self->signal->event);
+    }
+    return S_OK;
+}
+
+static CONST_VTBL ICoreWebView2TrySuspendCompletedHandlerVtbl g_teardown_suspend_vtbl = {
+    teardown_suspend_qi,
+    teardown_suspend_addref,
+    teardown_suspend_release,
+    teardown_suspend_invoke
+};
+
+static void teardown_barrier_execute_script(ICoreWebView2 *webview, DWORD max_ms)
+{
+    if (webview == NULL || max_ms == 0u) {
+        return;
+    }
+    X0xBrowserExitSignal *sig = browser_exit_signal_create();
+    if (sig == NULL) {
+        return;
+    }
+    X0xTeardownExecScriptHandler *h =
+        (X0xTeardownExecScriptHandler *)calloc(1u, sizeof(X0xTeardownExecScriptHandler));
+    if (h == NULL) {
+        browser_exit_signal_release(sig);
+        return;
+    }
+    h->iface.lpVtbl = &g_teardown_exec_script_vtbl;
+    h->ref_count = 1;
+    h->signal = sig;
+    browser_exit_signal_retain(sig);
+
+    HRESULT hr = ICoreWebView2_ExecuteScript(webview, L"void 0", &h->iface);
+    ICoreWebView2ExecuteScriptCompletedHandler_Release(&h->iface);
+    if (SUCCEEDED(hr)) {
+        if (!pump_sta_wait_handle(sig->event, max_ms)) {
+            fprintf(
+                stderr,
+                "WASM_HOST_TEARDOWN_FLUSH_TIMEOUT step=exec_script budget_ms=%lu\n",
+                (unsigned long)max_ms);
+            fflush(stderr);
+        }
+    }
+    browser_exit_signal_release(sig);
+}
+
+static void teardown_barrier_try_suspend(ICoreWebView2 *webview, DWORD max_ms)
+{
+    if (webview == NULL || max_ms == 0u) {
+        return;
+    }
+    ICoreWebView2_3 *webview3 = NULL;
+    HRESULT qi_hr = ICoreWebView2_QueryInterface(webview, &X0X_IID_ICoreWebView2_3, (void **)&webview3);
+    if (FAILED(qi_hr) || webview3 == NULL) {
+        fprintf(
+            stderr,
+            "WASM_HOST_TEARDOWN_SUSPEND_UNAVAILABLE hr=0x%08lX\n",
+            (unsigned long)qi_hr);
+        fflush(stderr);
+        return;
+    }
+    X0xBrowserExitSignal *sig = browser_exit_signal_create();
+    if (sig == NULL) {
+        ICoreWebView2_3_Release(webview3);
+        return;
+    }
+    X0xTeardownSuspendHandler *h =
+        (X0xTeardownSuspendHandler *)calloc(1u, sizeof(X0xTeardownSuspendHandler));
+    if (h == NULL) {
+        browser_exit_signal_release(sig);
+        ICoreWebView2_3_Release(webview3);
+        return;
+    }
+    h->iface.lpVtbl = &g_teardown_suspend_vtbl;
+    h->ref_count = 1;
+    h->signal = sig;
+    browser_exit_signal_retain(sig);
+
+    HRESULT hr = ICoreWebView2_3_TrySuspend(webview3, &h->iface);
+    ICoreWebView2TrySuspendCompletedHandler_Release(&h->iface);
+    if (SUCCEEDED(hr)) {
+        if (!pump_sta_wait_handle(sig->event, max_ms)) {
+            fprintf(
+                stderr,
+                "WASM_HOST_TEARDOWN_FLUSH_TIMEOUT step=try_suspend budget_ms=%lu\n",
+                (unsigned long)max_ms);
+            fflush(stderr);
+        }
+    } else {
+        fprintf(
+            stderr,
+            "WASM_HOST_TEARDOWN_SUSPEND_FAILED hr=0x%08lX ok=0\n",
+            (unsigned long)hr);
+        fflush(stderr);
+    }
+    browser_exit_signal_release(sig);
+    ICoreWebView2_3_Release(webview3);
+}
+
 /* 10. CreateCoreWebView2EnvironmentCompletedHandler */
 typedef struct {
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler iface;
@@ -4497,6 +4739,435 @@ static LRESULT CALLBACK host_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 }
 
 /* ========================================================================= */
+/* Shared Win32 UDF WebView2 process inspection & teardown drain helpers     */
+/* ========================================================================= */
+
+typedef struct {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR Buffer;
+} X0xUnicodeString;
+
+typedef LONG (WINAPI *PFN_NtQueryInformationProcess)(
+    HANDLE ProcessHandle,
+    ULONG ProcessInformationClass,
+    PVOID ProcessInformation,
+    ULONG ProcessInformationLength,
+    PULONG ReturnLength);
+
+#define X0X_PROC_CMDLINE_INFO_CLASS        60u
+#define X0X_STATUS_INFO_LENGTH_MISMATCH    ((LONG)0xC0000004u)
+#define X0X_STATUS_BUFFER_TOO_SMALL        ((LONG)0xC0000023u)
+#define X0X_STATUS_PROCESS_IS_TERMINATING  ((LONG)0xC000010Au)
+#define X0X_MAX_CMDLINE_QUERY_BYTES        262144u
+
+static WCHAR wcs_ascii_lower(WCHAR c)
+{
+    return (c >= L'A' && c <= L'Z') ? (WCHAR)(c + (L'a' - L'A')) : c;
+}
+
+static int wcs_eq_ci(const WCHAR *a, const WCHAR *b)
+{
+    if (a == NULL || b == NULL) {
+        return 0;
+    }
+    while (*a != L'\0' && *b != L'\0') {
+        if (wcs_ascii_lower(*a) != wcs_ascii_lower(*b)) {
+            return 0;
+        }
+        ++a;
+        ++b;
+    }
+    return (*a == L'\0' && *b == L'\0') ? 1 : 0;
+}
+
+static int wcs_contains_ci(const WCHAR *haystack, size_t hay_len, const WCHAR *needle)
+{
+    if (haystack == NULL || needle == NULL) {
+        return 0;
+    }
+    size_t nlen = wcslen(needle);
+    if (nlen == 0u || nlen > hay_len) {
+        return 0;
+    }
+    size_t limit = hay_len - nlen;
+    for (size_t i = 0u; i <= limit; ++i) {
+        size_t j = 0u;
+        while (j < nlen && wcs_ascii_lower(haystack[i + j]) == wcs_ascii_lower(needle[j])) {
+            ++j;
+        }
+        if (j == nlen) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void normalize_slashes_and_trim_w(WCHAR *path)
+{
+    if (path == NULL) {
+        return;
+    }
+    size_t len = wcslen(path);
+    for (size_t i = 0u; i < len; ++i) {
+        if (path[i] == L'/') {
+            path[i] = L'\\';
+        }
+    }
+    while (len > 3u && path[len - 1u] == L'\\') {
+        path[--len] = L'\0';
+    }
+}
+
+static PFN_NtQueryInformationProcess resolve_nt_query_info_process(void)
+{
+    HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+    FARPROC pNtQuery = (hNtdll != NULL) ? GetProcAddress(hNtdll, "NtQueryInformationProcess") : NULL;
+    if (pNtQuery == NULL) {
+        return NULL;
+    }
+    PFN_NtQueryInformationProcess fn_nt_query = NULL;
+    memcpy(&fn_nt_query, &pNtQuery, sizeof(fn_nt_query));
+    return fn_nt_query;
+}
+
+typedef struct {
+    WCHAR full_udf[X0X_MAX_PATH_WCHARS];
+    WCHAR long_udf[X0X_MAX_PATH_WCHARS];
+    WCHAR needle_bs[192];
+    WCHAR needle_fs[192];
+    const WCHAR *needles[4];
+    size_t needle_count;
+} X0xUdfMatchNeedles;
+
+static void build_udf_match_needles(
+    const WCHAR *udf_w,
+    const WCHAR *uuid_w,
+    X0xUdfMatchNeedles *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (udf_w != NULL && udf_w[0] != L'\0') {
+        DWORD full_len = GetFullPathNameW(
+            udf_w, (DWORD)(sizeof(out->full_udf) / sizeof(out->full_udf[0])), out->full_udf, NULL);
+        if (full_len == 0u || full_len >= (DWORD)(sizeof(out->full_udf) / sizeof(out->full_udf[0]))) {
+            size_t ulen = wcslen(udf_w);
+            if (ulen < (sizeof(out->full_udf) / sizeof(out->full_udf[0]))) {
+                memcpy(out->full_udf, udf_w, (ulen + 1u) * sizeof(WCHAR));
+            }
+        } else {
+            out->full_udf[full_len] = L'\0';
+        }
+        normalize_slashes_and_trim_w(out->full_udf);
+
+        if (out->full_udf[0] != L'\0') {
+            DWORD long_len = GetLongPathNameW(
+                out->full_udf, out->long_udf, (DWORD)(sizeof(out->long_udf) / sizeof(out->long_udf[0])));
+            if (long_len > 0u && long_len < (DWORD)(sizeof(out->long_udf) / sizeof(out->long_udf[0]))) {
+                out->long_udf[long_len] = L'\0';
+                normalize_slashes_and_trim_w(out->long_udf);
+                if (wcs_eq_ci(out->long_udf, out->full_udf)) {
+                    out->long_udf[0] = L'\0';
+                }
+            } else {
+                out->long_udf[0] = L'\0';
+            }
+        }
+    }
+
+    if (uuid_w != NULL && uuid_w[0] != L'\0') {
+        static const WCHAR kPrefixBs[] = L"wasm-webview2\\";
+        static const WCHAR kPrefixFs[] = L"wasm-webview2/";
+        size_t pfx_len = (sizeof(kPrefixBs) / sizeof(kPrefixBs[0])) - 1u;
+        size_t uuid_wlen = wcslen(uuid_w);
+        if (pfx_len + uuid_wlen + 1u <= (sizeof(out->needle_bs) / sizeof(out->needle_bs[0]))) {
+            memcpy(out->needle_bs, kPrefixBs, pfx_len * sizeof(WCHAR));
+            memcpy(out->needle_bs + pfx_len, uuid_w, (uuid_wlen + 1u) * sizeof(WCHAR));
+            memcpy(out->needle_fs, kPrefixFs, pfx_len * sizeof(WCHAR));
+            memcpy(out->needle_fs + pfx_len, uuid_w, (uuid_wlen + 1u) * sizeof(WCHAR));
+        }
+    }
+
+    if (out->full_udf[0] != L'\0') out->needles[out->needle_count++] = out->full_udf;
+    if (out->long_udf[0] != L'\0') out->needles[out->needle_count++] = out->long_udf;
+    if (out->needle_bs[0] != L'\0') out->needles[out->needle_count++] = out->needle_bs;
+    if (out->needle_fs[0] != L'\0') out->needles[out->needle_count++] = out->needle_fs;
+}
+
+static void query_proc_cmdline_match(
+    PFN_NtQueryInformationProcess fn_nt_query,
+    HANDLE hProc,
+    const WCHAR *const *needles,
+    size_t needle_count,
+    bool always_capture_snippet,
+    bool *out_matched,
+    bool *out_draining,
+    bool *out_has_other_udf,
+    char *out_snip,
+    size_t out_snip_cap)
+{
+    *out_matched = false;
+    *out_draining = false;
+    if (out_has_other_udf != NULL) {
+        *out_has_other_udf = false;
+    }
+    if (out_snip != NULL && out_snip_cap > 0u) {
+        out_snip[0] = '\0';
+    }
+
+    uint64_t stack_buf[512]; /* 4096 bytes, 8-byte aligned */
+    void *buf = stack_buf;
+    void *heap_buf = NULL;
+    ULONG cap = (ULONG)sizeof(stack_buf);
+    ULONG ret_len = 0u;
+
+    LONG status = fn_nt_query(hProc, X0X_PROC_CMDLINE_INFO_CLASS, buf, cap, &ret_len);
+    if ((status == X0X_STATUS_INFO_LENGTH_MISMATCH || status == X0X_STATUS_BUFFER_TOO_SMALL)
+        && ret_len > cap && ret_len <= X0X_MAX_CMDLINE_QUERY_BYTES) {
+        heap_buf = calloc(1u, (size_t)ret_len);
+        if (heap_buf != NULL) {
+            buf = heap_buf;
+            cap = ret_len;
+            ret_len = 0u;
+            status = fn_nt_query(hProc, X0X_PROC_CMDLINE_INFO_CLASS, buf, cap, &ret_len);
+        }
+    }
+
+    if (status == X0X_STATUS_PROCESS_IS_TERMINATING) {
+        *out_draining = true;
+        free(heap_buf);
+        return;
+    }
+
+    if (status >= 0 && (size_t)cap >= sizeof(X0xUnicodeString)) {
+        X0xUnicodeString us;
+        memcpy(&us, buf, sizeof(us));
+        if (us.Buffer != NULL && us.Length > 0u && (us.Length % sizeof(WCHAR)) == 0u) {
+            uintptr_t base_addr = (uintptr_t)buf;
+            uintptr_t end_addr = base_addr + (uintptr_t)((ret_len > 0u && ret_len <= cap) ? ret_len : cap);
+            uintptr_t str_addr = (uintptr_t)us.Buffer;
+            size_t byte_len = (size_t)us.Length;
+            if (str_addr >= base_addr + sizeof(X0xUnicodeString)
+                && (str_addr % sizeof(WCHAR)) == 0u
+                && str_addr <= end_addr
+                && byte_len <= (size_t)(end_addr - str_addr)) {
+                size_t wchars = byte_len / sizeof(WCHAR);
+                const WCHAR *cmd_w = (const WCHAR *)us.Buffer;
+                bool matched = false;
+                for (size_t k = 0u; k < needle_count; ++k) {
+                    if (needles[k] != NULL && needles[k][0] != L'\0'
+                        && wcs_contains_ci(cmd_w, wchars, needles[k])) {
+                        matched = true;
+                        break;
+                    }
+                }
+                *out_matched = matched;
+                if (!matched && out_has_other_udf != NULL) {
+                    if (wcs_contains_ci(cmd_w, wchars, L"--user-data-dir=")
+                        || wcs_contains_ci(cmd_w, wchars, L"wasm-webview2\\")
+                        || wcs_contains_ci(cmd_w, wchars, L"wasm-webview2/")) {
+                        *out_has_other_udf = true;
+                    }
+                }
+                if ((matched || always_capture_snippet) && out_snip != NULL && out_snip_cap > 0u) {
+                    WCHAR snip_w[84];
+                    size_t copy_w = (wchars > 80u) ? 80u : wchars;
+                    memcpy(snip_w, cmd_w, copy_w * sizeof(WCHAR));
+                    snip_w[copy_w] = L'\0';
+                    (void)wide_to_utf8_buf(snip_w, out_snip, out_snip_cap);
+                }
+            }
+        }
+    }
+
+    free(heap_buf);
+}
+
+static void inspect_webview2_proc_entry(
+    PFN_NtQueryInformationProcess fn_nt_query,
+    const PROCESSENTRY32W *pe,
+    DWORD self_pid,
+    uint64_t expected_web_pid,
+    const X0xUdfMatchNeedles *needles,
+    bool require_sync,
+    bool capture_expected_snippet,
+    bool *out_matched,
+    bool *out_draining,
+    bool *out_is_child_of_expected,
+    HANDLE *out_sync_handle,
+    char *out_snip,
+    size_t out_snip_cap)
+{
+    *out_matched = false;
+    *out_draining = false;
+    if (out_is_child_of_expected != NULL) {
+        *out_is_child_of_expected = false;
+    }
+    if (out_sync_handle != NULL) {
+        *out_sync_handle = NULL;
+    }
+    if (out_snip != NULL && out_snip_cap > 0u) {
+        out_snip[0] = '\0';
+    }
+    if (pe == NULL || pe->th32ProcessID == self_pid || pe->th32ProcessID == 0u) {
+        return;
+    }
+    if (wcs_eq_ci(pe->szExeFile, L"msedgewebview2.exe") == 0) {
+        return;
+    }
+
+    bool is_expected_pid = (expected_web_pid != 0ull
+                            && (uint64_t)pe->th32ProcessID == expected_web_pid);
+    bool is_child_of_expected = (expected_web_pid != 0ull
+                                 && (uint64_t)pe->th32ParentProcessID == expected_web_pid);
+    if (out_is_child_of_expected != NULL) {
+        *out_is_child_of_expected = is_child_of_expected;
+    }
+
+    bool cmd_matched = false;
+    bool proc_draining = false;
+    bool has_other_udf = false;
+
+    bool has_sync = true;
+    HANDLE hProc = OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+        FALSE,
+        pe->th32ProcessID);
+    if (hProc == NULL) {
+        has_sync = false;
+        if (require_sync) {
+            return;
+        }
+        hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe->th32ProcessID);
+    }
+    if (hProc != NULL) {
+        if (has_sync && WaitForSingleObject(hProc, 0u) == WAIT_OBJECT_0) {
+            CloseHandle(hProc);
+            return;
+        }
+        query_proc_cmdline_match(
+            fn_nt_query,
+            hProc,
+            needles->needles,
+            needles->needle_count,
+            capture_expected_snippet && (is_expected_pid || is_child_of_expected),
+            &cmd_matched,
+            &proc_draining,
+            &has_other_udf,
+            out_snip,
+            out_snip_cap);
+        if ((is_expected_pid || is_child_of_expected) && has_other_udf) {
+            CloseHandle(hProc);
+            return;
+        }
+    }
+
+    bool matched = (is_expected_pid || is_child_of_expected || cmd_matched);
+    *out_matched = matched;
+    *out_draining = proc_draining;
+    if (hProc != NULL) {
+        if (matched && has_sync && out_sync_handle != NULL) {
+            *out_sync_handle = hProc;
+        } else {
+            CloseHandle(hProc);
+        }
+    }
+}
+
+/* Event-driven kernel wait for any surviving msedgewebview2.exe child processes
+ * bound to our isolated UDF (e.g. out-of-process StorageService utility process
+ * flushing LevelDB) before returning and closing g_process_job. */
+static void drain_udf_webview2_processes(
+    const WCHAR *udf_w,
+    const char *uuid_utf8,
+    DWORD browser_pid,
+    ULONGLONG deadline)
+{
+    if (udf_w == NULL || udf_w[0] == L'\0' || remaining_ms_until(deadline) == 0u) {
+        return;
+    }
+    PFN_NtQueryInformationProcess fn_nt_query = resolve_nt_query_info_process();
+    if (fn_nt_query == NULL) {
+        return;
+    }
+
+    WCHAR uuid_w[128];
+    uuid_w[0] = L'\0';
+    if (uuid_utf8 != NULL && uuid_utf8[0] != '\0') {
+        (void)utf8_to_wide_buf(uuid_utf8, uuid_w, sizeof(uuid_w) / sizeof(uuid_w[0]));
+    }
+
+    X0xUdfMatchNeedles needles;
+    build_udf_match_needles(udf_w, uuid_w, &needles);
+    DWORD self_pid = GetCurrentProcessId();
+
+    for (;;) {
+        DWORD rem = remaining_ms_until(deadline);
+        if (rem == 0u) {
+            break;
+        }
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0u);
+        if (snap == INVALID_HANDLE_VALUE) {
+            break;
+        }
+
+        HANDLE wait_handles[MAXIMUM_WAIT_OBJECTS];
+        DWORD wait_count = 0u;
+        bool truncated = false;
+
+        PROCESSENTRY32W pe;
+        memset(&pe, 0, sizeof(pe));
+        pe.dwSize = (DWORD)sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                bool matched = false;
+                bool proc_draining = false;
+                HANDLE hSync = NULL;
+                inspect_webview2_proc_entry(
+                    fn_nt_query,
+                    &pe,
+                    self_pid,
+                    (uint64_t)browser_pid,
+                    &needles,
+                    true,
+                    false,
+                    &matched,
+                    &proc_draining,
+                    NULL,
+                    &hSync,
+                    NULL,
+                    0u);
+                if (matched && hSync != NULL) {
+                    if (wait_count < MAXIMUM_WAIT_OBJECTS) {
+                        wait_handles[wait_count++] = hSync;
+                    } else {
+                        CloseHandle(hSync);
+                        truncated = true;
+                    }
+                } else if (hSync != NULL) {
+                    CloseHandle(hSync);
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+
+        if (wait_count == 0u) {
+            break;
+        }
+
+        rem = remaining_ms_until(deadline);
+        DWORD wait_rc = (rem > 0u)
+            ? WaitForMultipleObjects(wait_count, wait_handles, TRUE, rem)
+            : WAIT_TIMEOUT;
+        for (DWORD i = 0u; i < wait_count; ++i) {
+            CloseHandle(wait_handles[i]);
+        }
+        if (wait_rc != WAIT_OBJECT_0 || !truncated) {
+            break;
+        }
+    }
+}
+
+/* ========================================================================= */
 /* Public ABI: Run Windows WebView2 host                                     */
 /* ========================================================================= */
 
@@ -4783,6 +5454,7 @@ int32_t x0x_wasm_host_run(
 
 cleanup:
     ctx.stopping = 1;
+    ULONGLONG cleanup_start = GetTickCount64();
     if (ctx.hwnd != NULL) {
         KillTimer(ctx.hwnd, TIMER_DEADLINE);
         KillTimer(ctx.hwnd, TIMER_SELFTEST);
@@ -4809,19 +5481,86 @@ cleanup:
         stdin_state = NULL;
     }
 
-    bool had_browser = (ctx.controller != NULL || ctx.browser_proc != NULL);
+    /* Drain any stray WM_QUIT messages from the STA thread queue before issuing
+     * COM teardown calls (ExecuteScript, TrySuspend, Controller::Close), since
+     * a pending WM_QUIT can prematurely abort ole32's internal STA modal loop
+     * during synchronous cross-process RPC to msedgewebview2.exe. */
+    {
+        MSG quit_msg;
+        while (PeekMessageW(&quit_msg, NULL, WM_QUIT, WM_QUIT, PM_REMOVE)) {
+            /* discard */
+        }
+    }
 
-    /* Sever slot->ctx before closing controller or detaching handlers so
-     * no late/queued COM callback can mutate ctx or log veto failures during
-     * teardown. X0xBrowserProcessExitedHandler uses its own retained signal. */
+    bool had_browser = (ctx.controller != NULL || ctx.browser_proc != NULL);
+    bool clean_teardown = (fail_msg == NULL
+                           && !ctx.timed_out
+                           && !ctx.load_failed
+                           && !ctx.renderer_crashed
+                           && (ctx.return_code == X0X_WASM_OK
+                               || (ctx.self_test && ctx.return_code == X0X_WASM_ERR_SELF_TEST_FAILED)));
+
+    /* Sever slot->ctx before any teardown barriers, closing controller, or
+     * detaching handlers so no late/queued COM callback can mutate ctx or log
+     * veto failures during teardown. Teardown barrier handlers and
+     * X0xBrowserProcessExitedHandler use their own retained signals. */
     if (ctx.slot != NULL) {
         ctx.slot->ctx = NULL;
     }
 
-    /* Close and release the controller BEFORE detaching WebView event handlers
-     * (fail-closed teardown), while keeping env/env5/hwnd alive so WebView2
-     * delivers BrowserProcessExited on the STA thread once Chromium finishes
-     * flushing isolated storage to disk. */
+    /* Compute single overall graceful teardown budget anchored to cleanup_start
+     * (so stdin-watcher join time is accounted for) and shared across pre-Close
+     * storage barriers, BrowserProcessExited, browser_proc exit, and surviving
+     * UDF child process drain. With up to 250 ms post-event browser_proc handle
+     * drain (normal mode) and 200 ms fallback TerminateProcess wait, bounded
+     * worst-case cleanup is <= 3950 ms inside the parent's 4500 ms
+     * WINDOWS_HOST_GRACEFUL_SHUTDOWN_MS window. */
+    DWORD graceful_wait_ms = 350u;
+    if (clean_teardown) {
+        graceful_wait_ms = 3500u;
+        if (ctx.timeout_ms > 0u) {
+            ULONGLONG elapsed_ms = cleanup_start - start_tick;
+            ULONGLONG cap_end_ms = (ULONGLONG)ctx.timeout_ms + 750ull;
+            if (elapsed_ms >= cap_end_ms) {
+                graceful_wait_ms = 350u;
+            } else {
+                ULONGLONG budget_ms = cap_end_ms - elapsed_ms;
+                if (budget_ms < 350ull) {
+                    graceful_wait_ms = 350u;
+                } else if (budget_ms < 3500ull) {
+                    graceful_wait_ms = (DWORD)budget_ms;
+                } else {
+                    graceful_wait_ms = 3500u;
+                }
+            }
+        }
+    }
+    ULONGLONG teardown_deadline = cleanup_start + (ULONGLONG)graceful_wait_ms;
+
+    /* Pre-Close renderer-to-StorageService synchronization barrier on clean exit:
+     * Step A: ExecuteScript("void 0") ensures any active JS turn finishes and
+     *         queues its async StorageArea::Put IPC.
+     * Step B: put_IsVisible(FALSE) + ICoreWebView2_3::TrySuspend triggers
+     *         Chromium's WebContents::SetPageFrozen(true) to flush DOMStorage
+     *         to StorageService before Controller::Close tears down the host. */
+    if (clean_teardown && ctx.webview != NULL && ctx.controller != NULL) {
+        DWORD step_a_rem = remaining_ms_until(teardown_deadline);
+        if (step_a_rem > 0u) {
+            DWORD step_a_ms = (step_a_rem > 400u) ? 400u : step_a_rem;
+            teardown_barrier_execute_script(ctx.webview, step_a_ms);
+        }
+        (void)ICoreWebView2Controller_put_IsVisible(ctx.controller, FALSE);
+        DWORD step_b_rem = remaining_ms_until(teardown_deadline);
+        if (step_b_rem > 0u) {
+            DWORD step_b_ms = (step_b_rem > 800u) ? 800u : step_b_rem;
+            teardown_barrier_try_suspend(ctx.webview, step_b_ms);
+        }
+    }
+
+    /* Step C: Close and release the controller BEFORE detaching WebView event
+     * handlers (fail-closed teardown), while keeping env/env5/hwnd alive so
+     * WebView2 delivers BrowserProcessExited on the STA thread once Chromium
+     * finishes flushing isolated storage to disk. */
     if (ctx.controller != NULL) {
         ICoreWebView2Controller *ctrl = ctx.controller;
         ctx.controller = NULL;
@@ -4856,37 +5595,38 @@ cleanup:
     /* Pump the STA loop while waiting for BrowserProcessExited (or browser_proc
      * fallback) so Chromium flushes isolated localStorage cleanly before exit. */
     if (had_browser) {
-        DWORD graceful_wait_ms = 350u;
-        if (!ctx.timed_out && !ctx.load_failed && !ctx.renderer_crashed) {
-            graceful_wait_ms = 3500u;
-            if (ctx.timeout_ms > 0u) {
-                ULONGLONG elapsed_ms = GetTickCount64() - start_tick;
-                ULONGLONG cap_end_ms = (ULONGLONG)ctx.timeout_ms + 750ull;
-                if (elapsed_ms >= cap_end_ms) {
-                    graceful_wait_ms = 350u;
-                } else {
-                    ULONGLONG budget_ms = cap_end_ms - elapsed_ms;
-                    if (budget_ms < 350ull) {
-                        graceful_wait_ms = 350u;
-                    } else if (budget_ms < 3500ull) {
-                        graceful_wait_ms = (DWORD)budget_ms;
-                    } else {
-                        graceful_wait_ms = 3500u;
-                    }
-                }
-            }
-        }
         HANDLE wait_h = (ctx.has_tok_browser_exited
                          && ctx.browser_exit_signal != NULL
                          && ctx.browser_exit_signal->event != NULL)
             ? ctx.browser_exit_signal->event
             : ctx.browser_proc;
-        bool exited_cleanly = pump_sta_wait_handle(wait_h, graceful_wait_ms);
+        DWORD wait_ms = remaining_ms_until(teardown_deadline);
+        bool exited_cleanly = (wait_h == NULL)
+            ? true
+            : ((wait_ms > 0u)
+                ? pump_sta_wait_handle(wait_h, wait_ms)
+                : (WaitForSingleObject(wait_h, 0u) == WAIT_OBJECT_0));
         if (exited_cleanly && ctx.browser_proc != NULL && wait_h != ctx.browser_proc) {
-            (void)pump_sta_wait_handle(ctx.browser_proc, 150u);
+            DWORD proc_rem = remaining_ms_until(teardown_deadline);
+            /* In normal mode (ctx.timeout_ms == 0), allow up to 250 ms after
+             * BrowserProcessExited for the kernel process handle to signal so we
+             * don't unnecessarily TerminateProcess an already-exiting browser.
+             * Under explicit --timeout-ms, stay strictly inside teardown_deadline. */
+            if (clean_teardown && ctx.timeout_ms == 0u && proc_rem < 250u) {
+                proc_rem = 250u;
+            }
+            if (proc_rem > 0u) {
+                (void)pump_sta_wait_handle(ctx.browser_proc, proc_rem);
+            }
         }
         if (ctx.browser_proc != NULL) {
             if (WaitForSingleObject(ctx.browser_proc, 0u) == WAIT_TIMEOUT) {
+                fprintf(
+                    stderr,
+                    "WASM_HOST_TEARDOWN_FORCED_TERMINATE uuid=%s pid=%lu\n",
+                    ctx.uuid_str,
+                    (unsigned long)ctx.browser_pid);
+                fflush(stderr);
                 (void)TerminateProcess(ctx.browser_proc, 0u);
                 (void)WaitForSingleObject(ctx.browser_proc, 200u);
             }
@@ -4912,6 +5652,19 @@ cleanup:
         slot_release(ctx.slot);
         ctx.slot = NULL;
     }
+
+    /* Wait for surviving msedgewebview2.exe child processes bound to our UDF
+     * (such as out-of-process StorageService utility processes flushing LevelDB)
+     * BEFORE closing ctx.browser_proc (preserving PID uniqueness) and BEFORE
+     * returning to close g_process_job (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE). */
+    if (had_browser && clean_teardown && remaining_ms_until(teardown_deadline) > 0u) {
+        drain_udf_webview2_processes(
+            store_paths.dir_store,
+            ctx.uuid_str,
+            (DWORD)ctx.browser_pid,
+            teardown_deadline);
+    }
+
     if (ctx.browser_proc != NULL) {
         CloseHandle(ctx.browser_proc);
         ctx.browser_proc = NULL;
@@ -4945,172 +5698,6 @@ cleanup:
 /* ========================================================================= */
 /* Public ABI: Native Win32 orphan WebView2 process verifier (Issue #4b)     */
 /* ========================================================================= */
-
-typedef struct {
-    USHORT Length;
-    USHORT MaximumLength;
-    PWSTR Buffer;
-} X0xUnicodeString;
-
-typedef LONG (WINAPI *PFN_NtQueryInformationProcess)(
-    HANDLE ProcessHandle,
-    ULONG ProcessInformationClass,
-    PVOID ProcessInformation,
-    ULONG ProcessInformationLength,
-    PULONG ReturnLength);
-
-#define X0X_PROC_CMDLINE_INFO_CLASS        60u
-#define X0X_STATUS_INFO_LENGTH_MISMATCH    ((LONG)0xC0000004u)
-#define X0X_STATUS_BUFFER_TOO_SMALL        ((LONG)0xC0000023u)
-#define X0X_STATUS_PROCESS_IS_TERMINATING  ((LONG)0xC000010Au)
-#define X0X_MAX_CMDLINE_QUERY_BYTES        262144u
-
-static WCHAR wcs_ascii_lower(WCHAR c)
-{
-    return (c >= L'A' && c <= L'Z') ? (WCHAR)(c + (L'a' - L'A')) : c;
-}
-
-static int wcs_eq_ci(const WCHAR *a, const WCHAR *b)
-{
-    if (a == NULL || b == NULL) {
-        return 0;
-    }
-    while (*a != L'\0' && *b != L'\0') {
-        if (wcs_ascii_lower(*a) != wcs_ascii_lower(*b)) {
-            return 0;
-        }
-        ++a;
-        ++b;
-    }
-    return (*a == L'\0' && *b == L'\0') ? 1 : 0;
-}
-
-static int wcs_contains_ci(const WCHAR *haystack, size_t hay_len, const WCHAR *needle)
-{
-    if (haystack == NULL || needle == NULL) {
-        return 0;
-    }
-    size_t nlen = wcslen(needle);
-    if (nlen == 0u || nlen > hay_len) {
-        return 0;
-    }
-    size_t limit = hay_len - nlen;
-    for (size_t i = 0u; i <= limit; ++i) {
-        size_t j = 0u;
-        while (j < nlen && wcs_ascii_lower(haystack[i + j]) == wcs_ascii_lower(needle[j])) {
-            ++j;
-        }
-        if (j == nlen) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static void normalize_slashes_and_trim_w(WCHAR *path)
-{
-    if (path == NULL) {
-        return;
-    }
-    size_t len = wcslen(path);
-    for (size_t i = 0u; i < len; ++i) {
-        if (path[i] == L'/') {
-            path[i] = L'\\';
-        }
-    }
-    while (len > 3u && path[len - 1u] == L'\\') {
-        path[--len] = L'\0';
-    }
-}
-
-static void query_proc_cmdline_match(
-    PFN_NtQueryInformationProcess fn_nt_query,
-    HANDLE hProc,
-    const WCHAR *const *needles,
-    size_t needle_count,
-    bool always_capture_snippet,
-    bool *out_matched,
-    bool *out_draining,
-    bool *out_has_other_udf,
-    char *out_snip,
-    size_t out_snip_cap)
-{
-    *out_matched = false;
-    *out_draining = false;
-    if (out_has_other_udf != NULL) {
-        *out_has_other_udf = false;
-    }
-    if (out_snip != NULL && out_snip_cap > 0u) {
-        out_snip[0] = '\0';
-    }
-
-    uint64_t stack_buf[512]; /* 4096 bytes, 8-byte aligned */
-    void *buf = stack_buf;
-    void *heap_buf = NULL;
-    ULONG cap = (ULONG)sizeof(stack_buf);
-    ULONG ret_len = 0u;
-
-    LONG status = fn_nt_query(hProc, X0X_PROC_CMDLINE_INFO_CLASS, buf, cap, &ret_len);
-    if ((status == X0X_STATUS_INFO_LENGTH_MISMATCH || status == X0X_STATUS_BUFFER_TOO_SMALL)
-        && ret_len > cap && ret_len <= X0X_MAX_CMDLINE_QUERY_BYTES) {
-        heap_buf = calloc(1u, (size_t)ret_len);
-        if (heap_buf != NULL) {
-            buf = heap_buf;
-            cap = ret_len;
-            ret_len = 0u;
-            status = fn_nt_query(hProc, X0X_PROC_CMDLINE_INFO_CLASS, buf, cap, &ret_len);
-        }
-    }
-
-    if (status == X0X_STATUS_PROCESS_IS_TERMINATING) {
-        *out_draining = true;
-        free(heap_buf);
-        return;
-    }
-
-    if (status >= 0 && (size_t)cap >= sizeof(X0xUnicodeString)) {
-        X0xUnicodeString us;
-        memcpy(&us, buf, sizeof(us));
-        if (us.Buffer != NULL && us.Length > 0u && (us.Length % sizeof(WCHAR)) == 0u) {
-            uintptr_t base_addr = (uintptr_t)buf;
-            uintptr_t end_addr = base_addr + (uintptr_t)((ret_len > 0u && ret_len <= cap) ? ret_len : cap);
-            uintptr_t str_addr = (uintptr_t)us.Buffer;
-            size_t byte_len = (size_t)us.Length;
-            if (str_addr >= base_addr + sizeof(X0xUnicodeString)
-                && (str_addr % sizeof(WCHAR)) == 0u
-                && str_addr <= end_addr
-                && byte_len <= (size_t)(end_addr - str_addr)) {
-                size_t wchars = byte_len / sizeof(WCHAR);
-                const WCHAR *cmd_w = (const WCHAR *)us.Buffer;
-                bool matched = false;
-                for (size_t k = 0u; k < needle_count; ++k) {
-                    if (needles[k] != NULL && needles[k][0] != L'\0'
-                        && wcs_contains_ci(cmd_w, wchars, needles[k])) {
-                        matched = true;
-                        break;
-                    }
-                }
-                *out_matched = matched;
-                if (!matched && out_has_other_udf != NULL) {
-                    if (wcs_contains_ci(cmd_w, wchars, L"--user-data-dir=")
-                        || wcs_contains_ci(cmd_w, wchars, L"wasm-webview2\\")
-                        || wcs_contains_ci(cmd_w, wchars, L"wasm-webview2/")) {
-                        *out_has_other_udf = true;
-                    }
-                }
-                if ((matched || always_capture_snippet) && out_snip != NULL && out_snip_cap > 0u) {
-                    WCHAR snip_w[84];
-                    size_t copy_w = (wchars > 80u) ? 80u : wchars;
-                    memcpy(snip_w, cmd_w, copy_w * sizeof(WCHAR));
-                    snip_w[copy_w] = L'\0';
-                    (void)wide_to_utf8_buf(snip_w, out_snip, out_snip_cap);
-                }
-            }
-        }
-    }
-
-    free(heap_buf);
-}
 
 int32_t x0x_wasm_host_wait_no_orphans(
     const uint8_t *udf_dir_ptr, size_t udf_dir_len,
@@ -5147,67 +5734,14 @@ int32_t x0x_wasm_host_wait_no_orphans(
         return X0X_WASM_ERR_INVALID_ARG;
     }
 
-    HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
-    FARPROC pNtQuery = (hNtdll != NULL) ? GetProcAddress(hNtdll, "NtQueryInformationProcess") : NULL;
-    if (pNtQuery == NULL) {
+    PFN_NtQueryInformationProcess fn_nt_query = resolve_nt_query_info_process();
+    if (fn_nt_query == NULL) {
         write_buf("failed to resolve ntdll!NtQueryInformationProcess", diag_ptr, diag_len, diag_written_ptr, diag_written_len);
         return X0X_WASM_ERR_INTERNAL;
     }
-    PFN_NtQueryInformationProcess fn_nt_query = NULL;
-    memcpy(&fn_nt_query, &pNtQuery, sizeof(fn_nt_query));
 
-    /* Build up to 4 wide needles covering short/long UDF paths and both slash forms */
-    WCHAR full_udf[X0X_MAX_PATH_WCHARS];
-    full_udf[0] = L'\0';
-    DWORD full_len = GetFullPathNameW(
-        udf_w, (DWORD)(sizeof(full_udf) / sizeof(full_udf[0])), full_udf, NULL);
-    if (full_len == 0u || full_len >= (DWORD)(sizeof(full_udf) / sizeof(full_udf[0]))) {
-        size_t ulen = wcslen(udf_w);
-        if (ulen < (sizeof(full_udf) / sizeof(full_udf[0]))) {
-            memcpy(full_udf, udf_w, (ulen + 1u) * sizeof(WCHAR));
-        }
-    } else {
-        full_udf[full_len] = L'\0';
-    }
-    normalize_slashes_and_trim_w(full_udf);
-
-    WCHAR long_udf[X0X_MAX_PATH_WCHARS];
-    long_udf[0] = L'\0';
-    if (full_udf[0] != L'\0') {
-        DWORD long_len = GetLongPathNameW(
-            full_udf, long_udf, (DWORD)(sizeof(long_udf) / sizeof(long_udf[0])));
-        if (long_len > 0u && long_len < (DWORD)(sizeof(long_udf) / sizeof(long_udf[0]))) {
-            long_udf[long_len] = L'\0';
-            normalize_slashes_and_trim_w(long_udf);
-            if (wcs_eq_ci(long_udf, full_udf)) {
-                long_udf[0] = L'\0';
-            }
-        } else {
-            long_udf[0] = L'\0';
-        }
-    }
-
-    WCHAR needle_bs[192];
-    WCHAR needle_fs[192];
-    needle_bs[0] = L'\0';
-    needle_fs[0] = L'\0';
-    static const WCHAR kPrefixBs[] = L"wasm-webview2\\";
-    static const WCHAR kPrefixFs[] = L"wasm-webview2/";
-    size_t pfx_len = (sizeof(kPrefixBs) / sizeof(kPrefixBs[0])) - 1u;
-    size_t uuid_wlen = wcslen(uuid_w);
-    if (pfx_len + uuid_wlen + 1u <= (sizeof(needle_bs) / sizeof(needle_bs[0]))) {
-        memcpy(needle_bs, kPrefixBs, pfx_len * sizeof(WCHAR));
-        memcpy(needle_bs + pfx_len, uuid_w, (uuid_wlen + 1u) * sizeof(WCHAR));
-        memcpy(needle_fs, kPrefixFs, pfx_len * sizeof(WCHAR));
-        memcpy(needle_fs + pfx_len, uuid_w, (uuid_wlen + 1u) * sizeof(WCHAR));
-    }
-
-    const WCHAR *needles[4];
-    size_t needle_count = 0u;
-    if (full_udf[0] != L'\0') needles[needle_count++] = full_udf;
-    if (long_udf[0] != L'\0') needles[needle_count++] = long_udf;
-    if (needle_bs[0] != L'\0') needles[needle_count++] = needle_bs;
-    if (needle_fs[0] != L'\0') needles[needle_count++] = needle_fs;
+    X0xUdfMatchNeedles needles;
+    build_udf_match_needles(udf_w, uuid_w, &needles);
 
     DWORD self_pid = GetCurrentProcessId();
     ULONGLONG start_tick = GetTickCount64();
@@ -5243,57 +5777,28 @@ int32_t x0x_wasm_host_wait_no_orphans(
         }
 
         do {
-            if (pe.th32ProcessID == self_pid || pe.th32ProcessID == 0u) {
-                continue;
-            }
-            bool is_wv2_exe = (wcs_eq_ci(pe.szExeFile, L"msedgewebview2.exe") != 0);
-            if (!is_wv2_exe) {
-                continue;
-            }
-            bool is_expected_pid = (expected_web_pid != 0ull
-                                    && (uint64_t)pe.th32ProcessID == expected_web_pid);
-            bool is_child_of_expected = (expected_web_pid != 0ull
-                                         && (uint64_t)pe.th32ParentProcessID == expected_web_pid);
-
-            bool cmd_matched = false;
+            bool matched = false;
             bool proc_draining = false;
-            bool has_other_udf = false;
+            bool is_child_of_expected = false;
             char cmd_snip[256];
             cmd_snip[0] = '\0';
 
-            bool has_sync = true;
-            HANDLE hProc = OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
-                FALSE,
-                pe.th32ProcessID);
-            if (hProc == NULL) {
-                has_sync = false;
-                hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
-            }
-            if (hProc != NULL) {
-                if (has_sync && WaitForSingleObject(hProc, 0u) == WAIT_OBJECT_0) {
-                    CloseHandle(hProc);
-                    continue;
-                }
-                query_proc_cmdline_match(
-                    fn_nt_query,
-                    hProc,
-                    needles,
-                    needle_count,
-                    (is_expected_pid || is_child_of_expected),
-                    &cmd_matched,
-                    &proc_draining,
-                    &has_other_udf,
-                    cmd_snip,
-                    sizeof(cmd_snip));
-                CloseHandle(hProc);
-            }
+            inspect_webview2_proc_entry(
+                fn_nt_query,
+                &pe,
+                self_pid,
+                expected_web_pid,
+                &needles,
+                false,
+                true,
+                &matched,
+                &proc_draining,
+                &is_child_of_expected,
+                NULL,
+                cmd_snip,
+                sizeof(cmd_snip));
 
-            if ((is_expected_pid || is_child_of_expected) && has_other_udf) {
-                continue;
-            }
-
-            if (is_expected_pid || is_child_of_expected || cmd_matched) {
+            if (matched) {
                 found_orphan = true;
                 orphan_pid = pe.th32ProcessID;
                 if (cmd_snip[0] != '\0') {
