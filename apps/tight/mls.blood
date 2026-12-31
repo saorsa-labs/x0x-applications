@@ -16,10 +16,14 @@ pub const DOC_SCHEMA_V1: str = "x0x.tight.doc.v1"
 pub const BOARD_SCHEMA_V1: str = "x0x.tight.board.v1"
 pub const DEFAULT_INVITE_EXPIRY_SECS: u64 = 604800u64
 pub const DEFAULT_HISTORY_LIMIT: u64 = 200u64
+pub const MAX_DOC_BODY_CHARS: u64 = 32000u64
+pub const MAX_HISTORY_PAGES: u64 = 25u64
+pub const MAX_HISTORY_RECORDS: u64 = 5000u64
+pub const LWW_SKEW_TOLERANCE_MS: u64 = 300_000u64
 
 const RESYNC_COOLDOWN_NS: u64 = 2_000_000_000u64
 const HEALTHY_CONN_RESET_NS: u64 = 10_000_000_000u64
-const MAX_ENVELOPE_BYTES: u64 = 32768u64
+const MAX_ENVELOPE_BYTES: u64 = 65536u64
 
 // ── Error extraction ────────────────────────────────────────────────────────
 
@@ -134,6 +138,19 @@ pub fn is_mls_encrypted(info: GroupInfo) -> bool {
     }
 }
 
+/// Returns true iff the group policy specifies `confidentiality == "signed_public"`.
+pub fn is_signed_public(info: GroupInfo) -> bool {
+    match info.policy {
+        .Some(p) => p.confidentiality == .Some("signed_public")
+        .None => false
+    }
+}
+
+/// Returns true iff the group policy confidentiality is explicitly known (`mls_encrypted` or `signed_public`).
+pub fn policy_known(info: GroupInfo) -> bool {
+    is_mls_encrypted(info.clone()) || is_signed_public(info)
+}
+
 /// Returns cleaned `stable_group_id` when present and non-empty, otherwise `fallback_group_id`.
 pub fn effective_stable_id(info: GroupInfo, fallback_group_id: str) -> str {
     match info.stable_group_id {
@@ -220,8 +237,43 @@ pub struct JoinSpaceResp {
     pub group_id: Option<str> = .None
     pub stable_group_id: Option<str> = .None
     pub status: Option<str> = .None
+    pub join_state: Option<str> = .None
+    pub membership_state: Option<str> = .None
     pub keys_state: Option<str> = .None
+    pub pending_cause: Option<str> = .None
+    pub last_join_outcome: Option<str> = .None
     pub message: Option<str> = .None
+}
+
+/// Returns the first non-empty trimmed status label from `JoinSpaceResp`, else `"pending"`.
+pub fn join_resp_status_label(resp: JoinSpaceResp) -> str {
+    let s = pick_str(
+        resp.membership_state,
+        resp.join_state,
+        resp.status,
+        resp.last_join_outcome,
+    ).trim()
+    if s.is_empty() { "pending" } else { s }
+}
+
+/// Exact lowercase match check for whether join status fields indicate active membership.
+pub fn join_status_is_active(
+    status: str,
+    join_state: str,
+    membership_state: str,
+    last_join_outcome: str,
+) -> bool {
+    let s = ascii_lower(status.trim())
+    let js = ascii_lower(join_state.trim())
+    let ms = ascii_lower(membership_state.trim())
+    let lo = ascii_lower(last_join_outcome.trim())
+    ms == "active"
+        || js == "active"
+        || s == "active"
+        || s == "approved"
+        || s == "accepted"
+        || lo == "approved"
+        || lo == "accepted"
 }
 
 @derive(std.Json)
@@ -342,15 +394,64 @@ pub fn ban_group_member(
 }
 
 @derive(std.Json, Eq, Show)
+pub struct SealCommitInfo {
+    pub hash: Option<str> = .None
+    pub commit_hash: Option<str> = .None
+    pub state_hash: Option<str> = .None
+    pub revision: Option<u64> = .None
+    pub state_revision: Option<u64> = .None
+    pub secret_epoch: Option<u64> = .None
+}
+
+@derive(std.Json, Eq, Show)
 pub struct SealStateResp {
     pub ok: Option<bool> = .None
     pub group_id: Option<str> = .None
     pub state_revision: Option<u64> = .None
     pub secret_epoch: Option<u64> = .None
     pub keys_state: Option<str> = .None
+    pub commit: Option<SealCommitInfo> = .None
+    pub commit_hash: Option<str> = .None
 }
 
-/// Seals and rekeys a group's TreeKEM state (`POST /groups/:id/state/seal`).
+@derive(std.Json)
+struct SealStateStrCommitWire {
+    ok: Option<bool> = .None
+    group_id: Option<str> = .None
+    state_revision: Option<u64> = .None
+    secret_epoch: Option<u64> = .None
+    keys_state: Option<str> = .None
+    commit: Option<str> = .None
+    commit_hash: Option<str> = .None
+}
+
+pub fn SealStateResp.effective_revision(r: SealStateResp) -> Option<u64> {
+    if r.state_revision is .Some(v) { return .Some(v) }
+    match r.commit {
+        .Some(c) => match c.state_revision {
+            .Some(v) => .Some(v)
+            .None => c.revision
+        }
+        .None => .None
+    }
+}
+
+pub fn SealStateResp.effective_commit_hash(r: SealStateResp) -> Option<str> {
+    if r.commit_hash is .Some(h) {
+        let t = h.trim()
+        if !t.is_empty() { return .Some(t) }
+    }
+    match r.commit {
+        .Some(c) => {
+            let s = pick_str(c.hash, c.commit_hash, c.state_hash, .None).trim()
+            if !s.is_empty() { .Some(s) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+/// Seals a group's current state commit (`POST /groups/:id/state/seal`).
+/// Note: sealing commits group state metadata and does not rotate TreeKEM group keys by itself.
 pub fn seal_group_state(
     ep: x0x_base.daemon.Endpoint,
     group_id: str,
@@ -361,9 +462,34 @@ pub fn seal_group_state(
     match exec_raw(ep, .Post, "/groups/$group_id/state/seal", .None) {
         .Ok((st, text)) => {
             if !ok_status(st) { return .Err(extract_http_error(st, text)) }
-            match try std.json.decode<SealStateResp>(text) {
+            match try std.json.decode<SealStateResp>(text.clone()) {
                 .Ok(resp) => .Ok(move resp)
-                .Err(_) => .Ok(SealStateResp { ok: .Some(true), group_id: .Some(group_id.clone()) })
+                .Err(_) => match try std.json.decode<SealStateStrCommitWire>(text) {
+                    .Ok(w) => {
+                        let c_str: Option<str> = match w.commit.clone() {
+                            .Some(s) if !s.trim().is_empty() => .Some(s.trim())
+                            _ => .None
+                        }
+                        let eff_hash: Option<str> = match w.commit_hash.clone() {
+                            .Some(s) if !s.trim().is_empty() => .Some(s.trim())
+                            _ => c_str.clone()
+                        }
+                        let commit_info: Option<SealCommitInfo> = match c_str {
+                            .Some(h) => .Some(SealCommitInfo { hash: .Some(h) })
+                            .None => .None
+                        }
+                        .Ok(SealStateResp {
+                            ok: w.ok
+                            group_id: w.group_id
+                            state_revision: w.state_revision
+                            secret_epoch: w.secret_epoch
+                            keys_state: w.keys_state
+                            commit: commit_info
+                            commit_hash: eff_hash
+                        })
+                    }
+                    .Err(_) => .Ok(SealStateResp { ok: .Some(true), group_id: .Some(group_id.clone()) })
+                }
             }
         }
         .Err(why) => .Err(why)
@@ -451,7 +577,24 @@ pub fn secure_encrypt(
 }
 
 @derive(std.Json)
-struct SecureDecryptReq {
+struct SecureDecryptReqCtOnly {
+    ciphertext_b64: str
+}
+
+@derive(std.Json)
+struct SecureDecryptReqWithNonce {
+    ciphertext_b64: str
+    nonce_b64: str
+}
+
+@derive(std.Json)
+struct SecureDecryptReqWithEpoch {
+    ciphertext_b64: str
+    secret_epoch: u64
+}
+
+@derive(std.Json)
+struct SecureDecryptReqFull {
     ciphertext_b64: str
     nonce_b64: str
     secret_epoch: u64
@@ -464,27 +607,47 @@ pub struct SecureDecryptResp {
     pub plaintext_b64: Option<str> = .None
 }
 
-/// Decrypts a ciphertext under the given group TreeKEM epoch (`POST /groups/:id/secure/decrypt`).
+/// Decrypts a ciphertext under the group's TreeKEM state (`POST /groups/:id/secure/decrypt`),
+/// omitting `nonce_b64` and `secret_epoch` from the JSON request body when unset/blank.
 pub fn secure_decrypt(
     ep: x0x_base.daemon.Endpoint,
     group_id: str,
     ciphertext_b64: str,
-    nonce_b64: str,
-    secret_epoch: u64,
+    nonce_b64: Option<str> = .None,
+    secret_epoch: Option<u64> = .None,
 ) -> Result<SecureDecryptResp, str> needs { http.Client } {
     if !x0x_base.dm.is_64_lower_hex(group_id.clone()) {
         return .Err("invalid group_id")
     }
     let ct = ciphertext_b64.trim()
-    let nc = nonce_b64.trim()
-    if ct.is_empty() || nc.is_empty() {
-        return .Err("ciphertext_b64 and nonce_b64 must not be empty")
+    if ct.is_empty() {
+        return .Err("ciphertext_b64 must not be empty")
     }
-    let req_body = std.json.encode<SecureDecryptReq>(SecureDecryptReq {
-        ciphertext_b64: ct
-        nonce_b64: nc
-        secret_epoch
-    })
+    let norm_nonce: Option<str> = match nonce_b64 {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None
+    }
+    let req_body = match (norm_nonce, secret_epoch) {
+        (.Some(nc), .Some(ep_u64)) => std.json.encode<SecureDecryptReqFull>(SecureDecryptReqFull {
+            ciphertext_b64: ct
+            nonce_b64: nc
+            secret_epoch: ep_u64
+        })
+        (.Some(nc), .None) => std.json.encode<SecureDecryptReqWithNonce>(SecureDecryptReqWithNonce {
+            ciphertext_b64: ct
+            nonce_b64: nc
+        })
+        (.None, .Some(ep_u64)) => std.json.encode<SecureDecryptReqWithEpoch>(SecureDecryptReqWithEpoch {
+            ciphertext_b64: ct
+            secret_epoch: ep_u64
+        })
+        (.None, .None) => std.json.encode<SecureDecryptReqCtOnly>(SecureDecryptReqCtOnly {
+            ciphertext_b64: ct
+        })
+    }
     match exec_raw(ep, .Post, "/groups/$group_id/secure/decrypt", .Some(req_body)) {
         .Ok((st, text)) => {
             if !ok_status(st) { return .Err(extract_http_error(st, text)) }
@@ -500,17 +663,30 @@ pub fn secure_decrypt(
 // ── History / Resync & Base64 Envelope Decoding ─────────────────────────────
 
 /// Builds the validated `/history` query path for an encrypted group's `stable_group_id`.
-pub fn history_path_for_group(stable_group_id: str, limit: u64 = 200u64) -> Result<str, str> {
+pub fn history_path_for_group(
+    stable_group_id: str,
+    limit: u64 = 200u64,
+    before_id: str = "",
+) -> Result<str, str> {
     if !x0x_base.dm.is_64_lower_hex(stable_group_id.clone()) {
         return .Err("invalid stable_group_id")
     }
-    .Ok("/history?scope=group%3A$stable_group_id&limit=$limit")
+    let base = "/history?scope=group%3A$stable_group_id&limit=$limit"
+    let cursor = before_id.trim()
+    if cursor.is_empty() {
+        .Ok(base)
+    } else {
+        let enc = x0x_base.stores.encode_path_segment(cursor)
+        .Ok("$base&before_id=$enc")
+    }
 }
 
 @derive(std.Json, Eq, Show)
 pub struct HistoryRecordWire {
     pub msg_id: Option<str> = .None
     pub id: Option<str> = .None
+    pub scope: Option<str> = .None
+    pub replace_key: Option<str> = .None
     pub author_agent: Option<str> = .None
     pub sender: Option<str> = .None
     pub sent_at_ms: Option<u64> = .None
@@ -532,6 +708,8 @@ struct HistoryEnvelopeWire {
 struct HistoryRecordNumIdWire {
     msg_id: Option<str> = .None
     id: Option<i64> = .None
+    scope: Option<str> = .None
+    replace_key: Option<str> = .None
     author_agent: Option<str> = .None
     sender: Option<str> = .None
     sent_at_ms: Option<i64> = .None
@@ -549,26 +727,52 @@ struct HistoryEnvelopeNumIdWire {
 }
 
 @derive(std.Json)
-struct RiderProvenanceWire {
-    sub_agent_id: Option<str> = .None
+struct HistoryNextCursorStr {
+    next_before_id: Option<str> = .None
+}
+
+@derive(std.Json)
+struct HistoryNextCursorNum {
+    next_before_id: Option<i64> = .None
+}
+
+priv fn extract_next_before_id(text: str) -> str {
+    if (try std.json.decode<HistoryNextCursorStr>(text.clone())) is .Ok(c) {
+        if c.next_before_id is .Some(s) {
+            let t = s.trim()
+            if !t.is_empty() { return t }
+        }
+    }
+    if (try std.json.decode<HistoryNextCursorNum>(text)) is .Ok(c2) {
+        if c2.next_before_id is .Some(n) {
+            return "$n"
+        }
+    }
+    ""
 }
 
 @derive(std.Json)
 struct SecureGroupMessageEnvelopeView {
     content_type: Option<str> = .None
     body: Option<str> = .None
-    sender_daemon_id: Option<str> = .None
     sent_at_ms: Option<u64> = .None
-    rider_provenance: Option<RiderProvenanceWire> = .None
 }
 
 @derive(Eq, Show)
 pub struct DecodedSecureMessage {
     pub msg_id: str
     pub author_agent: str
+    pub author_verified: bool = false
     pub body: str
     pub sent_at_ms: u64
+    pub seen_at_ms: u64 = 0
     pub direction: str
+}
+
+@derive(Eq, Show)
+pub struct GroupHistoryFetch {
+    pub messages: Vec<DecodedSecureMessage>
+    pub truncated: bool = false
 }
 
 priv fn convert_num_id_record(r: HistoryRecordNumIdWire) -> HistoryRecordWire {
@@ -587,6 +791,8 @@ priv fn convert_num_id_record(r: HistoryRecordNumIdWire) -> HistoryRecordWire {
     HistoryRecordWire {
         msg_id: r.msg_id.clone()
         id: id_str
+        scope: r.scope.clone()
+        replace_key: r.replace_key.clone()
         author_agent: r.author_agent.clone()
         sender: r.sender.clone()
         sent_at_ms: sent_u64
@@ -598,7 +804,7 @@ priv fn convert_num_id_record(r: HistoryRecordNumIdWire) -> HistoryRecordWire {
 }
 
 /// Decodes a single `/history` wire record (strict standard base64 payload + optional
-/// `SecureGroupMessageEnvelopeView` unwrapping).
+/// `SecureGroupMessageEnvelopeView` unwrapping) using strictly daemon-verified `author_agent`.
 pub fn decode_history_record(rec: HistoryRecordWire) -> Option<DecodedSecureMessage> {
     let raw_b64 = first_non_empty(rec.payload.clone(), rec.payload_b64.clone()).trim()
     if raw_b64.is_empty() { return .None }
@@ -611,16 +817,16 @@ pub fn decode_history_record(rec: HistoryRecordWire) -> Option<DecodedSecureMess
         .Err(_) => return .None
     }
 
-    let rec_author = first_non_empty(rec.author_agent.clone(), .None).trim()
-    let rec_sender = first_non_empty(rec.sender.clone(), .None).trim()
-    let rec_ts: u64 = match rec.sent_at_ms {
-        .Some(t) if t > 0u64 => t
-        _ => rec.seen_at_ms ?? 0u64
-    }
+    let raw_author = first_non_empty(rec.author_agent.clone(), .None).trim()
+    let author_verified = x0x_base.dm.is_64_lower_hex(raw_author.clone())
+    let author = if author_verified { raw_author } else { "" }
+
+    let rec_sent = rec.sent_at_ms ?? 0u64
+    let rec_seen = rec.seen_at_ms ?? 0u64
+    let rec_ts = if rec_sent > 0u64 { rec_sent } else { rec_seen }
     let dir = (rec.direction ?? "").trim()
 
     let body = utf8.clone()
-    let author = if !rec_author.is_empty() { rec_author.clone() } else { rec_sender.clone() }
     let sent_at_ms = rec_ts
 
     if (try std.json.decode<SecureGroupMessageEnvelopeView>(utf8)) is .Ok(env) {
@@ -630,23 +836,11 @@ pub fn decode_history_record(rec: HistoryRecordWire) -> Option<DecodedSecureMess
         }
         if is_secure_env {
             body = (env.body ?? "").clone()
-            let rider_sub = match env.rider_provenance {
-                .Some(rp) => (rp.sub_agent_id ?? "").trim()
-                .None => ""
-            }
-            let env_sender = (env.sender_daemon_id ?? "").trim()
-            author = if !rec_author.is_empty() {
-                rec_author
-            } else if !rider_sub.is_empty() {
-                rider_sub
-            } else if !env_sender.is_empty() {
-                env_sender
-            } else {
-                rec_sender
-            }
-            sent_at_ms = match env.sent_at_ms {
-                .Some(t) if t > 0u64 => t
-                _ => rec_ts
+            if rec_ts == 0u64 {
+                sent_at_ms = match env.sent_at_ms {
+                    .Some(t) if t > 0u64 => t
+                    _ => 0u64
+                }
             }
         }
     }
@@ -656,10 +850,114 @@ pub fn decode_history_record(rec: HistoryRecordWire) -> Option<DecodedSecureMess
     .Some(DecodedSecureMessage {
         msg_id
         author_agent: author
+        author_verified
         body
         sent_at_ms
+        seen_at_ms: rec_seen
         direction: dir
     })
+}
+
+/// Fetches and decodes encrypted group history across cursor pages, filtering `replace_key`
+/// and foreign `scope` rows, sorted oldest-first by `(sent_at_ms, msg_id)`.
+pub fn fetch_group_history_paged(
+    ep: x0x_base.daemon.Endpoint,
+    stable_group_id: str,
+    limit: u64 = 200u64,
+) -> Result<GroupHistoryFetch, str> needs { http.Client } {
+    let expected_scope = "group:$stable_group_id"
+    let out: Vec<DecodedSecureMessage> = []
+    let seen_cursors: Vec<str> = []
+    let before_id = ""
+    let pages: u64 = 0u64
+    let truncated = false
+
+    loop {
+        let path = match history_path_for_group(stable_group_id.clone(), limit, before_id.clone()) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        pages += 1u64
+        match exec_raw(ep, .Get, path, .None) {
+            .Ok((st, text)) => {
+                if !ok_status(st) { return .Err(extract_http_error(st, text)) }
+                let raw_records: Vec<HistoryRecordWire> = match try std.json.decode<HistoryEnvelopeWire>(text.clone()) {
+                    .Ok(env) => match env.records {
+                        .Some(rs) => move rs
+                        .None => match env.items {
+                            .Some(its) => move its
+                            .None => []
+                        }
+                    }
+                    .Err(_) => match try std.json.decode<HistoryEnvelopeNumIdWire>(text.clone()) {
+                        .Ok(env2) => {
+                            let src = match env2.records {
+                                .Some(rs) => move rs
+                                .None => match env2.items {
+                                    .Some(its) => move its
+                                    .None => []
+                                }
+                            }
+                            let conv: Vec<HistoryRecordWire> = []
+                            for r in src { conv.push(convert_num_id_record(r)) }
+                            move conv
+                        }
+                        .Err(_) => return .Err("malformed history reply")
+                    }
+                }
+                let next_cursor = extract_next_before_id(text)
+                let hit_cap = false
+                for rec in raw_records {
+                    if rec.replace_key is .Some(rk) {
+                        if !rk.trim().is_empty() { continue }
+                    }
+                    if rec.scope is .Some(sc) {
+                        let sct = sc.trim()
+                        if !sct.is_empty() && sct != expected_scope { continue }
+                    }
+                    if decode_history_record(rec) is .Some(m) {
+                        if out.len() >= MAX_HISTORY_RECORDS {
+                            truncated = true
+                            hit_cap = true
+                            break
+                        }
+                        out.push(move m)
+                    }
+                }
+                if hit_cap { break }
+                if next_cursor.is_empty() { break }
+                if out.len() >= MAX_HISTORY_RECORDS {
+                    truncated = true
+                    break
+                }
+                if pages >= MAX_HISTORY_PAGES {
+                    truncated = true
+                    break
+                }
+                let already_seen = next_cursor == before_id
+                if !already_seen {
+                    for c in seen_cursors {
+                        if c == next_cursor {
+                            already_seen = true
+                            break
+                        }
+                    }
+                }
+                if already_seen { break }
+                seen_cursors.push(next_cursor.clone())
+                before_id = next_cursor
+            }
+            .Err(why) => return .Err(why)
+        }
+    }
+
+    out.sort_by({ a, b =>
+        match a.sent_at_ms.cmp(b.sent_at_ms) {
+            .Equal => a.msg_id.cmp(b.msg_id)
+            ord => ord
+        }
+    })
+    .Ok(GroupHistoryFetch { messages: move out, truncated })
 }
 
 /// Fetches and decodes encrypted group history oldest-first by `(sent_at_ms, msg_id)`.
@@ -668,52 +966,9 @@ pub fn fetch_group_history(
     stable_group_id: str,
     limit: u64 = 200u64,
 ) -> Result<Vec<DecodedSecureMessage>, str> needs { http.Client } {
-    let path = match history_path_for_group(stable_group_id, limit) {
-        .Ok(p) => p
-        .Err(e) => return .Err(e)
-    }
-    match exec_raw(ep, .Get, path, .None) {
-        .Ok((st, text)) => {
-            if !ok_status(st) { return .Err(extract_http_error(st, text)) }
-            let raw_records: Vec<HistoryRecordWire> = match try std.json.decode<HistoryEnvelopeWire>(text.clone()) {
-                .Ok(env) => match env.records {
-                    .Some(rs) => move rs
-                    .None => match env.items {
-                        .Some(its) => move its
-                        .None => []
-                    }
-                }
-                .Err(_) => match try std.json.decode<HistoryEnvelopeNumIdWire>(text) {
-                    .Ok(env2) => {
-                        let src = match env2.records {
-                            .Some(rs) => move rs
-                            .None => match env2.items {
-                                .Some(its) => move its
-                                .None => []
-                            }
-                        }
-                        let conv: Vec<HistoryRecordWire> = []
-                        for r in src { conv.push(convert_num_id_record(r)) }
-                        move conv
-                    }
-                    .Err(_) => return .Err("malformed history reply")
-                }
-            }
-            let out: Vec<DecodedSecureMessage> = []
-            for rec in raw_records {
-                if decode_history_record(rec) is .Some(m) {
-                    out.push(move m)
-                }
-            }
-            out.sort_by({ a, b =>
-                match a.sent_at_ms.cmp(b.sent_at_ms) {
-                    .Equal => a.msg_id.cmp(b.msg_id)
-                    ord => ord
-                }
-            })
-            .Ok(move out)
-        }
-        .Err(why) => .Err(why)
+    match fetch_group_history_paged(ep, stable_group_id, limit) {
+        .Ok(f) => .Ok(move f.messages)
+        .Err(e) => .Err(e)
     }
 }
 
@@ -757,8 +1012,10 @@ pub struct EncryptedBoardFrame {
     pub op: str = "upsert"
     pub card_id: str = ""
     pub title: str = ""
+    pub body: str = ""
     pub col: str = "backlog"
     pub assignee: str = ""
+    pub priority_high: bool = false
     pub updated_ms: u64 = 0
 }
 
@@ -767,16 +1024,36 @@ struct SchemaProbe {
     schema: Option<str> = .None
 }
 
+priv fn clean_doc_body_checked(s: str) -> Result<str, str> {
+    let out = ""
+    let n: u64 = 0u64
+    for c in s.chars() {
+        let control = (c < 32 && c != 9 && c != 10) || (c >= 127 && c < 160)
+        let bidi_bom = c == 0x061c || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x2069) || c == 0xfeff
+        if control || bidi_bom { continue }
+        n += 1u64
+        if n > MAX_DOC_BODY_CHARS {
+            return .Err("Doc body exceeds 32,000-char limit")
+        }
+        std.text.push_scalar(mut out, c)
+    }
+    .Ok(out.trim())
+}
+
 /// Encodes an encrypted Doc upsert envelope (`x0x.tight.doc.v1`).
 pub fn encode_doc_upsert(doc_id: str, title: str, body: str, updated_ms: u64) -> Result<str, str> {
     let cid = x0x_tight.model.clean_line_to(doc_id.trim(), 64u64)
     if cid.is_empty() { return .Err("doc_id must not be empty") }
+    let clean_body = match clean_doc_body_checked(body) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
     let frame = EncryptedDocFrame {
         schema: DOC_SCHEMA_V1
         op: "upsert"
         doc_id: cid
         title: x0x_tight.model.clean_line_to(title, 140u64)
-        body: x0x_tight.model.clean_to(body, 8000u64)
+        body: clean_body
         updated_ms
     }
     let json = std.json.encode<EncryptedDocFrame>(frame)
@@ -808,6 +1085,8 @@ pub fn encode_board_upsert(
     col: str,
     assignee: str,
     updated_ms: u64,
+    body: str = "",
+    priority_high: bool = false,
 ) -> Result<str, str> {
     let cid = x0x_tight.model.clean_line_to(card_id.trim(), 64u64)
     if cid.is_empty() { return .Err("card_id must not be empty") }
@@ -817,8 +1096,10 @@ pub fn encode_board_upsert(
         op: "upsert"
         card_id: cid
         title: x0x_tight.model.clean_line_to(title, x0x_tight.kanban.MAX_TITLE_CHARS)
+        body: x0x_tight.model.clean_to(body, x0x_tight.kanban.MAX_BODY_CHARS)
         col: norm_col
         assignee: x0x_tight.model.clean_line_to(assignee, 64u64)
+        priority_high
         updated_ms
     }
     let json = std.json.encode<EncryptedBoardFrame>(frame)
@@ -837,8 +1118,10 @@ pub fn encode_board_delete(card_id: str, updated_ms: u64) -> Result<str, str> {
         op: "delete"
         card_id: cid
         title: ""
+        body: ""
         col: "backlog"
         assignee: ""
+        priority_high: false
         updated_ms
     }
     .Ok(std.json.encode<EncryptedBoardFrame>(frame))
@@ -880,6 +1163,7 @@ pub struct FoldedSpaceHistory {
     pub chat: Vec<DecodedSecureMessage>
     pub docs: Vec<x0x_tight.model.DocItem>
     pub cards: Vec<x0x_tight.kanban.BoardCard>
+    pub truncated: bool = false
 }
 
 struct DocFoldEntry {
@@ -907,6 +1191,21 @@ priv fn lww_wins(in_ms: u64, in_id: str, cur_ms: u64, cur_id: str) -> bool {
     }
 }
 
+priv fn clamp_lww_ms(claimed_ms: u64, seen_at_ms: u64, sent_at_ms: u64) -> u64 {
+    let anchor = if seen_at_ms > 0u64 { seen_at_ms } else { sent_at_ms }
+    if claimed_ms == 0u64 { return anchor }
+    if anchor > 0u64 {
+        let max_ms = if anchor <= 18446744073709551615u64 - LWW_SKEW_TOLERANCE_MS {
+            anchor + LWW_SKEW_TOLERANCE_MS
+        } else {
+            18446744073709551615u64
+        }
+        if claimed_ms > max_ms { max_ms } else { claimed_ms }
+    } else {
+        if claimed_ms > LWW_SKEW_TOLERANCE_MS { LWW_SKEW_TOLERANCE_MS } else { claimed_ms }
+    }
+}
+
 /// Folds decoded MLS group history into separate Chat, Docs (LWW, deleted omitted), and Kanban
 /// Board cards (LWW, tombstones retained for `Board.merge_card`), keeping structured envelopes
 /// strictly out of Chat.
@@ -916,19 +1215,19 @@ pub fn fold_group_history(records: Vec<DecodedSecureMessage>) -> FoldedSpaceHist
     let card_entries: Vec<CardFoldEntry> = []
 
     for rec in records {
-        let author_clean = x0x_base.text.clean(rec.author_agent.trim(), 64u64)
-        let writer_verified = !author_clean.is_empty()
+        let author_clean = rec.author_agent.trim()
+        let writer_verified = rec.author_verified && x0x_base.dm.is_64_lower_hex(author_clean.clone())
         let writer_label = if writer_verified { x0x_base.text.short_id(author_clean, 8u64) } else { "" }
 
         match classify_secure_body(rec.body.clone()) {
             .Doc(f) => {
                 let did = x0x_tight.model.clean_line_to(f.doc_id.trim(), 64u64)
                 if did.is_empty() { continue }
-                let eff_ms = if f.updated_ms > 0u64 { f.updated_ms } else { rec.sent_at_ms }
+                let eff_ms = clamp_lww_ms(f.updated_ms, rec.seen_at_ms, rec.sent_at_ms)
                 let entry = DocFoldEntry {
                     id: did.clone()
                     title: x0x_tight.model.clean_line_to(f.title, 140u64)
-                    body: x0x_tight.model.clean_to(f.body, 8000u64)
+                    body: x0x_tight.model.clean_to(f.body, MAX_DOC_BODY_CHARS)
                     deleted: f.op == "delete"
                     updated_ms: eff_ms
                     msg_id: rec.msg_id.clone()
@@ -954,15 +1253,15 @@ pub fn fold_group_history(records: Vec<DecodedSecureMessage>) -> FoldedSpaceHist
             .Board(f) => {
                 let cid = x0x_tight.model.clean_line_to(f.card_id.trim(), 64u64)
                 if cid.is_empty() { continue }
-                let eff_ms = if f.updated_ms > 0u64 { f.updated_ms } else { rec.sent_at_ms }
+                let eff_ms = clamp_lww_ms(f.updated_ms, rec.seen_at_ms, rec.sent_at_ms)
                 let norm_col = x0x_tight.kanban.col_wire_name(x0x_tight.kanban.col_from_wire(f.col))
                 let card = x0x_tight.kanban.BoardCard {
                     id: cid.clone()
                     title: x0x_tight.model.clean_line_to(f.title, x0x_tight.kanban.MAX_TITLE_CHARS)
-                    body: ""
+                    body: x0x_tight.model.clean_to(f.body, x0x_tight.kanban.MAX_BODY_CHARS)
                     col: norm_col
                     assignee: x0x_tight.model.clean_line_to(f.assignee, 64u64)
-                    priority_high: false
+                    priority_high: f.priority_high
                     rev: 1u64
                     updated_at_ms: eff_ms
                     deleted: f.op == "delete"
@@ -1007,6 +1306,7 @@ pub fn fold_group_history(records: Vec<DecodedSecureMessage>) -> FoldedSpaceHist
                 body: d.body.clone()
                 writer_label: d.writer_label.clone()
                 writer_verified: d.writer_verified
+                updated_ms: d.updated_ms
             })
         }
     }
@@ -1016,7 +1316,7 @@ pub fn fold_group_history(records: Vec<DecodedSecureMessage>) -> FoldedSpaceHist
         cards.push(c.card.clone())
     }
 
-    FoldedSpaceHistory { chat: move chat, docs: move docs, cards: move cards }
+    FoldedSpaceHistory { chat: move chat, docs: move docs, cards: move cards, truncated: false }
 }
 
 // ── Real-time Push via `GET /ws` (`calls.line.news(ep)`) ────────────────────
@@ -1028,7 +1328,16 @@ pub enum GroupWsEvent {
     EpochChanged { group_id: str, secret_epoch: u64, state_revision: u64 }
     KeysReady { group_id: str, secret_epoch: u64 }
     GroupUpdated { group_id: str }
-    JoinStatus { group_id: str, status: str, detail: str }
+    JoinStatus {
+        group_id: str
+        status: str
+        join_state: str
+        membership_state: str
+        keys_state: str
+        pending_cause: str
+        last_join_outcome: str
+        detail: str
+    }
     Resync
     Connected
     Ignored
@@ -1051,6 +1360,11 @@ struct WsGroupPayload {
     action: Option<str> = .None
     change: Option<str> = .None
     status: Option<str> = .None
+    join_state: Option<str> = .None
+    membership_state: Option<str> = .None
+    keys_state: Option<str> = .None
+    pending_cause: Option<str> = .None
+    last_join_outcome: Option<str> = .None
     outcome: Option<str> = .None
     detail: Option<str> = .None
     reason: Option<str> = .None
@@ -1080,6 +1394,11 @@ struct WsGroupFrame {
     action: Option<str> = .None
     change: Option<str> = .None
     status: Option<str> = .None
+    join_state: Option<str> = .None
+    membership_state: Option<str> = .None
+    keys_state: Option<str> = .None
+    pending_cause: Option<str> = .None
+    last_join_outcome: Option<str> = .None
     outcome: Option<str> = .None
     detail: Option<str> = .None
     reason: Option<str> = .None
@@ -1178,17 +1497,59 @@ pub fn parse_group_ws_frame(text: str) -> GroupWsEvent {
             .GroupUpdated { group_id: gid }
         }
         "group.join_status" | "group.join_request_outcome" => {
-            let status = x0x_base.text.clean(
+            let join_state = x0x_base.text.clean(
+                first_non_empty(d.join_state, f.join_state).trim(),
+                64u64,
+            )
+            let membership_state = x0x_base.text.clean(
+                first_non_empty(d.membership_state, f.membership_state).trim(),
+                64u64,
+            )
+            let keys_state = x0x_base.text.clean(
+                first_non_empty(d.keys_state, f.keys_state).trim(),
+                64u64,
+            )
+            let pending_cause = x0x_base.text.clean(
+                first_non_empty(d.pending_cause, f.pending_cause).trim(),
+                140u64,
+            )
+            let last_join_outcome = x0x_base.text.clean(
+                first_non_empty(d.last_join_outcome, f.last_join_outcome).trim(),
+                64u64,
+            )
+            let raw_st = x0x_base.text.clean(
                 pick_str(d.status, f.status, d.outcome, f.outcome).trim(),
                 64u64,
             )
+            let status = if !raw_st.is_empty() {
+                raw_st
+            } else if !membership_state.is_empty() {
+                membership_state.clone()
+            } else if !join_state.is_empty() {
+                join_state.clone()
+            } else {
+                last_join_outcome.clone()
+            }
             let detail_d = pick_str(d.detail, d.reason, d.message, .None)
             let detail_f = pick_str(f.detail, f.reason, f.message, .None)
-            let detail = x0x_base.text.clean(
-                (if !detail_d.is_empty() { detail_d } else { detail_f }).trim(),
-                140u64,
-            )
-            .JoinStatus { group_id: gid, status, detail }
+            let raw_detail = if !detail_d.is_empty() {
+                detail_d
+            } else if !detail_f.is_empty() {
+                detail_f
+            } else {
+                pending_cause.clone()
+            }
+            let detail = x0x_base.text.clean(raw_detail.trim(), 140u64)
+            .JoinStatus {
+                group_id: gid
+                status
+                join_state
+                membership_state
+                keys_state
+                pending_cause
+                last_join_outcome
+                detail
+            }
         }
         _ => .Ignored
     }
@@ -1200,7 +1561,16 @@ pub enum MlsReading {
     GroupMembersUpdated { group_id: str, members: Vec<x0x_tight.live_v2.GroupMember> }
     EpochNotice { group_id: str, secret_epoch: u64, state_revision: u64 }
     KeysReadyNotice { group_id: str, secret_epoch: u64 }
-    JoinStatusNotice { group_id: str, status: str, detail: str }
+    JoinStatusNotice {
+        group_id: str
+        status: str
+        join_state: str
+        membership_state: str
+        keys_state: str
+        pending_cause: str
+        last_join_outcome: str
+        detail: str
+    }
     RequestSpacesRefresh
 }
 
@@ -1265,20 +1635,6 @@ priv fn cache_put(mut cache: Vec<(str, str)>, group_id: str, stable_id: str) {
     cache.push((group_id.clone(), stable_id.clone()))
 }
 
-priv fn status_indicates_active(status: str) -> bool {
-    let low = ascii_lower(status.trim())
-    low == "active"
-        || low == "ready"
-        || low == "joined"
-        || low == "accepted"
-        || low == "approved"
-        || low == "member"
-        || low.contains("active")
-        || low.contains("ready")
-        || low.contains("joined")
-        || low.contains("accepted")
-}
-
 /// Hydrates `GET /groups/:id` and, when MLS-encrypted, fetches and folds encrypted group history
 /// plus member roster. Returns the resolved `stable_group_id`.
 pub fn resync_group_once(
@@ -1305,22 +1661,31 @@ pub fn resync_group_once(
                 group_id.clone()
             }
             if is_mls_encrypted(info.clone()) {
-                if fetch_group_history(ep, eff_stable.clone(), DEFAULT_HISTORY_LIMIT) is .Ok(recs) {
-                    let folded = fold_group_history(recs)
+                if fetch_group_history_paged(ep, eff_stable.clone(), DEFAULT_HISTORY_LIMIT) is .Ok(fetched) {
+                    let folded = fold_group_history(fetched.messages)
+                    folded.truncated = fetched.truncated
                     let _ = out.try_send(.SpaceHistoryFolded {
                         group_id: group_id.clone()
                         stable_group_id: eff_stable.clone()
                         folded: move folded
                     })
                 }
-                let members: Vec<x0x_tight.live_v2.GroupMember> = match info.members {
-                    .Some(ms) if !ms.is_empty() => move ms
-                    _ => x0x_tight.live_v2.fetch_group_members(ep, group_id.clone())
+                match info.members {
+                    .Some(ms) if !ms.is_empty() => {
+                        let _ = out.try_send(.GroupMembersUpdated {
+                            group_id: group_id.clone()
+                            members: move ms
+                        })
+                    }
+                    _ => {
+                        if x0x_tight.live_v2.fetch_group_members_result(ep, group_id.clone()) is .Ok(ms) {
+                            let _ = out.try_send(.GroupMembersUpdated {
+                                group_id: group_id.clone()
+                                members: move ms
+                            })
+                        }
+                    }
                 }
-                let _ = out.try_send(.GroupMembersUpdated {
-                    group_id: group_id.clone()
-                    members: move members
-                })
             }
             eff_stable
         }
@@ -1479,8 +1844,9 @@ pub fn run_mls_ws_loop(
                                     }
                                     cache_put(mut stable_cache, canon_gid.clone(), sid.clone())
                                 }
-                                if fetch_group_history(ep, sid.clone(), DEFAULT_HISTORY_LIMIT) is .Ok(recs) {
-                                    let folded = fold_group_history(recs)
+                                if fetch_group_history_paged(ep, sid.clone(), DEFAULT_HISTORY_LIMIT) is .Ok(fetched) {
+                                    let folded = fold_group_history(fetched.messages)
+                                    folded.truncated = fetched.truncated
                                     let _ = out.try_send(.SpaceHistoryFolded {
                                         group_id: canon_gid
                                         stable_group_id: sid
@@ -1493,22 +1859,35 @@ pub fn run_mls_ws_loop(
                             if x0x_base.dm.is_64_lower_hex(group_id.clone()) {
                                 let (cached_gid, _) = cache_resolve(stable_cache.clone(), group_id.clone())
                                 let canon_gid = if !cached_gid.is_empty() { cached_gid } else { group_id.clone() }
+                                let hydrated_members: Option<Vec<x0x_tight.live_v2.GroupMember>> = .None
                                 if fetch_group_info(ep, canon_gid.clone()) is .Ok(info) {
                                     if x0x_base.dm.is_64_lower_hex(info.group_id.clone()) {
                                         canon_gid = info.group_id.clone()
                                     }
                                     let sid = effective_stable_id(info.clone(), canon_gid.clone())
                                     cache_put(mut stable_cache, canon_gid.clone(), sid)
+                                    hydrated_members = info.members.clone()
                                     let _ = out.try_send(.GroupInfoHydrated {
                                         group_id: canon_gid.clone()
                                         info: move info
                                     })
                                 }
-                                let ms = x0x_tight.live_v2.fetch_group_members(ep, canon_gid.clone())
-                                let _ = out.try_send(.GroupMembersUpdated {
-                                    group_id: canon_gid
-                                    members: move ms
-                                })
+                                match hydrated_members {
+                                    .Some(ms) if !ms.is_empty() => {
+                                        let _ = out.try_send(.GroupMembersUpdated {
+                                            group_id: canon_gid
+                                            members: move ms
+                                        })
+                                    }
+                                    _ => {
+                                        if x0x_tight.live_v2.fetch_group_members_result(ep, canon_gid.clone()) is .Ok(ms) {
+                                            let _ = out.try_send(.GroupMembersUpdated {
+                                                group_id: canon_gid
+                                                members: move ms
+                                            })
+                                        }
+                                    }
+                                }
                             }
                         }
                         .EpochChanged { group_id, secret_epoch, state_revision } => {
@@ -1563,15 +1942,29 @@ pub fn run_mls_ws_loop(
                             }
                             let _ = out.try_send(.RequestSpacesRefresh)
                         }
-                        .JoinStatus { group_id, status, detail } => {
+                        .JoinStatus {
+                            group_id,
+                            status,
+                            join_state,
+                            membership_state,
+                            keys_state,
+                            pending_cause,
+                            last_join_outcome,
+                            detail,
+                        } => {
                             let (cached_gid, cached_sid) = cache_resolve(stable_cache.clone(), group_id.clone())
                             let canon_gid = if !cached_gid.is_empty() { cached_gid } else { group_id.clone() }
                             let _ = out.try_send(.JoinStatusNotice {
                                 group_id: canon_gid.clone()
                                 status: status.clone()
+                                join_state: join_state.clone()
+                                membership_state: membership_state.clone()
+                                keys_state: keys_state.clone()
+                                pending_cause: pending_cause.clone()
+                                last_join_outcome: last_join_outcome.clone()
                                 detail
                             })
-                            if status_indicates_active(status) {
+                            if join_status_is_active(status, join_state, membership_state, last_join_outcome) {
                                 let _ = out.try_send(.RequestSpacesRefresh)
                                 if x0x_base.dm.is_64_lower_hex(canon_gid.clone()) {
                                     let sid = resync_group_once(ep, canon_gid.clone(), cached_sid, out)
