@@ -9,7 +9,9 @@ enum Reading {
     GroupMembers { group_id: str, members: Vec<x0x_tight.live_v2.GroupMember> }
     CallProbe(x0x_tight.live_v2.CallProbeResult)
     MediaProbe(x0x_tight.media.MediaState)
-    CallStarted { call_id: str }
+    CallStarted { call_id: str, attempt_seq: u64 }
+    CallStartFailed { attempt_seq: u64, note: str }
+    CallAcceptFailed { call_id: str, attempt_seq: u64, note: str }
     DocsLoaded { topic: str, docs: Vec<x0x_tight.model.DocItem> }
     KanbanCard(x0x_tight.kanban.BoardCard)
     GroupMsgs { group_id: str, msgs: Vec<x0x_tight.live.GroupMessage> }
@@ -171,9 +173,14 @@ priv fn execute_action(
     win_root: str,
     muted_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
-    audio_cmd: std.sync.Channel<str>,
+    audio_gen: std.sync.Shared<std.sync.Mutex<u64>>,
+    audio_cmd: std.sync.Channel<x0x_tight.media.AudioCmd>,
 ) needs { http.Client, voice_box.Native, picture_box.Native, std.sys.Fs, std.sys.Process } {
     match act.clone() {
+        .ReleaseCallMedia => {
+            x0x_tight.media.release_call_media(muted_flag, stop_flag, audio_gen, audio_cmd)
+            return
+        }
         .OpenReceivedFile { stored_name } => {
             match x0x_tight.files.open_received_file_with_root(transfers_dir, stored_name.clone(), false, win_root) {
                 .Ok(_) => {
@@ -219,6 +226,19 @@ priv fn execute_action(
                 }
                 .DeclineFileOffer { transfer_id, .. } => {
                     let _ = files_feed.try_send(.ActionDone { transfer_id, ok: false, note: "x0xd not found" })
+                }
+                .HangUpCall { .. } => {
+                    x0x_tight.media.release_call_media(muted_flag, stop_flag, audio_gen, audio_cmd)
+                    let _ = feed.try_send(.SendDone { ok: false, note: "x0xd not found", refresh_group: .None })
+                }
+                .HangUpOrphanCall { .. } => {}
+                .StartCall { attempt_seq, .. } => {
+                    let _ = feed.try_send(.CallStartFailed { attempt_seq, note: "x0xd not found" })
+                    let _ = feed.try_send(.SendDone { ok: false, note: "x0xd not found", refresh_group: .None })
+                }
+                .AcceptCall { call_id, attempt_seq, .. } => {
+                    let _ = feed.try_send(.CallAcceptFailed { call_id, attempt_seq, note: "x0xd not found" })
+                    let _ = feed.try_send(.SendDone { ok: false, note: "x0xd not found", refresh_group: .None })
                 }
                 _ => {
                     let _ = feed.try_send(.SendDone { ok: false, note: "x0xd not found", refresh_group: .None })
@@ -341,25 +361,33 @@ priv fn execute_action(
                 }
             }
         }
-        .StartCall { peer_id, with_video } => {
+        .StartCall { peer_id, with_video, attempt_seq } => {
             match x0x_tight.media.start_call(ep, peer_id, with_video) {
                 .Ok(cid) => {
+                    let gen = audio_gen.with_mutex({ mut g => g = g.wrapping_add(1u64); g })
                     stop_flag.with_mutex({ mut s => s = false })
-                    let _ = audio_cmd.try_send(cid.clone())
-                    let _ = feed.try_send(.CallStarted { call_id: cid })
+                    let _ = audio_cmd.try_send(.Start { call_id: cid.clone(), gen })
+                    let _ = feed.try_send(.CallStarted { call_id: cid, attempt_seq })
                     let _ = feed.try_send(.SendDone { ok: true, note: if with_video { "Video call started" } else { "Voice call started" }, refresh_group: .None })
                 }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                .Err(e) => {
+                    let _ = feed.try_send(.CallStartFailed { attempt_seq, note: e.clone() })
+                    let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None })
+                }
             }
         }
-        .AcceptCall { call_id, with_video } => {
+        .AcceptCall { call_id, with_video, attempt_seq } => {
             match x0x_tight.media.accept_call(ep, call_id.clone(), with_video) {
                 .Ok(_) => {
+                    let gen = audio_gen.with_mutex({ mut g => g = g.wrapping_add(1u64); g })
                     stop_flag.with_mutex({ mut s => s = false })
-                    let _ = audio_cmd.try_send(call_id)
+                    let _ = audio_cmd.try_send(.Start { call_id, gen })
                     let _ = feed.try_send(.SendDone { ok: true, note: "Call connected", refresh_group: .None })
                 }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
+                .Err(e) => {
+                    let _ = feed.try_send(.CallAcceptFailed { call_id, attempt_seq, note: e.clone() })
+                    let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None })
+                }
             }
         }
         .RejectCall { call_id } => {
@@ -369,12 +397,14 @@ priv fn execute_action(
             }
         }
         .HangUpCall { call_id } => {
-            stop_flag.with_mutex({ mut s => s = true })
-            let _ = audio_cmd.try_send("")
+            x0x_tight.media.release_call_media(muted_flag, stop_flag, audio_gen, audio_cmd)
             match x0x_tight.media.hang_up(ep, call_id) {
                 .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Call ended", refresh_group: .None }) }
                 .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
             }
+        }
+        .HangUpOrphanCall { call_id } => {
+            let _ = x0x_tight.media.hang_up_remote_only(ep, call_id)
         }
         .SetMuted(on) => {
             muted_flag.with_mutex({ mut m => m = on })
@@ -400,6 +430,7 @@ priv fn execute_action(
                 .Err(e) => { let _ = files_feed.try_send(.ActionDone { transfer_id, ok: false, note: e }) }
             }
         }
+        .ReleaseCallMedia => {}
         .OpenReceivedFile { .. } => {}
         .RevealReceivedFile { .. } => {}
     }
@@ -415,13 +446,14 @@ priv fn action_worker(
     win_root: str,
     muted_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
-    audio_cmd: std.sync.Channel<str>,
+    audio_gen: std.sync.Shared<std.sync.Mutex<u64>>,
+    audio_cmd: std.sync.Channel<x0x_tight.media.AudioCmd>,
     demo_env: bool,
 ) needs { http.Client, voice_box.Native, picture_box.Native, std.tasks.Tasks, std.sys.Fs, std.sys.Process } {
     if demo_env { return }
     loop {
         while actions.try_recv() is .Ok(act) {
-            execute_action(ep_opt.clone(), move act, feed, files_feed, data_dir.clone(), transfers_dir.clone(), win_root.clone(), muted_flag, stop_flag, audio_cmd)
+            execute_action(ep_opt.clone(), move act, feed, files_feed, data_dir.clone(), transfers_dir.clone(), win_root.clone(), muted_flag, stop_flag, audio_gen, audio_cmd)
         }
         let done = try { std.tasks.sleep(std.time.millis(120))?; false } catch { std.tasks.Cancelled {} => true }
         if done { return }
@@ -430,22 +462,44 @@ priv fn action_worker(
 
 priv fn audio_worker(
     ep_opt: Option<x0x_base.daemon.Endpoint>,
-    audio_cmd: std.sync.Channel<str>,
+    audio_cmd: std.sync.Channel<x0x_tight.media.AudioCmd>,
     muted_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    audio_gen: std.sync.Shared<std.sync.Mutex<u64>>,
+    data_dir: str,
     feed: std.sync.Channel<Reading>,
     demo_env: bool,
-) needs { http.Client, voice_box.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) needs { http.Client, voice_box.Native, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     if demo_env { return }
     loop {
         let done = try { std.tasks.sleep(std.time.millis(120))?; false } catch { std.tasks.Cancelled {} => true }
         if done { return }
-        if audio_cmd.try_recv() is .Ok(cid) && !cid.is_empty() {
-            if ep_opt.clone() is .Some(ep) {
-                let note = x0x_tight.media.run_audio_bridge(ep, cid, muted_flag, stop_flag)
-                if !note.is_empty() {
-                    let _ = feed.try_send(.SendDone { ok: false, note: note, refresh_group: .None })
+        while audio_cmd.try_recv() is .Ok(cmd) {
+            if std.tasks.scope_cancelled() { return }
+            match move cmd {
+                .Start { call_id, gen } => {
+                    if !call_id.is_empty() && audio_gen.with_mutex({ g => g == gen }) {
+                        let fresh_ep: Option<x0x_base.daemon.Endpoint> = if !data_dir.trim().is_empty() {
+                            match try x0x_base.daemon.locate(data_dir.clone()) {
+                                .Ok(e) => .Some(move e)
+                                .Err(_) => .None
+                            }
+                        } else {
+                            .None
+                        }
+                        let resolved: Option<x0x_base.daemon.Endpoint> = match fresh_ep {
+                            .Some(e) => .Some(e)
+                            .None => ep_opt.clone()
+                        }
+                        if resolved is .Some(ep) {
+                            let note = x0x_tight.media.run_audio_bridge(ep, call_id, gen, muted_flag, stop_flag, audio_gen)
+                            if !note.is_empty() {
+                                let _ = feed.try_send(.SendDone { ok: false, note: note, refresh_group: .None })
+                            }
+                        }
+                    }
                 }
+                .Stop => {}
             }
         }
     }
@@ -490,21 +544,26 @@ pub fn main() -> u8 needs { std.sys.Host } {
         defer std.sync.Channel.release(move feed)
         let files_feed = std.sync.Channel.new<x0x_tight.files.FileReading>(256)
         defer std.sync.Channel.release(move files_feed)
+        let calls_feed = std.sync.Channel.new<x0x_tight.media.CallReading>(128)
+        defer std.sync.Channel.release(move calls_feed)
         let sent = std.sync.Channel.new<str>(8)
         defer std.sync.Channel.release(move sent)
         let actions = std.sync.Channel.new<x0x_tight.view.PendingAction>(32)
         defer std.sync.Channel.release(move actions)
-        let audio_cmd = std.sync.Channel.new<str>(8)
+        let audio_cmd = std.sync.Channel.new<x0x_tight.media.AudioCmd>(8)
         defer std.sync.Channel.release(move audio_cmd)
         let muted_flag = std.sync.Shared.new_mutex<bool>(false)
         defer std.sync.Shared.release_mutex(move muted_flag)
         let stop_flag = std.sync.Shared.new_mutex<bool>(false)
         defer std.sync.Shared.release_mutex(move stop_flag)
+        let audio_gen = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move audio_gen)
         scope {
             let reader = fork { watch(ep_opt.clone(), feed, sent, demo_env) }
-            let worker = fork { action_worker(ep_opt.clone(), actions, feed, files_feed, data_dir.clone(), transfers_dir.clone(), win_root.clone(), muted_flag, stop_flag, audio_cmd, demo_env) }
-            let audio = fork { audio_worker(ep_opt.clone(), audio_cmd, muted_flag, stop_flag, feed, demo_env) }
+            let worker = fork { action_worker(ep_opt.clone(), actions, feed, files_feed, data_dir.clone(), transfers_dir.clone(), win_root.clone(), muted_flag, stop_flag, audio_gen, audio_cmd, demo_env) }
+            let audio = fork { audio_worker(ep_opt.clone(), audio_cmd, muted_flag, stop_flag, audio_gen, data_dir.clone(), feed, demo_env) }
             let files_ws = fork { x0x_tight.files.run_files_ws_loop(.None, data_dir.clone(), transfers_dir.clone(), files_feed, demo_env) }
+            let calls_ws = fork { x0x_tight.media.run_calls_ws_loop(.None, data_dir.clone(), calls_feed, demo_env) }
             let r = ui.app.Runner.open<ui.app.Main, x0x_tight.view.Msg>()
             defer r.close()
             let s = if demo_env { x0x_tight.view.State.starter() } else { x0x_tight.view.State.live() }
@@ -576,27 +635,16 @@ pub fn main() -> u8 needs { std.sys.Host } {
                                     s.ws.calls_count = cp.calls.len()
                                 }
                                 .MediaProbe(ms) => {
-                                    s.ws.media.voice_hw = ms.voice_hw
-                                    s.ws.media.video_hw = ms.video_hw
-                                    s.ws.media.camera_here = ms.camera_here
-                                    s.ws.media.screen_here = ms.screen_here
-                                    s.ws.media.daemon_sound = ms.daemon_sound
-                                    s.ws.media.calls_count = ms.calls_count
-                                    s.ws.media.mic_level = ms.mic_level
-                                    s.ws.media.peer_level = ms.peer_level
-                                    if ms.phase != .Idle {
-                                        s.ws.media.phase = ms.phase
-                                        s.ws.media.active_call_id = ms.active_call_id.clone()
-                                        s.ws.media.active_peer_id = ms.active_peer_id.clone()
-                                    } else if s.ws.media.phase == .Incoming {
-                                        s.ws.media.phase = .Idle
-                                        s.ws.media.active_call_id = ""
-                                    }
-                                    if ms.calls_count > s.ws.calls_count { s.ws.calls_count = ms.calls_count }
+                                    x0x_tight.view.apply_media_probe(mut s, ms)
                                 }
-                                .CallStarted { call_id } => {
-                                    s.ws.media.active_call_id = call_id
-                                    s.ws.media.phase = .Active
+                                .CallStarted { call_id, attempt_seq } => {
+                                    x0x_tight.view.apply_call_started(mut s, call_id, attempt_seq)
+                                }
+                                .CallStartFailed { attempt_seq, note } => {
+                                    x0x_tight.view.apply_call_start_failed(mut s, attempt_seq, note)
+                                }
+                                .CallAcceptFailed { call_id, attempt_seq, note } => {
+                                    x0x_tight.view.apply_call_accept_failed(mut s, call_id, attempt_seq, note)
                                 }
                                 .DocsLoaded { topic, docs } => {
                                     s.ws.docs_store_topic = topic
@@ -642,6 +690,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         while files_feed.try_recv() is .Ok(fgot) {
                             s.files.apply_reading(move fgot)
                         }
+                        while calls_feed.try_recv() is .Ok(cgot) {
+                            x0x_tight.view.apply_call_reading(mut s, move cgot)
+                        }
                     }
                     x0x_tight.view.on(mut s, move msg, mut cmds)
                 },
@@ -669,6 +720,14 @@ pub fn main() -> u8 needs { std.sys.Host } {
                                     s.files.clear_busy(transfer_id)
                                     s.files.set_status("Action queue busy — please try again", true)
                                 }
+                                .ReleaseCallMedia
+                                | .HangUpCall { .. }
+                                | .HangUpOrphanCall { .. }
+                                | .RejectCall { .. }
+                                | .StartCall { .. }
+                                | .AcceptCall { .. } => {
+                                    if !demo_env { s.pending_actions.push(act.clone()) }
+                                }
                                 _ => {}
                             }
                         }
@@ -692,13 +751,14 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     let _ = feed.try_send(move res)
                 }
             }
-            stop_flag.with_mutex({ mut s => s = true })
-            x0x_tight.media.close_all_media()
+            x0x_tight.media.release_call_media(muted_flag, stop_flag, audio_gen, audio_cmd)
+            std.tasks.Task.cancel(move calls_ws)
             std.tasks.Task.cancel(move files_ws)
             std.tasks.Task.cancel(move audio)
             std.tasks.Task.cancel(move worker)
             std.tasks.Task.cancel(move reader)
         }
+        x0x_tight.media.close_all_media()
         0
     }
 }
