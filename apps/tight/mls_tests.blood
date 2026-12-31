@@ -731,12 +731,68 @@ test "parse_group_ws_frame decodes all MLS group push events, connected, resync,
 
 // ── 8. Docs & Board Encrypted Envelopes, LWW Folding, IDs & Chat Filtering ──
 
-test "make_unique_id produces prefix-timestamp-seq and avoids collisions across authors at same ms and seq" {
+test "make_unique_id produces full agent_id-timestamp-seq, avoids prefix collisions, and round-trips without truncation" {
     let id_a = make_unique_id(TEST_AID, 1700000000000u64, 1u64)
     let id_b = make_unique_id(TEST_AID_B, 1700000000000u64, 1u64)
-    assert id_a == "abcdef01-1700000000000-1"
-    assert id_b == "fedcba98-1700000000000-1"
+    assert id_a == "$TEST_AID-1700000000000-1"
+    assert id_b == "$TEST_AID_B-1700000000000-1"
     assert id_a != id_b
+
+    // Two 64-hex authors sharing the exact same 8-char prefix must produce distinct full-length IDs.
+    let same_prefix_a = "abcdef01${"a".repeat(56)}"
+    let same_prefix_b = "abcdef01${"b".repeat(56)}"
+    let uid_a = make_unique_id(same_prefix_a.clone(), 1700000000000u64, 7u64)
+    let uid_b = make_unique_id(same_prefix_b.clone(), 1700000000000u64, 7u64)
+    assert uid_a == "$same_prefix_a-1700000000000-7"
+    assert uid_b == "$same_prefix_b-1700000000000-7"
+    assert uid_a != uid_b
+
+    // Full-length make_unique_id round-trips cleanly without truncation through Doc/Board envelopes,
+    // fold_group_history, and kanban.encode_card/decode_card.
+    let doc_json = match encode_doc_upsert(id_a.clone(), "Full ID Doc", "Body text", 1700000000100u64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; "" }
+    }
+    let board_json = match encode_board_upsert(id_b.clone(), "Full ID Card", "todo", "Maya", 1700000000200u64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; "" }
+    }
+    let folded = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "m-full-doc"
+            author_agent: TEST_AID
+            author_verified: true
+            body: doc_json
+            sent_at_ms: 1700000000100u64
+            seen_at_ms: 1700000000100u64
+            direction: "Outbound"
+        }
+        DecodedSecureMessage {
+            msg_id: "m-full-card"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: board_json
+            sent_at_ms: 1700000000200u64
+            seen_at_ms: 1700000000200u64
+            direction: "Outbound"
+        }
+    ])
+    assert folded.docs.len() == 1u64
+    assert folded.docs[0].id == id_a
+    assert folded.cards.len() == 1u64
+    assert folded.cards[0].id == id_b
+
+    let card_wire = match x0x_tight.kanban.encode_card(folded.cards[0].clone()) {
+        .Ok(s) => s
+        .Err(_) => { assert false; "" }
+    }
+    match x0x_tight.kanban.decode_card(card_wire, true, "Maya") {
+        .Some(decoded_card) => {
+            assert decoded_card.id == id_b
+            assert decoded_card.title == "Full ID Card"
+        }
+        .None => assert false
+    }
 
     // Fallback prefix when author has no alphanumeric characters.
     assert make_unique_id("!!!", 42u64, 0u64) == "local000-42-0"
@@ -1801,4 +1857,758 @@ test "view blocks sending in UnknownSpace and SubmitJoinSpace preserves empty di
         }
         _ => assert false
     }
+}
+
+// ── 11. Round 3 Tightened Contract & Regression Tests ───────────────────────
+
+fn setup_two_mls_spaces_state() -> x0x_tight.view.State {
+    let s = x0x_tight.view.State.live()
+    s.ws.now_ms = 1700000000000u64
+    s.ws.apply_live_snapshot(
+        TEST_AID,
+        "Maya",
+        4u64,
+        "0.73.0",
+        [
+            (TEST_GID, "Vault A", "Encrypted ops A", 2u64)
+            (TEST_GID_B, "Vault B", "Encrypted ops B", 2u64)
+        ],
+        [],
+    )
+    s.ws.apply_group_info(
+        TEST_GID,
+        GroupInfo {
+            group_id: TEST_GID
+            stable_group_id: .Some(TEST_STABLE_ID)
+            policy: .Some(GroupPolicy {
+                confidentiality: .Some("mls_encrypted")
+                discoverability: .Some("hidden")
+            })
+            keys_state: .Some("ready")
+            membership_state: .Some("active")
+            secret_epoch: .Some(2u64)
+        },
+    )
+    s.ws.apply_group_info(
+        TEST_GID_B,
+        GroupInfo {
+            group_id: TEST_GID_B
+            stable_group_id: .Some(TEST_STABLE_ID_B)
+            policy: .Some(GroupPolicy {
+                confidentiality: .Some("mls_encrypted")
+                discoverability: .Some("hidden")
+            })
+            keys_state: .Some("ready")
+            membership_state: .Some("active")
+            secret_epoch: .Some(1u64)
+        },
+    )
+    assert s.ws.select_room_by_id(TEST_GID)
+    move s
+}
+
+test "DocSave followed by SetDocBody or SetDocTitle before SendDone ok preserves newer typing while unchanged draft clears dirty" {
+    let s = setup_two_mls_spaces_state()
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+
+    let doc_v1 = match encode_doc_upsert("doc-1", "Title v1", "Body v1", 1000u64) {
+        .Ok(raw) => raw
+        .Err(_) => { assert false; "" }
+    }
+    let folded_v1 = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "m-doc-v1"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: doc_v1
+            sent_at_ms: 1000u64
+            seen_at_ms: 1000u64
+            direction: "Inbound"
+        }
+    ])
+    s.ws.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, folded_v1)
+    assert s.ws.docs.len() == 1u64
+    assert s.ws.selected_doc_id == "doc-1"
+    assert s.ws.doc_draft_title == "Title v1"
+    assert s.ws.doc_draft_body == "Body v1"
+    assert !s.ws.doc_dirty
+
+    // Edit title & body, click SaveDoc.
+    x0x_tight.view.on(mut s, .SetDocTitle("Title v2"), mut cmds)
+    x0x_tight.view.on(mut s, .SetDocBody("Body v2"), mut cmds)
+    x0x_tight.view.on(mut s, .SaveDoc, mut cmds)
+    assert s.pending_actions.len() == 1u64
+
+    let (save_gid, save_key, save_title, save_body, save_ms) = match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.SaveDoc { group_id, key, title, body, updated_ms, .. } => {
+            (group_id, key, title, body, updated_ms)
+        }
+        _ => {
+            assert false
+            ("", "", "", "", 0u64)
+        }
+    }
+    assert save_gid == TEST_GID
+    assert save_key == "doc-1"
+    assert save_title == "Title v2"
+    assert save_body == "Body v2"
+
+    // Before SendDone ok arrives, user keeps typing in body.
+    x0x_tight.view.on(mut s, .SetDocBody("Body v2 + typed while saving"), mut cmds)
+
+    // SendDone ok arrives for the older save -> draft changed, so doc_dirty MUST stay true!
+    s.ws.apply_doc_save_result(save_gid.clone(), save_key.clone(), save_title.clone(), save_body.clone(), true)
+    assert s.ws.doc_dirty
+
+    // Queued resync fold arrives with the older saved doc -> MUST NOT discard newer body typing.
+    let doc_v2_wire = match encode_doc_upsert(save_key.clone(), save_title.clone(), save_body.clone(), save_ms) {
+        .Ok(raw) => raw
+        .Err(_) => { assert false; "" }
+    }
+    let folded_v2 = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "m-doc-v2"
+            author_agent: TEST_AID
+            author_verified: true
+            body: doc_v2_wire
+            sent_at_ms: save_ms
+            seen_at_ms: save_ms
+            direction: "Outbound"
+        }
+    ])
+    s.ws.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, folded_v2)
+    assert s.ws.doc_draft_body == "Body v2 + typed while saving"
+    assert s.ws.doc_dirty
+
+    // Also verify SetDocTitle while saving preserves newer title across SendDone ok + fold.
+    s.pending_actions = []
+    x0x_tight.view.on(mut s, .SaveDoc, mut cmds)
+    assert s.pending_actions.len() == 1u64
+    let (save2_gid, save2_key, save2_title, save2_body, save2_ms) = match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.SaveDoc { group_id, key, title, body, updated_ms, .. } => {
+            (group_id, key, title, body, updated_ms)
+        }
+        _ => {
+            assert false
+            ("", "", "", "", 0u64)
+        }
+    }
+    x0x_tight.view.on(mut s, .SetDocTitle("Title v2 + edited while saving"), mut cmds)
+    s.ws.apply_doc_save_result(save2_gid.clone(), save2_key.clone(), save2_title.clone(), save2_body.clone(), true)
+    assert s.ws.doc_dirty
+
+    let doc_v2b_wire = match encode_doc_upsert(save2_key.clone(), save2_title.clone(), save2_body.clone(), save2_ms) {
+        .Ok(raw) => raw
+        .Err(_) => { assert false; "" }
+    }
+    let folded_v2b = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "m-doc-v2b"
+            author_agent: TEST_AID
+            author_verified: true
+            body: doc_v2b_wire
+            sent_at_ms: save2_ms
+            seen_at_ms: save2_ms
+            direction: "Outbound"
+        }
+    ])
+    s.ws.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, folded_v2b)
+    assert s.ws.doc_draft_title == "Title v2 + edited while saving"
+    assert s.ws.doc_draft_body == "Body v2 + typed while saving"
+    assert s.ws.doc_dirty
+
+    // Unchanged draft case: SaveDoc with no subsequent edits -> SendDone ok clears dirty & unsaved_doc_id,
+    // and a subsequent fold with remote v3 cleanly refreshes title & body.
+    s.pending_actions = []
+    x0x_tight.view.on(mut s, .SaveDoc, mut cmds)
+    assert s.pending_actions.len() == 1u64
+    let (save3_gid, save3_key, save3_title, save3_body, save3_ms) = match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.SaveDoc { group_id, key, title, body, updated_ms, .. } => {
+            (group_id, key, title, body, updated_ms)
+        }
+        _ => {
+            assert false
+            ("", "", "", "", 0u64)
+        }
+    }
+    s.ws.apply_doc_save_result(save3_gid, save3_key, save3_title, save3_body, true)
+    assert !s.ws.doc_dirty
+    assert s.ws.unsaved_doc_id == ""
+
+    let v3_ms = save3_ms + 500u64
+    let doc_v3_wire = match encode_doc_upsert("doc-1", "Title v3", "Body v3", v3_ms) {
+        .Ok(raw) => raw
+        .Err(_) => { assert false; "" }
+    }
+    let folded_v3 = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "m-doc-v3"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: doc_v3_wire
+            sent_at_ms: v3_ms
+            seen_at_ms: v3_ms
+            direction: "Inbound"
+        }
+    ])
+    s.ws.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, folded_v3)
+    assert !s.ws.doc_dirty
+    assert s.ws.doc_draft_title == "Title v3"
+    assert s.ws.doc_draft_body == "Body v3"
+}
+
+test "failed DocSave preserves cross-room dirty draft and does not overwrite same-room newly created unsaved_doc_id" {
+    // Part A: Cross-room failed DocSave preserves room-scoped dirty draft across background fold.
+    let s = setup_two_mls_spaces_state()
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+
+    x0x_tight.view.on(mut s, .NewDoc, mut cmds)
+    x0x_tight.view.on(mut s, .SetDocTitle("Room A Draft"), mut cmds)
+    x0x_tight.view.on(mut s, .SetDocBody("Important notes in Room A"), mut cmds)
+    x0x_tight.view.on(mut s, .SaveDoc, mut cmds)
+    assert s.pending_actions.len() == 1u64
+    let (doc_a_id, doc_a_title, doc_a_body) = match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.SaveDoc { key, title, body, .. } => (key, title, body)
+        _ => {
+            assert false
+            ("", "", "")
+        }
+    }
+    assert !doc_a_id.is_empty()
+
+    // Switch to Room B while Room A's SaveDoc is still in flight.
+    assert s.ws.select_room_by_id(TEST_GID_B)
+
+    // Room A's SaveDoc fails while Room B is active.
+    s.ws.apply_doc_save_result(TEST_GID, doc_a_id.clone(), doc_a_title.clone(), doc_a_body.clone(), false)
+
+    // Background fold arrives for Room A without the unsaved doc (only another remote doc).
+    let remote_other_wire = match encode_doc_upsert("doc-remote-other", "Remote Other", "Body", 1700000001000u64) {
+        .Ok(raw) => raw
+        .Err(_) => { assert false; "" }
+    }
+    let bg_fold = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "m-bg-other"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: remote_other_wire
+            sent_at_ms: 1700000001000u64
+            seen_at_ms: 1700000001000u64
+            direction: "Inbound"
+        }
+    ])
+    s.ws.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, bg_fold)
+
+    // Switch back to Room A -> dirty draft & unsaved doc must be intact.
+    assert s.ws.select_room_by_id(TEST_GID)
+    assert s.ws.doc_dirty
+    assert s.ws.unsaved_doc_id == doc_a_id
+    assert s.ws.doc_draft_title == "Room A Draft"
+    assert s.ws.doc_draft_body == "Important notes in Room A"
+    let found_preserved = false
+    for d in s.ws.docs {
+        if d.id == doc_a_id {
+            found_preserved = true
+            break
+        }
+    }
+    assert found_preserved
+
+    // Part B: Same-room failed SaveDoc does NOT overwrite a newer unsaved doc's unsaved_doc_id.
+    let s2 = setup_two_mls_spaces_state()
+    let cmds2 = ui.Cmds.new<x0x_tight.view.Msg>()
+    x0x_tight.view.on(mut s2, .NewDoc, mut cmds2)
+    x0x_tight.view.on(mut s2, .SetDocTitle("Doc One"), mut cmds2)
+    x0x_tight.view.on(mut s2, .SetDocBody("First body"), mut cmds2)
+    x0x_tight.view.on(mut s2, .SaveDoc, mut cmds2)
+    let (doc1_id, t1, b1) = match s2.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.SaveDoc { key, title, body, .. } => (key, title, body)
+        _ => {
+            assert false
+            ("", "", "")
+        }
+    }
+
+    // Immediately click NewDoc before Doc One's SaveDoc settles.
+    x0x_tight.view.on(mut s2, .NewDoc, mut cmds2)
+    let new_doc_id = s2.ws.unsaved_doc_id.clone()
+    assert !new_doc_id.is_empty()
+    assert new_doc_id != doc1_id
+
+    // Now Doc One's save fails -> MUST NOT overwrite s2.ws.unsaved_doc_id.
+    s2.ws.apply_doc_save_result(TEST_GID, doc1_id, t1, b1, false)
+    assert s2.ws.unsaved_doc_id == new_doc_id
+}
+
+test "join_status_is_active returns false for explicit non-active membership_state even when last_join_outcome is approved or accepted" {
+    assert !join_status_is_active("", "", "inactive", "approved")
+    assert !join_status_is_active("approved", "active", "banned", "approved")
+    assert !join_status_is_active("accepted", "active", "removed", "accepted")
+    assert !join_status_is_active("", "", "pending", "approved")
+    assert !join_status_is_active("", "", "pending_authority_commit", "accepted")
+    assert join_status_is_active("", "", "active", "approved")
+    assert join_status_is_active("", "", "", "approved")
+    assert join_status_is_active("", "", "", "accepted")
+}
+
+test "resync_group_once emits HistorySyncError on history fetch failure and apply_mls_history_error sets error banner" {
+    let ep = test_ep()
+    let ch = std.sync.Channel.new<MlsReading>(16)
+    defer std.sync.Channel.release(move ch)
+
+    let mls_info_body = "{\"group_id\":\"$TEST_GID\",\"stable_group_id\":\"$TEST_STABLE_ID\",\"name\":\"Vault\",\"policy\":{\"confidentiality\":\"mls_encrypted\",\"discoverability\":\"hidden\"},\"keys_state\":\"ready\",\"membership_state\":\"active\",\"secret_epoch\":2,\"members\":[{\"agent_id\":\"$TEST_AID\",\"role\":\"admin\",\"state\":\"active\"}]}"
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/groups/$TEST_GID", 200u16, mls_info_body)
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=200" },
+            500u16,
+            r#"{"ok":false,"error":"sqlite history unavailable"}"#,
+        )
+
+        let resolved = resync_group_once(ep, TEST_GID, "", ch)
+        assert resolved == TEST_STABLE_ID
+    }
+
+    let got_error_gid = ""
+    let got_error_why = ""
+    let saw_history_error = false
+    while ch.try_recv() is .Ok(ev) {
+        match move ev {
+            .HistorySyncError { group_id, why } => {
+                saw_history_error = true
+                got_error_gid = group_id
+                got_error_why = why
+            }
+            _ => {}
+        }
+    }
+    assert saw_history_error
+    assert got_error_gid == TEST_GID
+    assert got_error_why == "sqlite history unavailable"
+
+    let w = x0x_tight.model.live_empty()
+    w.apply_live_snapshot(
+        TEST_AID,
+        "Maya",
+        2u64,
+        "0.73.0",
+        [(TEST_GID, "Vault", "Encrypted ops", 2u64)],
+        [],
+    )
+    w.apply_mls_history_error(got_error_gid, got_error_why)
+    assert w.status_is_error
+    assert w.status_banner.contains("sqlite history unavailable")
+}
+
+test "fetch_group_history_paged_with_caps avoids false truncation at exact cap and reports true truncation when more records exist" {
+    let ep = test_ep()
+    let m1 = b64("Msg 1")
+    let m2 = b64("Msg 2")
+    let m3 = b64("Msg 3")
+
+    // Case 1: Exact max_records = 2, page 1 has 2 records + next_before_id "c1",
+    // page 2 (before_id=c1) has empty records and null cursor -> NOT truncated.
+    let p1_two = "{\"ok\":true,\"next_before_id\":\"c1\",\"records\":[{\"msg_id\":\"r-2\",\"scope\":\"group:$TEST_STABLE_ID\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":2000,\"payload\":\"$m2\"},{\"msg_id\":\"r-1\",\"scope\":\"group:$TEST_STABLE_ID\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":1000,\"payload\":\"$m1\"}]}"
+    let p2_empty = "{\"ok\":true,\"next_before_id\":null,\"records\":[]}"
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=2" },
+            200u16,
+            p1_two.clone(),
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=2&before_id=c1" },
+            200u16,
+            p2_empty.clone(),
+        )
+        match fetch_group_history_paged_with_caps(ep, TEST_STABLE_ID, 2u64, 10u64, 2u64) {
+            .Ok(res) => {
+                assert res.messages.len() == 2u64
+                assert !res.truncated
+            }
+            .Err(_) => assert false
+        }
+    }
+
+    // Case 1b: Exact max_records = 2, probe page repeats cursor "c1" with no matching records -> NOT truncated.
+    let p2_repeat_cursor = "{\"ok\":true,\"next_before_id\":\"c1\",\"records\":[{\"msg_id\":\"r-foreign\",\"scope\":\"group:$TEST_STABLE_ID_B\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":500,\"payload\":\"$m3\"}]}"
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=2" },
+            200u16,
+            p1_two.clone(),
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=2&before_id=c1" },
+            200u16,
+            p2_repeat_cursor,
+        )
+        match fetch_group_history_paged_with_caps(ep, TEST_STABLE_ID, 2u64, 10u64, 2u64) {
+            .Ok(res) => {
+                assert res.messages.len() == 2u64
+                assert !res.truncated
+            }
+            .Err(_) => assert false
+        }
+    }
+
+    // Case 2: Exact max_records = 2, page 2 (before_id=c1) has 1 matching record -> truncated = true.
+    let p2_one = "{\"ok\":true,\"next_before_id\":null,\"records\":[{\"msg_id\":\"r-0\",\"scope\":\"group:$TEST_STABLE_ID\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":500,\"payload\":\"$m3\"}]}"
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=2" },
+            200u16,
+            p1_two,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=2&before_id=c1" },
+            200u16,
+            p2_one.clone(),
+        )
+        match fetch_group_history_paged_with_caps(ep, TEST_STABLE_ID, 2u64, 10u64, 2u64) {
+            .Ok(res) => {
+                assert res.messages.len() == 2u64
+                assert res.truncated
+            }
+            .Err(_) => assert false
+        }
+    }
+
+    // Case 3: Exact max_pages = 2, page 1 (1 rec, c1), page 2 (1 rec, c2), page 3 (empty) -> NOT truncated.
+    let pg1 = "{\"ok\":true,\"next_before_id\":\"c1\",\"records\":[{\"msg_id\":\"p-2\",\"scope\":\"group:$TEST_STABLE_ID\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":2000,\"payload\":\"$m2\"}]}"
+    let pg2 = "{\"ok\":true,\"next_before_id\":\"c2\",\"records\":[{\"msg_id\":\"p-1\",\"scope\":\"group:$TEST_STABLE_ID\",\"author_agent\":\"$TEST_AID\",\"sent_at_ms\":1000,\"payload\":\"$m1\"}]}"
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=1" },
+            200u16,
+            pg1.clone(),
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=1&before_id=c1" },
+            200u16,
+            pg2.clone(),
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=1&before_id=c2" },
+            200u16,
+            p2_empty,
+        )
+        match fetch_group_history_paged_with_caps(ep, TEST_STABLE_ID, 1u64, 2u64, 10u64) {
+            .Ok(res) => {
+                assert res.messages.len() == 2u64
+                assert !res.truncated
+            }
+            .Err(_) => assert false
+        }
+    }
+
+    // Case 4: Exact max_pages = 2, page 3 (before_id=c2) has 1 matching record -> truncated = true.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=1" },
+            200u16,
+            pg1,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=1&before_id=c1" },
+            200u16,
+            pg2,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/history?scope=group%3A$TEST_STABLE_ID&limit=1&before_id=c2" },
+            200u16,
+            p2_one,
+        )
+        match fetch_group_history_paged_with_caps(ep, TEST_STABLE_ID, 1u64, 2u64, 10u64) {
+            .Ok(res) => {
+                assert res.messages.len() == 2u64
+                assert res.truncated
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "restoring a remotely deleted doc updates unsaved_doc_id to fresh_id so pre-echo fold preserves it without false notice" {
+    let s = setup_two_mls_spaces_state()
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+
+    let doc_old_wire = match encode_doc_upsert("doc-old", "Old Title", "Old Body", 1000u64) {
+        .Ok(raw) => raw
+        .Err(_) => { assert false; "" }
+    }
+    let folded_init = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "m-old-1"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: doc_old_wire.clone()
+            sent_at_ms: 1000u64
+            seen_at_ms: 1000u64
+            direction: "Inbound"
+        }
+    ])
+    s.ws.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, folded_init)
+    assert s.ws.docs.len() == 1u64
+    assert s.ws.selected_doc_id == "doc-old"
+
+    // User has a dirty draft on doc-old when a remote tombstone deletes doc-old.
+    x0x_tight.view.on(mut s, .SetDocBody("Restored draft body"), mut cmds)
+    let del_wire = match encode_doc_delete("doc-old", 2000u64) {
+        .Ok(raw) => raw
+        .Err(_) => { assert false; "" }
+    }
+    let folded_del = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "m-old-1"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: doc_old_wire
+            sent_at_ms: 1000u64
+            seen_at_ms: 1000u64
+            direction: "Inbound"
+        }
+        DecodedSecureMessage {
+            msg_id: "m-old-del"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: del_wire
+            sent_at_ms: 2000u64
+            seen_at_ms: 2000u64
+            direction: "Inbound"
+        }
+    ])
+    s.ws.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, folded_del)
+    assert s.ws.docs.is_empty()
+    assert s.ws.selected_doc == 0u64
+    assert s.ws.selected_doc_id == "doc-old"
+    // Also simulate non-empty stale unsaved_doc_id ("doc-old") before SaveDoc.
+    s.ws.unsaved_doc_id = "doc-old"
+
+    // User clicks SaveDoc to restore -> must allocate a fresh_id and update unsaved_doc_id & selected_doc_id.
+    x0x_tight.view.on(mut s, .SaveDoc, mut cmds)
+    assert s.pending_actions.len() == 1u64
+    let new_id = match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.SaveDoc { key, .. } => key
+        _ => {
+            assert false
+            ""
+        }
+    }
+    assert !new_id.is_empty()
+    assert new_id != "doc-old"
+    assert s.ws.unsaved_doc_id == new_id
+    assert s.ws.selected_doc_id == new_id
+
+    // A fold arrives BEFORE the restored doc echoes back (still empty docs list).
+    let pre_echo_fold = fold_group_history([
+        DecodedSecureMessage {
+            msg_id: "m-ping-before-echo"
+            author_agent: TEST_AID_B
+            author_verified: true
+            body: "Unrelated chat message"
+            sent_at_ms: 2500u64
+            seen_at_ms: 2500u64
+            direction: "Inbound"
+        }
+    ])
+    s.ws.apply_folded_space_history(TEST_GID, TEST_STABLE_ID, pre_echo_fold)
+    assert s.ws.docs.len() == 1u64
+    assert s.ws.docs[0].id == new_id
+    assert s.ws.doc_draft_body == "Restored draft body"
+    assert !s.ws.status_banner.contains("deleted remotely")
+}
+
+test "failed MoveCard and DeleteCard roll back optimistic mutations in-room and cross-room without clobbering newer rev" {
+    let s = setup_two_mls_spaces_state()
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+
+    let card_id = "card-rb-1"
+    let initial_card = x0x_tight.kanban.BoardCard {
+        id: card_id.clone()
+        title: "Ship MLS rollback"
+        col: "backlog"
+        rev: 1u64
+        updated_at_ms: 1000u64
+        deleted: false
+        writer_label: "Maya"
+        writer_verified: true
+    }
+    let _ = s.ws.board.merge_card(initial_card.clone())
+    s.ws.save_current_room_board_cache()
+
+    // 1. In-room MoveCard optimistic mutation + rollback.
+    x0x_tight.view.on(mut s, .MoveCard(card_id.clone(), .InProgress), mut cmds)
+    assert s.ws.board.cards.len() == 1u64
+    assert s.ws.board.cards[0].col == "in_progress"
+    assert s.ws.board.cards[0].rev == 2u64
+    assert s.pending_actions.len() == 1u64
+
+    let (moved_rev, moved_ms, moved_prev) = match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.PutCard { card, is_new, prev_card, .. } => {
+            assert !is_new
+            match prev_card {
+                .Some(p) => {
+                    assert p.col == "backlog"
+                    assert p.rev == 1u64
+                    (card.rev, card.updated_at_ms, p)
+                }
+                .None => {
+                    assert false
+                    (0u64, 0u64, initial_card.clone())
+                }
+            }
+        }
+        _ => {
+            assert false
+            (0u64, 0u64, initial_card.clone())
+        }
+    }
+
+    s.ws.rollback_board_card(TEST_GID, moved_rev, moved_ms, moved_prev, "Card move", "MLS send failed")
+    assert s.ws.board.cards[0].col == "backlog"
+    assert s.ws.board.cards[0].rev == 1u64
+    assert s.ws.status_is_error
+    assert s.ws.status_banner.contains("Card move failed")
+
+    // 2. In-room DeleteCard optimistic mutation + rollback.
+    s.pending_actions = []
+    x0x_tight.view.on(mut s, .DeleteCard(card_id.clone()), mut cmds)
+    assert s.ws.board.cards[0].deleted
+    assert s.pending_actions.len() == 1u64
+
+    let (del_rev, del_ms, del_prev) = match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.DeleteCard { card, prev_card, .. } => {
+            assert !prev_card.deleted
+            assert prev_card.col == "backlog"
+            (card.rev, card.updated_at_ms, prev_card)
+        }
+        _ => {
+            assert false
+            (0u64, 0u64, initial_card.clone())
+        }
+    }
+
+    s.ws.rollback_board_card(TEST_GID, del_rev, del_ms, del_prev, "Card delete", "MLS send failed")
+    assert !s.ws.board.cards[0].deleted
+    assert s.ws.board.cards[0].col == "backlog"
+    assert s.ws.board.cards[0].rev == 1u64
+    assert s.ws.status_is_error
+    assert s.ws.status_banner.contains("Card delete failed")
+
+    // 3. Cross-room rollback: move in Room A, switch to Room B, roll back Room A, switch back to Room A.
+    s.pending_actions = []
+    x0x_tight.view.on(mut s, .MoveCard(card_id.clone(), .Review), mut cmds)
+    assert s.ws.board.cards[0].col == "review"
+    let (xr_rev, xr_ms, xr_prev) = match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.PutCard { card, prev_card, .. } => {
+            match prev_card {
+                .Some(p) => (card.rev, card.updated_at_ms, p)
+                .None => {
+                    assert false
+                    (0u64, 0u64, initial_card.clone())
+                }
+            }
+        }
+        _ => {
+            assert false
+            (0u64, 0u64, initial_card.clone())
+        }
+    }
+    assert s.ws.select_room_by_id(TEST_GID_B)
+    s.ws.rollback_board_card(TEST_GID, xr_rev, xr_ms, xr_prev, "Card move", "offline")
+    assert s.ws.status_is_error
+    assert s.ws.status_banner.contains("Card move failed")
+    assert s.ws.select_room_by_id(TEST_GID)
+    assert s.ws.board.cards.len() == 1u64
+    assert s.ws.board.cards[0].col == "backlog"
+    assert s.ws.board.cards[0].rev == 1u64
+
+    // 4. Stale rollback protection: if card already advanced to rev 3, rolling back stale rev 2 must NOT clobber it.
+    s.pending_actions = []
+    x0x_tight.view.on(mut s, .MoveCard(card_id.clone(), .InProgress), mut cmds)
+    let (stale_rev, stale_ms, stale_prev) = match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.PutCard { card, prev_card, .. } => {
+            match prev_card {
+                .Some(p) => (card.rev, card.updated_at_ms, p)
+                .None => {
+                    assert false
+                    (0u64, 0u64, initial_card.clone())
+                }
+            }
+        }
+        _ => {
+            assert false
+            (0u64, 0u64, initial_card.clone())
+        }
+    }
+    x0x_tight.view.on(mut s, .MoveCard(card_id, .Done), mut cmds)
+    assert s.ws.board.cards[0].col == "done"
+    assert s.ws.board.cards[0].rev == 3u64
+
+    s.ws.rollback_board_card(TEST_GID, stale_rev, stale_ms, stale_prev, "Card move", "late timeout")
+    assert s.ws.board.cards[0].col == "done"
+    assert s.ws.board.cards[0].rev == 3u64
+}
+
+test "two-step BanMember confirmation requires matching ConfirmBanMember and clears on Cancel or room switch" {
+    let s = setup_two_mls_spaces_state()
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+
+    // Step 1: RequestBanMember arms confirmation without queuing BanMember.
+    x0x_tight.view.on(mut s, .RequestBanMember(TEST_GID, TEST_AID_B), mut cmds)
+    assert s.pending_actions.is_empty()
+    assert s.ws.pending_ban_group_id == TEST_GID
+    assert s.ws.pending_ban_agent_id == TEST_AID_B
+
+    // Mismatched agent_id in ConfirmBanMember MUST NOT queue BanMember.
+    x0x_tight.view.on(mut s, .ConfirmBanMember(TEST_GID, TEST_AID), mut cmds)
+    assert s.pending_actions.is_empty()
+    assert s.ws.pending_ban_group_id == TEST_GID
+    assert s.ws.pending_ban_agent_id == TEST_AID_B
+
+    // CancelBanMember clears pending state.
+    x0x_tight.view.on(mut s, .CancelBanMember, mut cmds)
+    assert s.ws.pending_ban_group_id == ""
+    assert s.ws.pending_ban_agent_id == ""
+    assert s.pending_actions.is_empty()
+
+    // Request -> matching Confirm queues exactly one BanMember action and clears pending state.
+    x0x_tight.view.on(mut s, .RequestBanMember(TEST_GID, TEST_AID_B), mut cmds)
+    x0x_tight.view.on(mut s, .ConfirmBanMember(TEST_GID, TEST_AID_B), mut cmds)
+    assert s.ws.pending_ban_group_id == ""
+    assert s.ws.pending_ban_agent_id == ""
+    assert s.pending_actions.len() == 1u64
+    match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.BanMember { group_id, agent_id } => {
+            assert group_id == TEST_GID
+            assert agent_id == TEST_AID_B
+        }
+        _ => assert false
+    }
+
+    // Switching rooms clears any armed pending ban confirmation.
+    x0x_tight.view.on(mut s, .RequestBanMember(TEST_GID, TEST_AID_B), mut cmds)
+    assert s.ws.pending_ban_group_id == TEST_GID
+    assert s.ws.pending_ban_agent_id == TEST_AID_B
+    assert s.ws.select_room_by_id(TEST_GID_B)
+    assert s.ws.pending_ban_group_id == ""
+    assert s.ws.pending_ban_agent_id == ""
 }

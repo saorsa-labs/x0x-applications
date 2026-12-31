@@ -263,12 +263,17 @@ pub fn join_status_is_active(
     membership_state: str,
     last_join_outcome: str,
 ) -> bool {
+    let ms = ascii_lower(membership_state.trim())
+    if !ms.is_empty() && ms != "active" {
+        return false
+    }
+    if ms == "active" {
+        return true
+    }
     let s = ascii_lower(status.trim())
     let js = ascii_lower(join_state.trim())
-    let ms = ascii_lower(membership_state.trim())
     let lo = ascii_lower(last_join_outcome.trim())
-    ms == "active"
-        || js == "active"
+    js == "active"
         || s == "active"
         || s == "approved"
         || s == "accepted"
@@ -858,12 +863,68 @@ pub fn decode_history_record(rec: HistoryRecordWire) -> Option<DecodedSecureMess
     })
 }
 
-/// Fetches and decodes encrypted group history across cursor pages, filtering `replace_key`
-/// and foreign `scope` rows, sorted oldest-first by `(sent_at_ms, msg_id)`.
-pub fn fetch_group_history_paged(
+priv fn fetch_history_page_raw(
     ep: x0x_base.daemon.Endpoint,
     stable_group_id: str,
-    limit: u64 = 200u64,
+    limit: u64,
+    before_id: str,
+) -> Result<(Vec<HistoryRecordWire>, str), str> needs { http.Client } {
+    let path = match history_path_for_group(stable_group_id, limit, before_id) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    match exec_raw(ep, .Get, path, .None) {
+        .Ok((st, text)) => {
+            if !ok_status(st) { return .Err(extract_http_error(st, text)) }
+            let raw_records: Vec<HistoryRecordWire> = match try std.json.decode<HistoryEnvelopeWire>(text.clone()) {
+                .Ok(env) => match env.records {
+                    .Some(rs) => move rs
+                    .None => match env.items {
+                        .Some(its) => move its
+                        .None => []
+                    }
+                }
+                .Err(_) => match try std.json.decode<HistoryEnvelopeNumIdWire>(text.clone()) {
+                    .Ok(env2) => {
+                        let src = match env2.records {
+                            .Some(rs) => move rs
+                            .None => match env2.items {
+                                .Some(its) => move its
+                                .None => []
+                            }
+                        }
+                        let conv: Vec<HistoryRecordWire> = []
+                        for r in src { conv.push(convert_num_id_record(r)) }
+                        move conv
+                    }
+                    .Err(_) => return .Err("malformed history reply")
+                }
+            }
+            let next_cursor = extract_next_before_id(text)
+            .Ok((move raw_records, next_cursor))
+        }
+        .Err(why) => .Err(why)
+    }
+}
+
+priv fn cursor_already_seen(cursor: str, current_before: str, seen_cursors: Vec<str>) -> bool {
+    if cursor == current_before { return true }
+    for c in seen_cursors {
+        if c == cursor { return true }
+    }
+    false
+}
+
+/// Fetches and decodes encrypted group history across cursor pages with explicit page and record
+/// caps, filtering `replace_key` and foreign `scope` rows, sorted oldest-first by
+/// `(sent_at_ms, msg_id)`. Only marks `truncated = true` when a further record or unseen page
+/// actually exists beyond the cap.
+pub fn fetch_group_history_paged_with_caps(
+    ep: x0x_base.daemon.Endpoint,
+    stable_group_id: str,
+    limit: u64,
+    max_pages: u64,
+    max_records: u64,
 ) -> Result<GroupHistoryFetch, str> needs { http.Client } {
     let expected_scope = "group:$stable_group_id"
     let out: Vec<DecodedSecureMessage> = []
@@ -873,39 +934,10 @@ pub fn fetch_group_history_paged(
     let truncated = false
 
     loop {
-        let path = match history_path_for_group(stable_group_id.clone(), limit, before_id.clone()) {
-            .Ok(p) => p
-            .Err(e) => return .Err(e)
-        }
         pages += 1u64
-        match exec_raw(ep, .Get, path, .None) {
-            .Ok((st, text)) => {
-                if !ok_status(st) { return .Err(extract_http_error(st, text)) }
-                let raw_records: Vec<HistoryRecordWire> = match try std.json.decode<HistoryEnvelopeWire>(text.clone()) {
-                    .Ok(env) => match env.records {
-                        .Some(rs) => move rs
-                        .None => match env.items {
-                            .Some(its) => move its
-                            .None => []
-                        }
-                    }
-                    .Err(_) => match try std.json.decode<HistoryEnvelopeNumIdWire>(text.clone()) {
-                        .Ok(env2) => {
-                            let src = match env2.records {
-                                .Some(rs) => move rs
-                                .None => match env2.items {
-                                    .Some(its) => move its
-                                    .None => []
-                                }
-                            }
-                            let conv: Vec<HistoryRecordWire> = []
-                            for r in src { conv.push(convert_num_id_record(r)) }
-                            move conv
-                        }
-                        .Err(_) => return .Err("malformed history reply")
-                    }
-                }
-                let next_cursor = extract_next_before_id(text)
+        match fetch_history_page_raw(ep, stable_group_id.clone(), limit, before_id.clone()) {
+            .Ok((raw_records, next_cursor)) => {
+                let page_was_empty = raw_records.is_empty()
                 let hit_cap = false
                 for rec in raw_records {
                     if rec.replace_key is .Some(rk) {
@@ -916,7 +948,7 @@ pub fn fetch_group_history_paged(
                         if !sct.is_empty() && sct != expected_scope { continue }
                     }
                     if decode_history_record(rec) is .Some(m) {
-                        if out.len() >= MAX_HISTORY_RECORDS {
+                        if out.len() >= max_records {
                             truncated = true
                             hit_cap = true
                             break
@@ -925,25 +957,40 @@ pub fn fetch_group_history_paged(
                     }
                 }
                 if hit_cap { break }
-                if next_cursor.is_empty() { break }
-                if out.len() >= MAX_HISTORY_RECORDS {
-                    truncated = true
+                if next_cursor.is_empty() || page_was_empty { break }
+                if cursor_already_seen(next_cursor.clone(), before_id.clone(), seen_cursors.clone()) {
                     break
                 }
-                if pages >= MAX_HISTORY_PAGES {
-                    truncated = true
-                    break
-                }
-                let already_seen = next_cursor == before_id
-                if !already_seen {
-                    for c in seen_cursors {
-                        if c == next_cursor {
-                            already_seen = true
-                            break
+                if out.len() >= max_records || pages >= max_pages {
+                    match fetch_history_page_raw(ep, stable_group_id.clone(), limit, next_cursor.clone()) {
+                        .Ok((probe_records, probe_next)) => {
+                            let probe_was_empty = probe_records.is_empty()
+                            let has_matching = false
+                            for rec in probe_records {
+                                if rec.replace_key is .Some(rk) {
+                                    if !rk.trim().is_empty() { continue }
+                                }
+                                if rec.scope is .Some(sc) {
+                                    let sct = sc.trim()
+                                    if !sct.is_empty() && sct != expected_scope { continue }
+                                }
+                                if decode_history_record(rec) is .Some(_) {
+                                    has_matching = true
+                                    break
+                                }
+                            }
+                            let probe_has_unseen_next = !probe_was_empty
+                                && !probe_next.is_empty()
+                                && probe_next != next_cursor
+                                && !cursor_already_seen(probe_next, before_id.clone(), seen_cursors.clone())
+                            if has_matching || probe_has_unseen_next {
+                                truncated = true
+                            }
                         }
+                        .Err(why) => return .Err(why)
                     }
+                    break
                 }
-                if already_seen { break }
                 seen_cursors.push(next_cursor.clone())
                 before_id = next_cursor
             }
@@ -960,6 +1007,22 @@ pub fn fetch_group_history_paged(
     .Ok(GroupHistoryFetch { messages: move out, truncated })
 }
 
+/// Fetches and decodes encrypted group history across cursor pages, filtering `replace_key`
+/// and foreign `scope` rows, sorted oldest-first by `(sent_at_ms, msg_id)`.
+pub fn fetch_group_history_paged(
+    ep: x0x_base.daemon.Endpoint,
+    stable_group_id: str,
+    limit: u64 = 200u64,
+) -> Result<GroupHistoryFetch, str> needs { http.Client } {
+    fetch_group_history_paged_with_caps(
+        ep,
+        stable_group_id,
+        limit,
+        MAX_HISTORY_PAGES,
+        MAX_HISTORY_RECORDS,
+    )
+}
+
 /// Fetches and decodes encrypted group history oldest-first by `(sent_at_ms, msg_id)`.
 pub fn fetch_group_history(
     ep: x0x_base.daemon.Endpoint,
@@ -974,12 +1037,15 @@ pub fn fetch_group_history(
 
 // ── Docs & Board Encrypted Envelopes & Folding (Refs #98) ───────────────────
 
-/// Builds a deterministic collision-resistant ID `<prefix8>-<now_ms>-<seq>` from `author_agent_id`.
+/// Builds a deterministic collision-resistant ID `<agent_id>-<now_ms>-<seq>` from the full
+/// sanitized lowercase ASCII alphanumeric `author_agent_id` (capped at 96 chars, falling back
+/// to `"local000"` if no alphanumeric characters are present).
 pub fn make_unique_id(author_agent_id: str, now_ms: u64, seq: u64) -> str {
-    let b = std.bytes.Bytes.with_capacity(8u64)
+    let cap = if author_agent_id.len() > 96u64 { 96u64 } else { author_agent_id.len() }
+    let b = std.bytes.Bytes.with_capacity(cap)
     let count: u64 = 0u64
     for i in 0..author_agent_id.len() {
-        if count >= 8u64 { break }
+        if count >= 96u64 { break }
         let ch = author_agent_id.byte(i)
         let lc = if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }
         let ok = (lc >= 48u8 && lc <= 57u8) || (lc >= 97u8 && lc <= 122u8)
@@ -1042,7 +1108,7 @@ priv fn clean_doc_body_checked(s: str) -> Result<str, str> {
 
 /// Encodes an encrypted Doc upsert envelope (`x0x.tight.doc.v1`).
 pub fn encode_doc_upsert(doc_id: str, title: str, body: str, updated_ms: u64) -> Result<str, str> {
-    let cid = x0x_tight.model.clean_line_to(doc_id.trim(), 64u64)
+    let cid = x0x_tight.model.clean_line_to(doc_id.trim(), 128u64)
     if cid.is_empty() { return .Err("doc_id must not be empty") }
     let clean_body = match clean_doc_body_checked(body) {
         .Ok(b) => b
@@ -1065,7 +1131,7 @@ pub fn encode_doc_upsert(doc_id: str, title: str, body: str, updated_ms: u64) ->
 
 /// Encodes an encrypted Doc delete tombstone (`x0x.tight.doc.v1`).
 pub fn encode_doc_delete(doc_id: str, updated_ms: u64) -> Result<str, str> {
-    let cid = x0x_tight.model.clean_line_to(doc_id.trim(), 64u64)
+    let cid = x0x_tight.model.clean_line_to(doc_id.trim(), 128u64)
     if cid.is_empty() { return .Err("doc_id must not be empty") }
     let frame = EncryptedDocFrame {
         schema: DOC_SCHEMA_V1
@@ -1088,7 +1154,7 @@ pub fn encode_board_upsert(
     body: str = "",
     priority_high: bool = false,
 ) -> Result<str, str> {
-    let cid = x0x_tight.model.clean_line_to(card_id.trim(), 64u64)
+    let cid = x0x_tight.model.clean_line_to(card_id.trim(), 128u64)
     if cid.is_empty() { return .Err("card_id must not be empty") }
     let norm_col = x0x_tight.kanban.col_wire_name(x0x_tight.kanban.col_from_wire(col))
     let frame = EncryptedBoardFrame {
@@ -1111,7 +1177,7 @@ pub fn encode_board_upsert(
 
 /// Encodes an encrypted Kanban Board card delete tombstone (`x0x.tight.board.v1`).
 pub fn encode_board_delete(card_id: str, updated_ms: u64) -> Result<str, str> {
-    let cid = x0x_tight.model.clean_line_to(card_id.trim(), 64u64)
+    let cid = x0x_tight.model.clean_line_to(card_id.trim(), 128u64)
     if cid.is_empty() { return .Err("card_id must not be empty") }
     let frame = EncryptedBoardFrame {
         schema: BOARD_SCHEMA_V1
@@ -1221,7 +1287,7 @@ pub fn fold_group_history(records: Vec<DecodedSecureMessage>) -> FoldedSpaceHist
 
         match classify_secure_body(rec.body.clone()) {
             .Doc(f) => {
-                let did = x0x_tight.model.clean_line_to(f.doc_id.trim(), 64u64)
+                let did = x0x_tight.model.clean_line_to(f.doc_id.trim(), 128u64)
                 if did.is_empty() { continue }
                 let eff_ms = clamp_lww_ms(f.updated_ms, rec.seen_at_ms, rec.sent_at_ms)
                 let entry = DocFoldEntry {
@@ -1251,7 +1317,7 @@ pub fn fold_group_history(records: Vec<DecodedSecureMessage>) -> FoldedSpaceHist
                 }
             }
             .Board(f) => {
-                let cid = x0x_tight.model.clean_line_to(f.card_id.trim(), 64u64)
+                let cid = x0x_tight.model.clean_line_to(f.card_id.trim(), 128u64)
                 if cid.is_empty() { continue }
                 let eff_ms = clamp_lww_ms(f.updated_ms, rec.seen_at_ms, rec.sent_at_ms)
                 let norm_col = x0x_tight.kanban.col_wire_name(x0x_tight.kanban.col_from_wire(f.col))
@@ -1558,6 +1624,7 @@ pub fn parse_group_ws_frame(text: str) -> GroupWsEvent {
 pub enum MlsReading {
     GroupInfoHydrated { group_id: str, info: GroupInfo }
     SpaceHistoryFolded { group_id: str, stable_group_id: str, folded: FoldedSpaceHistory }
+    HistorySyncError { group_id: str, why: str }
     GroupMembersUpdated { group_id: str, members: Vec<x0x_tight.live_v2.GroupMember> }
     EpochNotice { group_id: str, secret_epoch: u64, state_revision: u64 }
     KeysReadyNotice { group_id: str, secret_epoch: u64 }
@@ -1661,14 +1728,19 @@ pub fn resync_group_once(
                 group_id.clone()
             }
             if is_mls_encrypted(info.clone()) {
-                if fetch_group_history_paged(ep, eff_stable.clone(), DEFAULT_HISTORY_LIMIT) is .Ok(fetched) {
-                    let folded = fold_group_history(fetched.messages)
-                    folded.truncated = fetched.truncated
-                    let _ = out.try_send(.SpaceHistoryFolded {
-                        group_id: group_id.clone()
-                        stable_group_id: eff_stable.clone()
-                        folded: move folded
-                    })
+                match fetch_group_history_paged(ep, eff_stable.clone(), DEFAULT_HISTORY_LIMIT) {
+                    .Ok(fetched) => {
+                        let folded = fold_group_history(fetched.messages)
+                        folded.truncated = fetched.truncated
+                        let _ = out.try_send(.SpaceHistoryFolded {
+                            group_id: group_id.clone()
+                            stable_group_id: eff_stable.clone()
+                            folded: move folded
+                        })
+                    }
+                    .Err(why) => {
+                        let _ = out.try_send(.HistorySyncError { group_id: group_id.clone(), why })
+                    }
                 }
                 match info.members {
                     .Some(ms) if !ms.is_empty() => {
@@ -1844,14 +1916,19 @@ pub fn run_mls_ws_loop(
                                     }
                                     cache_put(mut stable_cache, canon_gid.clone(), sid.clone())
                                 }
-                                if fetch_group_history_paged(ep, sid.clone(), DEFAULT_HISTORY_LIMIT) is .Ok(fetched) {
-                                    let folded = fold_group_history(fetched.messages)
-                                    folded.truncated = fetched.truncated
-                                    let _ = out.try_send(.SpaceHistoryFolded {
-                                        group_id: canon_gid
-                                        stable_group_id: sid
-                                        folded: move folded
-                                    })
+                                match fetch_group_history_paged(ep, sid.clone(), DEFAULT_HISTORY_LIMIT) {
+                                    .Ok(fetched) => {
+                                        let folded = fold_group_history(fetched.messages)
+                                        folded.truncated = fetched.truncated
+                                        let _ = out.try_send(.SpaceHistoryFolded {
+                                            group_id: canon_gid
+                                            stable_group_id: sid
+                                            folded: move folded
+                                        })
+                                    }
+                                    .Err(why) => {
+                                        let _ = out.try_send(.HistorySyncError { group_id: canon_gid, why })
+                                    }
                                 }
                             }
                         }
