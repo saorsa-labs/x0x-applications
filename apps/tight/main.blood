@@ -19,7 +19,7 @@ enum Reading {
 }
 
 enum OwnerKeyReading {
-    Created { ok: bool, user_id: str, error: str }
+    Created { ok: bool, user_id: str, error: str, definite_failure: bool }
     RevealDone { ok: bool, note: str }
     MarkerSaveFailed(str)
 }
@@ -222,6 +222,10 @@ priv fn execute_action(
             }
             return
         }
+        .ClearOwnerBackupMarker => {
+            let _ = x0x_tight.owner_key.remove_backup_marker(data_dir.clone(), false)
+            return
+        }
         _ => {}
     }
     let fresh_ep: Option<x0x_base.daemon.Endpoint> = if !data_dir.trim().is_empty() {
@@ -247,7 +251,7 @@ priv fn execute_action(
                     let _ = files_feed.try_send(.ActionDone { transfer_id, ok: false, note: "x0xd not found" })
                 }
                 .CreateUserKey { .. } => {
-                    let _ = owner_feed.try_send(.Created { ok: false, user_id: "", error: "x0xd not found" })
+                    let _ = owner_feed.try_send(.Created { ok: false, user_id: "", error: "x0xd not found", definite_failure: true })
                 }
                 _ => {
                     let _ = feed.try_send(.SendDone { ok: false, note: "x0xd not found", refresh_group: .None })
@@ -352,13 +356,62 @@ priv fn execute_action(
             }
         }
         .CreateUserKey { human_name, publish_in_announces } => {
-            match x0x_tight.live_v2.create_user_key(ep, human_name, publish_in_announces) {
-                .Ok(uid) => { let _ = owner_feed.try_send(.Created { ok: true, user_id: uid, error: "" }) }
-                .Err(e) => { let _ = owner_feed.try_send(.Created { ok: false, user_id: "", error: e }) }
+            match x0x_tight.identity.validate_label(human_name.clone()) {
+                .Err(e) => {
+                    let _ = owner_feed.try_send(.Created { ok: false, user_id: "", error: e, definite_failure: true })
+                }
+                .Ok(_) => {
+                    let wrote_fresh = match x0x_tight.owner_key.prepare_pending_create_marker(data_dir.clone(), false) {
+                        .Ok(fresh) => fresh
+                        .Err(e) => {
+                            let _ = owner_feed.try_send(.MarkerSaveFailed(e))
+                            false
+                        }
+                    }
+                    match x0x_tight.live_v2.create_user_key_outcome(ep, human_name, publish_in_announces) {
+                        .Created { user_id } => {
+                            let fin_res = x0x_tight.owner_key.finalize_create_marker(
+                                data_dir.clone(),
+                                false,
+                                wrote_fresh,
+                                true,
+                                user_id.clone(),
+                                false,
+                            )
+                            let _ = owner_feed.try_send(.Created { ok: true, user_id, error: "", definite_failure: false })
+                            if fin_res is .Err(e) {
+                                let _ = owner_feed.try_send(.MarkerSaveFailed(e))
+                            }
+                        }
+                        .DefiniteError { error } => {
+                            let _ = x0x_tight.owner_key.finalize_create_marker(
+                                data_dir.clone(),
+                                false,
+                                wrote_fresh,
+                                false,
+                                "",
+                                true,
+                            )
+                            let _ = owner_feed.try_send(.Created { ok: false, user_id: "", error, definite_failure: true })
+                        }
+                        .UncertainError { error } => {
+                            let _ = x0x_tight.owner_key.finalize_create_marker(
+                                data_dir.clone(),
+                                false,
+                                wrote_fresh,
+                                false,
+                                "",
+                                false,
+                            )
+                            let _ = owner_feed.try_send(.Created { ok: false, user_id: "", error, definite_failure: false })
+                        }
+                    }
+                }
             }
         }
         .RevealOwnerKey => {}
         .SaveOwnerBackupMarker { .. } => {}
+        .ClearOwnerBackupMarker => {}
         .SendReaction { is_direct, target_id, parent_id, emoji } => {
             if is_direct {
                 match x0x_tight.envelope.encode_reaction("rx-${parent_id}", parent_id, emoji, true, 0) {
@@ -555,16 +608,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
             s.theme = x0x_base.palette.resolve_pref(s.theme_pref, s.system_dark)
             while r.next(
                 mut s,
-                { st_win, mut sh =>
-                    let spec = ui.app.WindowSpec.standard(1280.0, 800.0)
-                    sh.window_with(
-                        ui.app.MAIN,
-                        "Tight",
-                        ui.app.WindowSpec {
-                            theme: if st_win.theme == .Dark { .Dark } else { .Light }
-                            ..spec
-                        },
-                    )
+                { _, mut sh =>
+                    sh.window(ui.app.MAIN, "Tight", 1280.0, 800.0)
                     sh.every("tick", std.time.millis(500), .Tick)
                 },
                 { _, s, mut v => x0x_tight.view.draw(s, mut v) },
@@ -598,28 +643,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
                                         let dname = (snap.me.display_name ?? "").clone()
                                         let shown = if !dname.is_empty() { dname.clone() } else { hname.clone() }
                                         let ver = (snap.health.version ?? "").clone()
-                                        let rec = s.owner_key.reconcile_live_snapshot(uid.clone())
-                                        match rec {
-                                            .KeepPendingCreate => {
-                                                let keep_uid = if !s.ws.me_user_id.is_empty() { s.ws.me_user_id.clone() } else { uid.clone() }
-                                                s.ws.apply_self_identity(keep_uid, hname, dname, mname)
-                                                s.ws.owner_has_user_key = true
-                                                s.ws.me_tier = .User
-                                            }
-                                            .BackfillMarker => {
-                                                s.ws.apply_self_identity(uid.clone(), hname, dname, mname)
-                                                if !s.owner_key.is_demo {
-                                                    s.pending_actions.push(.SaveOwnerBackupMarker {
-                                                        user_id: s.owner_key.created_user_id.clone()
-                                                        backed_up: false
-                                                    })
-                                                }
-                                            }
-                                            .ApplyNormal => {
-                                                s.ws.apply_self_identity(uid, hname, dname, mname)
-                                            }
-                                        }
                                         s.ws.apply_live_snapshot(snap.me.agent_id, shown, snap.net.connected_peers, ver, groups, contacts)
+                                        x0x_tight.view.apply_live_owner_snapshot(mut s, uid, hname, dname, mname)
                                     }
                                 }
                                 .NowMs(ms) => { s.ws.now_ms = ms }
@@ -710,8 +735,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         while owner_feed.try_recv() is .Ok(ogot) {
                             if s.ws.data_mode == .Live {
                                 match move ogot {
-                                    .Created { ok, user_id, error } => {
-                                        x0x_tight.view.on(mut s, .OwnerKeyCreateResult(ok, user_id, error), mut cmds)
+                                    .Created { ok, user_id, error, definite_failure } => {
+                                        x0x_tight.view.on(mut s, .OwnerKeyCreateResult(ok, user_id, error, definite_failure), mut cmds)
                                     }
                                     .RevealDone { ok, note } => {
                                         s.owner_key.set_note(note.clone(), !ok)
@@ -744,23 +769,33 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     s.pending_actions = []
                     for act in queued {
                         if actions.try_send(act.clone()) is .Err(_) {
-                            match act.clone() {
-                                .AcceptFileOffer { transfer_id, .. } => {
-                                    s.files.clear_busy(transfer_id)
-                                    s.files.set_status("Action queue busy — please try again", true)
-                                }
-                                .DeclineFileOffer { transfer_id, .. } => {
-                                    s.files.clear_busy(transfer_id)
-                                    s.files.set_status("Action queue busy — please try again", true)
-                                }
+                            let handled = match act.clone() {
                                 .CreateUserKey { .. } => {
-                                    s.owner_key.apply_create_result(false, "", "Action queue busy — please try again")
-                                    s.ws.status_banner = "Action queue busy — please try again"
+                                    if owner_feed.try_send(.Created {
+                                        ok: false
+                                        user_id: ""
+                                        error: "Action queue busy — please try again"
+                                        definite_failure: true
+                                    }) is .Ok(_) {
+                                        true
+                                    } else {
+                                        x0x_tight.view.handle_dropped_owner_action(mut s, act.clone())
+                                    }
                                 }
-                                .SaveOwnerBackupMarker { .. } => {
-                                    s.owner_key.set_note("Action queue busy — backup status not saved", true)
+                                _ => x0x_tight.view.handle_dropped_owner_action(mut s, act.clone())
+                            }
+                            if !handled {
+                                match act.clone() {
+                                    .AcceptFileOffer { transfer_id, .. } => {
+                                        s.files.clear_busy(transfer_id)
+                                        s.files.set_status("Action queue busy — please try again", true)
+                                    }
+                                    .DeclineFileOffer { transfer_id, .. } => {
+                                        s.files.clear_busy(transfer_id)
+                                        s.files.set_status("Action queue busy — please try again", true)
+                                    }
+                                    _ => {}
                                 }
-                                _ => {}
                             }
                         }
                     }

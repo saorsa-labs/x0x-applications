@@ -40,6 +40,8 @@ pub enum SnapshotReconcile {
     ApplyNormal
     KeepPendingCreate
     BackfillMarker
+    PromoteToBackup
+    ClearStaleMarker
 }
 
 @derive(Eq, Show)
@@ -62,7 +64,6 @@ pub struct ConfirmCopy {
     pub title: str
     pub identity_line: str
     pub publish_line: str
-    pub publish_off_line: str
     pub toggle_label: str
 }
 
@@ -84,11 +85,13 @@ pub struct OwnerKeyState {
     pub resolved_key_path: str = ""
     pub display_key_path: str = "~/.x0x/user.key"
     pub backup_pending: bool = false
+    pub create_attempted: bool = false
     pub created_user_id: str = ""
     pub step_note: str = ""
     pub step_note_is_err: bool = false
     pub is_demo: bool = false
     pub awaiting_snapshot_grace: u8 = 0u8
+    pub ambiguous_unbound_grace: u8 = 0u8
 }
 
 priv fn sanitize_user_id(raw: str) -> str {
@@ -219,26 +222,38 @@ pub fn OwnerKeyState.request_create(
 }
 
 /// Applies the live daemon result of creating `user.key`.
+/// Returns `false` and makes no changes if `st.step != .Creating` (e.g. when a live
+/// snapshot already promoted the UI to `.BackupPrompt` before a late HTTP reply arrived).
 pub fn OwnerKeyState.apply_create_result(
     mut st: OwnerKeyState,
     ok: bool,
     user_id: str,
     error: str,
-) {
+    definite_failure: bool,
+) -> bool {
+    if st.step != .Creating {
+        return false
+    }
     if ok {
         st.step = .BackupPrompt
         st.backup_pending = true
+        st.create_attempted = false
+        st.ambiguous_unbound_grace = 0u8
         st.created_user_id = sanitize_user_id(user_id)
         st.awaiting_snapshot_grace = 2u8
         st.step_note = ""
         st.step_note_is_err = false
+        true
     } else {
-        if st.step == .Creating {
-            st.step = .Confirming
+        st.step = .Confirming
+        if !definite_failure {
+            st.create_attempted = true
+            st.ambiguous_unbound_grace = 2u8
         }
         let cleaned = x0x_tight.model.clean_line_to(error, MAX_NOTE_CHARS)
         st.step_note = if cleaned.is_empty() { "Could not create owner key" } else { cleaned }
         st.step_note_is_err = true
+        true
     }
 }
 
@@ -285,6 +300,8 @@ pub fn OwnerKeyState.collapse_on_drawer_leave(mut st: OwnerKeyState) {
 pub fn OwnerKeyState.reset_for_unbound(mut st: OwnerKeyState) {
     st.step = .Idle
     st.backup_pending = false
+    st.create_attempted = false
+    st.ambiguous_unbound_grace = 0u8
     st.created_user_id = ""
     st.awaiting_snapshot_grace = 0u8
     st.step_note = ""
@@ -292,12 +309,15 @@ pub fn OwnerKeyState.reset_for_unbound(mut st: OwnerKeyState) {
 }
 
 /// Reconciles `OwnerKeyState` with an incoming live `GET /agent` snapshot.
-/// - If the daemon reports a bound `user_id` while `.Confirming`, cancels the stale confirmation.
+/// - If a bound `user_id` arrives while `.Creating` or after an ambiguous create error
+///   (`create_attempted`), promotes straight into `.BackupPrompt` (`.PromoteToBackup`).
+/// - If the daemon reports a bound `user_id` while `.Confirming` (external bind), cancels confirmation.
 /// - If a newly created key lacked `user_id` in the HTTP response and the snapshot supplies one,
 ///   backfills `created_user_id` and asks the caller to update the marker.
 /// - If an in-flight pre-create snapshot arrives with empty `user_id` right after creation,
 ///   absorbs it (bounded by `awaiting_snapshot_grace`) so the Backup prompt stays intact.
-/// - Otherwise, if the daemon is genuinely unbound, resets stale `.BackupPrompt` / reminder state.
+/// - Otherwise, if the daemon is genuinely unbound, resets stale `.BackupPrompt` / reminder state
+///   and asks the caller to clear any stale on-disk marker (`.ClearStaleMarker`).
 pub fn OwnerKeyState.reconcile_live_snapshot(
     mut st: OwnerKeyState,
     snap_user_id: str,
@@ -305,6 +325,16 @@ pub fn OwnerKeyState.reconcile_live_snapshot(
     let uid = sanitize_user_id(snap_user_id)
     if !uid.is_empty() {
         st.awaiting_snapshot_grace = 0u8
+        st.ambiguous_unbound_grace = 0u8
+        if st.step == .Creating || st.create_attempted {
+            st.step = .BackupPrompt
+            st.backup_pending = true
+            st.create_attempted = false
+            st.created_user_id = uid
+            st.step_note = ""
+            st.step_note_is_err = false
+            return .PromoteToBackup
+        }
         if st.step == .Confirming {
             st.cancel_confirm()
         }
@@ -320,6 +350,15 @@ pub fn OwnerKeyState.reconcile_live_snapshot(
     }
     if st.step == .BackupPrompt || st.backup_pending {
         st.reset_for_unbound()
+        return .ClearStaleMarker
+    }
+    if st.step != .Creating && st.create_attempted {
+        if st.ambiguous_unbound_grace > 0u8 {
+            st.ambiguous_unbound_grace -= 1u8
+            return .ApplyNormal
+        }
+        st.create_attempted = false
+        return .ClearStaleMarker
     }
     .ApplyNormal
 }
@@ -376,6 +415,9 @@ pub fn demo_display_path(os: std.os.Os) -> str {
 
 /// Resolves the x0x identity directory, `user.key` path, and sanitized display path
 /// purely from target OS and environment strings.
+/// `x0x` itself supports `X0X_HOME` as the identity home (`x0x` `src/secret_file_inventory.rs`:
+/// "Resolve the default x0x identity home, honouring X0X_HOME"), falling back to `~/.x0x`
+/// (or `%USERPROFILE%\.x0x` on Windows).
 pub fn resolve_owner_key_paths(
     os: std.os.Os,
     x0x_home_env: str,
@@ -436,6 +478,9 @@ pub fn resolve_owner_key_paths(
 }
 
 /// Resolves the host's x0x identity directory and `user.key` paths from process environment.
+/// `x0x` itself supports `X0X_HOME` as the identity home (`x0x` `src/secret_file_inventory.rs`:
+/// "Resolve the default x0x identity home, honouring X0X_HOME"), falling back to `~/.x0x`
+/// (or `%USERPROFILE%\.x0x` on Windows).
 pub fn resolve_host_owner_key_paths() -> OwnerKeyPaths needs { std.sys.Env } {
     let x0x_home = std.sys.Env.var("X0X_HOME") ?? ""
     let home = std.sys.Env.var("HOME") ?? ""
@@ -453,7 +498,6 @@ pub fn build_confirm_copy(publish_on: bool) -> ConfirmCopy {
         } else {
             "Publishing is off: your owner ID will not be included in announces. You can turn publishing on later, but once published, past announces cannot be erased."
         }
-        publish_off_line: ""
         toggle_label: if publish_on {
             "Publish in announces: ON"
         } else {
@@ -704,6 +748,112 @@ pub fn save_backup_marker(
         .Ok(_) => .Ok(())
         .Err(_) => .Err("Failed to write backup marker")
     }
+}
+
+/// Removes `<data_dir>/tight/owner-key-backup.json` safely (Windows-safe, demo no-op, symlink-safe).
+pub fn remove_backup_marker(
+    data_dir: str,
+    is_demo: bool,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if is_demo || data_dir.trim().is_empty() {
+        return .Ok(())
+    }
+    let flavor = std.path.host_flavor()
+    let path = backup_marker_path(data_dir)
+    if path.is_empty() {
+        return .Ok(())
+    }
+    let parent = match try std.path.parent_in(flavor, path.clone()) {
+        .Ok(p) => p
+        .Err(_) => return .Err("Invalid Tight data directory")
+    }
+    if parent.is_empty() {
+        return .Err("Invalid Tight data directory")
+    }
+    match try std.sys.Fs.lstat(parent) {
+        .Ok(pst) => {
+            if pst.kind != std.sys.FileKind.Dir {
+                return .Err("Tight data directory is not a regular directory")
+            }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(())
+        .Err(_) => return .Err("Cannot inspect Tight data directory")
+    }
+    match try std.sys.Fs.lstat(path.clone()) {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.File {
+                return .Err("Backup marker path is not a regular file")
+            }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(())
+        .Err(_) => return .Err("Cannot inspect backup marker path")
+    }
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => .Ok(())
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .Ok(())
+        .Err(_) => .Err("Failed to remove backup marker")
+    }
+}
+
+/// Durably writes a pending backup marker before calling `POST /agent/user-id` so that a
+/// crash, quit, or ambiguous HTTP timeout after `user.key` is created cannot silently lose
+/// the backup reminder. Returns `.Ok(true)` if a fresh marker was written, or `.Ok(false)`
+/// in demo mode or when an active pending marker already exists on disk.
+pub fn prepare_pending_create_marker(
+    data_dir: str,
+    is_demo: bool,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if is_demo {
+        return .Ok(false)
+    }
+    if load_backup_marker(data_dir.clone(), false) is .Some(m) {
+        if m.created_via_tight && !m.backed_up {
+            return .Ok(false)
+        }
+    }
+    match save_backup_marker(
+        data_dir,
+        OwnerBackupMarker { version: 1u32, created_via_tight: true, backed_up: false, user_id: "" },
+        false,
+    ) {
+        .Ok(_) => .Ok(true)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Finalizes the pre-written pending backup marker after `POST /agent/user-id` returns:
+/// - On success: writes the `user_id` into the marker (or ensures the pending marker is persisted).
+/// - On definite failure: removes the marker only if `wrote_fresh_pending` is true.
+/// - On ambiguous failure: keeps the durable pending marker on disk.
+pub fn finalize_create_marker(
+    data_dir: str,
+    is_demo: bool,
+    wrote_fresh_pending: bool,
+    ok: bool,
+    user_id: str,
+    definite_failure: bool,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if is_demo {
+        return .Ok(())
+    }
+    if ok {
+        let clean_uid = sanitize_user_id(user_id)
+        if !clean_uid.is_empty() || !wrote_fresh_pending {
+            return save_backup_marker(
+                data_dir,
+                OwnerBackupMarker { version: 1u32, created_via_tight: true, backed_up: false, user_id: clean_uid },
+                false,
+            )
+        }
+        return .Ok(())
+    }
+    if definite_failure {
+        if wrote_fresh_pending {
+            return remove_backup_marker(data_dir, false)
+        }
+        return .Ok(())
+    }
+    .Ok(())
 }
 
 /// Reveals `user.key` in the OS file manager without ever reading the key file's contents.
