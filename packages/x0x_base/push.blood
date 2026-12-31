@@ -62,14 +62,24 @@ priv struct SubscribeMsg {
     topics: Vec<str> = []
 }
 
+/// One `x0xd` `{"type":"resync","stream":...,"topic":...}` target delivered by `ResyncReason.ResyncFrame`.
+@derive(Eq, Show)
+pub struct ResyncStream {
+    /// Top-level JSON `"stream"` string from the daemon's `"resync"` frame (may be `""` if omitted).
+    pub stream: str
+    /// Top-level JSON `"topic"` string when present (e.g. `stream == "topic"`), or `""` otherwise.
+    pub topic: str = ""
+}
+
 /// Why `run_loop` invoked the caller's resync callback.
 @derive(Eq, Show)
 pub enum ResyncReason {
     /// Immediately after the WebSocket opened (initial connect or reconnect).
     Connected
-    /// The daemon sent a `{"type":"resync","stream":...}` frame (trailing-edge rate-limited by
-    /// `resync_cooldown_ns`; never dropped).
-    ResyncFrame(str)
+    /// One or more daemon `{"type":"resync","stream":...,"topic":...}` frames (trailing-edge
+    /// rate-limited by `resync_cooldown_ns`; never dropped, deduplicated by `(stream, topic)` so
+    /// every named stream and topic reaches the callback).
+    ResyncFrame(Vec<ResyncStream>)
     /// The caller's `on_event` callback returned `.Resync` for this `event_type` (bursts coalesced).
     EventTriggered(str)
     /// The caller's `on_idle` callback returned `.ResyncNow` (e.g. local UI action wake).
@@ -145,20 +155,27 @@ const FLUSH_TIMEOUT_NS: u64 = 5_000_000_000u64
 const CLOSE_TIMEOUT_NS: u64 = 200_000_000u64
 const MAX_WS_FRAME_BYTES: u64 = 4_194_304u64
 const MAX_BACKOFF_SHIFT: u64 = 10u64
-const MAX_NEXT_MS: u64 = 10_000_000_000u64
+const MAX_NEXT_MS: u64 = 60_000u64
 const MAX_COALESCE_DRAIN: u64 = 256u64
+const MAX_PENDING_RESYNC: u64 = 64u64
 
-/// Latest-wins send into a bounded channel: if the channel is full, evicts the oldest queued
-/// item(s) so the newest reading is never dropped under backpressure.
+/// Latest-wins send into a bounded snapshot/latest-state channel only: if the channel is full,
+/// evicts the oldest queued item(s) so the newest reading is never dropped under backpressure.
 /// Returns `false` only if the channel is closed.
 pub fn send_latest<T>(ch: std.sync.Channel<T>, move val: T) -> bool {
     let cur = move val
+    let empty_evicts: u64 = 0u64
     loop {
         match ch.try_send(move cur) {
             .Ok(()) => return true
             .Err(std.sync.SendError.Full { item }) => {
                 if ch.try_recv().is_err() {
-                    return ch.try_send(move item).is_ok()
+                    empty_evicts += 1u64
+                    if empty_evicts >= 64u64 {
+                        return ch.try_send(move item).is_ok()
+                    }
+                } else {
+                    empty_evicts = 0u64
                 }
                 cur = move item
             }
@@ -479,16 +496,21 @@ priv fn mask() -> Option<[u8; 4]> needs { std.sys.Random } {
     .Some([r[0], r[1], r[2], r[3]])
 }
 
-priv fn merge_pending_resync(cur: Option<str>, incoming: str) -> Option<str> {
-    match cur {
-        .None => .Some(incoming.clone())
-        .Some(prev) => {
-            if prev == "broadcast" || incoming == "broadcast" || prev != incoming {
-                .Some("broadcast")
-            } else {
-                .Some(prev.clone())
-            }
+priv fn push_pending_resync(mut pending: Vec<ResyncStream>, stream: str, topic: str) {
+    let item = ResyncStream { stream: stream.clone(), topic: topic.clone() }
+    for i in 0..pending.len() {
+        if pending[i] == item { return }
+    }
+    if pending.len() < MAX_PENDING_RESYNC {
+        pending.push(move item)
+    } else {
+        // Bounded cap: ensure an empty wildcard entry is present so callers re-read everything
+        // without mislabelling the overflow as x0xd's specific "broadcast" stream.
+        let wildcard = ResyncStream { stream: "", topic: "" }
+        for i in 0..pending.len() {
+            if pending[i] == wildcard { return }
         }
+        pending.push(move wildcard)
     }
 }
 
@@ -621,10 +643,12 @@ pub fn run_loop(
         let session_failed = !initial_resync_ok
         let resync_failed_mid_session = false
         let immediate_reconnect = false
+        let frame_reconnect = false
+        let healthy_reset_done = false
         let stop_loop = false
 
         let last_resync_ns: Option<u64> = .None
-        let pending_resync: Option<str> = .None
+        let pending_resync: Vec<ResyncStream> = []
         let last_event_resync_ns: Option<u64> = .None
         let pending_event_resync: Option<str> = .None
         let last_yield_ns = connected_at_ns
@@ -636,6 +660,10 @@ pub fn run_loop(
                     break
                 }
                 let pass_now = std.sys.Clock.now()
+                if !healthy_reset_done && pass_now >= connected_at_ns && (pass_now - connected_at_ns) >= backoff.healthy_reset_ns {
+                    backoff.reset()
+                    healthy_reset_done = true
+                }
                 if pass_now >= last_yield_ns && (pass_now - last_yield_ns) >= slice_ns {
                     if sleep_cancelable_ms(0u64) {
                         stop_loop = true
@@ -665,13 +693,12 @@ pub fn run_loop(
                 }
 
                 // Flush deferred trailing-edge daemon "resync" once cooldown elapses.
-                if pending_resync is .Some(stream) {
+                if !pending_resync.is_empty() {
                     let now_r = std.sys.Clock.now()
                     if cooldown_elapsed(last_resync_ns, cfg.resync_cooldown_ns, now_r) {
-                        let s_fire = stream.clone()
-                        pending_resync = .None
+                        let batch = std.mem.take(mut pending_resync)
                         last_resync_ns = .Some(now_r)
-                        if !on_resync(ep.clone(), .ResyncFrame(s_fire)) {
+                        if !on_resync(ep.clone(), .ResyncFrame(move batch)) {
                             session_failed = true
                             resync_failed_mid_session = true
                             break
@@ -697,7 +724,7 @@ pub fn run_loop(
                 // Compute next read slice, capped to any pending trailing cooldown deadline.
                 let wait_ms = slice_ms
                 let now_w = std.sys.Clock.now()
-                if pending_resync.is_some() && cfg.resync_cooldown_ns > 0u64 {
+                if !pending_resync.is_empty() && cfg.resync_cooldown_ns > 0u64 {
                     let rem = remaining_cooldown_ms(last_resync_ns, cfg.resync_cooldown_ns, now_w)
                     if rem > 0u64 && rem < wait_ms { wait_ms = rem }
                 }
@@ -714,15 +741,16 @@ pub fn run_loop(
                         }
                         if frame.is_resync() {
                             let now_f = std.sys.Clock.now()
-                            if pending_resync.is_none() && cooldown_elapsed(last_resync_ns, cfg.resync_cooldown_ns, now_f) {
+                            if pending_resync.is_empty() && cooldown_elapsed(last_resync_ns, cfg.resync_cooldown_ns, now_f) {
                                 last_resync_ns = .Some(now_f)
-                                if !on_resync(ep.clone(), .ResyncFrame(frame.stream.clone())) {
+                                let batch: Vec<ResyncStream> = [ResyncStream { stream: frame.stream.clone(), topic: frame.topic.clone() }]
+                                if !on_resync(ep.clone(), .ResyncFrame(move batch)) {
                                     session_failed = true
                                     resync_failed_mid_session = true
                                     break
                                 }
                             } else {
-                                pending_resync = merge_pending_resync(pending_resync, frame.stream.clone())
+                                push_pending_resync(mut pending_resync, frame.stream.clone(), frame.topic.clone())
                             }
                             continue
                         }
@@ -741,14 +769,14 @@ pub fn run_loop(
                                             let f2 = parse_frame(raw2)
                                             if f2.is_connected() || f2.is_pong() { continue }
                                             if f2.is_resync() {
-                                                pending_resync = merge_pending_resync(pending_resync, f2.stream.clone())
+                                                push_pending_resync(mut pending_resync, f2.stream.clone(), f2.topic.clone())
                                                 continue
                                             }
                                             let et2 = f2.event_type.clone()
                                             match on_event(ep.clone(), f2) {
                                                 .Continue => {}
                                                 .Resync => latest_et = et2
-                                                .Reconnect => { immediate_reconnect = true; break }
+                                                .Reconnect => { frame_reconnect = true; break }
                                                 .Stop => { stop_loop = true; break }
                                             }
                                         }
@@ -757,7 +785,7 @@ pub fn run_loop(
                                         .Nothing => break
                                     }
                                 }
-                                if stop_loop || immediate_reconnect || sock_closed { break }
+                                if stop_loop || frame_reconnect || sock_closed { break }
 
                                 let now_ev = std.sys.Clock.now()
                                 if pending_event_resync.is_none() && cooldown_elapsed(last_event_resync_ns, cfg.event_cooldown_ns, now_ev) {
@@ -772,7 +800,7 @@ pub fn run_loop(
                                 }
                             }
                             .Reconnect => {
-                                immediate_reconnect = true
+                                frame_reconnect = true
                                 break
                             }
                             .Stop => {
@@ -798,6 +826,15 @@ pub fn run_loop(
         if stop_loop || std.tasks.scope_cancelled() { return }
         if immediate_reconnect {
             backoff.reset()
+            continue
+        }
+        if frame_reconnect {
+            if healthy_reset_done {
+                backoff.reset()
+                continue
+            }
+            let wait_ms = backoff.on_failure()
+            if wait_backoff_ms(wait_ms, slice_ms, on_idle) { return }
             continue
         }
 
