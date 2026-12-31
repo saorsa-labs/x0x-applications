@@ -2,6 +2,20 @@
 namespace x0x_tight.model
 
 const CLEAN_MAX: u64 = 512
+pub const MAX_ROOM_REACTIONS: u64 = 2000
+pub const MAX_TOTAL_REACTIONS: u64 = 10000
+pub const MAX_PENDING_REACTIONS: u64 = 64
+pub const MAX_QUEUED_DM_REACTIONS: u64 = 128
+pub const MAX_REACTIONS_PER_MESSAGE: u64 = 32
+const MAX_GROUP_CONFIDENTIALITY: u64 = 512
+
+/// Zero-pads `n` to at least 12 ASCII digits so lexicographical order equals numeric order.
+pub fn pad_u64_12(n: u64) -> str {
+    let s = "$n"
+    if s.len() >= 12 { return s }
+    let pad = "0".repeat(12 - s.len())
+    "$pad$s"
+}
 
 /// Strips ASCII control chars (< 32 except space/tab/newline, plus 127..159) and BiDi/BOM chars, then trims and caps length.
 pub fn clean(s: str) -> str { clean_to(s, CLEAN_MAX) }
@@ -173,9 +187,47 @@ pub fn Room.effective_stable_id(r: Room) -> str {
     if !r.stable_group_id.is_empty() { r.stable_group_id.clone() } else { r.id.clone() }
 }
 
+@derive(Eq, Show)
 pub struct Reaction {
     pub emoji: str
     pub count: u64
+    pub reacted_by_me: bool = false
+}
+
+@derive(Eq, Show)
+pub struct RoomReactionRecord {
+    pub room_id: str
+    pub parent_id: str
+    pub emoji: str
+    pub reactor_id: str
+    pub active: bool
+    pub last_ts_ms: u64
+    pub last_event_id: str
+}
+
+@derive(Eq, Show)
+pub struct PendingReactionOp {
+    pub op_id: u64
+    pub room_id: str
+    pub parent_id: str
+    pub emoji: str
+    pub add: bool
+}
+
+@derive(Eq, Show)
+pub struct QueuedDmReaction {
+    pub room_id: str
+    pub parent_id: str
+    pub emoji: str
+    pub reactor_id: str
+    pub rx_id: str
+    pub request_id: str
+    pub add: bool
+    pub committed_ts_ms: u64
+    pub had_prev: bool
+    pub prev_active: bool
+    pub prev_ts_ms: u64
+    pub prev_event_id: str
 }
 
 /// Standardized versioned message envelope (`x0x.msg.v1`).
@@ -346,6 +398,12 @@ pub struct Workspace {
     pub room_doc_drafts: Vec<RoomDocDraft> = []
     pub pending_ban_group_id: str = ""
     pub pending_ban_agent_id: str = ""
+    pub room_reactions: Vec<RoomReactionRecord> = []
+    pub pending_reactions: Vec<PendingReactionOp> = []
+    pub next_reaction_op_id: u64 = 1
+    pub group_confidentiality: Vec<(str, x0x_tight.live.GroupConfidentiality)> = []
+    pub group_chat_topics: Vec<(str, str)> = []
+    pub queued_dm_reactions: Vec<QueuedDmReaction> = []
 }
 
 /// Returns a strictly monotonic millisecond timestamp for encrypted Docs/Board LWW writes,
@@ -808,20 +866,714 @@ pub fn Workspace.open_thread(mut w: Workspace, msg_id: str) {
     w.drawer_open = true
 }
 
-/// Increments or adds `emoji` reaction on message `msg_id`. Returns `true` if found.
+/// Toggles `emoji` reaction for the local user on message `msg_id` (Demo mode). Returns `true` if found.
 pub fn Workspace.add_reaction(mut w: Workspace, msg_id: str, emoji: str) -> bool {
-    let em = clean_line_to(emoji, 8)
+    let em = x0x_tight.envelope.sanitize_emoji(emoji)
     if em.is_empty() { return false }
     for i in 0..w.messages.len() {
         if w.messages[i].id == msg_id {
             for j in 0..w.messages[i].reactions.len() {
-                if w.messages[i].reactions[j].emoji == em {
-                    w.messages[i].reactions[j].count += 1
+                let rx_em = x0x_tight.envelope.sanitize_emoji(w.messages[i].reactions[j].emoji.clone())
+                if rx_em == em || w.messages[i].reactions[j].emoji == em {
+                    if w.messages[i].reactions[j].reacted_by_me {
+                        if w.messages[i].reactions[j].count <= 1 {
+                            let kept: Vec<Reaction> = []
+                            for k in 0..w.messages[i].reactions.len() {
+                                if k != j { kept.push(w.messages[i].reactions[k].clone()) }
+                            }
+                            w.messages[i].reactions = move kept
+                        } else {
+                            w.messages[i].reactions[j].count -= 1
+                            w.messages[i].reactions[j].reacted_by_me = false
+                        }
+                    } else {
+                        w.messages[i].reactions[j].count += 1
+                        w.messages[i].reactions[j].reacted_by_me = true
+                    }
                     return true
                 }
             }
-            w.messages[i].reactions.push(Reaction { emoji: em, count: 1 })
-            return true
+            if w.messages[i].reactions.len() < MAX_REACTIONS_PER_MESSAGE {
+                w.messages[i].reactions.push(Reaction { emoji: em, count: 1, reacted_by_me: true })
+                return true
+            }
+            return false
+        }
+    }
+    false
+}
+
+/// Looks up cached confidentiality mode for a Space `group_id`.
+pub fn Workspace.lookup_group_confidentiality(w: Workspace, group_id: str) -> x0x_tight.live.GroupConfidentiality {
+    let gid = clean_line_to(group_id, 64)
+    if gid.is_empty() { return .Unknown }
+    for pair in w.group_confidentiality {
+        let (k, c) = pair
+        if k == gid { return c }
+    }
+    .Unknown
+}
+
+/// Looks up cached `chat_topic` for a Space `group_id`.
+pub fn Workspace.lookup_group_chat_topic(w: Workspace, group_id: str) -> str {
+    let gid = clean_line_to(group_id, 64)
+    if gid.is_empty() { return "" }
+    for pair in w.group_chat_topics {
+        let (k, t) = pair
+        if k == gid { return t.clone() }
+    }
+    ""
+}
+
+/// Updates cached confidentiality and `chat_topic` for `group_id`.
+/// Never keeps a `chat_topic` for `MlsEncrypted` or invalid topics.
+pub fn Workspace.set_group_meta(
+    mut w: Workspace,
+    group_id: str,
+    conf: x0x_tight.live.GroupConfidentiality,
+    chat_topic: str,
+) {
+    w.set_group_confidentiality(group_id.clone(), conf)
+    let gid = clean_line_to(group_id, 64)
+    if gid.is_empty() { return }
+    if conf == .SignedPublic && x0x_tight.live.is_valid_chat_topic(chat_topic.clone()) {
+        let updated = false
+        for i in 0..w.group_chat_topics.len() {
+            let (k, _) = w.group_chat_topics[i].clone()
+            if k == gid {
+                w.group_chat_topics[i] = (gid.clone(), chat_topic.clone())
+                updated = true
+                break
+            }
+        }
+        if !updated {
+            if w.group_chat_topics.len() >= MAX_GROUP_CONFIDENTIALITY {
+                let kept: Vec<(str, str)> = []
+                for i in 1..w.group_chat_topics.len() {
+                    kept.push(w.group_chat_topics[i].clone())
+                }
+                w.group_chat_topics = move kept
+            }
+            w.group_chat_topics.push((gid, chat_topic.clone()))
+        }
+    } else if conf != .Unknown {
+        let kept: Vec<(str, str)> = []
+        for pair in w.group_chat_topics {
+            let (k, t) = pair.clone()
+            if k != gid {
+                kept.push((k, t))
+            }
+        }
+        w.group_chat_topics = move kept
+    }
+}
+
+/// Applies a live Space topic reaction event (defense-in-depth: only for `SignedPublic` Spaces).
+pub fn Workspace.apply_topic_reaction(mut w: Workspace, ev: x0x_tight.live.TopicReactionEvent) {
+    if w.data_mode != .Live { return }
+    if w.lookup_group_confidentiality(ev.group_id.clone()) != .SignedPublic { return }
+    let my_id = clean_line_to(w.me_agent_id.clone(), 64)
+    let gid = clean_line_to(ev.group_id.clone(), 64)
+    let pid = clean_line_to(ev.parent_id.clone(), 128)
+    let em = x0x_tight.envelope.sanitize_emoji(ev.emoji.clone())
+    if !my_id.is_empty() && clean_line_to(ev.reactor_id.clone(), 64) == my_id && ev.event_id.starts_with("rx-") {
+        for rec in w.room_reactions {
+            if rec.room_id == gid && rec.parent_id == pid && rec.emoji == em && rec.reactor_id == my_id {
+                if rec.last_event_id.starts_with("rx-") && ev.event_id < rec.last_event_id {
+                    return
+                }
+                break
+            }
+        }
+    }
+    w.record_confirmed_reaction(
+        ev.group_id.clone(),
+        ev.parent_id,
+        ev.emoji,
+        ev.reactor_id,
+        ev.add,
+        ev.ts_ms,
+        ev.event_id,
+    )
+    w.materialize_room_reactions(ev.group_id)
+}
+
+/// Updates cached confidentiality for `group_id` and syncs the matching Space's `RoomKind`.
+/// Never downgrades an already-known `.SignedPublic` or `.MlsEncrypted` entry on transient `.Unknown`.
+pub fn Workspace.set_group_confidentiality(
+    mut w: Workspace,
+    group_id: str,
+    conf: x0x_tight.live.GroupConfidentiality,
+) {
+    let gid = clean_line_to(group_id, 64)
+    if gid.is_empty() { return }
+    let updated = false
+    for i in 0..w.group_confidentiality.len() {
+        let (k, prev) = w.group_confidentiality[i].clone()
+        if k == gid {
+            if conf != .Unknown || prev == .Unknown {
+                w.group_confidentiality[i] = (gid.clone(), conf)
+            }
+            updated = true
+            break
+        }
+    }
+    if !updated {
+        if w.group_confidentiality.len() >= MAX_GROUP_CONFIDENTIALITY {
+            let kept: Vec<(str, x0x_tight.live.GroupConfidentiality)> = []
+            for i in 1..w.group_confidentiality.len() {
+                kept.push(w.group_confidentiality[i].clone())
+            }
+            w.group_confidentiality = move kept
+        }
+        w.group_confidentiality.push((gid.clone(), conf))
+    }
+    for i in 0..w.rooms.len() {
+        let same_room = w.rooms[i].id == gid
+            || (!w.rooms[i].stable_group_id.is_empty() && w.rooms[i].stable_group_id == gid)
+        if !w.rooms[i].kind.is_direct() && same_room {
+            match conf {
+                .MlsEncrypted => w.rooms[i].kind = .MlsPrivateSpace
+                .SignedPublic => w.rooms[i].kind = .PublicSpace
+                .Unknown => {}
+            }
+        }
+    }
+}
+
+/// Picks the best eviction victim in `w.room_reactions` (optionally scoped to `scope_room_id`).
+/// Priority order: (0) inactive tombstones, (1) orphan records with no matching message, (2) active live records;
+/// within the same tier, lowest `last_ts_ms` (FIFO on ties).
+priv fn pick_eviction_victim(w: Workspace, scope_room_id: Option<str>) -> Option<u64> {
+    let best_idx: u64 = 0
+    let best_tier: u64 = 99
+    let best_ts: u64 = 0
+    let found = false
+    for i in 0..w.room_reactions.len() {
+        let rec = w.room_reactions[i].clone()
+        if scope_room_id.clone() is .Some(rid) && rec.room_id != rid {
+            continue
+        }
+        let tier: u64 = if !rec.active {
+            0
+        } else {
+            let has_msg = false
+            for m in w.messages {
+                if m.room_id == rec.room_id && m.id == rec.parent_id {
+                    has_msg = true
+                    break
+                }
+            }
+            if has_msg { 2 } else { 1 }
+        }
+        let better = if !found {
+            true
+        } else if tier != best_tier {
+            tier < best_tier
+        } else {
+            rec.last_ts_ms < best_ts
+        }
+        if better {
+            best_idx = i
+            best_tier = tier
+            best_ts = rec.last_ts_ms
+            found = true
+        }
+    }
+    if found { .Some(best_idx) } else { .None }
+}
+
+priv fn evict_reaction_index(mut w: Workspace, victim_idx: u64) {
+    let kept: Vec<RoomReactionRecord> = []
+    for i in 0..w.room_reactions.len() {
+        if i != victim_idx {
+            kept.push(w.room_reactions[i].clone())
+        }
+    }
+    w.room_reactions = move kept
+}
+
+/// Records a daemon-authenticated reaction event into LWW CRDT state, enforcing per-room and global memory caps.
+pub fn Workspace.record_confirmed_reaction(
+    mut w: Workspace,
+    room_id: str,
+    parent_id: str,
+    emoji: str,
+    reactor_id: str,
+    add: bool,
+    ts_ms: u64,
+    event_id: str,
+) {
+    if room_id.trim().is_empty() { return }
+    if !x0x_tight.envelope.is_valid_msg_id(parent_id.clone()) { return }
+    let em = x0x_tight.envelope.sanitize_emoji(emoji)
+    if em.is_empty() { return }
+    if reactor_id.trim().is_empty() { return }
+    let rid = clean_line_to(room_id, 96)
+    let pid = clean_line_to(parent_id, 128)
+    let who = clean_line_to(reactor_id, 64)
+    let ev = clean_line_to(event_id, 128)
+    if rid.is_empty() || pid.is_empty() || who.is_empty() { return }
+    if !x0x_tight.envelope.is_valid_msg_id(pid.clone()) { return }
+
+    for i in 0..w.room_reactions.len() {
+        let rec = w.room_reactions[i].clone()
+        if rec.room_id == rid && rec.parent_id == pid && rec.emoji == em && rec.reactor_id == who {
+            if ts_ms > rec.last_ts_ms || (ts_ms == rec.last_ts_ms && ev > rec.last_event_id) {
+                w.room_reactions[i].active = add
+                w.room_reactions[i].last_ts_ms = ts_ms
+                w.room_reactions[i].last_event_id = ev
+            }
+            return
+        }
+    }
+
+    let room_count: u64 = 0
+    for rec in w.room_reactions {
+        if rec.room_id == rid { room_count += 1 }
+    }
+    if room_count >= MAX_ROOM_REACTIONS {
+        if pick_eviction_victim(w, .Some(rid.clone())) is .Some(vidx) {
+            evict_reaction_index(mut w, vidx)
+        }
+    }
+    if w.room_reactions.len() >= MAX_TOTAL_REACTIONS {
+        if pick_eviction_victim(w, .None) is .Some(vidx) {
+            evict_reaction_index(mut w, vidx)
+        }
+    }
+    w.room_reactions.push(RoomReactionRecord {
+        room_id: rid
+        parent_id: pid
+        emoji: em
+        reactor_id: who
+        active: add
+        last_ts_ms: ts_ms
+        last_event_id: ev
+    })
+}
+
+/// Computes active `(emoji, reactor_id)` pairs for `(rid, mid)` after applying confirmed + pending ops.
+priv fn effective_message_reaction_pairs(w: Workspace, rid: str, mid: str, my_id: str) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    for rec in w.room_reactions {
+        if rec.room_id == rid && rec.parent_id == mid && rec.active {
+            let seen = false
+            for j in 0..pairs.len() {
+                if pairs[j].0 == rec.emoji && pairs[j].1 == rec.reactor_id {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                pairs.push((rec.emoji.clone(), rec.reactor_id.clone()))
+            }
+        }
+    }
+    if !my_id.is_empty() {
+        for op in w.pending_reactions {
+            if op.room_id == rid && op.parent_id == mid {
+                let em = x0x_tight.envelope.sanitize_emoji(op.emoji.clone())
+                if em.is_empty() { continue }
+                if op.add {
+                    let seen = false
+                    for j in 0..pairs.len() {
+                        if pairs[j].0 == em && pairs[j].1 == my_id {
+                            seen = true
+                            break
+                        }
+                    }
+                    if !seen {
+                        pairs.push((em, my_id.clone()))
+                    }
+                } else {
+                    let filtered: Vec<(str, str)> = []
+                    for j in 0..pairs.len() {
+                        let pe = pairs[j].0.clone()
+                        let pw = pairs[j].1.clone()
+                        if !(pe == em && pw == my_id) {
+                            filtered.push((pe, pw))
+                        }
+                    }
+                    pairs = move filtered
+                }
+            }
+        }
+    }
+    pairs
+}
+
+/// Recomputes `reactions` for every message in `room_id` from confirmed records + optimistic pending ops.
+pub fn Workspace.materialize_room_reactions(mut w: Workspace, room_id: str) {
+    let rid = clean_line_to(room_id, 96)
+    if rid.is_empty() { return }
+    let my_id = clean_line_to(w.me_agent_id.clone(), 64)
+    for i in 0..w.messages.len() {
+        if w.messages[i].room_id != rid { continue }
+        let mid = w.messages[i].id.clone()
+        let pairs = effective_message_reaction_pairs(w, rid.clone(), mid, my_id.clone())
+        let agg: Vec<Reaction> = []
+        for j in 0..pairs.len() {
+            let em = pairs[j].0.clone()
+            let who = pairs[j].1.clone()
+            let is_me = !my_id.is_empty() && who == my_id
+            let found = false
+            for k in 0..agg.len() {
+                if agg[k].emoji == em {
+                    agg[k].count += 1
+                    if is_me { agg[k].reacted_by_me = true }
+                    found = true
+                    break
+                }
+            }
+            if !found && agg.len() < MAX_REACTIONS_PER_MESSAGE {
+                agg.push(Reaction { emoji: em, count: 1, reacted_by_me: is_me })
+            }
+        }
+        w.messages[i].reactions = move agg
+    }
+}
+
+/// Returns whether the local user currently has an active `emoji` reaction on `(room_id, parent_id)`.
+pub fn Workspace.has_my_reaction(w: Workspace, room_id: str, parent_id: str, emoji: str) -> bool {
+    let rid = clean_line_to(room_id, 96)
+    let pid = clean_line_to(parent_id, 128)
+    let em = x0x_tight.envelope.sanitize_emoji(emoji)
+    if rid.is_empty() || pid.is_empty() || em.is_empty() { return false }
+    if w.data_mode == .Demo {
+        for m in w.messages {
+            if m.room_id == rid && m.id == pid {
+                for rx in m.reactions {
+                    let rx_em = x0x_tight.envelope.sanitize_emoji(rx.emoji.clone())
+                    if (rx_em == em || rx.emoji == em) && rx.reacted_by_me {
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+        return false
+    }
+    let my_id = clean_line_to(w.me_agent_id.clone(), 64)
+    if my_id.is_empty() { return false }
+    let active = false
+    for rec in w.room_reactions {
+        if rec.room_id == rid && rec.parent_id == pid && rec.emoji == em && rec.reactor_id == my_id {
+            active = rec.active
+            break
+        }
+    }
+    for op in w.pending_reactions {
+        if op.room_id == rid && op.parent_id == pid && x0x_tight.envelope.sanitize_emoji(op.emoji.clone()) == em {
+            active = op.add
+        }
+    }
+    active
+}
+
+/// Enqueues an optimistic toggle reaction in Live mode and materializes it immediately.
+pub fn Workspace.begin_pending_reaction(
+    mut w: Workspace,
+    room_id: str,
+    parent_id: str,
+    emoji: str,
+) -> Option<(u64, bool)> {
+    if !x0x_tight.envelope.is_valid_msg_id(parent_id.clone()) { return .None }
+    let em = x0x_tight.envelope.sanitize_emoji(emoji)
+    if em.is_empty() { return .None }
+    if w.pending_reactions.len() >= MAX_PENDING_REACTIONS { return .None }
+    let my_id = clean_line_to(w.me_agent_id.clone(), 64)
+    if my_id.is_empty() { return .None }
+    let rid = clean_line_to(room_id, 96)
+    let pid = clean_line_to(parent_id, 128)
+    if rid.is_empty() || pid.is_empty() { return .None }
+    let exists = false
+    for m in w.messages {
+        if m.room_id == rid && m.id == pid {
+            exists = true
+            break
+        }
+    }
+    if !exists { return .None }
+    let add = !w.has_my_reaction(rid.clone(), pid.clone(), em.clone())
+    if add {
+        let pairs = effective_message_reaction_pairs(w, rid.clone(), pid.clone(), my_id)
+        let distinct: Vec<str> = []
+        let has_em = false
+        for j in 0..pairs.len() {
+            let pe = pairs[j].0.clone()
+            if pe == em { has_em = true }
+            let seen = false
+            for d in distinct {
+                if d == pe { seen = true; break }
+            }
+            if !seen { distinct.push(pe) }
+        }
+        if distinct.len() >= MAX_REACTIONS_PER_MESSAGE && !has_em {
+            return .None
+        }
+    }
+    let op_id = w.next_reaction_op_id
+    w.next_reaction_op_id += 1
+    w.pending_reactions.push(PendingReactionOp {
+        op_id: op_id
+        room_id: rid.clone()
+        parent_id: pid
+        emoji: em
+        add: add
+    })
+    w.materialize_room_reactions(rid)
+    .Some((op_id, add))
+}
+
+/// Resolves an in-flight reaction op with optional DM queue tracking for later delivery/retraction.
+pub fn Workspace.finish_pending_reaction_with_queue(
+    mut w: Workspace,
+    op_id: u64,
+    room_id: str,
+    parent_id: str,
+    emoji: str,
+    add: bool,
+    ok: bool,
+    note: str,
+    server_ts_ms: u64,
+    server_msg_id: str,
+    queued: bool,
+    request_id: str,
+) {
+    let kept: Vec<PendingReactionOp> = []
+    for op in w.pending_reactions {
+        if op.op_id != op_id {
+            kept.push(op.clone())
+        }
+    }
+    w.pending_reactions = move kept
+    if ok {
+        let rid = clean_line_to(room_id.clone(), 96)
+        let pid = clean_line_to(parent_id.clone(), 128)
+        let em = x0x_tight.envelope.sanitize_emoji(emoji)
+        let my_id = clean_line_to(w.me_agent_id.clone(), 64)
+        if !my_id.is_empty() && !em.is_empty() && !rid.is_empty() && !pid.is_empty() {
+            let eff_ev = if !server_msg_id.trim().is_empty() {
+                clean_line_to(server_msg_id, 128)
+            } else {
+                "0-${pad_u64_12(op_id)}"
+            }
+            let eff_ts: u64 = if server_ts_ms > 0 { server_ts_ms } else { 1 }
+            let had_prev = false
+            let prev_active = false
+            let prev_ts_ms: u64 = 0
+            let prev_event_id = ""
+            for rec in w.room_reactions {
+                if rec.room_id == rid && rec.parent_id == pid && rec.emoji == em && rec.reactor_id == my_id {
+                    if rec.last_event_id != eff_ev {
+                        had_prev = true
+                        prev_active = rec.active
+                        prev_ts_ms = rec.last_ts_ms
+                        prev_event_id = rec.last_event_id.clone()
+                    }
+                    if eff_ts < rec.last_ts_ms || (eff_ts == rec.last_ts_ms && add != rec.active) {
+                        eff_ts = rec.last_ts_ms + 1
+                    }
+                    break
+                }
+            }
+            if queued && rid.starts_with("dm-") && x0x_tight.envelope.is_valid_msg_id(pid.clone()) {
+                let kept_q: Vec<QueuedDmReaction> = []
+                for q in w.queued_dm_reactions {
+                    if q.rx_id != eff_ev {
+                        kept_q.push(q.clone())
+                    }
+                }
+                w.queued_dm_reactions = move kept_q
+                if w.queued_dm_reactions.len() >= MAX_QUEUED_DM_REACTIONS {
+                    let trimmed: Vec<QueuedDmReaction> = []
+                    for i in 1..w.queued_dm_reactions.len() {
+                        trimmed.push(w.queued_dm_reactions[i].clone())
+                    }
+                    w.queued_dm_reactions = move trimmed
+                }
+                w.queued_dm_reactions.push(QueuedDmReaction {
+                    room_id: rid.clone()
+                    parent_id: pid.clone()
+                    emoji: em.clone()
+                    reactor_id: my_id.clone()
+                    rx_id: eff_ev.clone()
+                    request_id: clean_line_to(request_id, 128)
+                    add: add
+                    committed_ts_ms: eff_ts
+                    had_prev: had_prev
+                    prev_active: prev_active
+                    prev_ts_ms: prev_ts_ms
+                    prev_event_id: prev_event_id
+                })
+            }
+            w.record_confirmed_reaction(
+                room_id.clone(),
+                parent_id,
+                em,
+                my_id,
+                add,
+                eff_ts,
+                eff_ev,
+            )
+        }
+        w.status_is_error = false
+        let clean_note = clean_line_to(note, 100)
+        if !clean_note.is_empty() {
+            w.status_banner = clean_note
+        } else if w.status_banner == "Sending reaction…" || w.status_banner == "Removing reaction…" {
+            w.status_banner = ""
+        }
+    } else {
+        w.status_is_error = true
+        w.status_banner = clean_line_to(note, 100)
+    }
+    w.materialize_room_reactions(room_id)
+}
+
+/// Resolves an in-flight reaction op: commits on success, rolls back cleanly on failure.
+pub fn Workspace.finish_pending_reaction(
+    mut w: Workspace,
+    op_id: u64,
+    room_id: str,
+    parent_id: str,
+    emoji: str,
+    add: bool,
+    ok: bool,
+    note: str,
+    server_ts_ms: u64,
+    server_msg_id: str,
+) {
+    w.finish_pending_reaction_with_queue(
+        op_id,
+        room_id,
+        parent_id,
+        emoji,
+        add,
+        ok,
+        note,
+        server_ts_ms,
+        server_msg_id,
+        false,
+        "",
+    )
+}
+
+/// Removes a tracked queued DM reaction once delivery is confirmed.
+pub fn Workspace.mark_queued_dm_reaction_delivered(
+    mut w: Workspace,
+    room_id: str,
+    rx_id: str,
+    request_id: str,
+) {
+    let rid = clean_line_to(room_id, 96)
+    let rx_clean = clean_line_to(rx_id, 128)
+    let req_clean = clean_line_to(request_id, 128)
+    if rid.is_empty() || (rx_clean.is_empty() && req_clean.is_empty()) { return }
+    let kept: Vec<QueuedDmReaction> = []
+    for q in w.queued_dm_reactions {
+        let same_room = q.room_id == rid
+        let id_match = (!rx_clean.is_empty() && q.rx_id == rx_clean)
+            || (!req_clean.is_empty() && q.request_id == req_clean)
+        if !(same_room && id_match) {
+            kept.push(q.clone())
+        }
+    }
+    w.queued_dm_reactions = move kept
+}
+
+/// Retracts a queued DM reaction whose delivery later failed/expired, without clobbering newer reactions.
+pub fn Workspace.retract_queued_dm_reaction(
+    mut w: Workspace,
+    room_id: str,
+    rx_id: str,
+    request_id: str,
+    parent_id: str,
+    emoji: str,
+    reactor_id: str,
+    reason_note: str,
+) -> bool {
+    let rid = clean_line_to(room_id, 96)
+    if rid.is_empty() { return false }
+    let rx_clean = clean_line_to(rx_id, 128)
+    let req_clean = clean_line_to(request_id, 128)
+    let pid = clean_line_to(parent_id, 128)
+    let em = x0x_tight.envelope.sanitize_emoji(emoji)
+    let who = clean_line_to(reactor_id, 64)
+
+    let matched_idx: Option<u64> = .None
+    if !rx_clean.is_empty() {
+        for i in 0..w.queued_dm_reactions.len() {
+            let q = w.queued_dm_reactions[i].clone()
+            if q.room_id == rid && q.rx_id == rx_clean {
+                matched_idx = .Some(i)
+                break
+            }
+        }
+    }
+    if matched_idx.is_none() && !req_clean.is_empty() {
+        for i in 0..w.queued_dm_reactions.len() {
+            let q = w.queued_dm_reactions[i].clone()
+            if q.room_id == rid && q.request_id == req_clean {
+                matched_idx = .Some(i)
+                break
+            }
+        }
+    }
+    if matched_idx.is_none() && rx_clean.is_empty() && req_clean.is_empty() && !pid.is_empty() && !em.is_empty() && !who.is_empty() {
+        for i in 0..w.queued_dm_reactions.len() {
+            let q = w.queued_dm_reactions[i].clone()
+            if q.room_id == rid && q.parent_id == pid && q.emoji == em && q.reactor_id == who {
+                matched_idx = .Some(i)
+                break
+            }
+        }
+    }
+
+    if matched_idx is .Some(qidx) {
+        let q = w.queued_dm_reactions[qidx].clone()
+        let kept_q: Vec<QueuedDmReaction> = []
+        for i in 0..w.queued_dm_reactions.len() {
+            if i != qidx {
+                kept_q.push(w.queued_dm_reactions[i].clone())
+            }
+        }
+        w.queued_dm_reactions = move kept_q
+
+        for i in 0..w.room_reactions.len() {
+            let rec = w.room_reactions[i].clone()
+            if rec.room_id == q.room_id && rec.parent_id == q.parent_id && rec.emoji == q.emoji && rec.reactor_id == q.reactor_id {
+                if rec.last_event_id != q.rx_id {
+                    return false
+                }
+                if q.had_prev {
+                    w.room_reactions[i].active = q.prev_active
+                    w.room_reactions[i].last_ts_ms = q.prev_ts_ms
+                    w.room_reactions[i].last_event_id = q.prev_event_id.clone()
+                } else {
+                    evict_reaction_index(mut w, i)
+                }
+                w.status_is_error = true
+                w.status_banner = clean_line_to(reason_note.clone(), 100)
+                w.materialize_room_reactions(rid.clone())
+                return true
+            }
+        }
+        return false
+    }
+
+    if !rx_clean.is_empty() {
+        for i in 0..w.room_reactions.len() {
+            let rec = w.room_reactions[i].clone()
+            let reactor_ok = who.is_empty() || rec.reactor_id == who
+            if rec.room_id == rid && rec.last_event_id == rx_clean && reactor_ok {
+                evict_reaction_index(mut w, i)
+                w.status_is_error = true
+                w.status_banner = clean_line_to(reason_note.clone(), 100)
+                w.materialize_room_reactions(rid.clone())
+                return true
+            }
         }
     }
     false
@@ -898,11 +1650,14 @@ pub fn Workspace.toggle_data_mode(mut w: Workspace) {
         .Demo => {
             w.data_mode = .Live
             w.conn_status = .Fallback { why: "Demo fallback — live x0xd not connected" }
+            w.status_is_error = true
             w.status_banner = "Demo fallback — live x0xd not connected"
         }
         .Live => {
             w.data_mode = .Demo
             w.conn_status = .Demo
+            w.pending_reactions = []
+            w.status_is_error = false
             w.status_banner = ""
         }
     }
@@ -921,6 +1676,7 @@ pub fn Workspace.apply_live_snapshot(
     contacts: Vec<(str, str, str, bool)>,
 ) {
     if w.data_mode != .Live { return }
+    let was_connected = w.conn_status == .Connected
     w.conn_status = .Connected
     let clean_id = clean_line_to(agent_id, 64)
     if !clean_id.is_empty() { w.me_agent_id = clean_id }
@@ -928,8 +1684,10 @@ pub fn Workspace.apply_live_snapshot(
     if !clean_name.is_empty() { w.me_name = clean_name }
     let ver = clean_line_to(version, 24)
     let ver_lbl = if ver.is_empty() { "x0xd" } else { "x0xd v$ver" }
-    w.status_banner = "Connected to $ver_lbl · $peers peers"
-    w.status_is_error = false
+    if !was_connected || (!w.status_is_error && (w.status_banner.is_empty() || w.status_banner.starts_with("Connected to "))) {
+        w.status_is_error = false
+        w.status_banner = "Connected to $ver_lbl · $peers peers"
+    }
     let prev_id = if w.selected_room < w.rooms.len() { w.rooms[w.selected_room].id.clone() } else { "" }
     let old_rooms = w.rooms.clone()
     let my_spaces: Vec<Room> = []
@@ -962,10 +1720,16 @@ pub fn Workspace.apply_live_snapshot(
                 break
             }
         }
+        let conf = w.lookup_group_confidentiality(id.clone())
+        let rkind = match conf {
+            .MlsEncrypted => RoomKind.MlsPrivateSpace
+            .SignedPublic => RoomKind.PublicSpace
+            .Unknown => prev_kind
+        }
         let rm = Room {
             id: id.clone()
             name: shown
-            kind: prev_kind
+            kind: rkind
             topic
             member_count: gmembers
             online: active_shared
@@ -1072,10 +1836,15 @@ pub fn Workspace.apply_group_info(mut w: Workspace, group_id: str, info: x0x_tig
                 .Some(mc) => mc
                 .None => 1
             }
+            let initial_kind = match w.lookup_group_confidentiality(canon_gid.clone()) {
+                .MlsEncrypted => RoomKind.MlsPrivateSpace
+                .SignedPublic => RoomKind.PublicSpace
+                .Unknown => RoomKind.UnknownSpace
+            }
             w.rooms.push(Room {
                 id: canon_gid.clone()
                 name: initial_name
-                kind: .UnknownSpace
+                kind: initial_kind
                 topic: initial_topic
                 member_count: initial_members
                 online: initial_members > 1
@@ -1091,8 +1860,14 @@ pub fn Workspace.apply_group_info(mut w: Workspace, group_id: str, info: x0x_tig
     match info.policy.clone() {
         .Some(pol) => {
             match pol.confidentiality.clone() {
-                .Some("mls_encrypted") => { w.rooms[room_idx].kind = .MlsPrivateSpace }
-                .Some("signed_public") => { w.rooms[room_idx].kind = .PublicSpace }
+                .Some("mls_encrypted") => {
+                    w.rooms[room_idx].kind = .MlsPrivateSpace
+                    w.set_group_meta(matched_room_id.clone(), .MlsEncrypted, "")
+                }
+                .Some("signed_public") => {
+                    w.rooms[room_idx].kind = .PublicSpace
+                    w.set_group_confidentiality(matched_room_id.clone(), .SignedPublic)
+                }
                 _ => {}
             }
             match pol.discoverability.clone() {
@@ -1521,16 +2296,22 @@ pub fn rel_time(ts_ms: u64, now_ms: u64) -> str {
     "${days}d"
 }
 
-/// Replaces messages for `room_id` with verified group messages read from `GET /groups/:id/messages`.
+/// Replaces messages for `room_id` with verified group/DM messages.
+/// Spaces (`!dm-*`) only extract legacy/in-band reaction envelopes via `decode_reaction_only` and
+/// preserve all other bodies as ordinary plain text; DMs decode `x0x.msg.v1` and legacy envelopes,
+/// hiding only positively decoded reactions and edits (applied elsewhere) while showing all other
+/// non-empty bodies as plain text.
 pub fn Workspace.apply_live_messages(mut w: Workspace, room_id: str, incoming: Vec<(str, str, str, u64, Option<str>)>) {
     if w.data_mode != .Live { return }
+    let rid = clean_line_to(room_id, 96)
+    let is_dm = rid.starts_with("dm-")
     let kept: Vec<Message> = []
     for m in w.messages {
-        if m.room_id != room_id { kept.push(m.clone()) }
+        if m.room_id != rid { kept.push(m.clone()) }
     }
-    for row in incoming {
-        let (mid, author_id, body, ts_ms, parent) = row
-        let clean_author = clean_line_to(author_id, 64)
+    for idx in 0..incoming.len() {
+        let (mid, author_id, body, ts_ms, parent) = incoming[idx].clone()
+        let clean_author = clean_line_to(author_id.clone(), 64)
         let short_author = clean_line_to(clean_author.clone(), 12)
         let prov = if !clean_author.is_empty() {
             WriterProvenance.Verified { agent: short_author.clone() }
@@ -1538,33 +2319,197 @@ pub fn Workspace.apply_live_messages(mut w: Workspace, room_id: str, incoming: V
             WriterProvenance.Unknown
         }
         let ts_lbl = if ts_ms > 0 { "$ts_ms" } else { "live" }
-        kept.push(Message {
-            id: clean_line_to(mid, 64)
-            room_id: room_id.clone()
-            schema: "x0x.msg.v1"
-            parent_id: parent.clone()
-            author: short_author
-            author_id: clean_author
-            tier: .Agent
-            provenance: prov
-            body: clean_to(body, 2000)
-            ts: ts_lbl
-            reactions: []
-            signed: !author_id.trim().is_empty()
-        })
+        let is_signed = !clean_author.is_empty()
+        if !is_dm {
+            match x0x_tight.envelope.decode_reaction_only(body.clone()) {
+                .Some(rx) => {
+                    if !clean_author.is_empty() {
+                        let ev_id = if x0x_tight.envelope.is_valid_msg_id(rx.id.clone()) {
+                            rx.id
+                        } else if !mid.trim().is_empty() {
+                            mid
+                        } else {
+                            "rx-${pad_u64_12(idx)}"
+                        }
+                        w.record_confirmed_reaction(rid.clone(), rx.parent_id, rx.emoji, clean_author, rx.add, ts_ms, ev_id)
+                    }
+                }
+                .None => {
+                    kept.push(Message {
+                        id: clean_line_to(mid, 128)
+                        room_id: rid.clone()
+                        schema: "x0x.msg.v1"
+                        parent_id: parent
+                        author: short_author
+                        author_id: clean_author
+                        tier: .Agent
+                        provenance: prov
+                        body: clean_to(body, 2000)
+                        ts: ts_lbl
+                        reactions: []
+                        signed: is_signed
+                    })
+                }
+            }
+            continue
+        }
+        match x0x_tight.envelope.decode_payload(body.clone()) {
+            .Reaction { id: env_id, parent_id, emoji, add, .. } => {
+                if !clean_author.is_empty() {
+                    let effective_ts = ts_ms
+                    let ev_id = if x0x_tight.envelope.is_valid_msg_id(env_id.clone()) {
+                        env_id
+                    } else if !mid.trim().is_empty() {
+                        mid
+                    } else {
+                        "rx-${pad_u64_12(idx)}"
+                    }
+                    w.record_confirmed_reaction(rid.clone(), parent_id, emoji, clean_author, add, effective_ts, ev_id)
+                }
+            }
+            .Edit { replaces_id, body: new_body, .. } => {
+                for k in 0..kept.len() {
+                    if kept[k].room_id == rid && kept[k].id == replaces_id {
+                        if x0x_tight.envelope.can_apply_edit(clean_author.clone(), kept[k].author_id.clone()) {
+                            kept[k].body = clean_to(new_body.clone(), 2000)
+                        }
+                        break
+                    }
+                }
+            }
+            .Ignored => {
+                let cleaned = clean_to(body, 2000)
+                if !cleaned.is_empty() {
+                    kept.push(Message {
+                        id: clean_line_to(mid, 128)
+                        room_id: rid.clone()
+                        schema: "x0x.msg.v1"
+                        parent_id: parent
+                        author: short_author
+                        author_id: clean_author
+                        tier: .Agent
+                        provenance: prov
+                        body: cleaned
+                        ts: ts_lbl
+                        reactions: []
+                        signed: is_signed
+                    })
+                }
+            }
+            .Text { id: env_id, body: text_body, parent_id: env_parent, .. } => {
+                let resolved_id = if x0x_tight.envelope.is_valid_msg_id(env_id.clone()) {
+                    clean_line_to(env_id, 128)
+                } else {
+                    clean_line_to(mid, 128)
+                }
+                let resolved_parent: Option<str> = match parent {
+                    .Some(p) => .Some(p)
+                    .None => match env_parent {
+                        .Some(ep) => if x0x_tight.envelope.is_valid_msg_id(ep.clone()) {
+                            .Some(clean_line_to(ep, 128))
+                        } else {
+                            .None
+                        }
+                        .None => .None
+                    }
+                }
+                kept.push(Message {
+                    id: resolved_id
+                    room_id: rid.clone()
+                    schema: "x0x.msg.v1"
+                    parent_id: resolved_parent
+                    author: short_author
+                    author_id: clean_author
+                    tier: .Agent
+                    provenance: prov
+                    body: clean_to(text_body, 2000)
+                    ts: ts_lbl
+                    reactions: []
+                    signed: is_signed
+                })
+            }
+            .PlainText { body: plain_body } => {
+                kept.push(Message {
+                    id: clean_line_to(mid, 128)
+                    room_id: rid.clone()
+                    schema: "x0x.msg.v1"
+                    parent_id: parent
+                    author: short_author
+                    author_id: clean_author
+                    tier: .Agent
+                    provenance: prov
+                    body: clean_to(plain_body, 2000)
+                    ts: ts_lbl
+                    reactions: []
+                    signed: is_signed
+                })
+            }
+        }
     }
     w.messages = move kept
+    w.materialize_room_reactions(rid)
 }
 
 /// Replaces the messages of the conversation with `peer_id` with what x0xd keeps of it.
 pub fn Workspace.apply_live_direct(mut w: Workspace, peer_id: str, lines: Vec<x0x_tight.live.DirectLine>) {
+    if w.data_mode != .Live { return }
+    let room = clean_line_to("dm-$peer_id", 96)
     let rows: Vec<(str, str, str, u64, Option<str>)> = []
-    for l in lines { rows.push((l.id.clone(), l.author.clone(), l.body.clone(), l.sent_at_ms, .None)) }
-    let room = "dm-$peer_id"
-    w.apply_live_messages(room, rows)
+    let notes: Vec<(str, str)> = []
+    for l in lines {
+        let decoded = x0x_tight.envelope.decode_payload(l.body.clone())
+        let skip_rx = false
+        match decoded.clone() {
+            .Reaction { id: env_id, parent_id, emoji, .. } => {
+                if l.note == "not delivered" {
+                    let _ = w.retract_queued_dm_reaction(
+                        room.clone(),
+                        env_id,
+                        "",
+                        parent_id,
+                        emoji,
+                        l.author.clone(),
+                        "Queued reaction failed to deliver (reverted)",
+                    )
+                    skip_rx = true
+                } else if l.note == "waiting to be sent" || l.note == "sent, not confirmed" {
+                    skip_rx = true
+                } else if l.note.is_empty() {
+                    w.mark_queued_dm_reaction_delivered(room.clone(), env_id, "")
+                }
+            }
+            _ => {}
+        }
+        if skip_rx { continue }
+        let mid = if !l.daemon_msg_id.trim().is_empty() {
+            l.daemon_msg_id.clone()
+        } else {
+            l.id.clone()
+        }
+        rows.push((mid.clone(), l.author.clone(), l.body.clone(), l.sent_at_ms, .None))
+        if !l.note.is_empty() {
+            let resolved_id = match decoded {
+                .Text { id: env_id, .. } => {
+                    if x0x_tight.envelope.is_valid_msg_id(env_id.clone()) {
+                        clean_line_to(env_id, 128)
+                    } else {
+                        clean_line_to(mid, 128)
+                    }
+                }
+                _ => clean_line_to(mid, 128)
+            }
+            notes.push((resolved_id, l.note.clone()))
+        }
+    }
+    w.apply_live_messages(room.clone(), rows)
     for i in 0..w.messages.len() {
         if w.messages[i].room_id != room { continue }
-        for l in lines { if l.id == w.messages[i].id && !l.note.is_empty() { w.messages[i].ts = l.note.clone() } }
+        for j in 0..notes.len() {
+            if notes[j].0 == w.messages[i].id {
+                w.messages[i].ts = notes[j].1.clone()
+                break
+            }
+        }
     }
 }
 
@@ -1624,24 +2569,54 @@ pub fn Workspace.visible_messages(w: Workspace) -> Vec<Message> {
     out
 }
 
-/// Replies belonging to `parent_id`.
-pub fn Workspace.thread_replies(w: Workspace, parent_id: str) -> Vec<Message> {
+/// Replies belonging to `parent_id` within `room_id`.
+pub fn Workspace.thread_replies_in_room(w: Workspace, room_id: str, parent_id: str) -> Vec<Message> {
     let out: Vec<Message> = []
     for m in w.messages {
-        if m.parent_id == .Some(parent_id.clone()) {
+        if m.room_id == room_id && m.parent_id == .Some(parent_id.clone()) {
             out.push(m.clone())
         }
     }
     out
 }
 
-/// Number of replies on `parent_id`.
-pub fn Workspace.reply_count(w: Workspace, parent_id: str) -> u64 {
+/// Number of replies on `parent_id` within `room_id`.
+pub fn Workspace.reply_count_in_room(w: Workspace, room_id: str, parent_id: str) -> u64 {
     let n: u64 = 0
     for m in w.messages {
-        if m.parent_id == .Some(parent_id.clone()) { n += 1 }
+        if m.room_id == room_id && m.parent_id == .Some(parent_id.clone()) { n += 1 }
     }
     n
+}
+
+/// Replies belonging to `parent_id` (scoped to `current_room()` when selected).
+pub fn Workspace.thread_replies(w: Workspace, parent_id: str) -> Vec<Message> {
+    match w.current_room() {
+        .Some(rm) => w.thread_replies_in_room(rm.id, parent_id)
+        .None => {
+            let out: Vec<Message> = []
+            for m in w.messages {
+                if m.parent_id == .Some(parent_id.clone()) {
+                    out.push(m.clone())
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Number of replies on `parent_id` (scoped to `current_room()` when selected).
+pub fn Workspace.reply_count(w: Workspace, parent_id: str) -> u64 {
+    match w.current_room() {
+        .Some(rm) => w.reply_count_in_room(rm.id, parent_id)
+        .None => {
+            let n: u64 = 0
+            for m in w.messages {
+                if m.parent_id == .Some(parent_id.clone()) { n += 1 }
+            }
+            n
+        }
+    }
 }
 
 /// Resolves a peer `agent_id` through self identity and the loaded `persons` tree
@@ -1715,12 +2690,25 @@ pub fn Workspace.apply_self_identity(
     }
 }
 
-/// Finds a message by `id`.
-pub fn Workspace.find_message(w: Workspace, id: str) -> Option<Message> {
+/// Finds a message by `id` within `room_id`.
+pub fn Workspace.find_message_in_room(w: Workspace, room_id: str, id: str) -> Option<Message> {
     for m in w.messages {
-        if m.id == id { return .Some(m.clone()) }
+        if m.room_id == room_id && m.id == id { return .Some(m.clone()) }
     }
     .None
+}
+
+/// Finds a message by `id` (scoped to `current_room()` when selected).
+pub fn Workspace.find_message(w: Workspace, id: str) -> Option<Message> {
+    match w.current_room() {
+        .Some(rm) => w.find_message_in_room(rm.id, id)
+        .None => {
+            for m in w.messages {
+                if m.id == id { return .Some(m.clone()) }
+            }
+            .None
+        }
+    }
 }
 
 /// Sample fictional workspace state for standalone startup with zero network/daemon required.
@@ -1750,6 +2738,8 @@ pub fn live_empty() -> Workspace {
         next_msg_seq: 1
         data_mode: .Live
         conn_status: .Connecting
+        group_chat_topics: []
+        queued_dm_reactions: []
     }
 }
 
@@ -2038,5 +3028,7 @@ pub fn demo() -> Workspace {
         thread_draft: ""
         next_msg_seq: 100
         status_banner: ""
+        group_chat_topics: []
+        queued_dm_reactions: []
     }
 }

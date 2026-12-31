@@ -18,6 +18,8 @@ enum Reading {
     GroupInfo { group_id: str, info: x0x_tight.mls.GroupInfo }
     GroupMembers { group_id: str, members: Vec<x0x_tight.live_v2.GroupMember> }
     InviteReady { group_id: str, invite_link: str }
+    GroupMeta { group_id: str, conf: x0x_tight.live.GroupConfidentiality, chat_topic: str }
+    TopicReactions { group_id: str, events: Vec<x0x_tight.live.TopicReactionEvent> }
     CallProbe(x0x_tight.live_v2.CallProbeResult)
     MediaProbe(x0x_tight.media.MediaState)
     CallStarted { call_id: str }
@@ -25,8 +27,26 @@ enum Reading {
     KanbanCard(x0x_tight.kanban.BoardCard)
     GroupMsgs { group_id: str, msgs: Vec<x0x_tight.live.GroupMessage> }
     DirectMsgs { peer: str, lines: Vec<x0x_tight.live.DirectLine> }
+    ReactionSendDone {
+        op_id: u64
+        room_id: str
+        parent_id: str
+        emoji: str
+        add: bool
+        ok: bool
+        note: str
+        server_ts_ms: u64
+        server_msg_id: str
+        queued: bool
+        request_id: str
+    }
     SendDone { ok: bool, note: str, refresh_group: Option<str>, draft_restore: DraftRestore }
     Offline(str)
+}
+
+struct SendJob {
+    pub job: x0x_tight.view.PendingSend
+    pub seq: u64
 }
 
 @derive(std.Json)
@@ -41,27 +61,38 @@ priv fn resolve_endpoint(
     data_dir: str,
 ) -> Option<x0x_base.daemon.Endpoint> needs { std.sys.Fs } {
     if !data_dir.trim().is_empty() {
-        match try x0x_base.daemon.locate(data_dir) {
-            .Ok(e) => return .Some(move e)
-            .Err(_) => {}
+        return match try x0x_base.daemon.locate(data_dir) {
+            .Ok(e) => .Some(move e)
+            .Err(_) => .None
         }
     }
     ep_opt.clone()
 }
 
-priv fn is_known_mls(known_mls: Vec<str>, gid: str) -> bool {
-    for k in known_mls {
-        if k == gid { return true }
-    }
-    false
+priv fn record_known_mls_shared(
+    shared_known: std.sync.Shared<std.sync.Mutex<Vec<(str, x0x_tight.live.GroupInfoMeta)>>>,
+    gid: str,
+) {
+    if gid.is_empty() { return }
+    shared_known.with_mutex({ mut k =>
+        x0x_tight.live.upsert_known_group_meta(
+            mut k,
+            gid.clone(),
+            x0x_tight.live.GroupInfoMeta { conf: .MlsEncrypted, chat_topic: "" },
+        )
+    })
 }
 
-priv fn record_known_mls(mut known_mls: Vec<str>, gid: str) {
-    if gid.is_empty() { return }
-    for k in known_mls {
-        if k == gid { return }
+priv fn is_known_signed_public(
+    known: Vec<(str, x0x_tight.live.GroupInfoMeta)>,
+    gid: str,
+) -> bool {
+    for entry in known {
+        if entry.0 == gid {
+            return entry.1.conf == .SignedPublic
+        }
     }
-    known_mls.push(gid.clone())
+    false
 }
 
 priv fn verify_signed_public_group(
@@ -85,16 +116,28 @@ priv fn verify_signed_public_group(
 priv fn poll_once(
     ep_opt: Option<x0x_base.daemon.Endpoint>,
     feed: std.sync.Channel<Reading>,
-    mut known_mls: Vec<str>,
+    topic_cmds: std.sync.Channel<x0x_tight.reactions_ws.TopicWsCmd>,
+    shared_known: std.sync.Shared<std.sync.Mutex<Vec<(str, x0x_tight.live.GroupInfoMeta)>>>,
+    mut last_subscribed_topics: Vec<(str, str)>,
+    mut attempted_unknown: Vec<str>,
+    mut last_unknown_gids: Vec<str>,
 ) -> str needs { http.Client, voice_box.Native, picture_box.Native, std.tasks.Tasks, std.sys.Clock } {
     match ep_opt {
         .None => {
+            shared_known.with_mutex({ mut k => k = [] })
+            last_subscribed_topics = []
+            attempted_unknown = []
+            last_unknown_gids = []
             let _ = feed.try_send(.Offline("No local x0xd api-token found"))
             ""
         }
         .Some(ep) => {
             match try x0x_tight.live.probe_snapshot(ep) {
                 .Err(x0x_tight.daemon.Trouble { why }) => {
+                    shared_known.with_mutex({ mut k => k = [] })
+                    last_subscribed_topics = []
+                    attempted_unknown = []
+                    last_unknown_gids = []
                     let _ = feed.try_send(.Offline(why))
                     ""
                 }
@@ -164,39 +207,231 @@ priv fn poll_once(
                     let _ = feed.try_send(.CallProbe(x0x_tight.live_v2.probe_calls(ep)))
                     let _ = feed.try_send(.MediaProbe(x0x_tight.media.probe_capabilities(ep)))
 
-                    // Hydrate group metadata (`GET /groups/:id`). For known MLS-encrypted Spaces,
-                    // skip 5 s `GET /groups/:id` polling (`group.updated` over `/ws` pushes policy
-                    // and metadata updates). Never call public `/messages` or `/members` unless
-                    // the Space is explicitly verified `signed_public`.
+                    // Sync space metadata once per unseen/reconnected group via shared_known,
+                    // merging atomically so concurrent updates from reactions_ws/reaction_worker/mls_ws are preserved.
+                    if (try std.tasks.sleep(std.time.millis(0))).is_err() { return me }
+                    let prev_known = shared_known.with_mutex({ mut k => k.clone() })
+                    let pruned_attempted: Vec<str> = []
+                    for agid in attempted_unknown {
+                        let still_present = false
+                        for g in gids {
+                            if g == agid { still_present = true; break }
+                        }
+                        if !still_present { continue }
+                        let already_known = false
+                        for entry in prev_known {
+                            if entry.0 == agid && entry.1.conf != .Unknown {
+                                already_known = true
+                                break
+                            }
+                        }
+                        if !already_known && pruned_attempted.len() < 512u64 {
+                            pruned_attempted.push(agid.clone())
+                        }
+                    }
+                    attempted_unknown = move pruned_attempted
+                    let sync_res = x0x_tight.live.sync_space_metadata_step_bounded(
+                        ep,
+                        gids.clone(),
+                        prev_known,
+                        last_subscribed_topics.clone(),
+                        attempted_unknown.clone(),
+                    )
+                    let merged_known: Vec<(str, x0x_tight.live.GroupInfoMeta)> = shared_known.with_mutex({ mut k =>
+                        let pruned: Vec<(str, x0x_tight.live.GroupInfoMeta)> = []
+                        for entry in k {
+                            let (kgid, kmeta) = entry.clone()
+                            if kmeta.conf == .Unknown { continue }
+                            let still_present = false
+                            for g in gids {
+                                if g == kgid { still_present = true; break }
+                            }
+                            if still_present {
+                                pruned.push((kgid, kmeta))
+                            }
+                        }
+                        for item in sync_res.fetched_meta {
+                            let (fgid, fmeta) = item.clone()
+                            if fmeta.conf == .Unknown { continue }
+                            let has_authoritative = false
+                            for entry in pruned {
+                                let (kgid, kmeta) = entry.clone()
+                                if kgid == fgid && kmeta.conf != .Unknown {
+                                    has_authoritative = true
+                                    break
+                                }
+                            }
+                            if !has_authoritative {
+                                x0x_tight.live.upsert_known_group_meta(mut pruned, fgid, fmeta)
+                            }
+                        }
+                        k = pruned.clone()
+                        pruned
+                    })
+                    for item in sync_res.fetched_meta {
+                        let (fgid, fmeta) = item.clone()
+                        if fmeta.conf == .Unknown {
+                            let exists = false
+                            for a in attempted_unknown {
+                                if a == fgid { exists = true; break }
+                            }
+                            if !exists && attempted_unknown.len() < 512u64 {
+                                attempted_unknown.push(fgid)
+                            }
+                        } else {
+                            let kept: Vec<str> = []
+                            for a in attempted_unknown {
+                                if a != fgid { kept.push(a.clone()) }
+                            }
+                            attempted_unknown = move kept
+                        }
+                    }
+                    let unknown_gids: Vec<str> = []
+                    for gid in gids {
+                        if unknown_gids.len() >= 64u64 { break }
+                        let is_known = false
+                        for entry in merged_known {
+                            if entry.0 == gid && entry.1.conf != .Unknown {
+                                is_known = true
+                                break
+                            }
+                        }
+                        if !is_known {
+                            let dup = false
+                            for u in unknown_gids {
+                                if u == gid { dup = true; break }
+                            }
+                            if !dup {
+                                unknown_gids.push(gid.clone())
+                            }
+                        }
+                    }
+                    if unknown_gids != last_unknown_gids {
+                        last_unknown_gids = unknown_gids.clone()
+                        let _ = topic_cmds.try_send(.SetUnknownSpaces(unknown_gids))
+                    }
+                    for item in sync_res.fetched_meta {
+                        let (gid, meta) = item.clone()
+                        let eff_conf = meta.conf
+                        let eff_topic = meta.chat_topic
+                        for entry in merged_known {
+                            if entry.0 == gid && entry.1.conf != .Unknown {
+                                eff_conf = entry.1.conf
+                                eff_topic = entry.1.chat_topic.clone()
+                                break
+                            }
+                        }
+                        let _ = feed.try_send(.GroupMeta {
+                            group_id: gid.clone()
+                            conf: eff_conf
+                            chat_topic: eff_topic
+                        })
+                        // Hydrate full MLS/policy GroupInfo once on first sight (zero steady-state polling).
+                        match x0x_tight.mls.fetch_group_info(ep, gid.clone()) {
+                            .Ok(info) => {
+                                if x0x_tight.mls.is_mls_encrypted(info.clone()) && eff_conf != .MlsEncrypted {
+                                    record_known_mls_shared(shared_known, gid.clone())
+                                    x0x_tight.live.upsert_known_group_meta(
+                                        mut merged_known,
+                                        gid.clone(),
+                                        x0x_tight.live.GroupInfoMeta { conf: .MlsEncrypted, chat_topic: "" },
+                                    )
+                                    let kept_att: Vec<str> = []
+                                    for a in attempted_unknown {
+                                        if a != gid { kept_att.push(a.clone()) }
+                                    }
+                                    attempted_unknown = move kept_att
+                                    let _ = feed.try_send(.GroupMeta {
+                                        group_id: gid.clone()
+                                        conf: .MlsEncrypted
+                                        chat_topic: ""
+                                    })
+                                } else if x0x_tight.mls.is_signed_public(info.clone()) && eff_conf == .Unknown {
+                                    shared_known.with_mutex({ mut k =>
+                                        let has_auth = false
+                                        for entry in k {
+                                            if entry.0 == gid && entry.1.conf != .Unknown {
+                                                has_auth = true
+                                                break
+                                            }
+                                        }
+                                        if !has_auth {
+                                            x0x_tight.live.upsert_known_group_meta(
+                                                mut k,
+                                                gid.clone(),
+                                                x0x_tight.live.GroupInfoMeta { conf: .SignedPublic, chat_topic: "" },
+                                            )
+                                        }
+                                    })
+                                    x0x_tight.live.upsert_known_group_meta(
+                                        mut merged_known,
+                                        gid.clone(),
+                                        x0x_tight.live.GroupInfoMeta { conf: .SignedPublic, chat_topic: "" },
+                                    )
+                                    let kept_att: Vec<str> = []
+                                    for a in attempted_unknown {
+                                        if a != gid { kept_att.push(a.clone()) }
+                                    }
+                                    attempted_unknown = move kept_att
+                                }
+                                let _ = feed.try_send(.GroupInfo { group_id: gid, info: move info })
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                    let active_spaces: Vec<(str, str)> = []
+                    for entry in merged_known {
+                        let (kgid, kmeta) = entry.clone()
+                        if kmeta.conf == .SignedPublic
+                            && x0x_tight.live.is_valid_chat_topic(kmeta.chat_topic.clone())
+                            && active_spaces.len() < 64u64
+                        {
+                            active_spaces.push((kgid, kmeta.chat_topic))
+                        }
+                    }
+                    let spaces_changed = active_spaces.len() != last_subscribed_topics.len()
+                    if !spaces_changed {
+                        for i in 0..active_spaces.len() {
+                            if active_spaces[i].0 != last_subscribed_topics[i].0
+                                || active_spaces[i].1 != last_subscribed_topics[i].1
+                            {
+                                spaces_changed = true
+                                break
+                            }
+                        }
+                    }
+                    last_subscribed_topics = active_spaces.clone()
+                    for item in sync_res.fetched_topic_reactions {
+                        let (gid, evs) = item.clone()
+                        if !evs.is_empty() {
+                            let _ = feed.try_send(.TopicReactions {
+                                group_id: gid
+                                events: move evs
+                            })
+                        }
+                    }
+                    if spaces_changed {
+                        let _ = topic_cmds.try_send(.SetSpaces(active_spaces))
+                    }
+
+                    // Poll messages & members ONLY for verified signed_public Spaces using cached metadata
+                    // (zero periodic GET /groups/:id; never call public /messages or /members on MLS or Unknown Spaces).
                     for gid in gids {
                         let stop = try { std.tasks.sleep(std.time.millis(0))?; false } catch { std.tasks.Cancelled {} => true }
                         if stop { return me }
-                        if is_known_mls(known_mls.clone(), gid.clone()) {
-                            continue
-                        }
-                        match x0x_tight.mls.fetch_group_info(ep, gid.clone()) {
-                            .Ok(info) => {
-                                let is_mls = x0x_tight.mls.is_mls_encrypted(info.clone())
-                                let is_pub = x0x_tight.mls.is_signed_public(info.clone())
-                                let _ = feed.try_send(.GroupInfo { group_id: gid.clone(), info: move info })
-                                if is_mls {
-                                    record_known_mls(mut known_mls, gid.clone())
-                                } else if is_pub {
-                                    match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
-                                        .Ok(msgs) => {
-                                            let _ = feed.try_send(.GroupMsgs { group_id: gid.clone(), msgs: move msgs })
-                                        }
-                                        .Err(_) => {}
-                                    }
-                                    match x0x_tight.live_v2.fetch_group_members_result(ep, gid.clone()) {
-                                        .Ok(mems) => {
-                                            let _ = feed.try_send(.GroupMembers { group_id: gid.clone(), members: move mems })
-                                        }
-                                        .Err(_) => {}
-                                    }
+                        if is_known_signed_public(merged_known.clone(), gid.clone()) {
+                            match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
+                                .Ok(msgs) => {
+                                    let _ = feed.try_send(.GroupMsgs { group_id: gid.clone(), msgs: move msgs })
                                 }
+                                .Err(_) => {}
                             }
-                            .Err(_) => {}
+                            match x0x_tight.live_v2.fetch_group_members_result(ep, gid.clone()) {
+                                .Ok(mems) => {
+                                    let _ = feed.try_send(.GroupMembers { group_id: gid.clone(), members: move mems })
+                                }
+                                .Err(_) => {}
+                            }
                         }
                     }
 
@@ -224,27 +459,42 @@ priv fn read_direct(ep: x0x_base.daemon.Endpoint, me: str, peer: str, feed: std.
 
 priv fn watch(
     ep_opt: Option<x0x_base.daemon.Endpoint>,
+    data_dir: str,
     feed: std.sync.Channel<Reading>,
     sent: std.sync.Channel<str>,
     refresh_spaces: std.sync.Channel<bool>,
     known_mls_rx: std.sync.Channel<str>,
+    topic_cmds: std.sync.Channel<x0x_tight.reactions_ws.TopicWsCmd>,
+    shared_known: std.sync.Shared<std.sync.Mutex<Vec<(str, x0x_tight.live.GroupInfoMeta)>>>,
     demo_env: bool,
-) needs { http.Client, voice_box.Native, picture_box.Native, std.tasks.Tasks, std.sys.Clock } {
+) needs { http.Client, voice_box.Native, picture_box.Native, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     if demo_env { return }
-    let known_mls: Vec<str> = []
+    let last_subscribed_topics: Vec<(str, str)> = []
+    let attempted_unknown: Vec<str> = []
+    let last_unknown_gids: Vec<str> = []
     loop {
         while known_mls_rx.try_recv() is .Ok(kgid) {
-            record_known_mls(mut known_mls, kgid)
+            record_known_mls_shared(shared_known, kgid)
         }
-        let me = poll_once(ep_opt.clone(), feed, mut known_mls)
+        let cur_ep = resolve_endpoint(ep_opt.clone(), data_dir.clone())
+        let me = poll_once(
+            cur_ep,
+            feed,
+            topic_cmds,
+            shared_known,
+            mut last_subscribed_topics,
+            mut attempted_unknown,
+            mut last_unknown_gids,
+        )
         for _ in 0..20 {
             let done = try { std.tasks.sleep(std.time.millis(250))?; false } catch { std.tasks.Cancelled {} => true }
             if done { return }
             while known_mls_rx.try_recv() is .Ok(kgid) {
-                record_known_mls(mut known_mls, kgid)
+                record_known_mls_shared(shared_known, kgid)
             }
             while sent.try_recv() is .Ok(peer) {
-                if ep_opt.clone() is .Some(ep) { read_direct(ep, me, peer, feed) }
+                let sent_ep = resolve_endpoint(ep_opt.clone(), data_dir.clone())
+                if sent_ep is .Some(ep) { read_direct(ep, me, peer, feed) }
             }
             let do_refresh = false
             while refresh_spaces.try_recv() is .Ok(_) {
@@ -258,7 +508,7 @@ priv fn watch(
 priv fn execute_action(
     ep_opt: Option<x0x_base.daemon.Endpoint>,
     move act: x0x_tight.view.PendingAction,
-    feed: std.sync.Channel<Reading>,
+    action_feed: std.sync.Channel<Reading>,
     files_feed: std.sync.Channel<x0x_tight.files.FileReading>,
     mls_cmds: std.sync.Channel<x0x_tight.mls.MlsCommand>,
     refresh_spaces: std.sync.Channel<bool>,
@@ -268,7 +518,7 @@ priv fn execute_action(
     muted_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     audio_cmd: std.sync.Channel<str>,
-) needs { http.Client, voice_box.Native, picture_box.Native, std.sys.Fs, std.sys.Process } {
+) needs { http.Client, voice_box.Native, picture_box.Native, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match act.clone() {
         .OpenReceivedFile { stored_name } => {
             match x0x_tight.files.open_received_file_with_root(transfers_dir, stored_name.clone(), false, win_root) {
@@ -310,7 +560,7 @@ priv fn execute_action(
                     let _ = files_feed.try_send(.ActionDone { transfer_id, ok: false, note: "x0xd not found" })
                 }
                 .SaveDoc { group_id, key, title, body, .. } => {
-                    let _ = feed.try_send(.SendDone {
+                    let _ = action_feed.try_send(.SendDone {
                         ok: false
                         note: "x0xd not found"
                         refresh_group: .None
@@ -331,7 +581,7 @@ priv fn execute_action(
                     } else {
                         DraftRestore.None
                     }
-                    let _ = feed.try_send(.SendDone {
+                    let _ = action_feed.try_send(.SendDone {
                         ok: false
                         note: "x0xd not found"
                         refresh_group: .None
@@ -339,7 +589,7 @@ priv fn execute_action(
                     })
                 }
                 .DeleteCard { group_id, card, prev_card, .. } => {
-                    let _ = feed.try_send(.SendDone {
+                    let _ = action_feed.try_send(.SendDone {
                         ok: false
                         note: "x0xd not found"
                         refresh_group: .None
@@ -352,8 +602,9 @@ priv fn execute_action(
                         }
                     })
                 }
+                .SendReaction { .. } | .RefreshSpaceHistory { .. } | .RefreshSpaceMeta { .. } => {}
                 _ => {
-                    let _ = feed.try_send(.SendDone { ok: false, note: "x0xd not found", refresh_group: .None, draft_restore: .None })
+                    let _ = action_feed.try_send(.SendDone { ok: false, note: "x0xd not found", refresh_group: .None, draft_restore: .None })
                 }
             }
             return
@@ -368,20 +619,20 @@ priv fn execute_action(
                     } else {
                         "Created public Space ${x0x_tight.identity.short_hex(gid.clone())}"
                     }
-                    let _ = feed.try_send(.SendDone { ok: true, note, refresh_group: .None, draft_restore: .None })
+                    let _ = action_feed.try_send(.SendDone { ok: true, note, refresh_group: .None, draft_restore: .None })
                     let _ = refresh_spaces.try_send(true)
                     if encrypted {
                         let _ = mls_cmds.try_send(.ResyncGroup { group_id: gid, stable_group_id: "" })
                     }
                 }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
+                .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
             }
         }
         .JoinSpace { invite, display_name } => {
             match x0x_tight.mls.join_space_by_invite(ep, invite, display_name) {
                 .Ok(resp) => {
                     let st = x0x_tight.mls.join_resp_status_label(resp.clone())
-                    let _ = feed.try_send(.SendDone {
+                    let _ = action_feed.try_send(.SendDone {
                         ok: true
                         note: "Joining space ($st)…"
                         refresh_group: .None
@@ -401,7 +652,7 @@ priv fn execute_action(
                     }
                 }
                 .Err(e) => {
-                    let _ = feed.try_send(.SendDone { ok: false, note: "Join failed: $e", refresh_group: .None, draft_restore: .None })
+                    let _ = action_feed.try_send(.SendDone { ok: false, note: "Join failed: $e", refresh_group: .None, draft_restore: .None })
                 }
             }
         }
@@ -409,9 +660,9 @@ priv fn execute_action(
             match x0x_tight.mls.create_invite(ep, group_id.clone(), x0x_tight.mls.DEFAULT_INVITE_EXPIRY_SECS) {
                 .Ok(link) => {
                     let too_long = link.len() > 8192
-                    let _ = feed.try_send(.InviteReady { group_id, invite_link: link })
+                    let _ = action_feed.try_send(.InviteReady { group_id, invite_link: link })
                     if !too_long {
-                        let _ = feed.try_send(.SendDone {
+                        let _ = action_feed.try_send(.SendDone {
                             ok: true
                             note: "TreeKEM invite link generated (valid 7 days)"
                             refresh_group: .None
@@ -420,7 +671,7 @@ priv fn execute_action(
                     }
                 }
                 .Err(e) => {
-                    let _ = feed.try_send(.SendDone { ok: false, note: "Invite failed: $e", refresh_group: .None, draft_restore: .None })
+                    let _ = action_feed.try_send(.SendDone { ok: false, note: "Invite failed: $e", refresh_group: .None, draft_restore: .None })
                 }
             }
         }
@@ -428,7 +679,7 @@ priv fn execute_action(
             let _ = group_id
             match try x0x_tight.live.send_direct_message(ep, agent_id, "You're invited to join an encrypted Tight Space:\n$invite_link") {
                 .Ok(outcome) => {
-                    let _ = feed.try_send(.SendDone {
+                    let _ = action_feed.try_send(.SendDone {
                         ok: true
                         note: "Invite sent via DM ($outcome)"
                         refresh_group: .None
@@ -436,7 +687,7 @@ priv fn execute_action(
                     })
                 }
                 .Err(x0x_tight.daemon.Trouble { why }) => {
-                    let _ = feed.try_send(.SendDone {
+                    let _ = action_feed.try_send(.SendDone {
                         ok: false
                         note: "DM invite failed: $why"
                         refresh_group: .None
@@ -448,36 +699,36 @@ priv fn execute_action(
         .AddMember { group_id, agent_id, display_name, key_package_b64 } => {
             match x0x_tight.mls.add_member_with_key_package(ep, group_id.clone(), agent_id, display_name, key_package_b64) {
                 .Ok(_) => {
-                    let _ = feed.try_send(.SendDone { ok: true, note: "Member added", refresh_group: .Some(group_id.clone()), draft_restore: .None })
+                    let _ = action_feed.try_send(.SendDone { ok: true, note: "Member added", refresh_group: .Some(group_id.clone()), draft_restore: .None })
                     let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id: "" })
                 }
                 .Err(e) => {
-                    let _ = feed.try_send(.SendDone { ok: false, note: "Add member failed: $e", refresh_group: .None, draft_restore: .None })
+                    let _ = action_feed.try_send(.SendDone { ok: false, note: "Add member failed: $e", refresh_group: .None, draft_restore: .None })
                 }
             }
         }
         .SetMemberRole { group_id, agent_id, role } => {
             match x0x_tight.live_v2.set_member_role(ep, group_id.clone(), agent_id, role.clone()) {
                 .Ok(_) => {
-                    let _ = feed.try_send(.SendDone { ok: true, note: "Role set to $role", refresh_group: .Some(group_id.clone()), draft_restore: .None })
+                    let _ = action_feed.try_send(.SendDone { ok: true, note: "Role set to $role", refresh_group: .Some(group_id.clone()), draft_restore: .None })
                     let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id: "" })
                 }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
+                .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
             }
         }
         .RemoveMember { group_id, agent_id } => {
             match x0x_tight.live_v2.remove_group_member(ep, group_id.clone(), agent_id) {
                 .Ok(_) => {
-                    let _ = feed.try_send(.SendDone { ok: true, note: "Member removed", refresh_group: .Some(group_id.clone()), draft_restore: .None })
+                    let _ = action_feed.try_send(.SendDone { ok: true, note: "Member removed", refresh_group: .Some(group_id.clone()), draft_restore: .None })
                     let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id: "" })
                 }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
+                .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
             }
         }
         .BanMember { group_id, agent_id } => {
             match x0x_tight.mls.ban_group_member(ep, group_id.clone(), agent_id) {
                 .Ok(_) => {
-                    let _ = feed.try_send(.SendDone {
+                    let _ = action_feed.try_send(.SendDone {
                         ok: true
                         note: "Member banned"
                         refresh_group: .Some(group_id.clone())
@@ -486,7 +737,7 @@ priv fn execute_action(
                     let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id: "" })
                 }
                 .Err(e) => {
-                    let _ = feed.try_send(.SendDone { ok: false, note: "Ban failed: $e", refresh_group: .None, draft_restore: .None })
+                    let _ = action_feed.try_send(.SendDone { ok: false, note: "Ban failed: $e", refresh_group: .None, draft_restore: .None })
                 }
             }
         }
@@ -502,7 +753,7 @@ priv fn execute_action(
                     } else {
                         "Group state sealed"
                     }
-                    let _ = feed.try_send(.SendDone {
+                    let _ = action_feed.try_send(.SendDone {
                         ok: true
                         note
                         refresh_group: .Some(group_id.clone())
@@ -511,14 +762,14 @@ priv fn execute_action(
                     let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id: "" })
                 }
                 .Err(e) => {
-                    let _ = feed.try_send(.SendDone { ok: false, note: "Seal state failed: $e", refresh_group: .None, draft_restore: .None })
+                    let _ = action_feed.try_send(.SendDone { ok: false, note: "Seal state failed: $e", refresh_group: .None, draft_restore: .None })
                 }
             }
         }
         .LeaveSpace { group_id, admin_withdraw } => {
             match x0x_tight.live_v2.withdraw_or_leave_space(ep, group_id, admin_withdraw) {
                 .Ok(_) => {
-                    let _ = feed.try_send(.SendDone {
+                    let _ = action_feed.try_send(.SendDone {
                         ok: true
                         note: if admin_withdraw { "Space deleted" } else { "Left space" }
                         refresh_group: .None
@@ -526,7 +777,7 @@ priv fn execute_action(
                     })
                     let _ = refresh_spaces.try_send(true)
                 }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
+                .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
             }
         }
         .SaveDoc { group_id, is_mls, key, title, body, updated_ms } => {
@@ -538,14 +789,14 @@ priv fn execute_action(
             }
             if is_mls {
                 match x0x_tight.mls.encode_doc_upsert(key, title, body, updated_ms) {
-                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: doc_restore }) }
+                    .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: doc_restore }) }
                     .Ok(frame) => {
                         match x0x_tight.mls.send_secure_message(ep, group_id.clone(), frame) {
                             .Ok(_) => {
                                 let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id: "" })
-                                let _ = feed.try_send(.SendDone { ok: true, note: "Encrypted doc saved", refresh_group: .None, draft_restore: doc_restore })
+                                let _ = action_feed.try_send(.SendDone { ok: true, note: "Encrypted doc saved", refresh_group: .None, draft_restore: doc_restore })
                             }
-                            .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: "Encrypted doc save failed: $e", refresh_group: .None, draft_restore: doc_restore }) }
+                            .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: "Encrypted doc save failed: $e", refresh_group: .None, draft_restore: doc_restore }) }
                         }
                     }
                 }
@@ -553,16 +804,16 @@ priv fn execute_action(
                 let _ = updated_ms
                 match verify_signed_public_group(ep, group_id.clone()) {
                     .Err(why) => {
-                        let _ = feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, draft_restore: doc_restore })
+                        let _ = action_feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, draft_restore: doc_restore })
                     }
                     .Ok(_) => {
                         match x0x_tight.live_v2.open_group_store(ep, group_id, "tight-docs") {
-                            .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: doc_restore }) }
+                            .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: doc_restore }) }
                             .Ok(topic) => {
                                 let payload = std.json.encode<StoredDoc>(StoredDoc { id: key.clone(), title, body })
                                 match x0x_tight.live_v2.put_store_value(ep, topic, key, payload) {
-                                    .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Doc saved", refresh_group: .None, draft_restore: doc_restore }) }
-                                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: doc_restore }) }
+                                    .Ok(_) => { let _ = action_feed.try_send(.SendDone { ok: true, note: "Doc saved", refresh_group: .None, draft_restore: doc_restore }) }
+                                    .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: doc_restore }) }
                                 }
                             }
                         }
@@ -573,14 +824,14 @@ priv fn execute_action(
         .DeleteDoc { group_id, is_mls, key, updated_ms } => {
             if is_mls {
                 match x0x_tight.mls.encode_doc_delete(key, updated_ms) {
-                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
+                    .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
                     .Ok(frame) => {
                         match x0x_tight.mls.send_secure_message(ep, group_id.clone(), frame) {
                             .Ok(_) => {
                                 let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id: "" })
-                                let _ = feed.try_send(.SendDone { ok: true, note: "Encrypted doc deleted", refresh_group: .None, draft_restore: .None })
+                                let _ = action_feed.try_send(.SendDone { ok: true, note: "Encrypted doc deleted", refresh_group: .None, draft_restore: .None })
                             }
-                            .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: "Encrypted doc delete failed: $e", refresh_group: .None, draft_restore: .None }) }
+                            .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: "Encrypted doc delete failed: $e", refresh_group: .None, draft_restore: .None }) }
                         }
                     }
                 }
@@ -588,15 +839,15 @@ priv fn execute_action(
                 let _ = updated_ms
                 match verify_signed_public_group(ep, group_id.clone()) {
                     .Err(why) => {
-                        let _ = feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, draft_restore: .None })
+                        let _ = action_feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, draft_restore: .None })
                     }
                     .Ok(_) => {
                         match x0x_tight.live_v2.open_group_store(ep, group_id, "tight-docs") {
-                            .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
+                            .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
                             .Ok(topic) => {
                                 match x0x_tight.live_v2.delete_store_value(ep, topic, key) {
-                                    .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Doc deleted", refresh_group: .None, draft_restore: .None }) }
-                                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
+                                    .Ok(_) => { let _ = action_feed.try_send(.SendDone { ok: true, note: "Doc deleted", refresh_group: .None, draft_restore: .None }) }
+                                    .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
                                 }
                             }
                         }
@@ -628,33 +879,33 @@ priv fn execute_action(
                     card.body.clone(),
                     card.priority_high,
                 ) {
-                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: card_restore }) }
+                    .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: card_restore }) }
                     .Ok(frame) => {
                         match x0x_tight.mls.send_secure_message(ep, group_id.clone(), frame) {
                             .Ok(_) => {
                                 let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id: "" })
-                                let _ = feed.try_send(.SendDone { ok: true, note: "Encrypted card synced", refresh_group: .None, draft_restore: .None })
+                                let _ = action_feed.try_send(.SendDone { ok: true, note: "Encrypted card synced", refresh_group: .None, draft_restore: .None })
                             }
-                            .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: "Encrypted card sync failed: $e", refresh_group: .None, draft_restore: card_restore }) }
+                            .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: "Encrypted card sync failed: $e", refresh_group: .None, draft_restore: card_restore }) }
                         }
                     }
                 }
             } else {
                 match verify_signed_public_group(ep, group_id.clone()) {
                     .Err(why) => {
-                        let _ = feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, draft_restore: card_restore })
+                        let _ = action_feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, draft_restore: card_restore })
                     }
                     .Ok(_) => {
                         match x0x_tight.live_v2.open_group_store(ep, group_id, x0x_tight.kanban.STORE_NAME) {
-                            .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: card_restore }) }
+                            .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: card_restore }) }
                             .Ok(topic) => {
                                 let key = x0x_tight.kanban.card_key(card.id.clone())
                                 match x0x_tight.kanban.encode_card(card) {
-                                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: card_restore }) }
+                                    .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: card_restore }) }
                                     .Ok(json) => {
                                         match x0x_tight.live_v2.put_store_value(ep, topic, key, json) {
-                                            .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Card synced", refresh_group: .None, draft_restore: .None }) }
-                                            .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: card_restore }) }
+                                            .Ok(_) => { let _ = action_feed.try_send(.SendDone { ok: true, note: "Card synced", refresh_group: .None, draft_restore: .None }) }
+                                            .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: card_restore }) }
                                         }
                                     }
                                 }
@@ -674,30 +925,30 @@ priv fn execute_action(
             }
             if is_mls {
                 match x0x_tight.mls.encode_board_delete(card.id, card.updated_at_ms) {
-                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: card_restore }) }
+                    .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: card_restore }) }
                     .Ok(frame) => {
                         match x0x_tight.mls.send_secure_message(ep, group_id.clone(), frame) {
                             .Ok(_) => {
                                 let _ = mls_cmds.try_send(.ResyncGroup { group_id, stable_group_id: "" })
-                                let _ = feed.try_send(.SendDone { ok: true, note: "Encrypted card deleted", refresh_group: .None, draft_restore: .None })
+                                let _ = action_feed.try_send(.SendDone { ok: true, note: "Encrypted card deleted", refresh_group: .None, draft_restore: .None })
                             }
-                            .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: "Encrypted card delete failed: $e", refresh_group: .None, draft_restore: card_restore }) }
+                            .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: "Encrypted card delete failed: $e", refresh_group: .None, draft_restore: card_restore }) }
                         }
                     }
                 }
             } else {
                 match verify_signed_public_group(ep, group_id.clone()) {
                     .Err(why) => {
-                        let _ = feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, draft_restore: card_restore })
+                        let _ = action_feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, draft_restore: card_restore })
                     }
                     .Ok(_) => {
                         match x0x_tight.live_v2.open_group_store(ep, group_id, x0x_tight.kanban.STORE_NAME) {
-                            .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: card_restore }) }
+                            .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: card_restore }) }
                             .Ok(topic) => {
                                 let key = x0x_tight.kanban.card_key(card.id.clone())
                                 match x0x_tight.live_v2.delete_store_value(ep, topic, key) {
-                                    .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Card deleted", refresh_group: .None, draft_restore: .None }) }
-                                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: card_restore }) }
+                                    .Ok(_) => { let _ = action_feed.try_send(.SendDone { ok: true, note: "Card deleted", refresh_group: .None, draft_restore: .None }) }
+                                    .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: card_restore }) }
                                 }
                             }
                         }
@@ -707,44 +958,34 @@ priv fn execute_action(
         }
         .SetContactLabel { agent_id, label } => {
             match x0x_tight.live_v2.set_contact_label(ep, agent_id, label) {
-                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Nickname saved", refresh_group: .None, draft_restore: .None }) }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
+                .Ok(_) => { let _ = action_feed.try_send(.SendDone { ok: true, note: "Nickname saved", refresh_group: .None, draft_restore: .None }) }
+                .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
             }
         }
         .UpdateProfile { human_name, display_name, machine_name } => {
             match x0x_tight.live_v2.update_profile(ep, human_name, display_name, machine_name) {
-                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Profile saved", refresh_group: .None, draft_restore: .None }) }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
+                .Ok(_) => { let _ = action_feed.try_send(.SendDone { ok: true, note: "Profile saved", refresh_group: .None, draft_restore: .None }) }
+                .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
             }
         }
         .CreateUserKey { human_name, publish_in_announces } => {
             match x0x_tight.live_v2.create_user_key(ep, human_name, publish_in_announces) {
-                .Ok(uid) => { let _ = feed.try_send(.SendDone { ok: true, note: "Owner key bound: ${x0x_tight.identity.short_hex(uid)}", refresh_group: .None, draft_restore: .None }) }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
+                .Ok(uid) => { let _ = action_feed.try_send(.SendDone { ok: true, note: "Owner key bound: ${x0x_tight.identity.short_hex(uid)}", refresh_group: .None, draft_restore: .None }) }
+                .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
             }
         }
-        .SendReaction { is_direct, target_id, parent_id, emoji } => {
-            if is_direct {
-                match x0x_tight.envelope.encode_reaction("rx-${parent_id}", parent_id, emoji, true, 0) {
-                    .Ok(env) => {
-                        match try x0x_tight.live.send_direct_message(ep, target_id, env) {
-                            .Ok(_) => {}
-                            .Err(x0x_tight.daemon.Trouble { why }) => { let _ = feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, draft_restore: .None }) }
-                        }
-                    }
-                    .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
-                }
-            }
-        }
+        .SendReaction { .. } => {}
+        .RefreshSpaceHistory { .. } => {}
+        .RefreshSpaceMeta { .. } => {}
         .StartCall { peer_id, with_video } => {
             match x0x_tight.media.start_call(ep, peer_id, with_video) {
                 .Ok(cid) => {
                     stop_flag.with_mutex({ mut s => s = false })
                     let _ = audio_cmd.try_send(cid.clone())
-                    let _ = feed.try_send(.CallStarted { call_id: cid })
-                    let _ = feed.try_send(.SendDone { ok: true, note: if with_video { "Video call started" } else { "Voice call started" }, refresh_group: .None, draft_restore: .None })
+                    let _ = action_feed.try_send(.CallStarted { call_id: cid })
+                    let _ = action_feed.try_send(.SendDone { ok: true, note: if with_video { "Video call started" } else { "Voice call started" }, refresh_group: .None, draft_restore: .None })
                 }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
+                .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
             }
         }
         .AcceptCall { call_id, with_video } => {
@@ -752,23 +993,23 @@ priv fn execute_action(
                 .Ok(_) => {
                     stop_flag.with_mutex({ mut s => s = false })
                     let _ = audio_cmd.try_send(call_id)
-                    let _ = feed.try_send(.SendDone { ok: true, note: "Call connected", refresh_group: .None, draft_restore: .None })
+                    let _ = action_feed.try_send(.SendDone { ok: true, note: "Call connected", refresh_group: .None, draft_restore: .None })
                 }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
+                .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
             }
         }
         .RejectCall { call_id } => {
             match x0x_tight.media.reject_call(ep, call_id) {
-                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Call declined", refresh_group: .None, draft_restore: .None }) }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
+                .Ok(_) => { let _ = action_feed.try_send(.SendDone { ok: true, note: "Call declined", refresh_group: .None, draft_restore: .None }) }
+                .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
             }
         }
         .HangUpCall { call_id } => {
             stop_flag.with_mutex({ mut s => s = true })
             let _ = audio_cmd.try_send("")
             match x0x_tight.media.hang_up(ep, call_id) {
-                .Ok(_) => { let _ = feed.try_send(.SendDone { ok: true, note: "Call ended", refresh_group: .None, draft_restore: .None }) }
-                .Err(e) => { let _ = feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
+                .Ok(_) => { let _ = action_feed.try_send(.SendDone { ok: true, note: "Call ended", refresh_group: .None, draft_restore: .None }) }
+                .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None, draft_restore: .None }) }
             }
         }
         .SetMuted(on) => {
@@ -777,11 +1018,11 @@ priv fn execute_action(
         }
         .SetCamera(on) => {
             let why = x0x_tight.media.set_camera(on)
-            if !why.is_empty() { let _ = feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, draft_restore: .None }) }
+            if !why.is_empty() { let _ = action_feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, draft_restore: .None }) }
         }
         .SetScreenShare(on) => {
             let why = x0x_tight.media.set_screen(on)
-            if !why.is_empty() { let _ = feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, draft_restore: .None }) }
+            if !why.is_empty() { let _ = action_feed.try_send(.SendDone { ok: false, note: why, refresh_group: .None, draft_restore: .None }) }
         }
         .AcceptFileOffer { transfer_id, kind } => {
             match x0x_tight.files.send_offer_decision(ep, kind, true, transfer_id.clone()) {
@@ -804,7 +1045,7 @@ priv fn execute_action(
 priv fn action_worker(
     ep_opt: Option<x0x_base.daemon.Endpoint>,
     actions: std.sync.Channel<x0x_tight.view.PendingAction>,
-    feed: std.sync.Channel<Reading>,
+    action_feed: std.sync.Channel<Reading>,
     files_feed: std.sync.Channel<x0x_tight.files.FileReading>,
     mls_cmds: std.sync.Channel<x0x_tight.mls.MlsCommand>,
     refresh_spaces: std.sync.Channel<bool>,
@@ -815,14 +1056,14 @@ priv fn action_worker(
     stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     audio_cmd: std.sync.Channel<str>,
     demo_env: bool,
-) needs { http.Client, voice_box.Native, picture_box.Native, std.tasks.Tasks, std.sys.Fs, std.sys.Process } {
+) needs { http.Client, voice_box.Native, picture_box.Native, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if demo_env { return }
     loop {
         while actions.try_recv() is .Ok(act) {
             execute_action(
                 ep_opt.clone(),
                 move act,
-                feed,
+                action_feed,
                 files_feed,
                 mls_cmds,
                 refresh_spaces,
@@ -841,18 +1082,20 @@ priv fn action_worker(
 
 priv fn audio_worker(
     ep_opt: Option<x0x_base.daemon.Endpoint>,
+    data_dir: str,
     audio_cmd: std.sync.Channel<str>,
     muted_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     feed: std.sync.Channel<Reading>,
     demo_env: bool,
-) needs { http.Client, voice_box.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) needs { http.Client, voice_box.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Fs } {
     if demo_env { return }
     loop {
         let done = try { std.tasks.sleep(std.time.millis(120))?; false } catch { std.tasks.Cancelled {} => true }
         if done { return }
         if audio_cmd.try_recv() is .Ok(cid) && !cid.is_empty() {
-            if ep_opt.clone() is .Some(ep) {
+            let cur_ep = resolve_endpoint(ep_opt.clone(), data_dir.clone())
+            if cur_ep is .Some(ep) {
                 let note = x0x_tight.media.run_audio_bridge(ep, cid, muted_flag, stop_flag)
                 if !note.is_empty() {
                     let _ = feed.try_send(.SendDone { ok: false, note: note, refresh_group: .None, draft_restore: .None })
@@ -864,15 +1107,15 @@ priv fn audio_worker(
 
 priv fn run_send(
     ep_opt: Option<x0x_base.daemon.Endpoint>,
-    data_dir: str,
     job: x0x_tight.view.PendingSend,
-) -> Reading needs { http.Client, std.sys.Fs } {
+    seq: u64,
+) -> Reading needs { http.Client, std.sys.Clock } {
     let restore = if job.is_thread {
         DraftRestore.Thread { room_id: job.room_id.clone(), body: job.body.clone() }
     } else {
         DraftRestore.Composer { room_id: job.room_id.clone(), body: job.body.clone() }
     }
-    match resolve_endpoint(ep_opt, data_dir) {
+    match ep_opt {
         .None => Reading.SendDone {
             ok: false
             note: "Send failed — x0xd not found"
@@ -881,12 +1124,21 @@ priv fn run_send(
         }
         .Some(ep) => {
             if job.is_direct {
-                match try x0x_tight.live.send_direct_message(ep, job.target_id.clone(), job.body.clone()) {
-                    .Ok(outcome) => Reading.SendDone {
-                        ok: true
-                        note: "DM $outcome"
-                        refresh_group: .None
-                        draft_restore: .None
+                let now_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000u64
+                let msg_id = "m-${now_ms}-${x0x_tight.model.pad_u64_12(seq)}"
+                match try x0x_tight.live.send_direct_text_detailed(ep, job.target_id.clone(), msg_id, job.body.clone(), job.thread_parent.clone(), now_ms) {
+                    .Ok(outcome) => {
+                        let note = if outcome.queued {
+                            "DM queued — waiting for peer"
+                        } else {
+                            "DM sent"
+                        }
+                        Reading.SendDone {
+                            ok: true
+                            note: note
+                            refresh_group: .None
+                            draft_restore: .None
+                        }
                     }
                     .Err(x0x_tight.daemon.Trouble { why }) => Reading.SendDone {
                         ok: false
@@ -902,7 +1154,7 @@ priv fn run_send(
                         Reading.SendDone {
                             ok: true
                             note: "Sent encrypted (epoch $ep_num)"
-                            refresh_group: .Some(job.target_id.clone())
+                            refresh_group: .None
                             draft_restore: .None
                         }
                     }
@@ -945,6 +1197,462 @@ priv fn run_send(
     }
 }
 
+priv fn send_worker(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    data_dir: str,
+    send_jobs: std.sync.Channel<SendJob>,
+    feed: std.sync.Channel<Reading>,
+    action_feed: std.sync.Channel<Reading>,
+    mls_cmds: std.sync.Channel<x0x_tight.mls.MlsCommand>,
+    sent: std.sync.Channel<str>,
+    demo_env: bool,
+) needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    if demo_env { return }
+    loop {
+        while send_jobs.try_recv() is .Ok(sj) {
+            let ep_resolved = resolve_endpoint(ep_opt.clone(), data_dir.clone())
+            let job = sj.job
+            let res = run_send(
+                ep_resolved.clone(),
+                job.clone(),
+                sj.seq,
+            )
+            if job.is_mls {
+                if res.clone() is .SendDone { ok: true, .. } {
+                    let _ = mls_cmds.try_send(.ResyncGroup {
+                        group_id: job.target_id.clone()
+                        stable_group_id: job.stable_group_id.clone()
+                    })
+                }
+            } else if !job.is_direct {
+                if res.clone() is .SendDone { refresh_group: .Some(gid), .. } {
+                    if ep_resolved.clone() is .Some(ep) {
+                        match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
+                            .Ok(msgs) => {
+                                let _ = feed.try_send(.GroupMsgs { group_id: gid, msgs: move msgs })
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                }
+            } else if res.clone() is .SendDone { ok: true, .. } {
+                let _ = sent.try_send(job.target_id.clone())
+            }
+            let _ = action_feed.try_send(move res)
+        }
+        let done = try { std.tasks.sleep(std.time.millis(50))?; false } catch { std.tasks.Cancelled {} => true }
+        if done { return }
+    }
+}
+
+priv fn reaction_worker(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    data_dir: str,
+    reaction_jobs: std.sync.Channel<x0x_tight.view.PendingAction>,
+    feed: std.sync.Channel<Reading>,
+    action_feed: std.sync.Channel<Reading>,
+    shared_known: std.sync.Shared<std.sync.Mutex<Vec<(str, x0x_tight.live.GroupInfoMeta)>>>,
+    demo_env: bool,
+) needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    if demo_env { return }
+    loop {
+        while reaction_jobs.try_recv() is .Ok(act) {
+            match move act {
+                .SendReaction { op_id, room_id, is_direct, target_id, parent_id, emoji, add, me_agent_id } => {
+                    let ep_resolved = resolve_endpoint(ep_opt.clone(), data_dir.clone())
+                    match ep_resolved {
+                        .None => {
+                            let _ = action_feed.try_send(.ReactionSendDone {
+                                op_id: op_id
+                                room_id: room_id
+                                parent_id: parent_id
+                                emoji: emoji
+                                add: add
+                                ok: false
+                                note: "Reaction failed: x0xd not found"
+                                server_ts_ms: 0
+                                server_msg_id: ""
+                                queued: false
+                                request_id: ""
+                            })
+                        }
+                        .Some(ep) => {
+                            let now_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000u64
+                            let rx_id = "rx-${now_ms}-${x0x_tight.model.pad_u64_12(op_id)}"
+                            match try x0x_tight.live.send_reaction(ep, is_direct, target_id.clone(), rx_id, parent_id.clone(), emoji.clone(), add, now_ms) {
+                                .Ok(resp) => {
+                                    let eff_msg_id = if !resp.server_msg_id.trim().is_empty() {
+                                        resp.server_msg_id
+                                    } else {
+                                        resp.logical_id
+                                    }
+                                    let _ = action_feed.try_send(.ReactionSendDone {
+                                        op_id: op_id
+                                        room_id: room_id
+                                        parent_id: parent_id
+                                        emoji: emoji
+                                        add: add
+                                        ok: true
+                                        note: resp.note
+                                        server_ts_ms: resp.server_ts_ms
+                                        server_msg_id: eff_msg_id
+                                        queued: resp.queued
+                                        request_id: resp.request_id
+                                    })
+                                    if is_direct {
+                                        read_direct(ep, me_agent_id, target_id, feed)
+                                    }
+                                }
+                                .Err(x0x_tight.daemon.Trouble { why }) => {
+                                    if !is_direct && why.contains("encrypted") {
+                                        shared_known.with_mutex({ mut k =>
+                                            x0x_tight.live.upsert_known_group_meta(
+                                                mut k,
+                                                target_id.clone(),
+                                                x0x_tight.live.GroupInfoMeta {
+                                                    conf: .MlsEncrypted
+                                                    chat_topic: ""
+                                                },
+                                            )
+                                        })
+                                        let _ = action_feed.try_send(.GroupMeta {
+                                            group_id: target_id.clone()
+                                            conf: .MlsEncrypted
+                                            chat_topic: ""
+                                        })
+                                    }
+                                    let _ = action_feed.try_send(.ReactionSendDone {
+                                        op_id: op_id
+                                        room_id: room_id
+                                        parent_id: parent_id
+                                        emoji: emoji
+                                        add: add
+                                        ok: false
+                                        note: "Reaction failed: $why"
+                                        server_ts_ms: 0
+                                        server_msg_id: ""
+                                        queued: false
+                                        request_id: ""
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let done = try { std.tasks.sleep(std.time.millis(50))?; false } catch { std.tasks.Cancelled {} => true }
+        if done { return }
+    }
+}
+
+priv fn apply_group_msgs(
+    mut s: x0x_tight.view.State,
+    group_id: str,
+    msgs: Vec<x0x_tight.live.GroupMessage>,
+) {
+    if s.ws.data_mode != .Live { return }
+    let rows: Vec<(str, str, str, u64, Option<str>)> = []
+    for idx in 0..msgs.len() {
+        let m = msgs[idx].clone()
+        let mid = match m.msg_id.clone() {
+            .Some(id) => if !id.trim().is_empty() { id } else { "${m.timestamp}-${x0x_tight.model.pad_u64_12(idx)}" }
+            .None => "${m.timestamp}-${x0x_tight.model.pad_u64_12(idx)}"
+        }
+        let parent = match m.thread_parent.clone() {
+            .Some(p) => Option.Some(p)
+            .None => m.thread_root.clone()
+        }
+        rows.push((mid, m.author_agent_id.clone(), m.body.clone(), m.timestamp, parent))
+    }
+    s.ws.apply_live_messages(group_id, rows)
+}
+
+priv fn apply_topic_ws_reading(mut s: x0x_tight.view.State, move got: x0x_tight.reactions_ws.TopicWsReading) {
+    if s.ws.data_mode != .Live { return }
+    match move got {
+        .Reaction(ev) => {
+            s.ws.apply_topic_reaction(ev)
+        }
+        .BatchReactions { events, .. } => {
+            for ev in events {
+                s.ws.apply_topic_reaction(ev)
+            }
+        }
+        .DmSendLifecycle { agent_id, logical_id, request_id, status } => {
+            let room_id = if !agent_id.trim().is_empty() {
+                x0x_tight.model.clean_line_to("dm-$agent_id", 96)
+            } else {
+                let found_room = ""
+                for q in s.ws.queued_dm_reactions {
+                    if (!logical_id.is_empty() && q.rx_id == logical_id)
+                        || (!request_id.is_empty() && q.request_id == request_id)
+                    {
+                        found_room = q.room_id.clone()
+                        break
+                    }
+                }
+                found_room
+            }
+            if !room_id.is_empty() {
+                if status == "failed" || status == "expired" || status == "cancelled" || status == "not delivered" {
+                    let _ = s.ws.retract_queued_dm_reaction(
+                        room_id,
+                        logical_id,
+                        request_id,
+                        "",
+                        "",
+                        "",
+                        "Queued reaction failed to deliver (reverted)",
+                    )
+                } else if status == "delivered" || status == "sent" || status == "acked" || status == "confirmed" {
+                    s.ws.mark_queued_dm_reaction_delivered(room_id, logical_id, request_id)
+                }
+            }
+        }
+        .GroupMetaRefresh { group_id, conf, chat_topic } => {
+            s.ws.set_group_meta(group_id, conf, chat_topic)
+        }
+        .GroupMsgs { group_id, msgs } => {
+            apply_group_msgs(mut s, group_id, msgs)
+        }
+        .Resynced => {}
+    }
+}
+
+priv fn apply_reading(mut s: x0x_tight.view.State, move got: Reading) {
+    match move got {
+        .Snapshot(snap) => {
+            if s.ws.data_mode == .Live {
+                let groups: Vec<(str, str, str, u64)> = []
+                for g in snap.groups {
+                    groups.push((
+                        g.group_id.clone(),
+                        (g.name ?? "").clone(),
+                        (g.description ?? "").clone(),
+                        g.member_count ?? 0,
+                    ))
+                }
+                let contacts: Vec<(str, str, str, bool)> = []
+                for c in snap.contacts {
+                    contacts.push((
+                        c.agent_id.clone(),
+                        (c.label ?? "").clone(),
+                        (c.trust_level ?? "unknown").clone(),
+                        c.dm_allowed ?? false,
+                    ))
+                }
+                let uid = (snap.me.user_id ?? "").clone()
+                let hname = (snap.me.human_name ?? "").clone()
+                let mname = (snap.me.machine_name ?? "").clone()
+                let dname = (snap.me.display_name ?? "").clone()
+                let shown = if !dname.is_empty() { dname.clone() } else { hname.clone() }
+                let ver = (snap.health.version ?? "").clone()
+                s.ws.apply_self_identity(uid, hname, dname, mname)
+                s.ws.apply_live_snapshot(snap.me.agent_id, shown, snap.net.connected_peers, ver, groups, contacts)
+            }
+        }
+        .NowMs(ms) => { s.ws.now_ms = ms }
+        .ActivityScopes(scopes) => {
+            if s.ws.data_mode == .Live {
+                s.ws.apply_activity_scopes(scopes)
+            }
+        }
+        .Persons(tree) => {
+            if s.ws.data_mode == .Live {
+                s.ws.persons = move tree
+            }
+        }
+        .GroupInfo { group_id, info } => {
+            if s.ws.data_mode == .Live {
+                s.ws.apply_group_info(group_id, info)
+            }
+        }
+        .GroupMembers { group_id, members } => {
+            let mcount = x0x_tight.model.active_member_count(members.clone())
+            let matched_id = group_id.clone()
+            for i in 0..s.ws.rooms.len() {
+                let rid = s.ws.rooms[i].id.clone()
+                let rstab = s.ws.rooms[i].stable_group_id.clone()
+                if rid == group_id || (!rstab.is_empty() && rstab == group_id) {
+                    s.ws.rooms[i].member_count = mcount
+                    s.ws.rooms[i].online = mcount > 1
+                    matched_id = rid
+                    break
+                }
+            }
+            if s.ws.current_room() is .Some(rm) && (rm.id == matched_id || rm.id == group_id || (!rm.stable_group_id.is_empty() && rm.stable_group_id == group_id)) {
+                s.ws.group_members = move members
+            }
+        }
+        .InviteReady { group_id, invite_link } => {
+            if invite_link.len() > 8192 {
+                s.ws.generated_invite_link = ""
+                s.ws.generated_invite_group_id = ""
+                s.ws.set_status("Invite link exceeded 8192-byte limit and was rejected", true)
+            } else {
+                s.ws.generated_invite_group_id = x0x_tight.model.clean_line_to(group_id, 64)
+                s.ws.generated_invite_link = x0x_tight.model.clean_line_to(invite_link, 8192)
+            }
+        }
+        .GroupMeta { group_id, conf, chat_topic } => {
+            if s.ws.data_mode == .Live {
+                s.ws.set_group_meta(group_id, conf, chat_topic)
+            }
+        }
+        .TopicReactions { events, .. } => {
+            if s.ws.data_mode == .Live {
+                for ev in events {
+                    s.ws.apply_topic_reaction(ev)
+                }
+            }
+        }
+        .CallProbe(cp) => {
+            s.ws.call_available = cp.available
+            s.ws.call_note = cp.note
+            s.ws.calls_count = cp.calls.len()
+        }
+        .MediaProbe(ms) => {
+            s.ws.media.voice_hw = ms.voice_hw
+            s.ws.media.video_hw = ms.video_hw
+            s.ws.media.camera_here = ms.camera_here
+            s.ws.media.screen_here = ms.screen_here
+            s.ws.media.daemon_sound = ms.daemon_sound
+            s.ws.media.calls_count = ms.calls_count
+            s.ws.media.mic_level = ms.mic_level
+            s.ws.media.peer_level = ms.peer_level
+            if ms.phase != .Idle {
+                s.ws.media.phase = ms.phase
+                s.ws.media.active_call_id = ms.active_call_id.clone()
+                s.ws.media.active_peer_id = ms.active_peer_id.clone()
+            } else if s.ws.media.phase == .Incoming {
+                s.ws.media.phase = .Idle
+                s.ws.media.active_call_id = ""
+            }
+            if ms.calls_count > s.ws.calls_count { s.ws.calls_count = ms.calls_count }
+        }
+        .CallStarted { call_id } => {
+            s.ws.media.active_call_id = call_id
+            s.ws.media.phase = .Active
+        }
+        .DocsLoaded { topic, docs } => {
+            s.ws.docs_store_topic = topic
+            s.ws.docs = move docs
+        }
+        .KanbanCard(card) => {
+            let _ = s.ws.board.merge_card(card)
+        }
+        .GroupMsgs { group_id, msgs } => {
+            apply_group_msgs(mut s, group_id, msgs)
+        }
+        .DirectMsgs { peer, lines } => {
+            if s.ws.data_mode == .Live {
+                s.ws.apply_live_direct(peer, lines)
+            }
+        }
+        .ReactionSendDone { op_id, room_id, parent_id, emoji, add, ok, note, server_ts_ms, server_msg_id, queued, request_id } => {
+            if s.ws.data_mode == .Live {
+                s.ws.finish_pending_reaction_with_queue(
+                    op_id,
+                    room_id,
+                    parent_id,
+                    emoji,
+                    add,
+                    ok,
+                    note,
+                    server_ts_ms,
+                    server_msg_id,
+                    queued,
+                    request_id,
+                )
+            } else {
+                let kept: Vec<x0x_tight.model.PendingReactionOp> = []
+                for op in s.ws.pending_reactions {
+                    if op.op_id != op_id { kept.push(op.clone()) }
+                }
+                s.ws.pending_reactions = move kept
+            }
+        }
+        .SendDone { ok, note, draft_restore, .. } => {
+            s.ws.set_status(note.clone(), !ok)
+            match move draft_restore {
+                .DocSave { room_id, doc_id, saved_title, saved_body } => {
+                    s.ws.apply_doc_save_result(room_id, doc_id, saved_title, saved_body, ok)
+                }
+                .BoardCardAdd { room_id, card_id, title } => {
+                    if !ok {
+                        if s.ws.current_room() is .Some(rm) && rm.id == room_id {
+                            let kept_cards: Vec<x0x_tight.kanban.BoardCard> = []
+                            for c in s.ws.board.cards {
+                                if c.id != card_id { kept_cards.push(c.clone()) }
+                            }
+                            s.ws.board.cards = move kept_cards
+                            s.ws.save_current_room_board_cache()
+                            if s.ws.board.draft_title.is_empty() {
+                                s.ws.board.draft_title = title
+                            } else {
+                                s.ws.set_status("Card add failed (current card draft kept): $note", true)
+                            }
+                        } else {
+                            for ri in 0..s.ws.room_boards.len() {
+                                let (rk, rcards) = s.ws.room_boards[ri].clone()
+                                if rk == room_id {
+                                    let kept_cards: Vec<x0x_tight.kanban.BoardCard> = []
+                                    for c in rcards {
+                                        if c.id != card_id { kept_cards.push(c.clone()) }
+                                    }
+                                    s.ws.room_boards[ri] = (rk, move kept_cards)
+                                    break
+                                }
+                            }
+                            s.ws.set_status("Card add failed in another room: $note", true)
+                        }
+                    }
+                }
+                .BoardCardRestore { room_id, expected_rev, expected_ms, prev_card, op_label } => {
+                    if !ok {
+                        s.ws.rollback_board_card(room_id, expected_rev, expected_ms, prev_card, op_label, note)
+                    }
+                }
+                .Composer { room_id, body } => {
+                    if !ok {
+                        if s.ws.current_room() is .Some(rm) && rm.id == room_id {
+                            if s.ws.composer_draft.is_empty() {
+                                s.ws.composer_draft = body
+                            } else {
+                                s.ws.set_status("Send failed (unsent message not overwritten over active draft): $note", true)
+                            }
+                        } else {
+                            s.ws.set_status("Send failed in another room: $note", true)
+                        }
+                    }
+                }
+                .Thread { room_id, body } => {
+                    if !ok {
+                        if s.ws.current_room() is .Some(rm) && rm.id == room_id {
+                            if s.ws.thread_draft.is_empty() {
+                                s.ws.thread_draft = body
+                            } else {
+                                s.ws.set_status("Send failed (unsent message not overwritten over active draft): $note", true)
+                            }
+                        } else {
+                            s.ws.set_status("Send failed in another room: $note", true)
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Offline(why) => {
+            if s.ws.data_mode == .Live {
+                s.ws.conn_status = .Fallback { why: x0x_tight.model.clean_line_to(why.clone(), 80) }
+                s.ws.set_status("x0xd offline — ${x0x_tight.model.clean_line_to(why, 80)}", true)
+            }
+        }
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
     let demo_env = (std.sys.Env.var("X0X_DEMO_MODE") ?? "") == "1"
     let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
@@ -954,8 +1662,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let data_dir = if demo_env { "" } else { x0x_base.places.data_dir(std.os.target(), x0x_base.places.homes()) }
         let transfers_dir = if demo_env { "" } else { x0x_tight.files.default_transfers_dir() }
         let win_root = x0x_tight.files.host_windows_system_root()
-        let feed = std.sync.Channel.new<Reading>(128)
+        let feed = std.sync.Channel.new<Reading>(512)
         defer std.sync.Channel.release(move feed)
+        let action_feed = std.sync.Channel.new<Reading>(128)
+        defer std.sync.Channel.release(move action_feed)
         let files_feed = std.sync.Channel.new<x0x_tight.files.FileReading>(256)
         defer std.sync.Channel.release(move files_feed)
         let mls_feed = std.sync.Channel.new<x0x_tight.mls.MlsReading>(256)
@@ -970,16 +1680,29 @@ pub fn main() -> u8 needs { std.sys.Host } {
         defer std.sync.Channel.release(move sent)
         let actions = std.sync.Channel.new<x0x_tight.view.PendingAction>(32)
         defer std.sync.Channel.release(move actions)
+        let send_jobs = std.sync.Channel.new<SendJob>(16)
+        defer std.sync.Channel.release(move send_jobs)
+        let reaction_jobs = std.sync.Channel.new<x0x_tight.view.PendingAction>(32)
+        defer std.sync.Channel.release(move reaction_jobs)
+        let topic_cmds = std.sync.Channel.new<x0x_tight.reactions_ws.TopicWsCmd>(64)
+        defer std.sync.Channel.release(move topic_cmds)
+        let reactions_feed = std.sync.Channel.new<x0x_tight.reactions_ws.TopicWsReading>(256)
+        defer std.sync.Channel.release(move reactions_feed)
         let audio_cmd = std.sync.Channel.new<str>(8)
         defer std.sync.Channel.release(move audio_cmd)
         let muted_flag = std.sync.Shared.new_mutex<bool>(false)
         defer std.sync.Shared.release_mutex(move muted_flag)
         let stop_flag = std.sync.Shared.new_mutex<bool>(false)
         defer std.sync.Shared.release_mutex(move stop_flag)
+        let shared_known = std.sync.Shared.new_mutex<Vec<(str, x0x_tight.live.GroupInfoMeta)>>([])
+        defer std.sync.Shared.release_mutex(move shared_known)
         scope {
-            let reader = fork { watch(ep_opt.clone(), feed, sent, refresh_spaces, known_mls_tx, demo_env) }
-            let worker = fork { action_worker(ep_opt.clone(), actions, feed, files_feed, mls_cmds, refresh_spaces, data_dir.clone(), transfers_dir.clone(), win_root.clone(), muted_flag, stop_flag, audio_cmd, demo_env) }
-            let audio = fork { audio_worker(ep_opt.clone(), audio_cmd, muted_flag, stop_flag, feed, demo_env) }
+            let reader = fork { watch(ep_opt.clone(), data_dir.clone(), feed, sent, refresh_spaces, known_mls_tx, topic_cmds, shared_known, demo_env) }
+            let worker = fork { action_worker(ep_opt.clone(), actions, action_feed, files_feed, mls_cmds, refresh_spaces, data_dir.clone(), transfers_dir.clone(), win_root.clone(), muted_flag, stop_flag, audio_cmd, demo_env) }
+            let sender = fork { send_worker(ep_opt.clone(), data_dir.clone(), send_jobs, feed, action_feed, mls_cmds, sent, demo_env) }
+            let rx_worker = fork { reaction_worker(ep_opt.clone(), data_dir.clone(), reaction_jobs, feed, action_feed, shared_known, demo_env) }
+            let reactions_ws = fork { x0x_tight.reactions_ws.run_reactions_ws_loop(.None, data_dir.clone(), topic_cmds, reactions_feed, shared_known, demo_env) }
+            let audio = fork { audio_worker(ep_opt.clone(), data_dir.clone(), audio_cmd, muted_flag, stop_flag, action_feed, demo_env) }
             let files_ws = fork { x0x_tight.files.run_files_ws_loop(.None, data_dir.clone(), transfers_dir.clone(), files_feed, demo_env) }
             let mls_ws = fork { x0x_tight.mls.run_mls_ws_loop(.None, data_dir.clone(), mls_cmds, mls_feed, demo_env) }
             let r = ui.app.Runner.open<ui.app.Main, x0x_tight.view.Msg>()
@@ -1001,215 +1724,29 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 { mut s, move msg, mut cmds =>
                     if msg is .Tick {
                         s.ws.now_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000u64
-                        while feed.try_recv() is .Ok(got) {
-                            match move got {
-                                .Snapshot(snap) => {
-                                    if s.ws.data_mode == .Live {
-                                        let groups: Vec<(str, str, str, u64)> = []
-                                        for g in snap.groups {
-                                            groups.push((
-                                                g.group_id.clone(),
-                                                (g.name ?? "").clone(),
-                                                (g.description ?? "").clone(),
-                                                g.member_count ?? 0,
-                                            ))
-                                        }
-                                        let contacts: Vec<(str, str, str, bool)> = []
-                                        for c in snap.contacts {
-                                            contacts.push((
-                                                c.agent_id.clone(),
-                                                (c.label ?? "").clone(),
-                                                (c.trust_level ?? "unknown").clone(),
-                                                c.dm_allowed ?? false,
-                                            ))
-                                        }
-                                        let uid = (snap.me.user_id ?? "").clone()
-                                        let hname = (snap.me.human_name ?? "").clone()
-                                        let mname = (snap.me.machine_name ?? "").clone()
-                                        let dname = (snap.me.display_name ?? "").clone()
-                                        let shown = if !dname.is_empty() { dname.clone() } else { hname.clone() }
-                                        let ver = (snap.health.version ?? "").clone()
-                                        s.ws.apply_self_identity(uid, hname, dname, mname)
-                                        s.ws.apply_live_snapshot(snap.me.agent_id, shown, snap.net.connected_peers, ver, groups, contacts)
-                                    }
-                                }
-                                .NowMs(ms) => { s.ws.now_ms = ms }
-                                .ActivityScopes(scopes) => {
-                                    if s.ws.data_mode == .Live {
-                                        s.ws.apply_activity_scopes(scopes)
-                                    }
-                                }
-                                .Persons(tree) => {
-                                    if s.ws.data_mode == .Live {
-                                        s.ws.persons = move tree
-                                    }
-                                }
-                                .GroupInfo { group_id, info } => {
-                                    if s.ws.data_mode == .Live {
-                                        s.ws.apply_group_info(group_id, info)
-                                    }
-                                }
-                                .GroupMembers { group_id, members } => {
-                                    let mcount = x0x_tight.model.active_member_count(members.clone())
-                                    let matched_id = group_id.clone()
-                                    for i in 0..s.ws.rooms.len() {
-                                        let rid = s.ws.rooms[i].id.clone()
-                                        let rstab = s.ws.rooms[i].stable_group_id.clone()
-                                        if rid == group_id || (!rstab.is_empty() && rstab == group_id) {
-                                            s.ws.rooms[i].member_count = mcount
-                                            s.ws.rooms[i].online = mcount > 1
-                                            matched_id = rid
-                                            break
-                                        }
-                                    }
-                                    if s.ws.current_room() is .Some(rm) && (rm.id == matched_id || rm.id == group_id || (!rm.stable_group_id.is_empty() && rm.stable_group_id == group_id)) {
-                                        s.ws.group_members = move members
-                                    }
-                                }
-                                .InviteReady { group_id, invite_link } => {
-                                    if invite_link.len() > 8192 {
-                                        s.ws.generated_invite_link = ""
-                                        s.ws.generated_invite_group_id = ""
-                                        s.ws.set_status("Invite link exceeded 8192-byte limit and was rejected", true)
-                                    } else {
-                                        s.ws.generated_invite_group_id = x0x_tight.model.clean_line_to(group_id, 64)
-                                        s.ws.generated_invite_link = x0x_tight.model.clean_line_to(invite_link, 8192)
-                                    }
-                                }
-                                .CallProbe(cp) => {
-                                    s.ws.call_available = cp.available
-                                    s.ws.call_note = cp.note
-                                    s.ws.calls_count = cp.calls.len()
-                                }
-                                .MediaProbe(ms) => {
-                                    s.ws.media.voice_hw = ms.voice_hw
-                                    s.ws.media.video_hw = ms.video_hw
-                                    s.ws.media.camera_here = ms.camera_here
-                                    s.ws.media.screen_here = ms.screen_here
-                                    s.ws.media.daemon_sound = ms.daemon_sound
-                                    s.ws.media.calls_count = ms.calls_count
-                                    s.ws.media.mic_level = ms.mic_level
-                                    s.ws.media.peer_level = ms.peer_level
-                                    if ms.phase != .Idle {
-                                        s.ws.media.phase = ms.phase
-                                        s.ws.media.active_call_id = ms.active_call_id.clone()
-                                        s.ws.media.active_peer_id = ms.active_peer_id.clone()
-                                    } else if s.ws.media.phase == .Incoming {
-                                        s.ws.media.phase = .Idle
-                                        s.ws.media.active_call_id = ""
-                                    }
-                                    if ms.calls_count > s.ws.calls_count { s.ws.calls_count = ms.calls_count }
-                                }
-                                .CallStarted { call_id } => {
-                                    s.ws.media.active_call_id = call_id
-                                    s.ws.media.phase = .Active
-                                }
-                                .DocsLoaded { topic, docs } => {
-                                    s.ws.docs_store_topic = topic
-                                    s.ws.docs = move docs
-                                }
-                                .KanbanCard(card) => {
-                                    let _ = s.ws.board.merge_card(card)
-                                }
-                                .GroupMsgs { group_id, msgs } => {
-                                    if s.ws.data_mode == .Live {
-                                        let rows: Vec<(str, str, str, u64, Option<str>)> = []
-                                        for m in msgs {
-                                            let mid = match m.msg_id.clone() {
-                                                .Some(id) => id
-                                                .None => "${m.timestamp}"
-                                            }
-                                            let parent = match m.thread_parent.clone() {
-                                                .Some(p) => Option.Some(p)
-                                                .None => m.thread_root.clone()
-                                            }
-                                            rows.push((mid, m.author_agent_id.clone(), m.body.clone(), m.timestamp, parent))
-                                        }
-                                        s.ws.apply_live_messages(group_id, rows)
-                                    }
-                                }
-                                .DirectMsgs { peer, lines } => {
-                                    if s.ws.data_mode == .Live {
-                                        s.ws.apply_live_direct(peer, lines)
-                                    }
-                                }
-                                .SendDone { ok, note, draft_restore, .. } => {
-                                    s.ws.set_status(note.clone(), !ok)
-                                    match move draft_restore {
-                                        .DocSave { room_id, doc_id, saved_title, saved_body } => {
-                                            s.ws.apply_doc_save_result(room_id, doc_id, saved_title, saved_body, ok)
-                                        }
-                                        .BoardCardAdd { room_id, card_id, title } => {
-                                            if !ok {
-                                                if s.ws.current_room() is .Some(rm) && rm.id == room_id {
-                                                    let kept_cards: Vec<x0x_tight.kanban.BoardCard> = []
-                                                    for c in s.ws.board.cards {
-                                                        if c.id != card_id { kept_cards.push(c.clone()) }
-                                                    }
-                                                    s.ws.board.cards = move kept_cards
-                                                    s.ws.save_current_room_board_cache()
-                                                    if s.ws.board.draft_title.is_empty() {
-                                                        s.ws.board.draft_title = title
-                                                    } else {
-                                                        s.ws.set_status("Card add failed (current card draft kept): $note", true)
-                                                    }
-                                                } else {
-                                                    for ri in 0..s.ws.room_boards.len() {
-                                                        let (rk, rcards) = s.ws.room_boards[ri].clone()
-                                                        if rk == room_id {
-                                                            let kept_cards: Vec<x0x_tight.kanban.BoardCard> = []
-                                                            for c in rcards {
-                                                                if c.id != card_id { kept_cards.push(c.clone()) }
-                                                            }
-                                                            s.ws.room_boards[ri] = (rk, move kept_cards)
-                                                            break
-                                                        }
-                                                    }
-                                                    s.ws.set_status("Card add failed in another room: $note", true)
-                                                }
-                                            }
-                                        }
-                                        .BoardCardRestore { room_id, expected_rev, expected_ms, prev_card, op_label } => {
-                                            if !ok {
-                                                s.ws.rollback_board_card(room_id, expected_rev, expected_ms, prev_card, op_label, note)
-                                            }
-                                        }
-                                        .Composer { room_id, body } => {
-                                            if !ok {
-                                                if s.ws.current_room() is .Some(rm) && rm.id == room_id {
-                                                    if s.ws.composer_draft.is_empty() {
-                                                        s.ws.composer_draft = body
-                                                    } else {
-                                                        s.ws.set_status("Send failed (unsent message not overwritten over active draft): $note", true)
-                                                    }
-                                                } else {
-                                                    s.ws.set_status("Send failed in another room: $note", true)
-                                                }
-                                            }
-                                        }
-                                        .Thread { room_id, body } => {
-                                            if !ok {
-                                                if s.ws.current_room() is .Some(rm) && rm.id == room_id {
-                                                    if s.ws.thread_draft.is_empty() {
-                                                        s.ws.thread_draft = body
-                                                    } else {
-                                                        s.ws.set_status("Send failed (unsent message not overwritten over active draft): $note", true)
-                                                    }
-                                                } else {
-                                                    s.ws.set_status("Send failed in another room: $note", true)
-                                                }
-                                            }
-                                        }
-                                        .None => {}
-                                    }
-                                }
-                                .Offline(why) => {
-                                    if s.ws.data_mode == .Live {
-                                        s.ws.conn_status = .Fallback { why: x0x_tight.model.clean_line_to(why.clone(), 80) }
-                                        s.ws.set_status("x0xd offline — ${x0x_tight.model.clean_line_to(why, 80)}", true)
-                                    }
-                                }
+                        while action_feed.try_recv() is .Ok(got) {
+                            if got.clone() is .GroupMeta { group_id, conf: .MlsEncrypted, .. } {
+                                let _ = known_mls_tx.try_send(group_id.clone())
+                                let _ = topic_cmds.try_send(.RefreshSpaceMeta { group_id: group_id.clone() })
+                                let _ = mls_cmds.try_send(.ResyncGroup {
+                                    group_id
+                                    stable_group_id: ""
+                                })
                             }
+                            apply_reading(mut s, move got)
+                        }
+                        while feed.try_recv() is .Ok(got) {
+                            apply_reading(mut s, move got)
+                        }
+                        while reactions_feed.try_recv() is .Ok(rgot) {
+                            if rgot.clone() is .GroupMetaRefresh { group_id, conf: .MlsEncrypted, .. } {
+                                let _ = known_mls_tx.try_send(group_id.clone())
+                                let _ = mls_cmds.try_send(.ResyncGroup {
+                                    group_id
+                                    stable_group_id: ""
+                                })
+                            }
+                            apply_topic_ws_reading(mut s, move rgot)
                         }
                         while mls_feed.try_recv() is .Ok(mgot) {
                             if s.ws.data_mode == .Live {
@@ -1217,6 +1754,12 @@ pub fn main() -> u8 needs { std.sys.Host } {
                                     .GroupInfoHydrated { group_id, info } => {
                                         if x0x_tight.mls.is_mls_encrypted(info.clone()) {
                                             let _ = known_mls_tx.try_send(group_id.clone())
+                                            record_known_mls_shared(shared_known, group_id.clone())
+                                            let was_public = s.ws.lookup_group_confidentiality(group_id.clone()) == .SignedPublic
+                                            s.ws.set_group_meta(group_id.clone(), .MlsEncrypted, "")
+                                            if was_public {
+                                                let _ = topic_cmds.try_send(.RefreshSpaceMeta { group_id: group_id.clone() })
+                                            }
                                         }
                                         s.ws.apply_group_info(group_id, info)
                                     }
@@ -1339,46 +1882,67 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     let queued = s.pending_actions
                     s.pending_actions = []
                     for act in queued {
-                        if actions.try_send(act.clone()) is .Err(_) {
-                            match act.clone() {
-                                .AcceptFileOffer { transfer_id, .. } => {
-                                    s.files.clear_busy(transfer_id)
-                                    s.files.set_status("Action queue busy — please try again", true)
+                        match act.clone() {
+                            .SendReaction { op_id, room_id, parent_id, emoji, add, .. } => {
+                                if reaction_jobs.try_send(act.clone()) is .Err(_) {
+                                    s.ws.finish_pending_reaction(
+                                        op_id,
+                                        room_id,
+                                        parent_id,
+                                        emoji,
+                                        add,
+                                        false,
+                                        "Reaction queue busy — reaction not sent",
+                                        0,
+                                        "",
+                                    )
                                 }
-                                .DeclineFileOffer { transfer_id, .. } => {
-                                    s.files.clear_busy(transfer_id)
-                                    s.files.set_status("Action queue busy — please try again", true)
+                            }
+                            .RefreshSpaceHistory { group_id, chat_topic } => {
+                                let _ = topic_cmds.try_send(.RefreshSpaceHistory { group_id, chat_topic })
+                            }
+                            .RefreshSpaceMeta { group_id } => {
+                                let _ = topic_cmds.try_send(.RefreshSpaceMeta { group_id })
+                            }
+                            _ => {
+                                if actions.try_send(act.clone()) is .Err(_) {
+                                    match act.clone() {
+                                        .AcceptFileOffer { transfer_id, .. } => {
+                                            s.files.clear_busy(transfer_id)
+                                            s.files.set_status("Action queue busy — please try again", true)
+                                        }
+                                        .DeclineFileOffer { transfer_id, .. } => {
+                                            s.files.clear_busy(transfer_id)
+                                            s.files.set_status("Action queue busy — please try again", true)
+                                        }
+                                        _ => {}
+                                    }
                                 }
-                                _ => {}
                             }
                         }
                     }
                 }
                 if s.pending_send.clone() is .Some(job) {
                     s.pending_send = .None
-                    let res = run_send(ep_opt.clone(), data_dir.clone(), job.clone())
-                    if job.is_mls {
-                        if res.clone() is .SendDone { ok: true, .. } {
-                            let _ = mls_cmds.try_send(.ResyncGroup {
-                                group_id: job.target_id.clone()
-                                stable_group_id: job.stable_group_id.clone()
-                            })
-                        }
-                    } else if !job.is_direct {
-                        if res.clone() is .SendDone { refresh_group: .Some(gid), .. } {
-                            if resolve_endpoint(ep_opt.clone(), data_dir.clone()) is .Some(ep) {
-                                match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
-                                    .Ok(msgs) => {
-                                        let _ = feed.try_send(.GroupMsgs { group_id: gid, msgs: move msgs })
-                                    }
-                                    .Err(_) => {}
-                                }
+                    let body_backup = job.body.clone()
+                    let is_thread = job.is_thread
+                    let room_id = job.room_id.clone()
+                    let seq = s.ws.next_msg_seq
+                    s.ws.next_msg_seq += 1
+                    let sj = SendJob {
+                        job: move job
+                        seq: seq
+                    }
+                    if send_jobs.try_send(move sj) is .Err(_) {
+                        if s.ws.current_room() is .Some(rm) && rm.id == room_id {
+                            if is_thread && s.ws.thread_draft.is_empty() {
+                                s.ws.thread_draft = body_backup
+                            } else if !is_thread && s.ws.composer_draft.is_empty() {
+                                s.ws.composer_draft = body_backup
                             }
                         }
-                    } else if res.clone() is .SendDone { ok: true, .. } {
-                        let _ = sent.try_send(job.target_id.clone())
+                        s.ws.set_status("Send queue busy — please try again", true)
                     }
-                    let _ = feed.try_send(move res)
                 }
             }
             stop_flag.with_mutex({ mut s => s = true })
@@ -1386,6 +1950,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
             std.tasks.Task.cancel(move mls_ws)
             std.tasks.Task.cancel(move files_ws)
             std.tasks.Task.cancel(move audio)
+            std.tasks.Task.cancel(move reactions_ws)
+            std.tasks.Task.cancel(move rx_worker)
+            std.tasks.Task.cancel(move sender)
             std.tasks.Task.cancel(move worker)
             std.tasks.Task.cancel(move reader)
         }
