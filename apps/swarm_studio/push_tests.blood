@@ -2,17 +2,27 @@ namespace x0x_swarm_studio
 
 // ── Unit tests for should_resync_event ───────────────────────────────────────
 
-test "should_resync_event matches swarm studio group/owner/health events and ignores others" {
+test "should_resync_event matches exact swarm studio lifecycle events and ignores chat/directory/fictional events" {
     assert should_resync_event("group.member_changed")
-    assert should_resync_event("group.created")
     assert should_resync_event("group.updated")
+    assert should_resync_event("group.join_status")
+    assert should_resync_event("group.join_request_outcome")
+    assert should_resync_event("group.keys_ready")
     assert should_resync_event("owner.synced")
     assert should_resync_event("status")
     assert should_resync_event("system.health_verdict")
     assert should_resync_event("system.network_resume")
 
+    // High-frequency or non-list group.* events must NOT trigger /groups resyncs.
+    assert !should_resync_event("group.secure_message")
+    assert !should_resync_event("group.discovered")
+    assert !should_resync_event("group.epoch_changed")
+    assert !should_resync_event("group.join_request")
+    assert !should_resync_event("group.created")
+
     assert !should_resync_event("")
     assert !should_resync_event("group")
+    assert !should_resync_event("group.")
     assert !should_resync_event("status.extra")
     assert !should_resync_event("owner.synced.extra")
     assert !should_resync_event("identity.revoked")
@@ -22,7 +32,7 @@ test "should_resync_event matches swarm studio group/owner/health events and ign
     assert !should_resync_event("kv:changed")
 }
 
-// ── Local loopback fake x0xd WebSocket + HTTP server test ────────────────────
+// ── Local loopback fake x0xd WebSocket + HTTP server helpers ─────────────────
 
 const STUDIO_TEST_TOKEN: str = "studio-push-test-token"
 
@@ -41,10 +51,13 @@ struct FakeStudioState {
     groups_hits: u64 = 0u64
     groups_json: str = ""
     outgoing_ws: Vec<str> = []
+    drop_ws_now: bool = false
+    fail_groups_once: bool = false
 }
 
 priv fn http_json(status: u16, body: str) -> str {
-    "HTTP/1.1 $status OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let reason = if status == 200u16 { "OK" } else { "ERR" }
+    "HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
 }
 
 priv fn serve_fake_studio_x0xd(
@@ -61,11 +74,23 @@ priv fn serve_fake_studio_x0xd(
         let _ = std.os.into_raw(move door)
 
         let to_push: Vec<str> = []
+        let drop_ws = false
         std.sync.Shared.with_mutex(shared, { mut st =>
             to_push = std.mem.take(mut st.outgoing_ws)
+            if st.drop_ws_now {
+                st.drop_ws_now = false
+                drop_ws = true
+            }
         })
 
         for i in 0..conns.len() {
+            if drop_ws && conns[i].is_ws && conns[i].fd >= 0 {
+                t.close(conns[i].fd)
+                conns[i].fd = -1
+                conns[i].done = true
+                continue
+            }
+
             if conns[i].is_ws && !conns[i].done {
                 for msg in to_push {
                     http.ws_encode_frame_into(mut conns[i].tx, true, http.WS_OPCODE_TEXT, std.bytes.of_str(msg), .None)
@@ -122,11 +147,20 @@ priv fn serve_fake_studio_x0xd(
                         conns[i].tx.push_str(http_json(200u16, r#"{"agent_id":"a1","machine_id":"m1","display_name":"Studio Host"}"#))
                         conns[i].done = true
                     } else if target == "/groups" {
-                        let body = std.sync.Shared.with_mutex(shared, { mut st =>
+                        let (fail_now, body) = std.sync.Shared.with_mutex(shared, { mut st =>
                             st.groups_hits += 1u64
-                            st.groups_json.clone()
+                            if st.fail_groups_once {
+                                st.fail_groups_once = false
+                                (true, "")
+                            } else {
+                                (false, st.groups_json.clone())
+                            }
                         })
-                        conns[i].tx.push_str(http_json(200u16, body))
+                        if fail_now {
+                            conns[i].tx.push_str(http_json(500u16, r#"{"ok":false,"error":"temporary groups failure"}"#))
+                        } else {
+                            conns[i].tx.push_str(http_json(200u16, body))
+                        }
                         conns[i].done = true
                     } else {
                         conns[i].tx.push_str(http_json(404u16, r#"{"ok":false,"error":"not found"}"#))
@@ -166,7 +200,23 @@ priv fn serve_fake_studio_x0xd(
         conns.retain({ c => c.fd >= 0 })
         let _: Option<()> = try std.tasks.sleep(std.time.millis(2))
     }
-    for c in conns { t.close(c.fd) }
+    for c in conns {
+        if c.fd >= 0 { t.close(c.fd) }
+    }
+}
+
+priv fn wait_reading(
+    feed: std.sync.Channel<Reading>,
+    timeout_ms: u64,
+) -> Option<Reading> needs { std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if feed.try_recv() is .Ok(got) {
+            return .Some(move got)
+        }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+    }
+    .None
 }
 
 priv fn wait_snapshot(
@@ -186,8 +236,42 @@ priv fn wait_snapshot(
     .None
 }
 
+priv fn wait_offline(
+    feed: std.sync.Channel<Reading>,
+    timeout_ms: u64,
+) -> Option<str> needs { std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if feed.try_recv() is .Ok(got) {
+            match move got {
+                .Offline(why) => return .Some(why)
+                .Snapshot(_) => return .None
+            }
+        }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+priv fn wait_groups_hits(
+    shared: std.sync.Shared<std.sync.Mutex<FakeStudioState>>,
+    target: u64,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if std.sync.Shared.with_mutex(shared, { mut st => st.groups_hits >= target }) {
+            return true
+        }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+    }
+    false
+}
+
+// ── Integration tests ────────────────────────────────────────────────────────
+
 @timeout(ms: 30000)
-test "watch_push opens /ws, resyncs once, stays idle, and reacts to group.member_changed and resync" {
+test "watch_push opens /ws, resyncs once, stays idle >= 1100ms, ignores non-matching events, and reacts to group.member_changed and resync" {
     provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -217,12 +301,13 @@ test "watch_push opens /ws, resyncs once, stays idle, and reacts to group.member
                 let srv = fork { serve_fake_studio_x0xd(door_raw, srv_state) }
                 let worker = fork {
                     watch_push(
-                        .Some(ep.clone()),
+                        || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
                         feed,
                         x0x_base.push.LoopConfig {
                             stream: .Events
                             read_slice_ms: 40u64
                             resync_cooldown_ns: 0u64
+                            event_cooldown_ns: 0u64
                             backoff: x0x_base.push.Backoff { initial_ms: 50u64, max_ms: 200u64, healthy_reset_ns: 10_000_000_000u64, attempt: 0u64 }
                         },
                         loop_stop,
@@ -243,11 +328,24 @@ test "watch_push opens /ws, resyncs once, stays idle, and reacts to group.member
                 assert snap1.groups[0].group_id == "g1"
                 assert std.sync.Shared.with_mutex(shared, { mut st => st.agent_hits == 1u64 && st.groups_hits == 1u64 })
 
-                // Idle 450 ms: ZERO additional HTTP requests.
+                // Idle >= 1100 ms: ZERO additional HTTP requests.
                 let reqs_before_idle = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
-                let _: Option<()> = try std.tasks.sleep(std.time.millis(450))
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(1150))
                 let reqs_after_idle = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
                 assert reqs_after_idle == reqs_before_idle
+                assert feed.try_recv().is_err()
+
+                // Non-matching pushed events (group.secure_message, presence.online, etc.) -> ZERO HTTP hits.
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.outgoing_ws.push(r#"{"type":"group.secure_message","data":{"group_id":"g1"}}"#)
+                    st.outgoing_ws.push(r#"{"type":"group.discovered","data":{"group_id":"g9"}}"#)
+                    st.outgoing_ws.push(r#"{"type":"group.epoch_changed","data":{"group_id":"g1"}}"#)
+                    st.outgoing_ws.push(r#"{"type":"presence.online","data":{"agent_id":"a2"}}"#)
+                })
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(250))
+                let reqs_after_noise = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
+                assert reqs_after_noise == reqs_before_idle
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.agent_hits == 1u64 && st.groups_hits == 1u64 })
                 assert feed.try_recv().is_err()
 
                 // Push group.member_changed -> triggers ONE resync with updated group count in .Snapshot.
@@ -291,9 +389,10 @@ test "watch_push opens /ws, resyncs once, stays idle, and reacts to group.member
             }
             std.sys.Net.close_quiet(std.os.from_raw(door_raw))
 
-            // Verify ordering & security invariants: /health (no auth) -> /ws (auth) -> initial resync (/agent, /groups).
+            // Verify exact request count, ordering, and security invariants:
+            // connect (/health, /ws) + 3 resyncs (/health, /agent, /groups each) = 11 total requests.
             let saw = std.sync.Shared.with_mutex(shared, { mut st => std.mem.take(mut st.saw_requests) })
-            assert saw.len() >= 5
+            assert saw.len() == 11
             assert saw[0] == "GET /health NOAUTH"
             assert saw[1] == "GET /ws AUTH"
             let has_agent = false
@@ -306,6 +405,311 @@ test "watch_push opens /ws, resyncs once, stays idle, and reacts to group.member
                 if r.contains("NOAUTH") { assert r.starts_with("GET /health ") }
             }
             assert has_agent && has_groups
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "watch_push emits Offline on socket drop, re-locates endpoint, and recovers with fresh Snapshot" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: STUDIO_TEST_TOKEN }
+
+            let shared = std.sync.Shared.new_mutex<FakeStudioState>(FakeStudioState {
+                groups_json: r#"{"groups":[{"group_id":"g1","name":"Initial","member_count":1}]}"#
+            })
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let locate_calls = std.sync.Shared.new_mutex<u64>(0u64)
+            defer std.sync.Shared.release_mutex(move locate_calls)
+            let worker_locate_calls = std.sync.Shared.share(locate_calls)
+            defer std.sync.Shared.release_mutex(move worker_locate_calls)
+
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let loop_stop = std.sync.Shared.share(stop_flag)
+            defer std.sync.Shared.release_mutex(move loop_stop)
+
+            let feed = std.sync.Channel.new<Reading>(16)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let srv = fork { serve_fake_studio_x0xd(door_raw, srv_state) }
+                let worker = fork {
+                    watch_push(
+                        || -> Option<x0x_base.daemon.Endpoint> {
+                            std.sync.Shared.with_mutex(worker_locate_calls, { mut n => n += 1u64 })
+                            .Some(ep.clone())
+                        },
+                        feed,
+                        x0x_base.push.LoopConfig {
+                            stream: .Events
+                            read_slice_ms: 30u64
+                            resync_cooldown_ns: 0u64
+                            event_cooldown_ns: 0u64
+                            backoff: x0x_base.push.Backoff { initial_ms: 40u64, max_ms: 120u64, healthy_reset_ns: 10_000_000_000u64, attempt: 0u64 }
+                        },
+                        loop_stop,
+                    )
+                }
+
+                let snap1 = wait_snapshot(feed, 5000u64) ?? {
+                    std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                    worker.join()
+                    std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                    srv.join()
+                    assert false
+                    return
+                }
+                assert snap1.groups.len() == 1
+                assert std.sync.Shared.with_mutex(locate_calls, { mut n => n == 1u64 })
+
+                // Force-close WS and update /groups -> expect .Offline then reconnect + fresh .Snapshot.
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.groups_json = r#"{"groups":[{"group_id":"g1","name":"Initial","member_count":1},{"group_id":"g2","name":"Recovered","member_count":2}]}"#
+                    st.drop_ws_now = true
+                })
+
+                let why = wait_offline(feed, 5000u64) ?? {
+                    std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                    worker.join()
+                    std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                    srv.join()
+                    assert false
+                    return
+                }
+                assert !why.is_empty()
+                assert why.len() <= 40
+
+                let snap2 = wait_snapshot(feed, 5000u64) ?? {
+                    std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                    worker.join()
+                    std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                    srv.join()
+                    assert false
+                    return
+                }
+                assert snap2.groups.len() == 2
+                assert snap2.groups[1].group_id == "g2"
+                assert std.sync.Shared.with_mutex(locate_calls, { mut n => n >= 2u64 })
+
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                worker.join()
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                srv.join()
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "watch_push recovers from failed /groups (HTTP 500 once) via backoff with no pushed event" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: STUDIO_TEST_TOKEN }
+
+            // Part A: fail initial /groups once with HTTP 500 -> .Offline -> backoff reconnect -> .Snapshot (no pushed event).
+            let shared = std.sync.Shared.new_mutex<FakeStudioState>(FakeStudioState {
+                groups_json: r#"{"groups":[{"group_id":"g1","name":"Initial","member_count":1}]}"#
+                fail_groups_once: true
+            })
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let loop_stop = std.sync.Shared.share(stop_flag)
+            defer std.sync.Shared.release_mutex(move loop_stop)
+
+            let feed = std.sync.Channel.new<Reading>(16)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let srv = fork { serve_fake_studio_x0xd(door_raw, srv_state) }
+                let worker = fork {
+                    watch_push(
+                        || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
+                        feed,
+                        x0x_base.push.LoopConfig {
+                            stream: .Events
+                            read_slice_ms: 30u64
+                            resync_cooldown_ns: 0u64
+                            event_cooldown_ns: 0u64
+                            backoff: x0x_base.push.Backoff { initial_ms: 40u64, max_ms: 120u64, healthy_reset_ns: 10_000_000_000u64, attempt: 0u64 }
+                        },
+                        loop_stop,
+                    )
+                }
+
+                let saw_initial_offline = false
+                let recovered_initial: Option<x0x_swarm_studio.live.Snapshot> = .None
+                let deadline = std.sys.Clock.now() + 5_000_000_000u64
+                while std.sys.Clock.now() < deadline {
+                    if feed.try_recv() is .Ok(got) {
+                        match move got {
+                            .Offline(_) => { saw_initial_offline = true }
+                            .Snapshot(snap) => {
+                                recovered_initial = .Some(move snap)
+                                break
+                            }
+                        }
+                    } else {
+                        let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                    }
+                }
+                assert saw_initial_offline
+                let snap1 = recovered_initial ?? {
+                    std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                    worker.join()
+                    std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                    srv.join()
+                    assert false
+                    return
+                }
+                assert snap1.groups.len() == 1
+                assert snap1.groups[0].group_id == "g1"
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.groups_hits == 2u64 })
+
+                // Part B: fail post-connect /groups once with HTTP 500 -> keep last snapshot (NO .Offline)
+                // and recover via backoff reconnect with no second pushed event.
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.fail_groups_once = true
+                    st.groups_json = r#"{"groups":[{"group_id":"g1","name":"Initial","member_count":1},{"group_id":"g2","name":"Post500","member_count":3}]}"#
+                    st.outgoing_ws.push(r#"{"type":"group.member_changed","data":{"group_id":"g2"}}"#)
+                })
+                let next_reading = wait_reading(feed, 5000u64) ?? {
+                    std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                    worker.join()
+                    std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                    srv.join()
+                    assert false
+                    return
+                }
+                match move next_reading {
+                    .Snapshot(snap2) => {
+                        assert snap2.groups.len() == 2
+                        assert snap2.groups[1].group_id == "g2"
+                    }
+                    .Offline(_) => {
+                        std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                        worker.join()
+                        std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                        srv.join()
+                        assert false
+                        return
+                    }
+                }
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.groups_hits == 4u64 })
+
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                worker.join()
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                srv.join()
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "watch_push overfill burst (>16 readings without draining) delivers newest snapshot" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: STUDIO_TEST_TOKEN }
+
+            let shared = std.sync.Shared.new_mutex<FakeStudioState>(FakeStudioState {
+                groups_json: r#"{"groups":[{"group_id":"g1","name":"Board 1","member_count":1}]}"#
+            })
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let loop_stop = std.sync.Shared.share(stop_flag)
+            defer std.sync.Shared.release_mutex(move loop_stop)
+
+            let feed = std.sync.Channel.new<Reading>(16)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let srv = fork { serve_fake_studio_x0xd(door_raw, srv_state) }
+                let worker = fork {
+                    watch_push(
+                        || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
+                        feed,
+                        x0x_base.push.LoopConfig {
+                            stream: .Events
+                            read_slice_ms: 30u64
+                            resync_cooldown_ns: 0u64
+                            event_cooldown_ns: 0u64
+                            backoff: x0x_base.push.Backoff { initial_ms: 40u64, max_ms: 120u64, healthy_reset_ns: 10_000_000_000u64, attempt: 0u64 }
+                        },
+                        loop_stop,
+                    )
+                }
+
+                // Wait for initial snapshot without draining feed.
+                assert wait_groups_hits(shared, 1u64, 5000u64)
+
+                // Push 21 more distinct snapshots (22 total > 16-slot feed) without draining feed.
+                for k in 2u64..23u64 {
+                    let gid = "g$k"
+                    std.sync.Shared.with_mutex(shared, { mut st =>
+                        st.groups_json = "{\"groups\":[{\"group_id\":\"$gid\",\"name\":\"Board $k\",\"member_count\":1}]}"
+                        st.outgoing_ws.push("{\"type\":\"group.member_changed\",\"data\":{\"group_id\":\"$gid\"}}")
+                    })
+                    assert wait_groups_hits(shared, k, 5000u64)
+                }
+
+                // Let the final in-flight probe_snapshot + send_latest settle, then stop cleanly.
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(30))
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                worker.join()
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                srv.join()
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+            // Drain feed and assert channel stayed full at 16 with newest snapshot g22 winning.
+            let drained: Vec<Reading> = []
+            while feed.try_recv() is .Ok(got) {
+                drained.push(move got)
+            }
+            assert drained.len() == 16
+            match drained[0].clone() {
+                .Snapshot(first_snap) => {
+                    assert first_snap.groups.len() == 1
+                    assert first_snap.groups[0].group_id == "g7"
+                }
+                .Offline(_) => assert false
+            }
+            match drained[15].clone() {
+                .Snapshot(last_snap) => {
+                    assert last_snap.groups.len() == 1
+                    assert last_snap.groups[0].group_id == "g22"
+                }
+                .Offline(_) => assert false
+            }
         }
     }
 }
