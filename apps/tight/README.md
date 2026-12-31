@@ -137,7 +137,7 @@ Per **ADR A13**, voice, video, and screen-share media work is **currently parked
 ## Build, Test, Package & Release
 
 ### Prerequisites
-- [Blood](https://github.com/anomalyco/blood) `0.0.26` on `PATH` (e.g. `export PATH="$HOME/.blood/bin:$PATH"`)
+- [Blood](https://github.com/anomalyco/blood) `0.0.28` on `PATH` (e.g. `export PATH="$HOME/.blood/bin:$PATH"`)
 - **macOS:** Apple Silicon, macOS 15+, Xcode Command Line Tools 16.3+
 - **Linux:** x64 or arm64, glibc 2.39+, Vulkan driver, Wayland or X11 (`scripts/setup-ci.sh` installs build prerequisites)
 - **Windows:** x64, Windows 10+
