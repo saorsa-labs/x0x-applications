@@ -100,6 +100,9 @@ priv struct AppStoreFakeState {
     ws_direct_closed: u64 = 0u64
     outgoing_ws_events: Vec<str> = []
     outgoing_ws_direct: Vec<str> = []
+    force_close_ws_events: bool = false
+    reject_ws_events_remaining: u64 = 0u64
+    fail_stores_remaining: u64 = 0u64
     revocations_json: str = r#"{"revocations":[],"unsendable_records":0}"#
     history_json: str = r#"{"ok":true,"records":[]}"#
     direct_requests_json: str = r#"{"ok":true,"requests":[]}"#
@@ -124,9 +127,14 @@ priv fn serve_app_store_fake_x0xd(
 
         let to_events: Vec<str> = []
         let to_direct: Vec<str> = []
+        let close_events = false
         std.sync.Shared.with_mutex(shared, { mut st =>
             to_events = std.mem.take(mut st.outgoing_ws_events)
             to_direct = std.mem.take(mut st.outgoing_ws_direct)
+            if st.force_close_ws_events {
+                close_events = true
+                st.force_close_ws_events = false
+            }
         })
 
         for i in 0..conns.len() {
@@ -134,6 +142,10 @@ priv fn serve_app_store_fake_x0xd(
                 if conns[i].ws_path == "/ws" {
                     for msg in to_events {
                         http.ws_encode_frame_into(mut conns[i].tx, true, http.WS_OPCODE_TEXT, std.bytes.of_str(msg), .None)
+                    }
+                    if close_events {
+                        http.ws_encode_frame_into(mut conns[i].tx, true, http.WS_OPCODE_CLOSE, [0x03u8, 0xe8u8], .None)
+                        conns[i].done = true
                     }
                 } else if conns[i].ws_path == "/ws/direct" {
                     for msg in to_direct {
@@ -166,9 +178,21 @@ priv fn serve_app_store_fake_x0xd(
                     }
                     let authed = auth_tok == PUSH_TEST_TOKEN
                     let mark = "$method $target${if authed { " AUTH" } else { " NOAUTH" }}"
-                    let (rev_body, hist_body, reqs_body) = std.sync.Shared.with_mutex(shared, { mut st =>
+                    let (rev_body, hist_body, reqs_body, reject_ws_ev, fail_stores) = std.sync.Shared.with_mutex(shared, { mut st =>
                         st.saw_requests.push(mark)
-                        (st.revocations_json.clone(), st.history_json.clone(), st.direct_requests_json.clone())
+                        let rej_ws = if target == "/ws" && st.reject_ws_events_remaining > 0u64 {
+                            st.reject_ws_events_remaining -= 1u64
+                            true
+                        } else {
+                            false
+                        }
+                        let f_stores = if target == "/stores" && st.fail_stores_remaining > 0u64 {
+                            st.fail_stores_remaining -= 1u64
+                            true
+                        } else {
+                            false
+                        }
+                        (st.revocations_json.clone(), st.history_json.clone(), st.direct_requests_json.clone(), rej_ws, f_stores)
                     })
                     conns[i].rx.clear()
 
@@ -177,6 +201,9 @@ priv fn serve_app_store_fake_x0xd(
                         conns[i].done = true
                     } else if !authed {
                         conns[i].tx.push_str(push_test_http_json(401u16, r#"{"ok":false,"error":"unauthorized"}"#))
+                        conns[i].done = true
+                    } else if target == "/ws" && reject_ws_ev {
+                        conns[i].tx.push_str(push_test_http_json(503u16, r#"{"ok":false,"error":"temporarily unavailable"}"#))
                         conns[i].done = true
                     } else if target == "/ws" || target == "/ws/direct" {
                         let _ = http.write_websocket_upgrade(mut conns[i].tx, ws_key, "", std.bytes.of_str("Thu, 31 Dec 2026 00:00:00 GMT"))
@@ -201,7 +228,11 @@ priv fn serve_app_store_fake_x0xd(
                         conns[i].tx.push_str(push_test_http_json(200u16, "{\"agent_id\":\"$PUSH_TEST_AGENT\",\"machine_id\":\"m1\",\"display_name\":\"Fake Store\"}"))
                         conns[i].done = true
                     } else if target == "/stores" {
-                        conns[i].tx.push_str(push_test_http_json(200u16, r#"{"ok":true,"stores":[]}"#))
+                        if fail_stores {
+                            conns[i].tx.push_str(push_test_http_json(500u16, r#"{"ok":false,"error":"transient store failure"}"#))
+                        } else {
+                            conns[i].tx.push_str(push_test_http_json(200u16, r#"{"ok":true,"stores":[]}"#))
+                        }
                         conns[i].done = true
                     } else if target == "/contacts" {
                         conns[i].tx.push_str(push_test_http_json(200u16, r#"{"ok":true,"contacts":[]}"#))
@@ -263,7 +294,7 @@ priv fn serve_app_store_fake_x0xd(
 }
 
 @timeout(ms: 30000)
-test "ws_push_hub_with + probe_watch + catalog_watch stay silent while idle and react to kv:changed, grant.data_changed, system.health_verdict, and resync" {
+test "ws_push_hub_with (production config) + probe_watch + catalog_watch stay silent past 2.1s idle and react to kv:changed, grant.data_changed, system.health_verdict, system.upgrade_state, and resync burst" {
     provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -285,6 +316,8 @@ test "ws_push_hub_with + probe_watch + catalog_watch stay silent while idle and 
 
             let feed = std.sync.Channel.new<Reading>(64)
             defer std.sync.Channel.release(move feed)
+            let upgrade_tx = std.sync.Channel.new<SelfUpgradeCmd>(4)
+            defer std.sync.Channel.release(move upgrade_tx)
             let shared_ep = std.sync.Shared.new_mutex<SharedEndpointState>(SharedEndpointState {})
             defer std.sync.Shared.release_mutex(move shared_ep)
             let push_wake = std.sync.Shared.new_mutex<PushWakeState>(PushWakeState {})
@@ -300,12 +333,7 @@ test "ws_push_hub_with + probe_watch + catalog_watch stay silent while idle and 
                 let srv = fork { serve_app_store_fake_x0xd(door_raw, srv_handle) }
                 let hub = fork {
                     ws_push_hub_with(
-                        x0x_base.push.LoopConfig {
-                            stream: .Events
-                            read_slice_ms: 40u64
-                            resync_cooldown_ns: 0u64
-                            backoff: x0x_base.push.Backoff { initial_ms: 50u64, max_ms: 200u64, healthy_reset_ns: 10_000_000_000u64, attempt: 0u64 }
-                        },
+                        production_ws_hub_config(),
                         || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
                         push_wake,
                         stop_flag,
@@ -354,7 +382,7 @@ test "ws_push_hub_with + probe_watch + catalog_watch stay silent while idle and 
                 assert catalog_count >= 1u64
 
                 // Let any initial connected-resync wake settle briefly, then drain feed.
-                let _: Option<()> = try std.tasks.sleep(std.time.millis(180))
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(250))
                 while feed.try_recv() is .Ok(r) {
                     match move r {
                         .Status(_) => { status_count += 1u64 }
@@ -366,16 +394,18 @@ test "ws_push_hub_with + probe_watch + catalog_watch stay silent while idle and 
                     }
                 }
 
-                // Idle 450 ms: ZERO additional HTTP requests!
+                // Idle 2200 ms (> old 2 s probe timer): ZERO additional HTTP requests!
                 let reqs_before_idle = std.sync.Shared.with_mutex(srv_shared, { mut st => st.saw_requests.len() })
-                let _: Option<()> = try std.tasks.sleep(std.time.millis(450))
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(2200))
                 let reqs_after_idle = std.sync.Shared.with_mutex(srv_shared, { mut st => st.saw_requests.len() })
                 assert reqs_after_idle == reqs_before_idle
 
-                // 1. Push kv:changed -> triggers catalog rescan and emits updated .Catalog.
+                // 1. Push burst of kv:changed -> coalesces into ONE catalog rescan and emits updated .Catalog.
                 let cat_before_kv = catalog_count
                 std.sync.Shared.with_mutex(srv_shared, { mut st =>
                     st.revocations_json = "{\"revocations\":[{\"subject\":\"$PUSH_TEST_REVOKED_A\",\"subject_kind\":\"agent\",\"issuer\":\"$PUSH_TEST_AGENT\",\"revoked_at\":1700000000,\"agent_id\":\"$PUSH_TEST_REVOKED_A\"}],\"unsendable_records\":0}"
+                    st.outgoing_ws_events.push(r#"{"type":"kv:changed","data":{"store_id":"x0x/app-store/main"}}"#)
+                    st.outgoing_ws_events.push(r#"{"type":"kv:changed","data":{"store_id":"x0x/app-store/main"}}"#)
                     st.outgoing_ws_events.push(r#"{"type":"kv:changed","data":{"store_id":"x0x/app-store/main"}}"#)
                 })
                 let dl1 = std.sys.Clock.now() + 5_000_000_000u64
@@ -439,10 +469,13 @@ test "ws_push_hub_with + probe_watch + catalog_watch stay silent while idle and 
                 }
                 assert status_count == status_before_hv + 1u64
 
-                // 4. Push resync (broadcast) -> triggers both probe and catalog resync!
+                // 4. Push ignored-stream resync (direct.request) immediately followed by broadcast
+                //    with PRODUCTION hub config -> triggers probe, catalog, and upgrade!
                 let status_before_resync = status_count
                 let cat_before_resync = catalog_count
+                let upg_before_resync = push_wake.with_mutex({ mut st => st.upgrade_gen })
                 std.sync.Shared.with_mutex(srv_shared, { mut st =>
+                    st.outgoing_ws_events.push(r#"{"type":"resync","stream":"direct.request"}"#)
                     st.outgoing_ws_events.push(r#"{"type":"resync","stream":"broadcast"}"#)
                 })
                 let dl4 = std.sys.Clock.now() + 5_000_000_000u64
@@ -461,6 +494,25 @@ test "ws_push_hub_with + probe_watch + catalog_watch stay silent while idle and 
                 }
                 assert status_count >= status_before_resync + 1u64
                 assert catalog_count >= cat_before_resync + 1u64
+                assert push_wake.with_mutex({ mut st => st.upgrade_gen }) > upg_before_resync
+
+                // 5. Push system.upgrade_state -> wakes self-upgrade wait loop (wait_for_upgrade_next).
+                let cur_ep_gen = shared_ep.with_mutex({ mut st => st.generation })
+                let cur_upg_gen = push_wake.with_mutex({ mut st => st.upgrade_gen })
+                let upg_woke = std.sync.Shared.new_mutex<bool>(false)
+                defer std.sync.Shared.release_mutex(move upg_woke)
+                let upg_waiter = fork {
+                    let next = wait_for_upgrade_next(shared_ep, cur_ep_gen, push_wake, cur_upg_gen, upgrade_tx)
+                    if next is .RunCheck {
+                        upg_woke.with_mutex({ mut b => b = true })
+                    }
+                }
+                std.sync.Shared.with_mutex(srv_shared, { mut st =>
+                    st.outgoing_ws_events.push(r#"{"type":"system.upgrade_state","data":{"phase":"available"}}"#)
+                })
+                upg_waiter.join()
+                assert upg_woke.with_mutex({ mut b => b })
+                assert push_wake.with_mutex({ mut st => st.upgrade_gen }) > cur_upg_gen
 
                 // Clean shutdown.
                 stop_flag.with_mutex({ mut b => b = true })
@@ -476,7 +528,371 @@ test "ws_push_hub_with + probe_watch + catalog_watch stay silent while idle and 
 }
 
 @timeout(ms: 30000)
-test "dm_poll_worker stays quiet when closed, opens /ws/direct on open, stays idle with zero requests, reacts to direct_message and direct.request, and closes cleanly" {
+test "ws_push_hub_with disconnect and reconnect resets ws_connected, re-probes on disconnect and failed reconnect, and rescans catalog on reconnect" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: PUSH_TEST_TOKEN }
+
+            let fake_dir = "/fake-x0xd-reconn"
+            std.sys.Fs.make_dir_all(fake_dir)?
+            std.sys.write_text(std.path.join(fake_dir, "api.port"), "127.0.0.1:$port")?
+            std.sys.write_text(std.path.join(fake_dir, "api-token"), PUSH_TEST_TOKEN)?
+
+            let srv_shared = std.sync.Shared.new_mutex<AppStoreFakeState>(AppStoreFakeState {})
+            defer std.sync.Shared.release_mutex(move srv_shared)
+            let srv_handle = std.sync.Shared.share(srv_shared)
+            defer std.sync.Shared.release_mutex(move srv_handle)
+
+            let feed = std.sync.Channel.new<Reading>(64)
+            defer std.sync.Channel.release(move feed)
+            let shared_ep = std.sync.Shared.new_mutex<SharedEndpointState>(SharedEndpointState {})
+            defer std.sync.Shared.release_mutex(move shared_ep)
+            let push_wake = std.sync.Shared.new_mutex<PushWakeState>(PushWakeState {})
+            defer std.sync.Shared.release_mutex(move push_wake)
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+
+            let status_count: u64 = 0u64
+            let catalog_count: u64 = 0u64
+
+            scope {
+                let srv = fork { serve_app_store_fake_x0xd(door_raw, srv_handle) }
+                let hub = fork {
+                    ws_push_hub_with(
+                        x0x_base.push.LoopConfig {
+                            stream: .Events
+                            read_slice_ms: 40u64
+                            resync_cooldown_ns: 0u64
+                            backoff: x0x_base.push.Backoff { initial_ms: 50u64, max_ms: 150u64, healthy_reset_ns: 10_000_000_000u64, attempt: 0u64 }
+                        },
+                        || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
+                        push_wake,
+                        stop_flag,
+                    )
+                }
+                let probe_t = fork {
+                    probe_watch(.Normal, fake_dir, "/nonexistent-x0x-test", "", std.os.target(), "/nonexistent-ant-test", [], feed, shared_ep, push_wake)
+                }
+                let cat_t = fork {
+                    catalog_watch_with(
+                        .Normal,
+                        "macos-aarch64",
+                        CatalogRetryConfig { initial_ms: 50u64, max_ms: 200u64, max_attempts: 4u64, settle_ms: 10u64 },
+                        feed,
+                        shared_ep,
+                        push_wake,
+                    )
+                }
+
+                // Wait for initial connect + probe + catalog.
+                let dl0 = std.sys.Clock.now() + 5_000_000_000u64
+                while std.sys.Clock.now() < dl0 {
+                    while feed.try_recv() is .Ok(r) {
+                        match move r {
+                            .Status(_) => { status_count += 1u64 }
+                            .Catalog(_) => { catalog_count += 1u64 }
+                            _ => {}
+                        }
+                    }
+                    if push_wake.with_mutex({ mut st => st.ws_connected && st.probe_done }) && status_count >= 1u64 && catalog_count >= 1u64 {
+                        break
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                assert push_wake.with_mutex({ mut st => st.ws_connected })
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(150))
+                while feed.try_recv() is .Ok(r) {
+                    match move r {
+                        .Status(_) => { status_count += 1u64 }
+                        .Catalog(_) => { catalog_count += 1u64 }
+                        _ => {}
+                    }
+                }
+
+                let probe_gen_before = push_wake.with_mutex({ mut st => st.probe_gen })
+                let status_before = status_count
+                let cat_before = catalog_count
+
+                // Force-close /ws and reject the first reconnect attempt with 503 before accepting the second.
+                std.sync.Shared.with_mutex(srv_shared, { mut st =>
+                    st.reject_ws_events_remaining = 1u64
+                    st.force_close_ws_events = true
+                })
+
+                // Observe ws_connected reset to false while disconnected.
+                let saw_disconnected = false
+                let dl1 = std.sys.Clock.now() + 5_000_000_000u64
+                while std.sys.Clock.now() < dl1 {
+                    while feed.try_recv() is .Ok(r) {
+                        match move r {
+                            .Status(_) => { status_count += 1u64 }
+                            .Catalog(_) => { catalog_count += 1u64 }
+                            _ => {}
+                        }
+                    }
+                    let is_conn = push_wake.with_mutex({ mut st => st.ws_connected })
+                    if !is_conn { saw_disconnected = true }
+                    let opened = std.sync.Shared.with_mutex(srv_shared, { mut st => st.ws_events_opened })
+                    if saw_disconnected && is_conn && opened >= 2u64 && status_count > status_before && catalog_count > cat_before {
+                        break
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+
+                assert saw_disconnected
+                assert push_wake.with_mutex({ mut st => st.ws_connected })
+                assert std.sync.Shared.with_mutex(srv_shared, { mut st => st.ws_events_opened >= 2u64 })
+                // Disconnect edge + 1st failed reconnect + reconnect .Connected = at least +3 probe_gen bumps!
+                assert push_wake.with_mutex({ mut st => st.probe_gen >= probe_gen_before + 3u64 })
+                assert status_count > status_before
+                assert catalog_count > cat_before
+
+                stop_flag.with_mutex({ mut b => b = true })
+                std.tasks.Task.cancel(move probe_t)
+                std.tasks.Task.cancel(move cat_t)
+                hub.join()
+                std.sync.Shared.with_mutex(srv_shared, { mut st => st.stop = true })
+                srv.join()
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "auto-install x0x bumps probe_gen once so probe_watch turns NotInstalled into NotRunning and dispatches StartDaemon" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let fake_dir = "/fake-x0xd-boot-chain"
+            let fake_bin_dir = "/fake-x0x-bin"
+            let fake_bin = "/fake-x0x-bin/x0x"
+            std.sys.Fs.make_dir_all(fake_dir)?
+            std.sys.Fs.make_dir_all(fake_bin_dir)?
+
+            let feed = std.sync.Channel.new<Reading>(64)
+            defer std.sync.Channel.release(move feed)
+            let boot_tx = std.sync.Channel.new<x0x_app_store.startup.BootstrapCmd>(8)
+            defer std.sync.Channel.release(move boot_tx)
+            let shared_ep = std.sync.Shared.new_mutex<SharedEndpointState>(SharedEndpointState {})
+            defer std.sync.Shared.release_mutex(move shared_ep)
+            let push_wake = std.sync.Shared.new_mutex<PushWakeState>(PushWakeState {})
+            defer std.sync.Shared.release_mutex(move push_wake)
+            let x0x_gen = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic(move x0x_gen)
+            let ant_gen = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic(move ant_gen)
+
+            let tracker = x0x_app_store.startup.StartupTracker { mode: .Normal }
+            let homes = x0x_base.places.Homes { home: "/fake-home-empty" }
+
+            scope {
+                let probe_t = fork {
+                    probe_watch(
+                        .Normal,
+                        fake_dir,
+                        fake_bin,
+                        "",
+                        std.os.target(),
+                        "/nonexistent-ant-test",
+                        [],
+                        feed,
+                        shared_ep,
+                        push_wake,
+                    )
+                }
+                let boot_t = fork {
+                    bootstrap_worker_with(
+                        .Normal,
+                        fake_dir,
+                        "",
+                        "",
+                        x0x_app_store.startup.StartupRecoveryOutcome {},
+                        std.os.target(),
+                        x0x_base.bootstrap.current_arch(),
+                        homes,
+                        "/nonexistent-ant-test",
+                        [],
+                        boot_tx,
+                        feed,
+                        shared_ep,
+                        push_wake,
+                        x0x_gen,
+                        ant_gen,
+                        .TestWriteBinary(fake_bin.clone()),
+                    )
+                }
+
+                // 1. Wait for initial NotInstalled status from probe_watch.
+                let initial_status: Option<x0x_base.daemon.DaemonStatus> = .None
+                let dl0 = std.sys.Clock.now() + 5_000_000_000u64
+                while std.sys.Clock.now() < dl0 && initial_status.is_none() {
+                    while feed.try_recv() is .Ok(r) {
+                        if r is .Status(st) {
+                            initial_status = .Some(move st)
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                assert initial_status is .Some(.NotInstalled(_))
+
+                // 2. Dispatch AutoInstallX0x via startup.on_daemon_status.
+                let cmd1: Option<x0x_app_store.startup.BootstrapCmd> = match initial_status {
+                    .Some(st) => x0x_app_store.startup.on_daemon_status(mut tracker, st)
+                    .None => .None
+                }
+                assert cmd1 == .Some(.AutoInstallX0x { gen: 1u64 })
+                store_gen(x0x_gen, tracker.x0x_gen)
+                assert boot_tx.try_send(.AutoInstallX0x { gen: 1u64 }).is_ok()
+
+                // 3. Process readings in FIFO order: X0xBoot(.Installed) arrives BEFORE the single
+                //    re-probe Status(.NotRunning), which dispatches StartDaemon!
+                let saw_boot_installed = false
+                let saw_start_cmd: Option<x0x_app_store.startup.BootstrapCmd> = .None
+                let extra_status_count: u64 = 0u64
+                let dl1 = std.sys.Clock.now() + 5_000_000_000u64
+                while std.sys.Clock.now() < dl1 && saw_start_cmd.is_none() {
+                    while feed.try_recv() is .Ok(r) {
+                        match move r {
+                            .X0xBoot { gen, state } => {
+                                assert x0x_app_store.startup.apply_x0x_boot_result(mut tracker, gen, state.clone())
+                                if state is .Installed(_) {
+                                    saw_boot_installed = true
+                                }
+                            }
+                            .Status(st) => {
+                                extra_status_count += 1u64
+                                assert st is .NotRunning(_)
+                                saw_start_cmd = x0x_app_store.startup.on_daemon_status(mut tracker, st)
+                            }
+                            _ => {}
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                assert saw_boot_installed
+                assert extra_status_count == 1u64
+                assert saw_start_cmd == .Some(.StartDaemon { gen: 2u64 })
+
+                // Confirm only ONE re-probe occurred (zero further probes while idle).
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(250))
+                let idle_statuses: u64 = 0u64
+                while feed.try_recv() is .Ok(r) {
+                    if r is .Status(_) { idle_statuses += 1u64 }
+                }
+                assert idle_statuses == 0u64
+
+                // 4. Sending StartDaemon that fails (no binary in homes/path_env) emits StartFailed
+                //    and bumps probe_gen once more.
+                let gen_before_fail = push_wake.with_mutex({ mut st => st.probe_gen })
+                store_gen(x0x_gen, tracker.x0x_gen)
+                assert boot_tx.try_send(.StartDaemon { gen: 2u64 }).is_ok()
+                let saw_start_failed = false
+                let saw_fail_reprobe = false
+                let dl2 = std.sys.Clock.now() + 5_000_000_000u64
+                while std.sys.Clock.now() < dl2 && (!saw_start_failed || !saw_fail_reprobe) {
+                    while feed.try_recv() is .Ok(r) {
+                        match move r {
+                            .X0xBoot { gen: 2u64, state: .StartFailed(_) } => { saw_start_failed = true }
+                            .Status(_) => { saw_fail_reprobe = true }
+                            _ => {}
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                assert saw_start_failed
+                assert saw_fail_reprobe
+                assert push_wake.with_mutex({ mut st => st.probe_gen == gen_before_fail + 1u64 })
+
+                std.tasks.Task.cancel(move probe_t)
+                std.tasks.Task.cancel(move boot_t)
+            }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "catalog_watch_with retries a failed scan with bounded failure-only backoff without any push event and stops once healthy" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: PUSH_TEST_TOKEN }
+
+            let srv_shared = std.sync.Shared.new_mutex<AppStoreFakeState>(AppStoreFakeState {
+                fail_stores_remaining: 2u64
+            })
+            defer std.sync.Shared.release_mutex(move srv_shared)
+            let srv_handle = std.sync.Shared.share(srv_shared)
+            defer std.sync.Shared.release_mutex(move srv_handle)
+
+            let feed = std.sync.Channel.new<Reading>(64)
+            defer std.sync.Channel.release(move feed)
+            let shared_ep = std.sync.Shared.new_mutex<SharedEndpointState>(SharedEndpointState {
+                endpoint: .Some(ep)
+                generation: 1u64
+            })
+            defer std.sync.Shared.release_mutex(move shared_ep)
+            let push_wake = std.sync.Shared.new_mutex<PushWakeState>(PushWakeState {})
+            defer std.sync.Shared.release_mutex(move push_wake)
+
+            let failed_scans: u64 = 0u64
+            let healthy_scans: u64 = 0u64
+
+            scope {
+                let srv = fork { serve_app_store_fake_x0xd(door_raw, srv_handle) }
+                let cat_t = fork {
+                    catalog_watch_with(
+                        .Normal,
+                        "macos-aarch64",
+                        CatalogRetryConfig { initial_ms: 50u64, max_ms: 200u64, max_attempts: 6u64, settle_ms: 10u64 },
+                        feed,
+                        shared_ep,
+                        push_wake,
+                    )
+                }
+
+                // Wait for 2 failed scans followed by automatic recovery with ZERO push events!
+                let dl = std.sys.Clock.now() + 5_000_000_000u64
+                while std.sys.Clock.now() < dl && healthy_scans == 0u64 {
+                    while feed.try_recv() is .Ok(r) {
+                        if r is .Catalog(c) {
+                            if c.trust_complete && !c.transient_error {
+                                healthy_scans += 1u64
+                            } else {
+                                failed_scans += 1u64
+                            }
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                assert failed_scans == 2u64
+                assert healthy_scans == 1u64
+
+                // Once healthy, idle 450 ms (> 2x max_ms backoff): ZERO additional HTTP requests!
+                let reqs_when_healthy = std.sync.Shared.with_mutex(srv_shared, { mut st => st.saw_requests.len() })
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(450))
+                let reqs_after_idle = std.sync.Shared.with_mutex(srv_shared, { mut st => st.saw_requests.len() })
+                assert reqs_after_idle == reqs_when_healthy
+
+                std.tasks.Task.cancel(move cat_t)
+                std.sync.Shared.with_mutex(srv_shared, { mut st => st.stop = true })
+                srv.join()
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "dm_poll_worker stays quiet when closed, opens /ws/direct on open, stays idle with zero requests, reacts to direct_message, direct.request, direct_send.*, and ignored+broadcast resync burst with production config, and closes cleanly" {
     provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -585,7 +1001,39 @@ test "dm_poll_worker stays quiet when closed, opens /ws/direct on open, stays id
                 assert dm_snaps == 3u64
                 assert last_held_count == 1u64
 
-                // 6. Close panel -> closes /ws/direct cleanly and issues ZERO further requests.
+                // 6. Push direct_send.delivered -> triggers refresh.
+                std.sync.Shared.with_mutex(srv_shared, { mut st =>
+                    st.outgoing_ws_direct.push(r#"{"type":"direct_send.delivered","data":{"logical_id":"lid-1"}}"#)
+                })
+                let dl_ds = std.sys.Clock.now() + 5_000_000_000u64
+                while std.sys.Clock.now() < dl_ds && dm_snaps < 4u64 {
+                    while feed.try_recv() is .Ok(r) {
+                        if r is .DmThread(_) {
+                            dm_snaps += 1u64
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                assert dm_snaps == 4u64
+
+                // 7. Push ignored-stream resync (group.join_request) immediately followed by
+                //    broadcast with PRODUCTION 2 s trailing-edge cooldown -> MUST refresh (never dropped!).
+                std.sync.Shared.with_mutex(srv_shared, { mut st =>
+                    st.outgoing_ws_direct.push(r#"{"type":"resync","stream":"group.join_request"}"#)
+                    st.outgoing_ws_direct.push(r#"{"type":"resync","stream":"broadcast"}"#)
+                })
+                let dl_resync = std.sys.Clock.now() + 6_000_000_000u64
+                while std.sys.Clock.now() < dl_resync && dm_snaps < 5u64 {
+                    while feed.try_recv() is .Ok(r) {
+                        if r is .DmThread(_) {
+                            dm_snaps += 1u64
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(20))
+                }
+                assert dm_snaps == 5u64
+
+                // 8. Close panel -> closes /ws/direct cleanly and issues ZERO further requests.
                 update_dm_poll_target(dm_poll, false, "", false)
                 let dl3 = std.sys.Clock.now() + 5_000_000_000u64
                 while std.sys.Clock.now() < dl3 {
@@ -609,8 +1057,68 @@ test "dm_poll_worker stays quiet when closed, opens /ws/direct on open, stays id
     }
 }
 
+@timeout(ms: 15000)
+test "dm_poll_worker emits one offline error snapshot per transition and per manual refresh bump when x0xd is down" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let feed = std.sync.Channel.new<Reading>(16)
+            defer std.sync.Channel.release(move feed)
+            let shared_ep = std.sync.Shared.new_mutex<SharedEndpointState>(SharedEndpointState {})
+            defer std.sync.Shared.release_mutex(move shared_ep)
+            let dm_poll = std.sync.Shared.new_mutex<DmPollTarget>(DmPollTarget {})
+            defer std.sync.Shared.release_mutex(move dm_poll)
+
+            let errors: Vec<str> = []
+
+            scope {
+                let dm_t = fork {
+                    dm_poll_worker(.Normal, feed, shared_ep, dm_poll)
+                }
+
+                // Open DM panel while endpoint is .None -> emits ONE offline error snapshot.
+                update_dm_poll_target(dm_poll, true, PUSH_TEST_PEER, true)
+                let dl0 = std.sys.Clock.now() + 3_000_000_000u64
+                while std.sys.Clock.now() < dl0 && errors.is_empty() {
+                    while feed.try_recv() is .Ok(r) {
+                        if r is .DmThread(snap) {
+                            errors.push(snap.error)
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                assert errors.len() == 1u64
+                assert errors[0].contains("not running")
+
+                // Idle 300 ms -> ZERO duplicate error snapshots.
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(300))
+                while feed.try_recv() is .Ok(r) {
+                    if r is .DmThread(snap) {
+                        errors.push(snap.error)
+                    }
+                }
+                assert errors.len() == 1u64
+
+                // Manual refresh click while still offline -> emits ONE fresh error snapshot.
+                bump_dm_poll_refresh(dm_poll)
+                let dl1 = std.sys.Clock.now() + 3_000_000_000u64
+                while std.sys.Clock.now() < dl1 && errors.len() < 2u64 {
+                    while feed.try_recv() is .Ok(r) {
+                        if r is .DmThread(snap) {
+                            errors.push(snap.error)
+                        }
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                assert errors.len() == 2u64
+
+                std.tasks.Task.cancel(move dm_t)
+            }
+        }
+    }
+}
+
 @timeout(ms: 30000)
-test "passive mode runs one probe + one catalog scan with zero /ws or /ws/direct connections" {
+test "passive mode runs one probe + one catalog scan strictly limited to /health, /agent, and catalog reads (zero /ws)" {
     provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -693,11 +1201,65 @@ test "passive mode runs one probe + one catalog scan with zero /ws or /ws/direct
                 st.ws_events_opened == 0u64 && st.ws_direct_opened == 0u64
             })
             let saw = std.sync.Shared.with_mutex(srv_shared, { mut st => std.mem.take(mut st.saw_requests) })
+            let saw_health = false
+            let saw_stores = false
             for r in saw {
-                assert !r.contains("/ws")
-                assert !r.contains("/history")
-                assert !r.contains("/direct")
+                if r == "GET /health NOAUTH" {
+                    saw_health = true
+                } else if r == "GET /stores AUTH" {
+                    saw_stores = true
+                } else {
+                    assert r == "GET /agent AUTH" || r == "GET /contacts AUTH" || r == "GET /identity/revocations AUTH"
+                }
             }
+            assert saw_health
+            assert saw_stores
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "passive catalog_watch still scans when probe_done and endpoint are published together" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: PUSH_TEST_TOKEN }
+
+            let srv_shared = std.sync.Shared.new_mutex<AppStoreFakeState>(AppStoreFakeState {})
+            defer std.sync.Shared.release_mutex(move srv_shared)
+            let srv_handle = std.sync.Shared.share(srv_shared)
+            defer std.sync.Shared.release_mutex(move srv_handle)
+
+            let feed = std.sync.Channel.new<Reading>(8)
+            defer std.sync.Channel.release(move feed)
+            let shared_ep = std.sync.Shared.new_mutex<SharedEndpointState>(SharedEndpointState {
+                endpoint: .Some(ep)
+                generation: 1u64
+            })
+            defer std.sync.Shared.release_mutex(move shared_ep)
+            let push_wake = std.sync.Shared.new_mutex<PushWakeState>(PushWakeState {
+                probe_done: true
+            })
+            defer std.sync.Shared.release_mutex(move push_wake)
+
+            scope {
+                let srv = fork { serve_app_store_fake_x0xd(door_raw, srv_handle) }
+                let cat_t = fork { catalog_watch(.PassivePicture, "macos-aarch64", feed, shared_ep, push_wake) }
+                cat_t.join()
+                std.sync.Shared.with_mutex(srv_shared, { mut st => st.stop = true })
+                srv.join()
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+            let got_cat: u64 = 0u64
+            while feed.try_recv() is .Ok(r) {
+                if r is .Catalog(_) { got_cat += 1u64 }
+            }
+            assert got_cat == 1u64
         }
     }
 }
