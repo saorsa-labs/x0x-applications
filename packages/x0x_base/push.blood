@@ -1,0 +1,553 @@
+/// Pure-Blood push/subscribe WebSocket helper for local `x0xd` event streams (`/ws` and `/ws/direct`).
+///
+/// Enforces all local-daemon security invariants:
+/// - Loopback `127.0.0.1` only.
+/// - Always probes unauthenticated `GET /health` via `x0x_base.daemon.health` before sending the
+///   bearer token on the WebSocket upgrade request.
+/// - Sends `Authorization: Bearer <token>` in upgrade headers only (never in the URL, never `Origin`).
+/// - Pure Blood (`http.WsClient` + `http.Socket`), 100% FFI-free.
+namespace x0x_base.push
+
+/// Which `x0xd` WebSocket endpoint to subscribe to.
+@derive(Eq, Show)
+pub enum StreamKind {
+    /// `GET /ws` — general event stream (forwarded broadcasts, `resync`, `system.*`, `kv:*`, `group.*`, `grant.*`, etc.).
+    Events
+    /// `GET /ws/direct` — general events plus `direct_message` frames.
+    Direct
+    /// Custom `/ws*` path (e.g. `/ws/direct?backfill=20`). Must start with `/ws` and contain no whitespace/control bytes.
+    Path(str)
+}
+
+@derive(Eq, Show)
+pub struct Trouble {
+    pub why: str
+}
+
+@derive(Eq, Show)
+pub enum Recv {
+    Text(str)
+    Binary(Vec<u8>)
+    /// Socket closed with status code (`1006` when closed abnormally or without a status code).
+    Closed(u16)
+    /// No frame arrived before the deadline.
+    Nothing
+}
+
+/// Parsed envelope of an `x0xd` WebSocket JSON frame.
+@derive(Eq, Show)
+pub struct EventFrame {
+    /// Top-level JSON `"type"` string, or `""` when missing/malformed.
+    pub event_type: str
+    /// Top-level JSON `"stream"` string when `event_type == "resync"`, or `""` otherwise.
+    pub stream: str
+    /// Raw JSON frame text for callers needing payload fields (`data`, `sender`, `registers`, etc.).
+    pub raw: str
+}
+
+@derive(std.Json)
+priv struct RawEnvelope {
+    r#type: Option<str> = .None
+    stream: Option<str> = .None
+}
+
+/// Why `run_loop` invoked the caller's resync callback.
+@derive(Eq, Show)
+pub enum ResyncReason {
+    /// Immediately after the WebSocket opened (initial connect or reconnect).
+    Connected
+    /// The daemon sent a `{"type":"resync","stream":...}` frame (rate-limited by `resync_cooldown_ns`).
+    ResyncFrame(str)
+    /// The caller's `on_event` callback returned `.Resync` for this `event_type`.
+    EventTriggered(str)
+    /// The caller's `on_idle` callback returned `.ResyncNow` (e.g. local UI action wake).
+    Requested
+}
+
+/// Caller directive returned from `on_event`.
+@derive(Copy, Eq, Show)
+pub enum LoopAction {
+    /// Keep reading frames from the open socket.
+    Continue
+    /// Perform one resync read immediately.
+    Resync
+    /// Close the socket and reconnect immediately without backoff.
+    Reconnect
+    /// Close the socket and exit `run_loop`.
+    Stop
+}
+
+/// Caller directive returned from `on_idle` during bounded read slices (must perform ZERO `x0xd` I/O).
+@derive(Copy, Eq, Show)
+pub enum IdleAction {
+    /// Keep waiting for frames.
+    Continue
+    /// Trigger one resync read on the currently open socket.
+    ResyncNow
+    /// Close the current socket (if any) and reconnect immediately without backoff.
+    ReconnectNow
+    /// Exit `run_loop` cleanly.
+    Stop
+}
+
+/// Exponential reconnect backoff schedule (`500ms -> 1s -> 2s -> 4s -> 5s` cap by default).
+/// Resets only after a healthy session (`initial_resync_ok && duration >= healthy_reset_ns`).
+@derive(Eq, Show)
+pub struct Backoff {
+    pub initial_ms: u64 = 500u64
+    pub max_ms: u64 = 5_000u64
+    pub healthy_reset_ns: u64 = 10_000_000_000u64
+    pub attempt: u64 = 0u64
+}
+
+/// Configuration for `run_loop`.
+@derive(Eq, Show)
+pub struct LoopConfig {
+    pub stream: StreamKind = .Events
+    /// Bounded wait per socket read slice so task cancellation and local wake flags stay responsive.
+    pub read_slice_ms: u64 = 250u64
+    /// Minimum spacing between resync reads triggered by daemon `"resync"` frames (default 2 s).
+    pub resync_cooldown_ns: u64 = 2_000_000_000u64
+    /// Reconnect backoff schedule.
+    pub backoff: Backoff = Backoff {}
+}
+
+/// An open loopback WebSocket connection to `x0xd`.
+pub struct WsSocket {
+    priv sock: http.Socket
+    priv ws: http.WsClient
+    priv came: Vec<http.WsEvent>
+    priv code: u16
+    priv broken: Option<u64>
+}
+
+const HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000u64
+const FLUSH_TIMEOUT_NS: u64 = 5_000_000_000u64
+const CLOSE_TIMEOUT_NS: u64 = 200_000_000u64
+const MAX_WS_FRAME_BYTES: u64 = 4_194_304u64
+const MAX_BACKOFF_SHIFT: u64 = 10u64
+
+/// Validates and resolves a `StreamKind` into a safe `/ws*` request target.
+pub fn stream_path(kind: StreamKind) -> str fails { Trouble } {
+    let raw = match kind {
+        .Events => "/ws"
+        .Direct => "/ws/direct"
+        .Path(p) => p.clone()
+    }
+    if !(raw == "/ws" || raw.starts_with("/ws/") || raw.starts_with("/ws?")) {
+        fail Trouble { why: "WebSocket path must target /ws or /ws/direct" }
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b <= 0x20u8 || b >= 0x7Fu8 {
+            fail Trouble { why: "WebSocket path contains invalid characters" }
+        }
+    }
+    raw
+}
+
+/// Parses an `x0xd` WebSocket text frame to extract `"type"` and (for `"resync"`) `"stream"`.
+pub fn parse_frame(raw: str) -> EventFrame {
+    let env = std.json.decode<RawEnvelope>(raw) ?? return EventFrame {
+        event_type: ""
+        stream: ""
+        raw: raw.clone()
+    }
+    let et = env.r#type ?? ""
+    let stream = if et == "resync" { env.stream ?? "" } else { "" }
+    EventFrame { event_type: et, stream, raw: raw.clone() }
+}
+
+pub fn EventFrame.is_resync(f: EventFrame) -> bool { f.event_type == "resync" }
+pub fn EventFrame.is_connected(f: EventFrame) -> bool { f.event_type == "connected" }
+pub fn EventFrame.is_pong(f: EventFrame) -> bool { f.event_type == "pong" }
+
+/// Returns true iff `event_type` matches any pattern in `patterns`.
+/// A pattern ending with `.` or `:` is treated as a prefix match (e.g. `"group."`, `"file:"`, `"kv:"`);
+/// any other pattern is matched by exact equality.
+pub fn matches_any(event_type: str, patterns: [str]) -> bool {
+    if event_type.is_empty() { return false }
+    for p in patterns {
+        if p.is_empty() { continue }
+        let last = p.byte(p.len() - 1)
+        if last == '.' || last == ':' {
+            if event_type.starts_with(p) { return true }
+        } else if event_type == p {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes the current reconnect delay in milliseconds without mutating `b`.
+pub fn Backoff.delay_ms(b: Backoff) -> u64 {
+    let base = if b.initial_ms == 0u64 { 500u64 } else { b.initial_ms }
+    let cap = if b.max_ms < base { base } else { b.max_ms }
+    let shift = std.num.min(b.attempt, MAX_BACKOFF_SHIFT)
+    let delay = base
+    let i: u64 = 0u64
+    while i < shift {
+        if delay >= cap { return cap }
+        delay = if delay > cap / 2u64 { cap } else { delay * 2u64 }
+        i += 1u64
+    }
+    std.num.min(delay, cap)
+}
+
+/// Returns the current backoff delay in milliseconds and advances `attempt` (capped).
+pub fn Backoff.on_failure(mut b: Backoff) -> u64 {
+    let d = b.delay_ms()
+    if b.attempt < MAX_BACKOFF_SHIFT {
+        b.attempt += 1u64
+    }
+    d
+}
+
+/// Updates backoff when a connected session ends. Resets `attempt` to 0 only when the initial
+/// resync succeeded and the connection stayed up at least `healthy_reset_ns`.
+pub fn Backoff.on_session_end(mut b: Backoff, connected_at_ns: u64, now_ns: u64, initial_resync_ok: bool) {
+    if initial_resync_ok && now_ns >= connected_at_ns && (now_ns - connected_at_ns) >= b.healthy_reset_ns {
+        b.attempt = 0u64
+    } else if b.attempt < MAX_BACKOFF_SHIFT {
+        b.attempt += 1u64
+    }
+}
+
+pub fn Backoff.reset(mut b: Backoff) {
+    b.attempt = 0u64
+}
+
+/// Sleeps `ms` milliseconds, returning `true` if cancelled and `false` if the sleep completed.
+pub fn sleep_cancelable_ms(ms: u64) -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.millis(ms.to_i64()))?
+        false
+    } catch {
+        std.tasks.Cancelled {} => true
+    }
+}
+
+/// Sleeps up to `total_ms` in `slice_ms` increments, returning `true` if cancelled, or `false`
+/// early as soon as `should_wake()` returns `true` (or once `total_ms` elapses).
+pub fn sleep_interruptible_ms(total_ms: u64, slice_ms: u64, should_wake: () -> bool) -> bool needs { std.tasks.Tasks } {
+    let step_cap = if slice_ms == 0u64 { 100u64 } else { slice_ms }
+    let slept: u64 = 0u64
+    while slept < total_ms {
+        if std.tasks.scope_cancelled() { return true }
+        if should_wake() { return false }
+        let step = std.num.min(step_cap, total_ms - slept)
+        if sleep_cancelable_ms(step) { return true }
+        slept += step
+    }
+    std.tasks.scope_cancelled()
+}
+
+/// Connects to `GET /ws` on a verified local `x0xd` endpoint.
+pub fn connect_events(e: x0x_base.daemon.Endpoint) -> WsSocket needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    connect(e, .Events)?
+}
+
+/// Connects to `GET /ws/direct` on a verified local `x0xd` endpoint.
+pub fn connect_direct(e: x0x_base.daemon.Endpoint) -> WsSocket needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    connect(e, .Direct)?
+}
+
+/// Opens a loopback WebSocket connection to `x0xd` after verifying unauthenticated `GET /health`.
+pub fn connect(e: x0x_base.daemon.Endpoint, kind: StreamKind) -> WsSocket needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let path = stream_path(kind)?
+    if !x0x_base.daemon.is_loopback_base(e.base) {
+        fail Trouble { why: "refusing non-loopback x0xd WebSocket base URL" }
+    }
+    if !x0x_base.daemon.is_valid_token(e.token) {
+        fail Trouble { why: "the api-token file is malformed" }
+    }
+    // Verify unauthenticated GET /health first so a stale api.port never receives the bearer token.
+    try { let _ = x0x_base.daemon.health(e.clone())? } catch {
+        x0x_base.daemon.Trouble { why } => fail Trouble { why }
+    }
+    let host = e.base.replace("http://", "")
+    let addr = std.sys.SocketAddr.parse(host) ?? fail Trouble { why: "invalid loopback x0xd socket address" }
+    let until = std.sys.Clock.now() + HANDSHAKE_TIMEOUT_NS
+    let nonce: [u8; 16] = [0u8; 16]
+    let random = std.sys.Random.bytes(16) ?? fail Trouble { why: "failed to generate WebSocket handshake nonce" }
+    for i in 0..16 { nonce[i] = random[i] }
+    let ws = try {
+        http.WsClient.connect(
+            host,
+            path,
+            nonce,
+            [("Authorization", "Bearer ${e.token}")],
+            .None,
+            http.WsClientConfig { max_frame_bytes: MAX_WS_FRAME_BYTES },
+        )?
+    } catch {
+        _ => fail Trouble { why: "failed to build x0xd WebSocket handshake" }
+    }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    } catch {
+        _ => fail Trouble { why: "failed to connect to x0xd WebSocket listener" }
+    }
+    let sock = try { http.Socket.from_fd(move fd)? } catch {
+        _ => fail Trouble { why: "failed to wrap x0xd WebSocket descriptor" }
+    }
+    let conn = WsSocket { sock: move sock, ws: move ws, came: [], code: 0u16, broken: .None }
+    let err = complete_handshake(mut conn, until)
+    if err is .Some(why) {
+        conn.abandon()
+        fail Trouble { why }
+    }
+    conn
+}
+
+priv fn complete_handshake(mut s: WsSocket, until: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !flush(mut s, until) {
+        return .Some("timed out sending x0xd WebSocket upgrade request")
+    }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let before = buf.len()
+        let n = try { s.sock.read(mut buf, 65_536, until)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .Some("timed out waiting for x0xd WebSocket upgrade")
+            _ => return .Some("failed reading x0xd WebSocket upgrade response")
+        }
+        if n == 0 {
+            return .Some("x0xd closed connection during WebSocket upgrade")
+        }
+        match try s.ws.receive(buf.view_of()[before..], mut s.came) {
+            .Ok(_) => {
+                if s.ws.phase() is .Handshaking { continue }
+                return .None
+            }
+            .Err(.BadUpgrade { status, .. }) => return .Some("x0xd rejected WebSocket upgrade with HTTP $status")
+            .Err(_) => return .Some("invalid x0xd WebSocket upgrade response")
+        }
+    }
+}
+
+/// Receives the next frame before `until_ns` (monotonic `std.sys.Clock.now()`), or `.Nothing` on timeout.
+/// Automatically encodes and flushes Pong/Close control replies.
+pub fn WsSocket.next(mut s: WsSocket, until_ns: u64) -> Recv needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    loop {
+        while s.came.try_remove(0) is .Some(ev) {
+            match move ev {
+                .Message(.Text(t)) => return .Text(t)
+                .Message(.Binary(b)) => return .Binary(b)
+                .Closed(.Clean(.Status { code, .. })) if s.code == 0u16 => s.code = code
+                .Closed(_) if s.code == 0u16 => s.code = 1006u16
+                _ => {}
+            }
+        }
+        if s.code != 0u16 { return .Closed(s.code) }
+        if s.broken is .Some(end) && std.sys.Clock.now() >= end {
+            s.came.push(.Closed(.Abnormal))
+            continue
+        }
+        let raw = std.bytes.Bytes.new()
+        let n = try { s.sock.read(mut raw, 65_536, s.broken ?? until_ns)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } if s.broken.is_none() => return .Nothing
+            _ => {
+                s.came.push(.Closed(.Abnormal))
+                continue
+            }
+        }
+        if n == 0 {
+            s.ws.on_eof(mut s.came)
+            continue
+        }
+        let bad = (try s.ws.receive(raw.view_of(), mut s.came)).is_err()
+        while s.ws.has_pending_reply() {
+            let _ = s.ws.encode_next_reply(mask() ?? [0u8; 4])
+        }
+        if bad { s.came.push(.Closed(.Abnormal)) }
+        let _ = flush(mut s, std.sys.Clock.now() + FLUSH_TIMEOUT_NS)
+    }
+}
+
+/// Convenience wrapper around `WsSocket.next` waiting at most `wait_ms` milliseconds.
+pub fn WsSocket.next_ms(mut s: WsSocket, wait_ms: u64) -> Recv needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    s.next(std.sys.Clock.now() + wait_ms * 1_000_000u64)
+}
+
+/// Sends one UTF-8 text frame (e.g. `{"type":"subscribe","topics":[...]}` or `{"type":"ping"}`).
+pub fn WsSocket.send_text(mut s: WsSocket, text: str, until_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if s.broken.is_some() { return false }
+    let m = mask() ?? return false
+    (try s.ws.send_text(text, m)).is_ok() && flush(mut s, until_ns)
+}
+
+/// Sends a graceful Close frame and closes the underlying socket.
+pub fn WsSocket.close(move s: WsSocket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let until = std.sys.Clock.now() + CLOSE_TIMEOUT_NS
+    if (try s.ws.close(.normal(), mask() ?? [0u8; 4])).is_ok() {
+        let _ = flush(mut s, until)
+    }
+    s.abandon()
+}
+
+priv fn WsSocket.abandon(move s: WsSocket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let WsSocket { sock, .. } = move s
+    sock.close_before(0)
+}
+
+priv fn flush(mut s: WsSocket, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let n = s.ws.tx_view().len()
+    if n == 0 { return true }
+    let ok = try { s.sock.write_all(s.ws.tx_view(), until)?; true } catch { _ => false }
+    s.ws.consume_tx(n)
+    if !ok && s.broken.is_none() {
+        s.broken = .Some(std.sys.Clock.now() + 100_000_000u64)
+    }
+    ok
+}
+
+priv fn mask() -> Option<[u8; 4]> needs { std.sys.Random } {
+    let r = std.sys.Random.bytes(4) ?? return .None
+    .Some([r[0], r[1], r[2], r[3]])
+}
+
+priv fn wait_backoff_ms(total_ms: u64, slice_ms: u64, on_idle: () -> IdleAction) -> bool needs { std.tasks.Tasks } {
+    let step_cap = if slice_ms == 0u64 { 100u64 } else { slice_ms }
+    let slept: u64 = 0u64
+    while slept < total_ms {
+        if std.tasks.scope_cancelled() { return true }
+        match on_idle() {
+            .Stop => return true
+            .ReconnectNow => return false
+            _ => {}
+        }
+        let step = std.num.min(step_cap, total_ms - slept)
+        if sleep_cancelable_ms(step) { return true }
+        slept += step
+    }
+    if std.tasks.scope_cancelled() { return true }
+    on_idle() is .Stop
+}
+
+/// Reference push-only loop skeleton:
+/// 1. Locates the daemon endpoint via `locate_ep()`.
+/// 2. Opens the WebSocket FIRST (`cfg.stream`) before performing any HTTP resync read.
+/// 3. Runs `on_resync(ep, .Connected)` ONCE immediately after connect.
+/// 4. Waits for pushed frames in bounded `cfg.read_slice_ms` slices (zero timer reads of `x0xd`):
+///    - Ignores `"connected"` and `"pong"`.
+///    - On `"resync"`, calls `on_resync(ep, .ResyncFrame(stream))` (respecting `cfg.resync_cooldown_ns`).
+///    - On any other frame, calls `on_event(ep, frame)` and honors `.Continue` / `.Resync` / `.Reconnect` / `.Stop`.
+///    - On `.Nothing`, yields for cancellation and checks `on_idle()` for local in-memory wake/stop flags.
+/// 5. On disconnect or dial failure, notifies `on_offline(why)` and reconnects with exponential backoff.
+pub fn run_loop(
+    cfg: LoopConfig,
+    locate_ep: () -> Option<x0x_base.daemon.Endpoint>,
+    on_resync: (x0x_base.daemon.Endpoint, ResyncReason) -> bool,
+    on_event: (x0x_base.daemon.Endpoint, EventFrame) -> LoopAction,
+    on_offline: (str) -> bool,
+    on_idle: () -> IdleAction,
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let backoff = cfg.backoff.clone()
+    let slice_ms = if cfg.read_slice_ms == 0u64 { 250u64 } else { cfg.read_slice_ms }
+
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        if on_idle() is .Stop { return }
+
+        let ep = match locate_ep() {
+            .Some(e) => move e
+            .None => {
+                if !on_offline("No local x0xd api-token found") { return }
+                let wait_ms = backoff.on_failure()
+                if wait_backoff_ms(wait_ms, slice_ms, on_idle) { return }
+                continue
+            }
+        }
+
+        let sock = match try connect(ep.clone(), cfg.stream.clone()) {
+            .Ok(s) => move s
+            .Err(Trouble { why }) => {
+                if !on_offline(why) { return }
+                let wait_ms = backoff.on_failure()
+                if wait_backoff_ms(wait_ms, slice_ms, on_idle) { return }
+                continue
+            }
+        }
+
+        let connected_at_ns = std.sys.Clock.now()
+        let last_resync_ns = connected_at_ns
+        let initial_resync_ok = on_resync(ep.clone(), .Connected)
+        let immediate_reconnect = false
+        let stop_loop = false
+
+        loop {
+            if std.tasks.scope_cancelled() {
+                stop_loop = true
+                break
+            }
+            match sock.next_ms(slice_ms) {
+                .Text(raw) => {
+                    let frame = parse_frame(raw)
+                    if frame.is_connected() || frame.is_pong() {
+                        continue
+                    }
+                    if frame.is_resync() {
+                        let now = std.sys.Clock.now()
+                        let cooled = cfg.resync_cooldown_ns == 0u64
+                            || now < last_resync_ns
+                            || (now - last_resync_ns) >= cfg.resync_cooldown_ns
+                        if cooled {
+                            last_resync_ns = now
+                            let _ = on_resync(ep.clone(), .ResyncFrame(frame.stream.clone()))
+                        }
+                        continue
+                    }
+                    let et = frame.event_type.clone()
+                    match on_event(ep.clone(), frame) {
+                        .Continue => {}
+                        .Resync => {
+                            let _ = on_resync(ep.clone(), .EventTriggered(et))
+                        }
+                        .Reconnect => {
+                            immediate_reconnect = true
+                            break
+                        }
+                        .Stop => {
+                            stop_loop = true
+                            break
+                        }
+                    }
+                }
+                .Binary(_) => {}
+                .Nothing => {
+                    if sleep_cancelable_ms(0u64) {
+                        stop_loop = true
+                        break
+                    }
+                    match on_idle() {
+                        .Continue => {}
+                        .ResyncNow => {
+                            let _ = on_resync(ep.clone(), .Requested)
+                        }
+                        .ReconnectNow => {
+                            immediate_reconnect = true
+                            break
+                        }
+                        .Stop => {
+                            stop_loop = true
+                            break
+                        }
+                    }
+                }
+                .Closed(_) => break
+            }
+        }
+
+        sock.close()
+        if stop_loop || std.tasks.scope_cancelled() { return }
+        if immediate_reconnect {
+            backoff.reset()
+            continue
+        }
+
+        backoff.on_session_end(connected_at_ns, std.sys.Clock.now(), initial_resync_ok)
+        if !on_offline("x0xd event stream disconnected; reconnecting") { return }
+        let wait_ms = backoff.delay_ms()
+        if wait_backoff_ms(wait_ms, slice_ms, on_idle) { return }
+    }
+}

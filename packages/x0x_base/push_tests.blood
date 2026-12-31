@@ -1,0 +1,432 @@
+namespace x0x_base.push
+
+// ── Pure unit tests ──────────────────────────────────────────────────────────
+
+test "parse_frame extracts type and resync stream cleanly" {
+    let f1 = parse_frame(r#"{"type":"connected","session_id":"s1","agent_id":"a1"}"#)
+    assert f1.event_type == "connected"
+    assert f1.is_connected()
+    assert !f1.is_resync()
+    assert f1.stream == ""
+
+    let f2 = parse_frame(r#"{"type":"resync","stream":"broadcast"}"#)
+    assert f2.is_resync()
+    assert f2.stream == "broadcast"
+
+    let f3 = parse_frame(r#"{"type":"kv:changed","data":{"store_id":"x0x/app-store/main","origins":["remote"]}}"#)
+    assert f3.event_type == "kv:changed"
+    assert f3.stream == ""
+    assert f3.raw.contains("x0x/app-store/main")
+
+    let f4 = parse_frame(r#"{"type":"pong"}"#)
+    assert f4.is_pong()
+
+    let bad = parse_frame("not-json")
+    assert bad.event_type == ""
+    assert bad.stream == ""
+}
+
+test "matches_any distinguishes prefix patterns from exact event types" {
+    let pats = ["group.", "file:", "kv:", "owner.synced", "status"]
+    assert matches_any("group.updated", pats)
+    assert matches_any("group.discovered", pats)
+    assert matches_any("file:complete", pats)
+    assert matches_any("kv:changed", pats)
+    assert matches_any("owner.synced", pats)
+    assert matches_any("status", pats)
+
+    assert !matches_any("group", pats)
+    assert !matches_any("status.extra", pats)
+    assert !matches_any("direct_message", pats)
+    assert !matches_any("", pats)
+}
+
+test "Backoff doubles up to cap and only resets after healthy session" {
+    let b = Backoff { initial_ms: 500u64, max_ms: 5_000u64, healthy_reset_ns: 10_000_000_000u64, attempt: 0u64 }
+    assert b.on_failure() == 500u64
+    assert b.on_failure() == 1_000u64
+    assert b.on_failure() == 2_000u64
+    assert b.on_failure() == 4_000u64
+    assert b.on_failure() == 5_000u64
+    assert b.on_failure() == 5_000u64
+
+    // Short session does NOT reset attempt.
+    b.on_session_end(1_000_000_000u64, 5_000_000_000u64, true)
+    assert b.delay_ms() == 5_000u64
+
+    // Long session WITHOUT successful initial resync does NOT reset attempt.
+    b.on_session_end(1_000_000_000u64, 25_000_000_000u64, false)
+    assert b.delay_ms() == 5_000u64
+
+    // Long session WITH successful initial resync resets attempt to 0.
+    b.on_session_end(1_000_000_000u64, 11_000_000_000u64, true)
+    assert b.attempt == 0u64
+    assert b.delay_ms() == 500u64
+}
+
+test "stream_path validates /ws and /ws/direct and rejects unsafe targets" {
+    assert stream_path(.Events)? == "/ws"
+    assert stream_path(.Direct)? == "/ws/direct"
+    assert stream_path(.Path("/ws/direct?backfill=20"))? == "/ws/direct?backfill=20"
+    assert stream_path(.Path("/ws?backfill=10"))? == "/ws?backfill=10"
+
+    for bad in ["", "/", "/events", "/ws-evil", "/ws\r\nHost: evil", "/ws direct"] {
+        assert (try stream_path(.Path(bad.clone()))).is_err()
+    }
+}
+
+test "connect refuses non-loopback endpoint, malformed token, and non-x0xd health" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        let non_loopback = x0x_base.daemon.Endpoint { base: "http://10.0.0.1:12700", token: "tok" }
+        match try connect_events(non_loopback) { .Ok(s) => { s.close(); assert false }, .Err(_) => {} }
+
+        let bad_tok = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: "bad token" }
+        match try connect_events(bad_tok) { .Ok(s) => { s.close(); assert false }, .Err(_) => {} }
+
+        // Impostor /health fails before any WS connection or bearer token is sent.
+        http.ClientStubCtrl.on_get("/health", 200, r#"{"ok":true,"status":"starting","version":""}"#)
+        let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:12700", token: "secret-tok" }
+        match try connect_events(ep) { .Ok(s) => { s.close(); assert false }, .Err(_) => {} }
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert !reqs[0].headers.contains("Authorization")
+    }
+}
+
+// ── Local loopback fake x0xd WebSocket + HTTP server tests ───────────────────
+
+const FAKE_TOKEN: str = "push-test-secret-token"
+
+struct FakeConn {
+    fd: i32
+    is_ws: bool = false
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    done: bool = false
+}
+
+struct FakeState {
+    stop: bool = false
+    saw_requests: Vec<str> = []
+    ws_opened: u64 = 0u64
+    client_texts: Vec<str> = []
+    outgoing_ws: Vec<str> = []
+    close_ws_once: bool = false
+}
+
+priv fn http_json(status: u16, body: str) -> str {
+    "HTTP/1.1 $status OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn serve_fake_x0xd(door_raw: i32, shared: std.sync.Shared<std.sync.Mutex<FakeState>>) needs { std.sys.Net, std.tasks.Tasks } {
+    let conns: Vec<FakeConn> = []
+    let t = http.SocketTransport { listener: 0 }
+    while !std.sync.Shared.with_mutex(shared, { mut st => st.stop }) {
+        let door: std.os.Fd = std.os.from_raw(door_raw)
+        if (try std.sys.Net.accept_nonblocking(door)) is .Ok(fd) {
+            conns.push(FakeConn { fd: std.os.into_raw(move fd) })
+        }
+        let _ = std.os.into_raw(move door)
+
+        let to_push: Vec<str> = []
+        let do_close = false
+        std.sync.Shared.with_mutex(shared, { mut st =>
+            to_push = std.mem.take(mut st.outgoing_ws)
+            if st.close_ws_once {
+                do_close = true
+                st.close_ws_once = false
+            }
+        })
+
+        for i in 0..conns.len() {
+            if conns[i].is_ws && !conns[i].done {
+                for msg in to_push {
+                    http.ws_encode_frame_into(mut conns[i].tx, true, http.WS_OPCODE_TEXT, std.bytes.of_str(msg), .None)
+                }
+                if do_close {
+                    http.ws_encode_frame_into(mut conns[i].tx, true, http.WS_OPCODE_CLOSE, [0x03u8, 0xe8u8], .None)
+                    conns[i].done = true
+                }
+            }
+
+            if !conns[i].done {
+                if t.read(conns[i].fd, mut conns[i].rx) is .Ended | .Failed {
+                    conns[i].done = true
+                }
+            }
+
+            while !conns[i].done && !conns[i].rx.is_empty() {
+                if !conns[i].is_ws {
+                    let text = conns[i].rx.to_str() ?? break
+                    let at = text.find("\r\n\r\n") ?? break
+                    let head = text[..at].clone()
+                    let lines = head.split("\r\n")
+                    let first = lines[0].split(" ")
+                    let method = first[0].clone()
+                    let target = first[1].clone()
+                    let auth_tok = ""
+                    let ws_key = ""
+                    let has_origin = false
+                    for l in lines {
+                        let low = l.lower()
+                        if low.starts_with("authorization: bearer ") { auth_tok = l[22..].clone() }
+                        if low.starts_with("sec-websocket-key: ") { ws_key = l[19..].clone() }
+                        if low.starts_with("origin:") { has_origin = true }
+                    }
+                    let authed = auth_tok == FAKE_TOKEN
+                    let mark = "$method $target${if authed { " AUTH" } else { " NOAUTH" }}${if has_origin { " ORIGIN" } else { "" }}"
+                    std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.push(mark) })
+                    conns[i].rx.clear()
+
+                    if target == "/health" {
+                        conns[i].tx.push_str(http_json(200u16, r#"{"ok":true,"status":"healthy","version":"0.73.0"}"#))
+                        conns[i].done = true
+                    } else if !authed {
+                        conns[i].tx.push_str(http_json(401u16, r#"{"ok":false,"error":"unauthorized"}"#))
+                        conns[i].done = true
+                    } else if target == "/ws" || target == "/ws/direct" {
+                        let _ = http.write_websocket_upgrade(mut conns[i].tx, ws_key, "", std.bytes.of_str("Thu, 31 Dec 2026 00:00:00 GMT"))
+                        conns[i].is_ws = true
+                        std.sync.Shared.with_mutex(shared, { mut st => st.ws_opened += 1u64 })
+                        http.ws_encode_frame_into(
+                            mut conns[i].tx,
+                            true,
+                            http.WS_OPCODE_TEXT,
+                            b"{\"type\":\"connected\",\"session_id\":\"s-test\",\"agent_id\":\"a1\"}",
+                            .None,
+                        )
+                    } else if target == "/agent" {
+                        conns[i].tx.push_str(http_json(200u16, r#"{"agent_id":"a1","machine_id":"m1","display_name":"Fake"}"#))
+                        conns[i].done = true
+                    } else {
+                        conns[i].tx.push_str(http_json(404u16, r#"{"ok":false,"error":"not found"}"#))
+                        conns[i].done = true
+                    }
+                    break
+                }
+
+                match http.ws_decode_frame(conns[i].rx, 1_048_576) {
+                    .Frame { frame, consumed } => {
+                        conns[i].rx.consume(consumed)
+                        if frame.opcode == http.WS_OPCODE_CLOSE {
+                            http.ws_encode_frame_into(mut conns[i].tx, true, http.WS_OPCODE_CLOSE, [0x03u8, 0xe8u8], .None)
+                            conns[i].done = true
+                        } else if frame.opcode == http.WS_OPCODE_TEXT {
+                            let s = try { std.text.from_utf8_slice(frame.payload)? } catch { _ => "" }
+                            std.sync.Shared.with_mutex(shared, { mut st => st.client_texts.push(s) })
+                        }
+                    }
+                    .Incomplete => break
+                    _ => {
+                        conns[i].done = true
+                    }
+                }
+            }
+        }
+
+        for i in 0..conns.len() {
+            if conns[i].fd < 0 { continue }
+            if !conns[i].tx.is_empty() {
+                if t.write(conns[i].fd, conns[i].tx, 0) is .Moved { n } {
+                    conns[i].tx.consume(n)
+                }
+            }
+            if conns[i].done && conns[i].tx.is_empty() {
+                t.close(conns[i].fd)
+                conns[i].fd = -1
+            }
+        }
+        conns.retain({ c => c.fd >= 0 })
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(2))
+    }
+    for c in conns { t.close(c.fd) }
+}
+
+@timeout(ms: 30000)
+test "run_loop opens /ws first, resyncs once, stays idle with zero requests, reacts to events/resync, and reconnects" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: FAKE_TOKEN }
+
+            let shared = std.sync.Shared.new_mutex<FakeState>(FakeState {})
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let resync_reasons = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer std.sync.Shared.release_mutex(move resync_reasons)
+            let loop_reasons = std.sync.Shared.share(resync_reasons)
+            defer std.sync.Shared.release_mutex(move loop_reasons)
+
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let loop_stop = std.sync.Shared.share(stop_flag)
+            defer std.sync.Shared.release_mutex(move loop_stop)
+
+            scope {
+                let srv = fork { serve_fake_x0xd(door_raw, srv_state) }
+                let worker = fork {
+                    run_loop(
+                        LoopConfig {
+                            stream: .Events
+                            read_slice_ms: 40u64
+                            resync_cooldown_ns: 0u64
+                            backoff: Backoff { initial_ms: 50u64, max_ms: 200u64, healthy_reset_ns: 10_000_000_000u64, attempt: 0u64 }
+                        },
+                        || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
+                        |e, reason| -> bool {
+                            let tag = match reason {
+                                .Connected => "connected"
+                                .ResyncFrame(s) => "resync:$s"
+                                .EventTriggered(et) => "event:$et"
+                                .Requested => "requested"
+                            }
+                            let ok = (try x0x_base.daemon.agent(e)).is_ok()
+                            std.sync.Shared.with_mutex(loop_reasons, { mut v => v.push(tag) })
+                            ok
+                        },
+                        |_e, frame| -> LoopAction {
+                            if matches_any(frame.event_type, ["kv:", "group."]) {
+                                .Resync
+                            } else {
+                                .Continue
+                            }
+                        },
+                        |_why| -> bool { !std.sync.Shared.with_mutex(loop_stop, { mut b => b }) },
+                        || -> IdleAction {
+                            if std.sync.Shared.with_mutex(loop_stop, { mut b => b }) { .Stop } else { .Continue }
+                        },
+                    )
+                }
+
+                // Wait for initial WS connect + single resync read.
+                let deadline = std.sys.Clock.now() + 5_000_000_000u64
+                while std.sys.Clock.now() < deadline {
+                    if std.sync.Shared.with_mutex(resync_reasons, { mut v => v.len() >= 1 }) { break }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                assert std.sync.Shared.with_mutex(resync_reasons, { mut v => v.len() == 1 && v[0] == "connected" })
+
+                // Idle period: 400ms with NO events pushed must trigger ZERO additional HTTP requests.
+                let reqs_before_idle = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(400))
+                let reqs_after_idle = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
+                assert reqs_after_idle == reqs_before_idle
+
+                // Unrelated event does NOT trigger resync.
+                std.sync.Shared.with_mutex(shared, { mut st => st.outgoing_ws.push(r#"{"type":"presence.online","data":{}}"#) })
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(150))
+                assert std.sync.Shared.with_mutex(resync_reasons, { mut v => v.len() == 1 })
+
+                // Matching event triggers ONE resync.
+                std.sync.Shared.with_mutex(shared, { mut st => st.outgoing_ws.push(r#"{"type":"kv:changed","data":{"store_id":"s1"}}"#) })
+                let dl2 = std.sys.Clock.now() + 5_000_000_000u64
+                while std.sys.Clock.now() < dl2 {
+                    if std.sync.Shared.with_mutex(resync_reasons, { mut v => v.len() >= 2 }) { break }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                assert std.sync.Shared.with_mutex(resync_reasons, { mut v => v.len() == 2 && v[1] == "event:kv:changed" })
+
+                // Daemon "resync" frame triggers ONE resync.
+                std.sync.Shared.with_mutex(shared, { mut st => st.outgoing_ws.push(r#"{"type":"resync","stream":"broadcast"}"#) })
+                let dl3 = std.sys.Clock.now() + 5_000_000_000u64
+                while std.sys.Clock.now() < dl3 {
+                    if std.sync.Shared.with_mutex(resync_reasons, { mut v => v.len() >= 3 }) { break }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                assert std.sync.Shared.with_mutex(resync_reasons, { mut v => v.len() == 3 && v[2] == "resync:broadcast" })
+
+                // Server closes WS -> loop reconnects with backoff and performs one resync.
+                std.sync.Shared.with_mutex(shared, { mut st => st.close_ws_once = true })
+                let dl4 = std.sys.Clock.now() + 5_000_000_000u64
+                while std.sys.Clock.now() < dl4 {
+                    if std.sync.Shared.with_mutex(resync_reasons, { mut v => v.len() >= 4 }) { break }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                assert std.sync.Shared.with_mutex(resync_reasons, { mut v => v.len() == 4 && v[3] == "connected" })
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.ws_opened == 2u64 })
+
+                // Clean shutdown.
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                worker.join()
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                srv.join()
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+            // Verify ordering & security invariants: /health unauthenticated BEFORE /ws with Bearer, zero Origin, zero token in URL.
+            let saw = std.sync.Shared.with_mutex(shared, { mut st => std.mem.take(mut st.saw_requests) })
+            assert saw.len() >= 3
+            assert saw[0] == "GET /health NOAUTH"
+            assert saw[1] == "GET /ws AUTH"
+            assert saw[2] == "GET /agent AUTH"
+            for r in saw {
+                assert !r.contains("ORIGIN")
+                assert !r.contains("token=")
+                if r.contains("NOAUTH") { assert r.starts_with("GET /health ") }
+            }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "connect_direct opens /ws/direct, receives direct_message, and sends text frames" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: FAKE_TOKEN }
+
+            let shared = std.sync.Shared.new_mutex<FakeState>(FakeState {})
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            scope {
+                let srv = fork { serve_fake_x0xd(door_raw, srv_state) }
+                let connected_ok = false
+                let got_dm = false
+                let sent_ok = false
+                match try connect_direct(ep) {
+                    .Ok(sock) => {
+                        match sock.next_ms(2000u64) {
+                            .Text(t) => connected_ok = parse_frame(t).is_connected()
+                            _ => {}
+                        }
+                        sent_ok = sock.send_text(r#"{"type":"ping"}"#, std.sys.Clock.now() + 2_000_000_000u64)
+                        std.sync.Shared.with_mutex(shared, { mut st =>
+                            st.outgoing_ws.push(r#"{"type":"direct_message","sender":"aa","payload":"aGk="}"#)
+                        })
+                        match sock.next_ms(2000u64) {
+                            .Text(t) => got_dm = parse_frame(t).event_type == "direct_message"
+                            _ => {}
+                        }
+                        let dl = std.sys.Clock.now() + 2_000_000_000u64
+                        while std.sys.Clock.now() < dl {
+                            if std.sync.Shared.with_mutex(shared, { mut st => !st.client_texts.is_empty() }) { break }
+                            let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                        }
+                        sock.close()
+                    }
+                    .Err(_) => {}
+                }
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                srv.join()
+                assert connected_ok && sent_ok && got_dm
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.client_texts.len() == 1 && st.client_texts[0] == r#"{"type":"ping"}"# })
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+            let saw = std.sync.Shared.with_mutex(shared, { mut st => std.mem.take(mut st.saw_requests) })
+            assert saw[0] == "GET /health NOAUTH"
+            assert saw[1] == "GET /ws/direct AUTH"
+        }
+    }
+}
