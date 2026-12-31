@@ -2,11 +2,11 @@
 
 This guide is for developers who want to list an existing desktop app that is not written in Blood, for example a Flutter, Electron or native bundle. It describes what the App Store accepts today, read from the code on `main`.
 
-> **Pre-alpha.** The App Store is a pre-alpha, pre-launch test. Public third-party launches are held. A listed app can be downloaded and installed, but the launcher will not start it for anyone yet. See [Third-party launches are held](#third-party-launches-are-held).
+> **Pre-alpha.** The App Store is a pre-alpha, pre-launch test. Public third-party launches are held. Download and install need a live-store listing, complete trust data and no scam flag from trusted reviewers. Even then, the launcher will not start a listed app for anyone yet. See [Third-party launches are held](#third-party-launches-are-held).
 
 ## What you need to ship
 
-1. One archive per target, stored on Autonomi. The manifest's `ant_id` points at the archive itself, not at a pointer.
+1. One archive per target, stored on Autonomi. The manifest's `ant_id` is the Autonomi address of that archive.
 2. A signed AppManifest v1 listing for each target.
 3. An archive layout the launcher can start: the program at `bin/<app_id>` (`bin/<app_id>.exe` on Windows).
 
@@ -25,12 +25,12 @@ AppManifest v1 has exactly 11 fields and rejects any other field (`apps/app-stor
 | `target` | One of `macos-aarch64`, `linux-x86_64`, `linux-aarch64`, `windows-x86_64`, or `wasm-web`. |
 | `ant_id` | Autonomi address of the archive, 64 lowercase hex characters. An `ant::` prefix is accepted and stripped. |
 | `sha256` | SHA-256 of the archive file, 64 lowercase hex characters. |
-| `byte_size` | Size of the archive file in bytes, at least 1 and at most 512 MiB. |
-| `recovery_key` | Optional. May be omitted or `null`. |
-| `payout_addr` | Optional. May be omitted or `null`. |
+| `byte_size` | Size of the archive file in bytes, at least 1. Downloads refuse a listing above 512 MiB. |
+| `recovery_key` | Optional. May be omitted or `null`. If present, it must not be empty. |
+| `payout_addr` | Optional. May be omitted or `null`. If present, it must not be empty. |
 | `expiry` | Unix time in seconds, greater than 0. The listing drops out of the catalog once this time has passed. |
 
-The manifest JSON itself is limited to 65,536 bytes.
+The manifest parser accepts JSON up to 65,536 bytes, but a signed listing published to a store carries a manifest payload of at most 4,096 bytes.
 
 A native listing installs only on a host with the same target. `wasm-web` installs on any supported host, but it is a web bundle, not a native app, and it is outside this guide.
 
@@ -97,7 +97,7 @@ Before each launch the App Store also re-checks the kept archive against the lis
 At run time:
 
 - The working directory is the app's private data directory, not the install directory.
-- The install directory is read-only. The app can write only inside its private data directory.
+- The install directory is read-only. The app can write only inside its private data directory. On Linux it also gets a private `/tmp` that disappears when the app exits.
 - The App Store starts the program with no command-line arguments (`apps/app-store/main.blood`). Keep configuration in files the app writes to its data directory, or use defaults.
 
 ### Sandbox and environment
