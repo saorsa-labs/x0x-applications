@@ -5,6 +5,7 @@ const CLEAN_MAX: u64 = 512
 pub const MAX_ROOM_REACTIONS: u64 = 2000
 pub const MAX_TOTAL_REACTIONS: u64 = 10000
 pub const MAX_PENDING_REACTIONS: u64 = 64
+pub const MAX_QUEUED_DM_REACTIONS: u64 = 128
 pub const MAX_REACTIONS_PER_MESSAGE: u64 = 32
 const MAX_GROUP_CONFIDENTIALITY: u64 = 512
 
@@ -191,6 +192,22 @@ pub struct PendingReactionOp {
     pub add: bool
 }
 
+@derive(Eq, Show)
+pub struct QueuedDmReaction {
+    pub room_id: str
+    pub parent_id: str
+    pub emoji: str
+    pub reactor_id: str
+    pub rx_id: str
+    pub request_id: str
+    pub add: bool
+    pub committed_ts_ms: u64
+    pub had_prev: bool
+    pub prev_active: bool
+    pub prev_ts_ms: u64
+    pub prev_event_id: str
+}
+
 /// Standardized versioned message envelope (`x0x.msg.v1`).
 pub struct Message {
     pub id: str
@@ -336,6 +353,8 @@ pub struct Workspace {
     pub next_reaction_op_id: u64 = 1
     pub status_is_error: bool = false
     pub group_confidentiality: Vec<(str, x0x_tight.live.GroupConfidentiality)> = []
+    pub group_chat_topics: Vec<(str, str)> = []
+    pub queued_dm_reactions: Vec<QueuedDmReaction> = []
 }
 
 /// Returns the active room, if `selected_room` is in bounds.
@@ -503,6 +522,90 @@ pub fn Workspace.lookup_group_confidentiality(w: Workspace, group_id: str) -> x0
         if k == gid { return c }
     }
     .Unknown
+}
+
+/// Looks up cached `chat_topic` for a Space `group_id`.
+pub fn Workspace.lookup_group_chat_topic(w: Workspace, group_id: str) -> str {
+    let gid = clean_line_to(group_id, 64)
+    if gid.is_empty() { return "" }
+    for pair in w.group_chat_topics {
+        let (k, t) = pair
+        if k == gid { return t.clone() }
+    }
+    ""
+}
+
+/// Updates cached confidentiality and `chat_topic` for `group_id`.
+/// Never keeps a `chat_topic` for `MlsEncrypted` or invalid topics.
+pub fn Workspace.set_group_meta(
+    mut w: Workspace,
+    group_id: str,
+    conf: x0x_tight.live.GroupConfidentiality,
+    chat_topic: str,
+) {
+    w.set_group_confidentiality(group_id.clone(), conf)
+    let gid = clean_line_to(group_id, 64)
+    if gid.is_empty() { return }
+    if conf == .SignedPublic && x0x_tight.live.is_valid_chat_topic(chat_topic.clone()) {
+        let updated = false
+        for i in 0..w.group_chat_topics.len() {
+            let (k, _) = w.group_chat_topics[i].clone()
+            if k == gid {
+                w.group_chat_topics[i] = (gid.clone(), chat_topic.clone())
+                updated = true
+                break
+            }
+        }
+        if !updated {
+            if w.group_chat_topics.len() >= MAX_GROUP_CONFIDENTIALITY {
+                let kept: Vec<(str, str)> = []
+                for i in 1..w.group_chat_topics.len() {
+                    kept.push(w.group_chat_topics[i].clone())
+                }
+                w.group_chat_topics = move kept
+            }
+            w.group_chat_topics.push((gid, chat_topic.clone()))
+        }
+    } else if conf != .Unknown {
+        let kept: Vec<(str, str)> = []
+        for pair in w.group_chat_topics {
+            let (k, t) = pair.clone()
+            if k != gid {
+                kept.push((k, t))
+            }
+        }
+        w.group_chat_topics = move kept
+    }
+}
+
+/// Applies a live Space topic reaction event (defense-in-depth: only for `SignedPublic` Spaces).
+pub fn Workspace.apply_topic_reaction(mut w: Workspace, ev: x0x_tight.live.TopicReactionEvent) {
+    if w.data_mode != .Live { return }
+    if w.lookup_group_confidentiality(ev.group_id.clone()) != .SignedPublic { return }
+    let my_id = clean_line_to(w.me_agent_id.clone(), 64)
+    let gid = clean_line_to(ev.group_id.clone(), 64)
+    let pid = clean_line_to(ev.parent_id.clone(), 128)
+    let em = x0x_tight.envelope.sanitize_emoji(ev.emoji.clone())
+    if !my_id.is_empty() && clean_line_to(ev.reactor_id.clone(), 64) == my_id && ev.event_id.starts_with("rx-") {
+        for rec in w.room_reactions {
+            if rec.room_id == gid && rec.parent_id == pid && rec.emoji == em && rec.reactor_id == my_id {
+                if rec.last_event_id.starts_with("rx-") && ev.event_id < rec.last_event_id {
+                    return
+                }
+                break
+            }
+        }
+    }
+    w.record_confirmed_reaction(
+        ev.group_id.clone(),
+        ev.parent_id,
+        ev.emoji,
+        ev.reactor_id,
+        ev.add,
+        ev.ts_ms,
+        ev.event_id,
+    )
+    w.materialize_room_reactions(ev.group_id)
 }
 
 /// Updates cached confidentiality for `group_id` and syncs the matching Space's `RoomKind`.
@@ -831,8 +934,8 @@ pub fn Workspace.begin_pending_reaction(
     .Some((op_id, add))
 }
 
-/// Resolves an in-flight reaction op: commits on success, rolls back cleanly on failure.
-pub fn Workspace.finish_pending_reaction(
+/// Resolves an in-flight reaction op with optional DM queue tracking for later delivery/retraction.
+pub fn Workspace.finish_pending_reaction_with_queue(
     mut w: Workspace,
     op_id: u64,
     room_id: str,
@@ -843,6 +946,8 @@ pub fn Workspace.finish_pending_reaction(
     note: str,
     server_ts_ms: u64,
     server_msg_id: str,
+    queued: bool,
+    request_id: str,
 ) {
     let kept: Vec<PendingReactionOp> = []
     for op in w.pending_reactions {
@@ -856,20 +961,60 @@ pub fn Workspace.finish_pending_reaction(
         let pid = clean_line_to(parent_id.clone(), 128)
         let em = x0x_tight.envelope.sanitize_emoji(emoji)
         let my_id = clean_line_to(w.me_agent_id.clone(), 64)
-        if !my_id.is_empty() && !em.is_empty() {
+        if !my_id.is_empty() && !em.is_empty() && !rid.is_empty() && !pid.is_empty() {
+            let eff_ev = if !server_msg_id.trim().is_empty() {
+                clean_line_to(server_msg_id, 128)
+            } else {
+                "0-${pad_u64_12(op_id)}"
+            }
             let eff_ts: u64 = if server_ts_ms > 0 { server_ts_ms } else { 1 }
+            let had_prev = false
+            let prev_active = false
+            let prev_ts_ms: u64 = 0
+            let prev_event_id = ""
             for rec in w.room_reactions {
                 if rec.room_id == rid && rec.parent_id == pid && rec.emoji == em && rec.reactor_id == my_id {
+                    if rec.last_event_id != eff_ev {
+                        had_prev = true
+                        prev_active = rec.active
+                        prev_ts_ms = rec.last_ts_ms
+                        prev_event_id = rec.last_event_id.clone()
+                    }
                     if eff_ts < rec.last_ts_ms || (eff_ts == rec.last_ts_ms && add != rec.active) {
                         eff_ts = rec.last_ts_ms + 1
                     }
                     break
                 }
             }
-            let eff_ev = if !server_msg_id.trim().is_empty() {
-                server_msg_id
-            } else {
-                "0-${pad_u64_12(op_id)}"
+            if queued && rid.starts_with("dm-") && x0x_tight.envelope.is_valid_msg_id(pid.clone()) {
+                let kept_q: Vec<QueuedDmReaction> = []
+                for q in w.queued_dm_reactions {
+                    if q.rx_id != eff_ev {
+                        kept_q.push(q.clone())
+                    }
+                }
+                w.queued_dm_reactions = move kept_q
+                if w.queued_dm_reactions.len() >= MAX_QUEUED_DM_REACTIONS {
+                    let trimmed: Vec<QueuedDmReaction> = []
+                    for i in 1..w.queued_dm_reactions.len() {
+                        trimmed.push(w.queued_dm_reactions[i].clone())
+                    }
+                    w.queued_dm_reactions = move trimmed
+                }
+                w.queued_dm_reactions.push(QueuedDmReaction {
+                    room_id: rid.clone()
+                    parent_id: pid.clone()
+                    emoji: em.clone()
+                    reactor_id: my_id.clone()
+                    rx_id: eff_ev.clone()
+                    request_id: clean_line_to(request_id, 128)
+                    add: add
+                    committed_ts_ms: eff_ts
+                    had_prev: had_prev
+                    prev_active: prev_active
+                    prev_ts_ms: prev_ts_ms
+                    prev_event_id: prev_event_id
+                })
             }
             w.record_confirmed_reaction(
                 room_id.clone(),
@@ -893,6 +1038,153 @@ pub fn Workspace.finish_pending_reaction(
         w.status_banner = clean_line_to(note, 100)
     }
     w.materialize_room_reactions(room_id)
+}
+
+/// Resolves an in-flight reaction op: commits on success, rolls back cleanly on failure.
+pub fn Workspace.finish_pending_reaction(
+    mut w: Workspace,
+    op_id: u64,
+    room_id: str,
+    parent_id: str,
+    emoji: str,
+    add: bool,
+    ok: bool,
+    note: str,
+    server_ts_ms: u64,
+    server_msg_id: str,
+) {
+    w.finish_pending_reaction_with_queue(
+        op_id,
+        room_id,
+        parent_id,
+        emoji,
+        add,
+        ok,
+        note,
+        server_ts_ms,
+        server_msg_id,
+        false,
+        "",
+    )
+}
+
+/// Removes a tracked queued DM reaction once delivery is confirmed.
+pub fn Workspace.mark_queued_dm_reaction_delivered(
+    mut w: Workspace,
+    room_id: str,
+    rx_id: str,
+    request_id: str,
+) {
+    let rid = clean_line_to(room_id, 96)
+    let rx_clean = clean_line_to(rx_id, 128)
+    let req_clean = clean_line_to(request_id, 128)
+    if rid.is_empty() || (rx_clean.is_empty() && req_clean.is_empty()) { return }
+    let kept: Vec<QueuedDmReaction> = []
+    for q in w.queued_dm_reactions {
+        let same_room = q.room_id == rid
+        let id_match = (!rx_clean.is_empty() && q.rx_id == rx_clean)
+            || (!req_clean.is_empty() && q.request_id == req_clean)
+        if !(same_room && id_match) {
+            kept.push(q.clone())
+        }
+    }
+    w.queued_dm_reactions = move kept
+}
+
+/// Retracts a queued DM reaction whose delivery later failed/expired, without clobbering newer reactions.
+pub fn Workspace.retract_queued_dm_reaction(
+    mut w: Workspace,
+    room_id: str,
+    rx_id: str,
+    request_id: str,
+    parent_id: str,
+    emoji: str,
+    reactor_id: str,
+    reason_note: str,
+) -> bool {
+    let rid = clean_line_to(room_id, 96)
+    if rid.is_empty() { return false }
+    let rx_clean = clean_line_to(rx_id, 128)
+    let req_clean = clean_line_to(request_id, 128)
+    let pid = clean_line_to(parent_id, 128)
+    let em = x0x_tight.envelope.sanitize_emoji(emoji)
+    let who = clean_line_to(reactor_id, 64)
+
+    let matched_idx: Option<u64> = .None
+    if !rx_clean.is_empty() {
+        for i in 0..w.queued_dm_reactions.len() {
+            let q = w.queued_dm_reactions[i].clone()
+            if q.room_id == rid && q.rx_id == rx_clean {
+                matched_idx = .Some(i)
+                break
+            }
+        }
+    }
+    if matched_idx.is_none() && !req_clean.is_empty() {
+        for i in 0..w.queued_dm_reactions.len() {
+            let q = w.queued_dm_reactions[i].clone()
+            if q.room_id == rid && q.request_id == req_clean {
+                matched_idx = .Some(i)
+                break
+            }
+        }
+    }
+    if matched_idx.is_none() && rx_clean.is_empty() && req_clean.is_empty() && !pid.is_empty() && !em.is_empty() && !who.is_empty() {
+        for i in 0..w.queued_dm_reactions.len() {
+            let q = w.queued_dm_reactions[i].clone()
+            if q.room_id == rid && q.parent_id == pid && q.emoji == em && q.reactor_id == who {
+                matched_idx = .Some(i)
+                break
+            }
+        }
+    }
+
+    if matched_idx is .Some(qidx) {
+        let q = w.queued_dm_reactions[qidx].clone()
+        let kept_q: Vec<QueuedDmReaction> = []
+        for i in 0..w.queued_dm_reactions.len() {
+            if i != qidx {
+                kept_q.push(w.queued_dm_reactions[i].clone())
+            }
+        }
+        w.queued_dm_reactions = move kept_q
+
+        for i in 0..w.room_reactions.len() {
+            let rec = w.room_reactions[i].clone()
+            if rec.room_id == q.room_id && rec.parent_id == q.parent_id && rec.emoji == q.emoji && rec.reactor_id == q.reactor_id {
+                if rec.last_event_id != q.rx_id {
+                    return false
+                }
+                if q.had_prev {
+                    w.room_reactions[i].active = q.prev_active
+                    w.room_reactions[i].last_ts_ms = q.prev_ts_ms
+                    w.room_reactions[i].last_event_id = q.prev_event_id.clone()
+                } else {
+                    evict_reaction_index(mut w, i)
+                }
+                w.status_is_error = true
+                w.status_banner = clean_line_to(reason_note.clone(), 100)
+                w.materialize_room_reactions(rid.clone())
+                return true
+            }
+        }
+        return false
+    }
+
+    if !rx_clean.is_empty() {
+        for i in 0..w.room_reactions.len() {
+            let rec = w.room_reactions[i].clone()
+            let reactor_ok = who.is_empty() || rec.reactor_id == who
+            if rec.room_id == rid && rec.last_event_id == rx_clean && reactor_ok {
+                evict_reaction_index(mut w, i)
+                w.status_is_error = true
+                w.status_banner = clean_line_to(reason_note.clone(), 100)
+                w.materialize_room_reactions(rid.clone())
+                return true
+            }
+        }
+    }
+    false
 }
 
 /// Accepts an inbound connect/direct request with DM-only least-privilege semantics.
@@ -1161,11 +1453,13 @@ pub fn rel_time(ts_ms: u64, now_ms: u64) -> str {
     "${days}d"
 }
 
-/// Replaces messages for `room_id` with verified group/DM messages, decoding `x0x.msg.v1` envelopes
-/// so reactions attach to parent messages and edits/ignored control frames never render as raw JSON bubbles.
+/// Replaces messages for `room_id` with verified group/DM messages.
+/// Spaces (`!dm-*`) only extract legacy/in-band reaction envelopes via `decode_reaction_only` and
+/// preserve all other bodies as ordinary plain text; DMs decode full `x0x.msg.v1` envelopes.
 pub fn Workspace.apply_live_messages(mut w: Workspace, room_id: str, incoming: Vec<(str, str, str, u64, Option<str>)>) {
     if w.data_mode != .Live { return }
     let rid = clean_line_to(room_id, 96)
+    let is_dm = rid.starts_with("dm-")
     let kept: Vec<Message> = []
     for m in w.messages {
         if m.room_id != rid { kept.push(m.clone()) }
@@ -1181,14 +1475,47 @@ pub fn Workspace.apply_live_messages(mut w: Workspace, room_id: str, incoming: V
         }
         let ts_lbl = if ts_ms > 0 { "$ts_ms" } else { "live" }
         let is_signed = !clean_author.is_empty()
+        if !is_dm {
+            match x0x_tight.envelope.decode_reaction_only(body.clone()) {
+                .Some(rx) => {
+                    if !clean_author.is_empty() {
+                        let ev_id = if x0x_tight.envelope.is_valid_msg_id(rx.id.clone()) {
+                            rx.id
+                        } else if !mid.trim().is_empty() {
+                            mid
+                        } else {
+                            "rx-${pad_u64_12(idx)}"
+                        }
+                        w.record_confirmed_reaction(rid.clone(), rx.parent_id, rx.emoji, clean_author, rx.add, ts_ms, ev_id)
+                    }
+                }
+                .None => {
+                    kept.push(Message {
+                        id: clean_line_to(mid, 128)
+                        room_id: rid.clone()
+                        schema: "x0x.msg.v1"
+                        parent_id: parent
+                        author: short_author
+                        author_id: clean_author
+                        tier: .Agent
+                        provenance: prov
+                        body: clean_to(body, 2000)
+                        ts: ts_lbl
+                        reactions: []
+                        signed: is_signed
+                    })
+                }
+            }
+            continue
+        }
         match x0x_tight.envelope.decode_payload(body) {
             .Reaction { id: env_id, parent_id, emoji, add, .. } => {
                 if !clean_author.is_empty() {
                     let effective_ts = ts_ms
-                    let ev_id = if !mid.trim().is_empty() {
-                        mid
-                    } else if !env_id.trim().is_empty() {
+                    let ev_id = if x0x_tight.envelope.is_valid_msg_id(env_id.clone()) {
                         env_id
+                    } else if !mid.trim().is_empty() {
+                        mid
                     } else {
                         "rx-${pad_u64_12(idx)}"
                     }
@@ -1207,15 +1534,10 @@ pub fn Workspace.apply_live_messages(mut w: Workspace, room_id: str, incoming: V
             }
             .Ignored => {}
             .Text { id: env_id, body: text_body, parent_id: env_parent, .. } => {
-                let resolved_id = if rid.starts_with("dm-") {
-                    if x0x_tight.envelope.is_valid_msg_id(env_id.clone()) {
-                        clean_line_to(env_id, 128)
-                    } else {
-                        clean_line_to(mid, 128)
-                    }
+                let resolved_id = if x0x_tight.envelope.is_valid_msg_id(env_id.clone()) {
+                    clean_line_to(env_id, 128)
                 } else {
-                    let cm = clean_line_to(mid, 128)
-                    if !cm.is_empty() { cm } else { clean_line_to(env_id, 128) }
+                    clean_line_to(mid, 128)
                 }
                 let resolved_parent: Option<str> = match parent {
                     .Some(p) => .Some(p)
@@ -1267,15 +1589,35 @@ pub fn Workspace.apply_live_messages(mut w: Workspace, room_id: str, incoming: V
 
 /// Replaces the messages of the conversation with `peer_id` with what x0xd keeps of it.
 pub fn Workspace.apply_live_direct(mut w: Workspace, peer_id: str, lines: Vec<x0x_tight.live.DirectLine>) {
+    if w.data_mode != .Live { return }
+    let room = clean_line_to("dm-$peer_id", 96)
     let rows: Vec<(str, str, str, u64, Option<str>)> = []
     let notes: Vec<(str, str)> = []
     for l in lines {
         let decoded = x0x_tight.envelope.decode_payload(l.body.clone())
-        let skip_failed_rx = match decoded.clone() {
-            .Reaction { .. } => l.note == "not delivered"
-            _ => false
+        let skip_rx = false
+        match decoded.clone() {
+            .Reaction { id: env_id, parent_id, emoji, .. } => {
+                if l.note == "not delivered" {
+                    let _ = w.retract_queued_dm_reaction(
+                        room.clone(),
+                        env_id,
+                        "",
+                        parent_id,
+                        emoji,
+                        l.author.clone(),
+                        "Queued reaction failed to deliver (reverted)",
+                    )
+                    skip_rx = true
+                } else if l.note == "waiting to be sent" || l.note == "sent, not confirmed" {
+                    skip_rx = true
+                } else if l.note.is_empty() {
+                    w.mark_queued_dm_reaction_delivered(room.clone(), env_id, "")
+                }
+            }
+            _ => {}
         }
-        if skip_failed_rx { continue }
+        if skip_rx { continue }
         let mid = if !l.daemon_msg_id.trim().is_empty() {
             l.daemon_msg_id.clone()
         } else {
@@ -1296,7 +1638,6 @@ pub fn Workspace.apply_live_direct(mut w: Workspace, peer_id: str, lines: Vec<x0
             notes.push((resolved_id, l.note.clone()))
         }
     }
-    let room = clean_line_to("dm-$peer_id", 96)
     w.apply_live_messages(room.clone(), rows)
     for i in 0..w.messages.len() {
         if w.messages[i].room_id != room { continue }
@@ -1534,6 +1875,8 @@ pub fn live_empty() -> Workspace {
         next_msg_seq: 1
         data_mode: .Live
         conn_status: .Connecting
+        group_chat_topics: []
+        queued_dm_reactions: []
     }
 }
 
@@ -1817,5 +2160,7 @@ pub fn demo() -> Workspace {
         thread_draft: ""
         next_msg_seq: 100
         status_banner: ""
+        group_chat_topics: []
+        queued_dm_reactions: []
     }
 }

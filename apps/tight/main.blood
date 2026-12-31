@@ -7,7 +7,8 @@ enum Reading {
     ActivityScopes(Vec<(str, u64)>)
     Persons(Vec<x0x_tight.identity.PersonNode>)
     GroupMembers { group_id: str, members: Vec<x0x_tight.live_v2.GroupMember> }
-    GroupConfidentiality { group_id: str, conf: x0x_tight.live.GroupConfidentiality }
+    GroupMeta { group_id: str, conf: x0x_tight.live.GroupConfidentiality, chat_topic: str }
+    TopicReactions { group_id: str, events: Vec<x0x_tight.live.TopicReactionEvent> }
     CallProbe(x0x_tight.live_v2.CallProbeResult)
     MediaProbe(x0x_tight.media.MediaState)
     CallStarted { call_id: str }
@@ -25,9 +26,20 @@ enum Reading {
         note: str
         server_ts_ms: u64
         server_msg_id: str
+        queued: bool
+        request_id: str
     }
     SendDone { ok: bool, note: str, refresh_group: Option<str> }
     Offline(str)
+}
+
+struct SendJob {
+    pub is_dir: bool
+    pub target: str
+    pub body: str
+    pub thread_root: Option<str>
+    pub thread_parent: Option<str>
+    pub seq: u64
 }
 
 @derive(std.Json)
@@ -37,18 +49,38 @@ struct StoredDoc {
     pub body: str = ""
 }
 
+priv fn resolve_endpoint(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    data_dir: str,
+) -> Option<x0x_base.daemon.Endpoint> needs { std.sys.Fs } {
+    if !data_dir.trim().is_empty() {
+        return match try x0x_base.daemon.locate(data_dir) {
+            .Ok(e) => .Some(move e)
+            .Err(_) => .None
+        }
+    }
+    ep_opt.clone()
+}
+
 priv fn poll_once(
     ep_opt: Option<x0x_base.daemon.Endpoint>,
     feed: std.sync.Channel<Reading>,
+    topic_cmds: std.sync.Channel<x0x_tight.reactions_ws.TopicWsCmd>,
+    shared_known: std.sync.Shared<std.sync.Mutex<Vec<(str, x0x_tight.live.GroupInfoMeta)>>>,
+    mut last_subscribed_topics: Vec<(str, str)>,
 ) -> str needs { http.Client, voice_box.Native, picture_box.Native, std.tasks.Tasks, std.sys.Clock } {
     match ep_opt {
         .None => {
+            shared_known.with_mutex({ mut k => k = [] })
+            last_subscribed_topics = []
             let _ = feed.try_send(.Offline("No local x0xd api-token found"))
             ""
         }
         .Some(ep) => {
             match try x0x_tight.live.probe_snapshot(ep) {
                 .Err(x0x_tight.daemon.Trouble { why }) => {
+                    shared_known.with_mutex({ mut k => k = [] })
+                    last_subscribed_topics = []
                     let _ = feed.try_send(.Offline(why))
                     ""
                 }
@@ -118,13 +150,101 @@ priv fn poll_once(
                     let _ = feed.try_send(.CallProbe(x0x_tight.live_v2.probe_calls(ep)))
                     let _ = feed.try_send(.MediaProbe(x0x_tight.media.probe_capabilities(ep)))
 
-                    // Poll confidentiality, messages & members for each Space.
+                    // Sync space metadata once per unseen/reconnected group via shared_known,
+                    // merging atomically so concurrent updates from reactions_ws/reaction_worker are preserved.
+                    if (try std.tasks.sleep(std.time.millis(0))).is_err() { return me }
+                    let prev_known = shared_known.with_mutex({ mut k => k.clone() })
+                    let sync_res = x0x_tight.live.sync_space_metadata_step(
+                        ep,
+                        gids.clone(),
+                        prev_known,
+                        last_subscribed_topics.clone(),
+                    )
+                    let merged_known: Vec<(str, x0x_tight.live.GroupInfoMeta)> = shared_known.with_mutex({ mut k =>
+                        let pruned: Vec<(str, x0x_tight.live.GroupInfoMeta)> = []
+                        for entry in k {
+                            let (kgid, kmeta) = entry.clone()
+                            let still_present = false
+                            for g in gids {
+                                if g == kgid { still_present = true; break }
+                            }
+                            if still_present {
+                                pruned.push((kgid, kmeta))
+                            }
+                        }
+                        for item in sync_res.fetched_meta {
+                            let (fgid, fmeta) = item.clone()
+                            let has_authoritative = false
+                            for entry in pruned {
+                                let (kgid, kmeta) = entry.clone()
+                                if kgid == fgid && kmeta.conf != .Unknown {
+                                    has_authoritative = true
+                                    break
+                                }
+                            }
+                            if !has_authoritative {
+                                x0x_tight.live.upsert_known_group_meta(mut pruned, fgid, fmeta)
+                            }
+                        }
+                        k = pruned.clone()
+                        pruned
+                    })
+                    let active_spaces: Vec<(str, str)> = []
+                    for entry in merged_known {
+                        let (kgid, kmeta) = entry.clone()
+                        if kmeta.conf == .SignedPublic
+                            && x0x_tight.live.is_valid_chat_topic(kmeta.chat_topic.clone())
+                            && active_spaces.len() < 64u64
+                        {
+                            active_spaces.push((kgid, kmeta.chat_topic))
+                        }
+                    }
+                    let spaces_changed = active_spaces.len() != last_subscribed_topics.len()
+                    if !spaces_changed {
+                        for i in 0..active_spaces.len() {
+                            if active_spaces[i].0 != last_subscribed_topics[i].0
+                                || active_spaces[i].1 != last_subscribed_topics[i].1
+                            {
+                                spaces_changed = true
+                                break
+                            }
+                        }
+                    }
+                    last_subscribed_topics = active_spaces.clone()
+                    for item in sync_res.fetched_meta {
+                        let (gid, meta) = item.clone()
+                        let _ = feed.try_send(.GroupMeta {
+                            group_id: gid
+                            conf: meta.conf
+                            chat_topic: meta.chat_topic
+                        })
+                    }
+                    for item in sync_res.fetched_topic_reactions {
+                        let (gid, evs) = item.clone()
+                        if !evs.is_empty() {
+                            let _ = feed.try_send(.TopicReactions {
+                                group_id: gid
+                                events: move evs
+                            })
+                        }
+                    }
+                    if spaces_changed {
+                        let _ = topic_cmds.try_send(.SetSpaces(active_spaces))
+                    }
+
+                    // Poll messages & members for each Space using cached metadata (zero periodic GET /groups/:id).
                     for gid in gids {
                         let stop = try { std.tasks.sleep(std.time.millis(0))?; false } catch { std.tasks.Cancelled {} => true }
                         if stop { return me }
-                        let conf = x0x_tight.live.fetch_group_confidentiality(ep, gid.clone())
-                        let _ = feed.try_send(.GroupConfidentiality { group_id: gid.clone(), conf })
-                        if conf == .SignedPublic {
+                        let is_signed_public = false
+                        for entry in merged_known {
+                            let (kgid, kmeta) = entry.clone()
+                            if kgid == gid {
+                                is_signed_public = kmeta.conf == .SignedPublic
+                                break
+                            }
+                        }
+                        if is_signed_public {
                             match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
                                 .Ok(msgs) => {
                                     let _ = feed.try_send(.GroupMsgs { group_id: gid.clone(), msgs: move msgs })
@@ -160,18 +280,24 @@ priv fn read_direct(ep: x0x_base.daemon.Endpoint, me: str, peer: str, feed: std.
 
 priv fn watch(
     ep_opt: Option<x0x_base.daemon.Endpoint>,
+    data_dir: str,
     feed: std.sync.Channel<Reading>,
     sent: std.sync.Channel<str>,
+    topic_cmds: std.sync.Channel<x0x_tight.reactions_ws.TopicWsCmd>,
+    shared_known: std.sync.Shared<std.sync.Mutex<Vec<(str, x0x_tight.live.GroupInfoMeta)>>>,
     demo_env: bool,
-) needs { http.Client, voice_box.Native, picture_box.Native, std.tasks.Tasks, std.sys.Clock } {
+) needs { http.Client, voice_box.Native, picture_box.Native, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     if demo_env { return }
+    let last_subscribed_topics: Vec<(str, str)> = []
     loop {
-        let me = poll_once(ep_opt.clone(), feed)
+        let cur_ep = resolve_endpoint(ep_opt.clone(), data_dir.clone())
+        let me = poll_once(cur_ep, feed, topic_cmds, shared_known, mut last_subscribed_topics)
         for _ in 0..20 {
             let done = try { std.tasks.sleep(std.time.millis(250))?; false } catch { std.tasks.Cancelled {} => true }
             if done { return }
             while sent.try_recv() is .Ok(peer) {
-                if ep_opt.clone() is .Some(ep) { read_direct(ep, me, peer, feed) }
+                let sent_ep = resolve_endpoint(ep_opt.clone(), data_dir.clone())
+                if sent_ep is .Some(ep) { read_direct(ep, me, peer, feed) }
             }
         }
     }
@@ -180,7 +306,6 @@ priv fn watch(
 priv fn execute_action(
     ep_opt: Option<x0x_base.daemon.Endpoint>,
     move act: x0x_tight.view.PendingAction,
-    feed: std.sync.Channel<Reading>,
     action_feed: std.sync.Channel<Reading>,
     files_feed: std.sync.Channel<x0x_tight.files.FileReading>,
     data_dir: str,
@@ -215,18 +340,7 @@ priv fn execute_action(
         }
         _ => {}
     }
-    let fresh_ep: Option<x0x_base.daemon.Endpoint> = if !data_dir.trim().is_empty() {
-        match try x0x_base.daemon.locate(data_dir.clone()) {
-            .Ok(e) => .Some(move e)
-            .Err(_) => .None
-        }
-    } else {
-        .None
-    }
-    let ep_resolved: Option<x0x_base.daemon.Endpoint> = match fresh_ep {
-        .Some(e) => .Some(e)
-        .None => ep_opt.clone()
-    }
+    let ep_resolved = resolve_endpoint(ep_opt.clone(), data_dir.clone())
     let ep = match ep_resolved {
         .Some(e) => e
         .None => {
@@ -237,19 +351,7 @@ priv fn execute_action(
                 .DeclineFileOffer { transfer_id, .. } => {
                     let _ = files_feed.try_send(.ActionDone { transfer_id, ok: false, note: "x0xd not found" })
                 }
-                .SendReaction { op_id, room_id, parent_id, emoji, add, .. } => {
-                    let _ = action_feed.try_send(.ReactionSendDone {
-                        op_id: op_id
-                        room_id: room_id
-                        parent_id: parent_id
-                        emoji: emoji
-                        add: add
-                        ok: false
-                        note: "Reaction failed: x0xd not found"
-                        server_ts_ms: 0
-                        server_msg_id: ""
-                    })
-                }
+                .SendReaction { .. } | .RefreshSpaceHistory { .. } | .RefreshSpaceMeta { .. } => {}
                 _ => {
                     let _ = action_feed.try_send(.SendDone { ok: false, note: "x0xd not found", refresh_group: .None })
                 }
@@ -358,48 +460,9 @@ priv fn execute_action(
                 .Err(e) => { let _ = action_feed.try_send(.SendDone { ok: false, note: e, refresh_group: .None }) }
             }
         }
-        .SendReaction { op_id, room_id, is_direct, target_id, parent_id, emoji, add, me_agent_id } => {
-            let now_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000u64
-            let rx_id = "rx-${now_ms}-${x0x_tight.model.pad_u64_12(op_id)}"
-            match try x0x_tight.live.send_reaction(ep, is_direct, target_id.clone(), rx_id, parent_id.clone(), emoji.clone(), add, now_ms) {
-                .Ok(resp) => {
-                    let _ = action_feed.try_send(.ReactionSendDone {
-                        op_id: op_id
-                        room_id: room_id
-                        parent_id: parent_id
-                        emoji: emoji
-                        add: add
-                        ok: true
-                        note: resp.note
-                        server_ts_ms: resp.server_ts_ms
-                        server_msg_id: resp.server_msg_id
-                    })
-                    if is_direct {
-                        read_direct(ep, me_agent_id, target_id, feed)
-                    } else {
-                        match try x0x_tight.live.fetch_group_messages(ep, target_id.clone()) {
-                            .Ok(msgs) => {
-                                let _ = feed.try_send(.GroupMsgs { group_id: target_id, msgs: move msgs })
-                            }
-                            .Err(_) => {}
-                        }
-                    }
-                }
-                .Err(x0x_tight.daemon.Trouble { why }) => {
-                    let _ = action_feed.try_send(.ReactionSendDone {
-                        op_id: op_id
-                        room_id: room_id
-                        parent_id: parent_id
-                        emoji: emoji
-                        add: add
-                        ok: false
-                        note: "Reaction failed: $why"
-                        server_ts_ms: 0
-                        server_msg_id: ""
-                    })
-                }
-            }
-        }
+        .SendReaction { .. } => {}
+        .RefreshSpaceHistory { .. } => {}
+        .RefreshSpaceMeta { .. } => {}
         .StartCall { peer_id, with_video } => {
             match x0x_tight.media.start_call(ep, peer_id, with_video) {
                 .Ok(cid) => {
@@ -467,7 +530,6 @@ priv fn execute_action(
 priv fn action_worker(
     ep_opt: Option<x0x_base.daemon.Endpoint>,
     actions: std.sync.Channel<x0x_tight.view.PendingAction>,
-    feed: std.sync.Channel<Reading>,
     action_feed: std.sync.Channel<Reading>,
     files_feed: std.sync.Channel<x0x_tight.files.FileReading>,
     data_dir: str,
@@ -481,7 +543,7 @@ priv fn action_worker(
     if demo_env { return }
     loop {
         while actions.try_recv() is .Ok(act) {
-            execute_action(ep_opt.clone(), move act, feed, action_feed, files_feed, data_dir.clone(), transfers_dir.clone(), win_root.clone(), muted_flag, stop_flag, audio_cmd)
+            execute_action(ep_opt.clone(), move act, action_feed, files_feed, data_dir.clone(), transfers_dir.clone(), win_root.clone(), muted_flag, stop_flag, audio_cmd)
         }
         let done = try { std.tasks.sleep(std.time.millis(120))?; false } catch { std.tasks.Cancelled {} => true }
         if done { return }
@@ -490,18 +552,20 @@ priv fn action_worker(
 
 priv fn audio_worker(
     ep_opt: Option<x0x_base.daemon.Endpoint>,
+    data_dir: str,
     audio_cmd: std.sync.Channel<str>,
     muted_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     feed: std.sync.Channel<Reading>,
     demo_env: bool,
-) needs { http.Client, voice_box.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) needs { http.Client, voice_box.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Fs } {
     if demo_env { return }
     loop {
         let done = try { std.tasks.sleep(std.time.millis(120))?; false } catch { std.tasks.Cancelled {} => true }
         if done { return }
         if audio_cmd.try_recv() is .Ok(cid) && !cid.is_empty() {
-            if ep_opt.clone() is .Some(ep) {
+            let cur_ep = resolve_endpoint(ep_opt.clone(), data_dir.clone())
+            if cur_ep is .Some(ep) {
                 let note = x0x_tight.media.run_audio_bridge(ep, cid, muted_flag, stop_flag)
                 if !note.is_empty() {
                     let _ = feed.try_send(.SendDone { ok: false, note: note, refresh_group: .None })
@@ -526,8 +590,15 @@ priv fn run_send(
             if is_dir {
                 let now_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000u64
                 let msg_id = "m-${now_ms}-${x0x_tight.model.pad_u64_12(seq)}"
-                match try x0x_tight.live.send_direct_text(ep, target, msg_id, body, thread_parent, now_ms) {
-                    .Ok(outcome) => Reading.SendDone { ok: true, note: "DM $outcome", refresh_group: .None }
+                match try x0x_tight.live.send_direct_text_detailed(ep, target, msg_id, body, thread_parent, now_ms) {
+                    .Ok(outcome) => {
+                        let note = if outcome.queued {
+                            "DM queued — waiting for peer"
+                        } else {
+                            "DM sent"
+                        }
+                        Reading.SendDone { ok: true, note: note, refresh_group: .None }
+                    }
                     .Err(x0x_tight.daemon.Trouble { why }) => Reading.SendDone { ok: false, note: "DM failed: $why", refresh_group: .None }
                 }
             } else {
@@ -537,6 +608,199 @@ priv fn run_send(
                 }
             }
         }
+    }
+}
+
+priv fn send_worker(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    data_dir: str,
+    send_jobs: std.sync.Channel<SendJob>,
+    feed: std.sync.Channel<Reading>,
+    action_feed: std.sync.Channel<Reading>,
+    sent: std.sync.Channel<str>,
+    demo_env: bool,
+) needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    if demo_env { return }
+    loop {
+        while send_jobs.try_recv() is .Ok(job) {
+            let ep_resolved = resolve_endpoint(ep_opt.clone(), data_dir.clone())
+            let res = run_send(
+                ep_resolved.clone(),
+                job.is_dir,
+                job.target.clone(),
+                job.body,
+                job.thread_root,
+                job.thread_parent,
+                job.seq,
+            )
+            if res.clone() is .SendDone { refresh_group: .Some(gid), .. } {
+                if ep_resolved.clone() is .Some(ep) {
+                    match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
+                        .Ok(msgs) => {
+                            let _ = feed.try_send(.GroupMsgs { group_id: gid, msgs: move msgs })
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+            if job.is_dir && res.clone() is .SendDone { ok: true, .. } {
+                let _ = sent.try_send(job.target)
+            }
+            let _ = action_feed.try_send(move res)
+        }
+        let done = try { std.tasks.sleep(std.time.millis(50))?; false } catch { std.tasks.Cancelled {} => true }
+        if done { return }
+    }
+}
+
+priv fn reaction_worker(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    data_dir: str,
+    reaction_jobs: std.sync.Channel<x0x_tight.view.PendingAction>,
+    feed: std.sync.Channel<Reading>,
+    action_feed: std.sync.Channel<Reading>,
+    shared_known: std.sync.Shared<std.sync.Mutex<Vec<(str, x0x_tight.live.GroupInfoMeta)>>>,
+    demo_env: bool,
+) needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    if demo_env { return }
+    loop {
+        while reaction_jobs.try_recv() is .Ok(act) {
+            match move act {
+                .SendReaction { op_id, room_id, is_direct, target_id, parent_id, emoji, add, me_agent_id } => {
+                    let ep_resolved = resolve_endpoint(ep_opt.clone(), data_dir.clone())
+                    match ep_resolved {
+                        .None => {
+                            let _ = action_feed.try_send(.ReactionSendDone {
+                                op_id: op_id
+                                room_id: room_id
+                                parent_id: parent_id
+                                emoji: emoji
+                                add: add
+                                ok: false
+                                note: "Reaction failed: x0xd not found"
+                                server_ts_ms: 0
+                                server_msg_id: ""
+                                queued: false
+                                request_id: ""
+                            })
+                        }
+                        .Some(ep) => {
+                            let now_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000u64
+                            let rx_id = "rx-${now_ms}-${x0x_tight.model.pad_u64_12(op_id)}"
+                            match try x0x_tight.live.send_reaction(ep, is_direct, target_id.clone(), rx_id, parent_id.clone(), emoji.clone(), add, now_ms) {
+                                .Ok(resp) => {
+                                    let eff_msg_id = if !resp.server_msg_id.trim().is_empty() {
+                                        resp.server_msg_id
+                                    } else {
+                                        resp.logical_id
+                                    }
+                                    let _ = action_feed.try_send(.ReactionSendDone {
+                                        op_id: op_id
+                                        room_id: room_id
+                                        parent_id: parent_id
+                                        emoji: emoji
+                                        add: add
+                                        ok: true
+                                        note: resp.note
+                                        server_ts_ms: resp.server_ts_ms
+                                        server_msg_id: eff_msg_id
+                                        queued: resp.queued
+                                        request_id: resp.request_id
+                                    })
+                                    if is_direct {
+                                        read_direct(ep, me_agent_id, target_id, feed)
+                                    }
+                                }
+                                .Err(x0x_tight.daemon.Trouble { why }) => {
+                                    if !is_direct && why.contains("encrypted") {
+                                        shared_known.with_mutex({ mut k =>
+                                            x0x_tight.live.upsert_known_group_meta(
+                                                mut k,
+                                                target_id.clone(),
+                                                x0x_tight.live.GroupInfoMeta {
+                                                    conf: .MlsEncrypted
+                                                    chat_topic: ""
+                                                },
+                                            )
+                                        })
+                                        let _ = action_feed.try_send(.GroupMeta {
+                                            group_id: target_id.clone()
+                                            conf: .MlsEncrypted
+                                            chat_topic: ""
+                                        })
+                                    }
+                                    let _ = action_feed.try_send(.ReactionSendDone {
+                                        op_id: op_id
+                                        room_id: room_id
+                                        parent_id: parent_id
+                                        emoji: emoji
+                                        add: add
+                                        ok: false
+                                        note: "Reaction failed: $why"
+                                        server_ts_ms: 0
+                                        server_msg_id: ""
+                                        queued: false
+                                        request_id: ""
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let done = try { std.tasks.sleep(std.time.millis(50))?; false } catch { std.tasks.Cancelled {} => true }
+        if done { return }
+    }
+}
+
+priv fn apply_topic_ws_reading(mut s: x0x_tight.view.State, move got: x0x_tight.reactions_ws.TopicWsReading) {
+    if s.ws.data_mode != .Live { return }
+    match move got {
+        .Reaction(ev) => {
+            s.ws.apply_topic_reaction(ev)
+        }
+        .BatchReactions { events, .. } => {
+            for ev in events {
+                s.ws.apply_topic_reaction(ev)
+            }
+        }
+        .DmSendLifecycle { agent_id, logical_id, request_id, status } => {
+            let room_id = if !agent_id.trim().is_empty() {
+                x0x_tight.model.clean_line_to("dm-$agent_id", 96)
+            } else {
+                let found_room = ""
+                for q in s.ws.queued_dm_reactions {
+                    if (!logical_id.is_empty() && q.rx_id == logical_id)
+                        || (!request_id.is_empty() && q.request_id == request_id)
+                    {
+                        found_room = q.room_id.clone()
+                        break
+                    }
+                }
+                found_room
+            }
+            if !room_id.is_empty() {
+                if status == "failed" || status == "expired" || status == "cancelled" || status == "not delivered" {
+                    let _ = s.ws.retract_queued_dm_reaction(
+                        room_id,
+                        logical_id,
+                        request_id,
+                        "",
+                        "",
+                        "",
+                        "Queued reaction failed to deliver (reverted)",
+                    )
+                } else if status == "delivered" || status == "sent" || status == "acked" || status == "confirmed" {
+                    s.ws.mark_queued_dm_reaction_delivered(room_id, logical_id, request_id)
+                }
+            }
+        }
+        .GroupMetaRefresh { group_id, conf, chat_topic } => {
+            s.ws.set_group_meta(group_id, conf, chat_topic)
+        }
+        .Resynced => {}
     }
 }
 
@@ -588,9 +852,16 @@ priv fn apply_reading(mut s: x0x_tight.view.State, move got: Reading) {
                 s.ws.group_members = move members
             }
         }
-        .GroupConfidentiality { group_id, conf } => {
+        .GroupMeta { group_id, conf, chat_topic } => {
             if s.ws.data_mode == .Live {
-                s.ws.set_group_confidentiality(group_id, conf)
+                s.ws.set_group_meta(group_id, conf, chat_topic)
+            }
+        }
+        .TopicReactions { events, .. } => {
+            if s.ws.data_mode == .Live {
+                for ev in events {
+                    s.ws.apply_topic_reaction(ev)
+                }
             }
         }
         .CallProbe(cp) => {
@@ -651,9 +922,21 @@ priv fn apply_reading(mut s: x0x_tight.view.State, move got: Reading) {
                 s.ws.apply_live_direct(peer, lines)
             }
         }
-        .ReactionSendDone { op_id, room_id, parent_id, emoji, add, ok, note, server_ts_ms, server_msg_id } => {
+        .ReactionSendDone { op_id, room_id, parent_id, emoji, add, ok, note, server_ts_ms, server_msg_id, queued, request_id } => {
             if s.ws.data_mode == .Live {
-                s.ws.finish_pending_reaction(op_id, room_id, parent_id, emoji, add, ok, note, server_ts_ms, server_msg_id)
+                s.ws.finish_pending_reaction_with_queue(
+                    op_id,
+                    room_id,
+                    parent_id,
+                    emoji,
+                    add,
+                    ok,
+                    note,
+                    server_ts_ms,
+                    server_msg_id,
+                    queued,
+                    request_id,
+                )
             } else {
                 let kept: Vec<x0x_tight.model.PendingReactionOp> = []
                 for op in s.ws.pending_reactions {
@@ -694,16 +977,29 @@ pub fn main() -> u8 needs { std.sys.Host } {
         defer std.sync.Channel.release(move sent)
         let actions = std.sync.Channel.new<x0x_tight.view.PendingAction>(32)
         defer std.sync.Channel.release(move actions)
+        let send_jobs = std.sync.Channel.new<SendJob>(16)
+        defer std.sync.Channel.release(move send_jobs)
+        let reaction_jobs = std.sync.Channel.new<x0x_tight.view.PendingAction>(32)
+        defer std.sync.Channel.release(move reaction_jobs)
+        let topic_cmds = std.sync.Channel.new<x0x_tight.reactions_ws.TopicWsCmd>(64)
+        defer std.sync.Channel.release(move topic_cmds)
+        let reactions_feed = std.sync.Channel.new<x0x_tight.reactions_ws.TopicWsReading>(256)
+        defer std.sync.Channel.release(move reactions_feed)
         let audio_cmd = std.sync.Channel.new<str>(8)
         defer std.sync.Channel.release(move audio_cmd)
         let muted_flag = std.sync.Shared.new_mutex<bool>(false)
         defer std.sync.Shared.release_mutex(move muted_flag)
         let stop_flag = std.sync.Shared.new_mutex<bool>(false)
         defer std.sync.Shared.release_mutex(move stop_flag)
+        let shared_known = std.sync.Shared.new_mutex<Vec<(str, x0x_tight.live.GroupInfoMeta)>>([])
+        defer std.sync.Shared.release_mutex(move shared_known)
         scope {
-            let reader = fork { watch(ep_opt.clone(), feed, sent, demo_env) }
-            let worker = fork { action_worker(ep_opt.clone(), actions, feed, action_feed, files_feed, data_dir.clone(), transfers_dir.clone(), win_root.clone(), muted_flag, stop_flag, audio_cmd, demo_env) }
-            let audio = fork { audio_worker(ep_opt.clone(), audio_cmd, muted_flag, stop_flag, action_feed, demo_env) }
+            let reader = fork { watch(ep_opt.clone(), data_dir.clone(), feed, sent, topic_cmds, shared_known, demo_env) }
+            let worker = fork { action_worker(ep_opt.clone(), actions, action_feed, files_feed, data_dir.clone(), transfers_dir.clone(), win_root.clone(), muted_flag, stop_flag, audio_cmd, demo_env) }
+            let sender = fork { send_worker(ep_opt.clone(), data_dir.clone(), send_jobs, feed, action_feed, sent, demo_env) }
+            let rx_worker = fork { reaction_worker(ep_opt.clone(), data_dir.clone(), reaction_jobs, feed, action_feed, shared_known, demo_env) }
+            let reactions_ws = fork { x0x_tight.reactions_ws.run_reactions_ws_loop(.None, data_dir.clone(), topic_cmds, reactions_feed, shared_known, demo_env) }
+            let audio = fork { audio_worker(ep_opt.clone(), data_dir.clone(), audio_cmd, muted_flag, stop_flag, action_feed, demo_env) }
             let files_ws = fork { x0x_tight.files.run_files_ws_loop(.None, data_dir.clone(), transfers_dir.clone(), files_feed, demo_env) }
             let r = ui.app.Runner.open<ui.app.Main, x0x_tight.view.Msg>()
             defer r.close()
@@ -728,6 +1024,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         while feed.try_recv() is .Ok(got) {
                             apply_reading(mut s, move got)
                         }
+                        while reactions_feed.try_recv() is .Ok(rgot) {
+                            apply_topic_ws_reading(mut s, move rgot)
+                        }
                         while files_feed.try_recv() is .Ok(fgot) {
                             s.files.apply_reading(move fgot)
                         }
@@ -748,17 +1047,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     let queued = s.pending_actions
                     s.pending_actions = []
                     for act in queued {
-                        if actions.try_send(act.clone()) is .Err(_) {
-                            match act.clone() {
-                                .AcceptFileOffer { transfer_id, .. } => {
-                                    s.files.clear_busy(transfer_id)
-                                    s.files.set_status("Action queue busy — please try again", true)
-                                }
-                                .DeclineFileOffer { transfer_id, .. } => {
-                                    s.files.clear_busy(transfer_id)
-                                    s.files.set_status("Action queue busy — please try again", true)
-                                }
-                                .SendReaction { op_id, room_id, parent_id, emoji, add, .. } => {
+                        match act.clone() {
+                            .SendReaction { op_id, room_id, parent_id, emoji, add, .. } => {
+                                if reaction_jobs.try_send(act.clone()) is .Err(_) {
                                     s.ws.finish_pending_reaction(
                                         op_id,
                                         room_id,
@@ -766,12 +1057,32 @@ pub fn main() -> u8 needs { std.sys.Host } {
                                         emoji,
                                         add,
                                         false,
-                                        "Action queue busy — reaction not sent",
+                                        "Reaction queue busy — reaction not sent",
                                         0,
                                         "",
                                     )
                                 }
-                                _ => {}
+                            }
+                            .RefreshSpaceHistory { group_id, chat_topic } => {
+                                let _ = topic_cmds.try_send(.RefreshSpaceHistory { group_id, chat_topic })
+                            }
+                            .RefreshSpaceMeta { group_id } => {
+                                let _ = topic_cmds.try_send(.RefreshSpaceMeta { group_id })
+                            }
+                            _ => {
+                                if actions.try_send(act.clone()) is .Err(_) {
+                                    match act.clone() {
+                                        .AcceptFileOffer { transfer_id, .. } => {
+                                            s.files.clear_busy(transfer_id)
+                                            s.files.set_status("Action queue busy — please try again", true)
+                                        }
+                                        .DeclineFileOffer { transfer_id, .. } => {
+                                            s.files.clear_busy(transfer_id)
+                                            s.files.set_status("Action queue busy — please try again", true)
+                                        }
+                                        _ => {}
+                                    }
+                                }
                             }
                         }
                     }
@@ -779,27 +1090,36 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 if s.pending_send.clone() is .Some(job) {
                     s.pending_send = .None
                     let (is_dir, target, body, tr, tp) = job
+                    let body_backup = body.clone()
+                    let is_reply = tp.is_some()
                     let seq = s.ws.next_msg_seq
                     s.ws.next_msg_seq += 1
-                    let res = run_send(ep_opt.clone(), is_dir, target.clone(), body, tr, tp, seq)
-                    if res.clone() is .SendDone { refresh_group: .Some(gid), .. } {
-                        if ep_opt.clone() is .Some(ep) {
-                            match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
-                                .Ok(msgs) => {
-                                    let _ = feed.try_send(.GroupMsgs { group_id: gid, msgs: move msgs })
-                                }
-                                .Err(_) => {}
-                            }
-                        }
+                    let sj = SendJob {
+                        is_dir: is_dir
+                        target: target
+                        body: body
+                        thread_root: tr
+                        thread_parent: tp
+                        seq: seq
                     }
-                    if is_dir && res.clone() is .SendDone { ok: true, .. } { let _ = sent.try_send(target) }
-                    let _ = action_feed.try_send(move res)
+                    if send_jobs.try_send(move sj) is .Err(_) {
+                        if is_reply && s.ws.thread_draft.is_empty() {
+                            s.ws.thread_draft = body_backup
+                        } else if !is_reply && s.ws.composer_draft.is_empty() {
+                            s.ws.composer_draft = body_backup
+                        }
+                        s.ws.status_is_error = true
+                        s.ws.status_banner = "Send queue busy — please try again"
+                    }
                 }
             }
             stop_flag.with_mutex({ mut s => s = true })
             x0x_tight.media.close_all_media()
             std.tasks.Task.cancel(move files_ws)
             std.tasks.Task.cancel(move audio)
+            std.tasks.Task.cancel(move reactions_ws)
+            std.tasks.Task.cancel(move rx_worker)
+            std.tasks.Task.cancel(move sender)
             std.tasks.Task.cancel(move worker)
             std.tasks.Task.cancel(move reader)
         }
