@@ -24,6 +24,7 @@ const PATIENCE_NS: u64 = 5_000_000_000
 @derive(Eq, Show)
 pub enum TopicWsCmd {
     SetSpaces(Vec<(str, str)>)
+    SetUnknownSpaces(Vec<str>)
     RefreshSpaceHistory { group_id: str, chat_topic: str }
     RefreshSpaceMeta { group_id: str }
 }
@@ -34,7 +35,27 @@ pub enum TopicWsReading {
     BatchReactions { group_id: str, events: Vec<x0x_tight.live.TopicReactionEvent> }
     DmSendLifecycle { agent_id: str, logical_id: str, request_id: str, status: str }
     GroupMetaRefresh { group_id: str, conf: x0x_tight.live.GroupConfidentiality, chat_topic: str }
+    GroupMsgs { group_id: str, msgs: Vec<x0x_tight.live.GroupMessage> }
     Resynced
+}
+
+/// Durable command queue maintained while `/ws` is disconnected so `RefreshSpaceMeta`,
+/// `RefreshSpaceHistory`, and `Unknown` Spaces are preserved across reconnects.
+@derive(Eq, Show)
+pub struct OfflineWsQueue {
+    pub desired: Vec<(str, str)>
+    pub unknown_groups: Vec<str>
+    pub pending_meta_refreshes: Vec<str>
+    pub pending_history_refreshes: Vec<(str, str)>
+}
+
+pub fn OfflineWsQueue.empty() -> OfflineWsQueue {
+    OfflineWsQueue {
+        desired: []
+        unknown_groups: []
+        pending_meta_refreshes: []
+        pending_history_refreshes: []
+    }
 }
 
 // ── Wire JSON codecs ────────────────────────────────────────────────────────
@@ -481,14 +502,59 @@ priv fn sanitize_spaces(spaces: Vec<(str, str)>) -> Vec<(str, str)> {
     out
 }
 
-priv fn track_known_group(mut known: Vec<str>, gid: str) {
+priv fn sanitize_group_ids(gids: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for gid in gids {
+        if out.len() >= MAX_SUBSCRIBED_SPACES { break }
+        if !x0x_base.dm.is_64_lower_hex(gid.clone()) { continue }
+        let dup = false
+        for existing in out {
+            if existing == gid {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            out.push(gid.clone())
+        }
+    }
+    out
+}
+
+priv fn push_unique_group_id(mut list: Vec<str>, gid: str) {
     if !x0x_base.dm.is_64_lower_hex(gid.clone()) { return }
-    for g in known {
+    for g in list {
         if g == gid { return }
     }
-    if known.len() < MAX_SUBSCRIBED_SPACES {
-        known.push(gid.clone())
+    if list.len() < MAX_SUBSCRIBED_SPACES {
+        list.push(gid.clone())
     }
+}
+
+priv fn remove_group_id(mut list: Vec<str>, gid: str) {
+    let kept: Vec<str> = []
+    for g in list {
+        if g != gid {
+            kept.push(g.clone())
+        }
+    }
+    list = move kept
+}
+
+priv fn has_authoritative_known(
+    shared_known: std.sync.Shared<std.sync.Mutex<Vec<(str, x0x_tight.live.GroupInfoMeta)>>>,
+    gid: str,
+) -> bool {
+    shared_known.with_mutex({ mut list =>
+        let found = false
+        for entry in list {
+            if entry.0 == gid && entry.1.conf != .Unknown {
+                found = true
+                break
+            }
+        }
+        found
+    })
 }
 
 priv fn has_topic(pairs: Vec<(str, str)>, topic: str) -> bool {
@@ -553,25 +619,220 @@ priv fn emit_history_once(
     }
 }
 
-priv fn drain_offline_cmds(
+/// Merges an incoming `SetSpaces` list against `shared_known` so:
+/// 1. A stale `SetSpaces` from `poll_once` never unsubscribes a Space newly recovered to
+///    `SignedPublic` in `shared_known` (genuinely left Spaces were already pruned from `shared_known`).
+/// 2. A stale `SetSpaces` never re-subscribes a Space now known to be `MlsEncrypted` in `shared_known`.
+pub fn merge_spaces_with_known(
+    raw_spaces: Vec<(str, str)>,
+    shared_known: std.sync.Shared<std.sync.Mutex<Vec<(str, x0x_tight.live.GroupInfoMeta)>>>,
+) -> Vec<(str, str)> {
+    let known_snap = shared_known.with_mutex({ k => k.clone() })
+    let sanitized = sanitize_spaces(raw_spaces)
+    let merged: Vec<(str, str)> = []
+    for p in sanitized {
+        let is_encrypted = false
+        for entry in known_snap {
+            if entry.0 == p.0 && entry.1.conf == .MlsEncrypted {
+                is_encrypted = true
+                break
+            }
+        }
+        if !is_encrypted {
+            let _ = upsert_space_pair(mut merged, p.0.clone(), p.1.clone())
+        }
+    }
+    for entry in known_snap {
+        if x0x_base.dm.is_64_lower_hex(entry.0.clone())
+            && entry.1.conf == .SignedPublic
+            && x0x_tight.live.is_valid_chat_topic(entry.1.chat_topic.clone())
+        {
+            let _ = upsert_space_pair(mut merged, entry.0.clone(), entry.1.chat_topic.clone())
+        }
+    }
+    merged
+}
+
+/// Filters an incoming `SetUnknownSpaces` list against `shared_known` so a stale command
+/// never re-queues a Space that has already resolved to `SignedPublic` or `MlsEncrypted`.
+pub fn filter_unknown_against_known(
+    gids: Vec<str>,
+    shared_known: std.sync.Shared<std.sync.Mutex<Vec<(str, x0x_tight.live.GroupInfoMeta)>>>,
+) -> Vec<str> {
+    let sanitized = sanitize_group_ids(gids)
+    let kept: Vec<str> = []
+    for gid in sanitized {
+        if !has_authoritative_known(shared_known, gid.clone()) {
+            push_unique_group_id(mut kept, gid)
+        }
+    }
+    kept
+}
+
+/// Drains pending `TopicWsCmd` messages into `q` while `/ws` is disconnected, preserving
+/// `unknown_groups`, `pending_meta_refreshes`, and `pending_history_refreshes` across `SetSpaces`.
+pub fn drain_offline_cmds_into(
     cmds: std.sync.Channel<TopicWsCmd>,
-    mut desired: Vec<(str, str)>,
-    mut known_groups: Vec<str>,
+    mut q: OfflineWsQueue,
 ) {
     while cmds.try_recv() is .Ok(cmd) {
         match move cmd {
             .SetSpaces(spaces) => {
-                desired = sanitize_spaces(spaces)
-                known_groups = []
-                for p in desired {
-                    track_known_group(mut known_groups, p.0.clone())
-                }
+                q.desired = sanitize_spaces(spaces)
             }
-            .RefreshSpaceHistory { group_id, .. } => {
-                track_known_group(mut known_groups, group_id)
+            .SetUnknownSpaces(gids) => {
+                q.unknown_groups = sanitize_group_ids(gids)
             }
             .RefreshSpaceMeta { group_id } => {
-                track_known_group(mut known_groups, group_id)
+                push_unique_group_id(mut q.pending_meta_refreshes, group_id)
+            }
+            .RefreshSpaceHistory { group_id, chat_topic } => {
+                if x0x_base.dm.is_64_lower_hex(group_id.clone())
+                    && x0x_tight.live.is_valid_chat_topic(chat_topic.clone())
+                {
+                    let _ = upsert_space_pair(mut q.pending_history_refreshes, group_id, chat_topic)
+                }
+            }
+        }
+    }
+}
+
+/// Drains pending `TopicWsCmd` messages into `q` while `/ws` is disconnected, reconciling
+/// `SetSpaces` and `SetUnknownSpaces` against `shared_known` to prevent stale snapshots from
+/// unsubscribing newly recovered Spaces or re-queuing resolved Spaces.
+pub fn drain_offline_cmds_with_known(
+    cmds: std.sync.Channel<TopicWsCmd>,
+    mut q: OfflineWsQueue,
+    shared_known: std.sync.Shared<std.sync.Mutex<Vec<(str, x0x_tight.live.GroupInfoMeta)>>>,
+) {
+    while cmds.try_recv() is .Ok(cmd) {
+        match move cmd {
+            .SetSpaces(spaces) => {
+                q.desired = merge_spaces_with_known(spaces, shared_known)
+            }
+            .SetUnknownSpaces(gids) => {
+                q.unknown_groups = filter_unknown_against_known(gids, shared_known)
+            }
+            .RefreshSpaceMeta { group_id } => {
+                push_unique_group_id(mut q.pending_meta_refreshes, group_id)
+            }
+            .RefreshSpaceHistory { group_id, chat_topic } => {
+                if x0x_base.dm.is_64_lower_hex(group_id.clone())
+                    && x0x_tight.live.is_valid_chat_topic(chat_topic.clone())
+                {
+                    let _ = upsert_space_pair(mut q.pending_history_refreshes, group_id, chat_topic)
+                }
+            }
+        }
+    }
+}
+
+/// Processes queued `RefreshSpaceMeta` requests over HTTP while `/ws` is disconnected.
+/// Updates `shared_known`, `q.desired`, and `q.unknown_groups`, emits `GroupMetaRefresh`,
+/// fetches one-shot topic reaction history for `SignedPublic` Spaces, and fetches group messages
+/// once when a Space recovers from `Unknown` -> `SignedPublic`.
+pub fn process_offline_meta_refreshes(
+    ep: x0x_base.daemon.Endpoint,
+    mut q: OfflineWsQueue,
+    out: std.sync.Channel<TopicWsReading>,
+    shared_known: std.sync.Shared<std.sync.Mutex<Vec<(str, x0x_tight.live.GroupInfoMeta)>>>,
+) needs { http.Client } {
+    let pending = q.pending_meta_refreshes.clone()
+    q.pending_meta_refreshes = []
+    for gid in pending {
+        if !x0x_base.dm.is_64_lower_hex(gid.clone()) { continue }
+        let was_unknown = !has_authoritative_known(shared_known, gid.clone())
+        let meta = x0x_tight.live.fetch_group_meta(ep, gid.clone())
+        if meta.conf != .Unknown {
+            shared_known.with_mutex({ mut list =>
+                x0x_tight.live.upsert_known_group_meta(mut list, gid.clone(), meta.clone())
+            })
+            remove_group_id(mut q.unknown_groups, gid.clone())
+        } else if !has_authoritative_known(shared_known, gid.clone()) {
+            push_unique_group_id(mut q.unknown_groups, gid.clone())
+        }
+        let _ = out.try_send(.GroupMetaRefresh {
+            group_id: gid.clone()
+            conf: meta.conf
+            chat_topic: meta.chat_topic.clone()
+        })
+        if meta.conf == .SignedPublic && x0x_tight.live.is_valid_chat_topic(meta.chat_topic.clone()) {
+            let _ = upsert_space_pair(mut q.desired, gid.clone(), meta.chat_topic.clone())
+            emit_history_once(ep, gid.clone(), meta.chat_topic.clone(), out)
+            if was_unknown {
+                match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
+                    .Ok(msgs) => {
+                        let _ = out.try_send(.GroupMsgs { group_id: gid.clone(), msgs: move msgs })
+                    }
+                    .Err(_) => {}
+                }
+            }
+        } else if meta.conf != .Unknown {
+            let _ = remove_space_pair(mut q.desired, gid.clone())
+            if was_unknown && meta.conf == .SignedPublic {
+                match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
+                    .Ok(msgs) => {
+                        let _ = out.try_send(.GroupMsgs { group_id: gid.clone(), msgs: move msgs })
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Retries queued `RefreshSpaceMeta` requests and `Unknown` Spaces upon `/ws` connect/reconnect.
+/// Updates `shared_known`, `q.desired`, and `q.unknown_groups`, emits `GroupMetaRefresh`, and
+/// performs one-shot `fetch_group_messages` -> `.GroupMsgs` when a Space recovers from `Unknown`
+/// to `SignedPublic`. Does not call `emit_history_once` so the caller can subscribe to `q.desired`
+/// and run one-shot history once per subscribed Space without duplicate history fetches.
+pub fn refresh_unknown_on_connect(
+    ep: x0x_base.daemon.Endpoint,
+    mut q: OfflineWsQueue,
+    out: std.sync.Channel<TopicWsReading>,
+    shared_known: std.sync.Shared<std.sync.Mutex<Vec<(str, x0x_tight.live.GroupInfoMeta)>>>,
+) needs { http.Client } {
+    let candidates: Vec<str> = []
+    for gid in q.pending_meta_refreshes {
+        push_unique_group_id(mut candidates, gid.clone())
+    }
+    q.pending_meta_refreshes = []
+    let still_unknown: Vec<str> = []
+    for gid in q.unknown_groups {
+        if !has_authoritative_known(shared_known, gid.clone()) {
+            push_unique_group_id(mut still_unknown, gid.clone())
+            push_unique_group_id(mut candidates, gid.clone())
+        }
+    }
+    q.unknown_groups = move still_unknown
+    for gid in candidates {
+        if !x0x_base.dm.is_64_lower_hex(gid.clone()) { continue }
+        let was_unknown = !has_authoritative_known(shared_known, gid.clone())
+        let meta = x0x_tight.live.fetch_group_meta(ep, gid.clone())
+        if meta.conf != .Unknown {
+            shared_known.with_mutex({ mut list =>
+                x0x_tight.live.upsert_known_group_meta(mut list, gid.clone(), meta.clone())
+            })
+            remove_group_id(mut q.unknown_groups, gid.clone())
+        } else if !has_authoritative_known(shared_known, gid.clone()) {
+            push_unique_group_id(mut q.unknown_groups, gid.clone())
+        }
+        let _ = out.try_send(.GroupMetaRefresh {
+            group_id: gid.clone()
+            conf: meta.conf
+            chat_topic: meta.chat_topic.clone()
+        })
+        if meta.conf == .SignedPublic && x0x_tight.live.is_valid_chat_topic(meta.chat_topic.clone()) {
+            let _ = upsert_space_pair(mut q.desired, gid.clone(), meta.chat_topic.clone())
+        } else if meta.conf != .Unknown {
+            let _ = remove_space_pair(mut q.desired, gid.clone())
+        }
+        if was_unknown && meta.conf == .SignedPublic {
+            match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
+                .Ok(msgs) => {
+                    let _ = out.try_send(.GroupMsgs { group_id: gid.clone(), msgs: move msgs })
+                }
+                .Err(_) => {}
             }
         }
     }
@@ -592,28 +853,55 @@ pub fn run_reactions_ws_loop(
     if demo_env { return }
 
     let cached_ep: Option<x0x_base.daemon.Endpoint> = ep_opt.clone()
-    let desired: Vec<(str, str)> = []
-    let known_groups: Vec<str> = []
+    let q = OfflineWsQueue.empty()
     let attempt: u64 = 0u64
+    let next_dial_ns: u64 = 0u64
     let last_live_ts_ms: u64 = 0u64
 
     loop {
         if std.tasks.scope_cancelled() { return }
-        drain_offline_cmds(cmds, mut desired, mut known_groups)
+        drain_offline_cmds_with_known(cmds, mut q, shared_known)
 
-        if cached_ep.is_none() {
-            if !data_dir.trim().is_empty() {
-                cached_ep = match try x0x_base.daemon.locate(data_dir.clone()) {
-                    .Ok(e) => .Some(move e)
-                    .Err(_) => .None
-                }
+        let now_ns = std.sys.Clock.now()
+        if cached_ep.is_none()
+            && (now_ns >= next_dial_ns || !q.pending_meta_refreshes.is_empty())
+            && !data_dir.trim().is_empty()
+        {
+            cached_ep = match try x0x_base.daemon.locate(data_dir.clone()) {
+                .Ok(e) => .Some(move e)
+                .Err(_) => .None
             }
             if cached_ep.is_none() {
-                let wait_ms = reconnect_backoff_ms(attempt)
-                if attempt < 4u64 { attempt += 1u64 }
-                if !sleep_cancelable_ms(wait_ms) { return }
-                continue
+                // Avoid 100ms locate() spin when x0xd is absent: fold queued refreshes into
+                // unknown_groups so refresh_unknown_on_connect retries them on reconnect.
+                if !q.pending_meta_refreshes.is_empty() {
+                    let deferred = q.pending_meta_refreshes.clone()
+                    q.pending_meta_refreshes = []
+                    for gid in deferred {
+                        if !has_authoritative_known(shared_known, gid.clone()) {
+                            push_unique_group_id(mut q.unknown_groups, gid)
+                        }
+                    }
+                }
+                if now_ns >= next_dial_ns {
+                    let wait_ms = reconnect_backoff_ms(attempt)
+                    if attempt < 4u64 { attempt += 1u64 }
+                    next_dial_ns = std.sys.Clock.now() + wait_ms * 1_000_000u64
+                }
             }
+        }
+
+        if cached_ep.clone() is .Some(ep) && !q.pending_meta_refreshes.is_empty() {
+            process_offline_meta_refreshes(ep, mut q, out, shared_known)
+            // Do not pin a potentially stale located port across reconnect backoff.
+            if ep_opt.is_none() && !data_dir.trim().is_empty() && std.sys.Clock.now() < next_dial_ns {
+                cached_ep = .None
+            }
+        }
+
+        if cached_ep.is_none() || std.sys.Clock.now() < next_dial_ns {
+            if !sleep_cancelable_ms(100u64) { return }
+            continue
         }
 
         let ep = match cached_ep.clone() {
@@ -630,7 +918,7 @@ pub fn run_reactions_ws_loop(
                 }
                 let wait_ms = reconnect_backoff_ms(attempt)
                 if attempt < 4u64 { attempt += 1u64 }
-                if !sleep_cancelable_ms(wait_ms) { return }
+                next_dial_ns = std.sys.Clock.now() + wait_ms * 1_000_000u64
                 continue
             }
         }
@@ -641,13 +929,20 @@ pub fn run_reactions_ws_loop(
         let live_seen = false
         let socket_ok = true
 
+        // Retry queued RefreshSpaceMeta and Unknown Spaces on connect/reconnect before subscribing.
+        refresh_unknown_on_connect(ep, mut q, out, shared_known)
+        if std.tasks.scope_cancelled() {
+            ws.close()
+            return
+        }
+
         // Subscribe to all currently desired SignedPublic Space chat topics and run one-shot history.
-        if !desired.is_empty() {
+        if !q.desired.is_empty() {
             let topics: Vec<str> = []
-            for p in desired { topics.push(p.1.clone()) }
+            for p in q.desired { topics.push(p.1.clone()) }
             let sub_frame = build_subscribe_frame(topics, TOPIC_BACKFILL_LIMIT)
             if ws.send_text(sub_frame, std.sys.Clock.now() + PATIENCE_NS) {
-                subscribed = desired.clone()
+                subscribed = q.desired.clone()
                 for p in subscribed {
                     if std.tasks.scope_cancelled() {
                         ws.close()
@@ -657,6 +952,21 @@ pub fn run_reactions_ws_loop(
                 }
             } else {
                 socket_ok = false
+            }
+        }
+
+        // Drain any offline RefreshSpaceHistory requests not already covered by subscribed Spaces.
+        if socket_ok && !q.pending_history_refreshes.is_empty() {
+            let hist_pending = q.pending_history_refreshes.clone()
+            q.pending_history_refreshes = []
+            for pair in hist_pending {
+                if std.tasks.scope_cancelled() {
+                    ws.close()
+                    return
+                }
+                if !has_topic(subscribed.clone(), pair.1.clone()) {
+                    emit_history_once(ep, pair.0.clone(), pair.1.clone(), out)
+                }
             }
         }
 
@@ -670,11 +980,7 @@ pub fn run_reactions_ws_loop(
             while cmds.try_recv() is .Ok(cmd) {
                 match move cmd {
                     .SetSpaces(raw_spaces) => {
-                        let next_desired = sanitize_spaces(raw_spaces)
-                        known_groups = []
-                        for p in next_desired {
-                            track_known_group(mut known_groups, p.0.clone())
-                        }
+                        let next_desired = merge_spaces_with_known(raw_spaces, shared_known)
                         let to_unsub: Vec<str> = []
                         for p in subscribed {
                             if !has_topic(next_desired.clone(), p.1.clone()) {
@@ -689,7 +995,7 @@ pub fn run_reactions_ws_loop(
                                 to_sub_topics.push(p.1.clone())
                             }
                         }
-                        desired = next_desired.clone()
+                        q.desired = next_desired.clone()
                         if !to_unsub.is_empty() {
                             let f = build_unsubscribe_frame(to_unsub)
                             if !ws.send_text(f, std.sys.Clock.now() + PATIENCE_NS) {
@@ -713,8 +1019,10 @@ pub fn run_reactions_ws_loop(
                             emit_history_once(ep, p.0.clone(), p.1.clone(), out)
                         }
                     }
+                    .SetUnknownSpaces(gids) => {
+                        q.unknown_groups = filter_unknown_against_known(gids, shared_known)
+                    }
                     .RefreshSpaceHistory { group_id, chat_topic } => {
-                        track_known_group(mut known_groups, group_id.clone())
                         if x0x_base.dm.is_64_lower_hex(group_id.clone())
                             && x0x_tight.live.is_valid_chat_topic(chat_topic.clone())
                         {
@@ -723,12 +1031,15 @@ pub fn run_reactions_ws_loop(
                     }
                     .RefreshSpaceMeta { group_id } => {
                         if !x0x_base.dm.is_64_lower_hex(group_id.clone()) { continue }
-                        track_known_group(mut known_groups, group_id.clone())
+                        let was_unknown = !has_authoritative_known(shared_known, group_id.clone())
                         let meta = x0x_tight.live.fetch_group_meta(ep, group_id.clone())
                         if meta.conf != .Unknown {
                             shared_known.with_mutex({ mut list =>
                                 x0x_tight.live.upsert_known_group_meta(mut list, group_id.clone(), meta.clone())
                             })
+                            remove_group_id(mut q.unknown_groups, group_id.clone())
+                        } else if !has_authoritative_known(shared_known, group_id.clone()) {
+                            push_unique_group_id(mut q.unknown_groups, group_id.clone())
                         }
                         let _ = out.try_send(.GroupMetaRefresh {
                             group_id: group_id.clone()
@@ -738,7 +1049,7 @@ pub fn run_reactions_ws_loop(
                         if meta.conf == .SignedPublic && x0x_tight.live.is_valid_chat_topic(meta.chat_topic.clone()) {
                             let already = has_topic(subscribed.clone(), meta.chat_topic.clone())
                             let prev_topic = find_group_topic(subscribed.clone(), group_id.clone())
-                            let _ = upsert_space_pair(mut desired, group_id.clone(), meta.chat_topic.clone())
+                            let _ = upsert_space_pair(mut q.desired, group_id.clone(), meta.chat_topic.clone())
                             let tracked = upsert_space_pair(mut subscribed, group_id.clone(), meta.chat_topic.clone())
                             if tracked {
                                 if prev_topic is .Some(old_t) && old_t != meta.chat_topic {
@@ -755,15 +1066,31 @@ pub fn run_reactions_ws_loop(
                                         break
                                     }
                                 }
-                                emit_history_once(ep, group_id, meta.chat_topic, out)
+                                emit_history_once(ep, group_id.clone(), meta.chat_topic, out)
+                            }
+                            if was_unknown {
+                                match try x0x_tight.live.fetch_group_messages(ep, group_id.clone()) {
+                                    .Ok(msgs) => {
+                                        let _ = out.try_send(.GroupMsgs { group_id: group_id, msgs: move msgs })
+                                    }
+                                    .Err(_) => {}
+                                }
                             }
                         } else if meta.conf != .Unknown {
-                            let _ = remove_space_pair(mut desired, group_id.clone())
-                            if remove_space_pair(mut subscribed, group_id) is .Some(old_t) {
+                            let _ = remove_space_pair(mut q.desired, group_id.clone())
+                            if remove_space_pair(mut subscribed, group_id.clone()) is .Some(old_t) {
                                 let uf = build_unsubscribe_frame([old_t])
                                 if !ws.send_text(uf, std.sys.Clock.now() + PATIENCE_NS) {
                                     socket_ok = false
                                     break
+                                }
+                            }
+                            if was_unknown && meta.conf == .SignedPublic {
+                                match try x0x_tight.live.fetch_group_messages(ep, group_id.clone()) {
+                                    .Ok(msgs) => {
+                                        let _ = out.try_send(.GroupMsgs { group_id: group_id, msgs: move msgs })
+                                    }
+                                    .Err(_) => {}
                                 }
                             }
                         }
@@ -805,17 +1132,27 @@ pub fn run_reactions_ws_loop(
                                     || (now_ns >= last_resync_ns && (now_ns - last_resync_ns) >= RESYNC_COOLDOWN_NS)
                                 if cooldown_ok {
                                     last_resync_ns = now_ns
-                                    let groups_snapshot = known_groups.clone()
+                                    let groups_snapshot: Vec<str> = []
+                                    for p in q.desired {
+                                        push_unique_group_id(mut groups_snapshot, p.0.clone())
+                                    }
+                                    for ugid in q.unknown_groups {
+                                        push_unique_group_id(mut groups_snapshot, ugid.clone())
+                                    }
                                     for gid in groups_snapshot {
                                         if std.tasks.scope_cancelled() {
                                             ws.close()
                                             return
                                         }
+                                        let was_unknown = !has_authoritative_known(shared_known, gid.clone())
                                         let meta = x0x_tight.live.fetch_group_meta(ep, gid.clone())
                                         if meta.conf != .Unknown {
                                             shared_known.with_mutex({ mut list =>
                                                 x0x_tight.live.upsert_known_group_meta(mut list, gid.clone(), meta.clone())
                                             })
+                                            remove_group_id(mut q.unknown_groups, gid.clone())
+                                        } else if !has_authoritative_known(shared_known, gid.clone()) {
+                                            push_unique_group_id(mut q.unknown_groups, gid.clone())
                                         }
                                         let _ = out.try_send(.GroupMetaRefresh {
                                             group_id: gid.clone()
@@ -827,7 +1164,7 @@ pub fn run_reactions_ws_loop(
                                         {
                                             let already = has_topic(subscribed.clone(), meta.chat_topic.clone())
                                             let prev_topic = find_group_topic(subscribed.clone(), gid.clone())
-                                            let _ = upsert_space_pair(mut desired, gid.clone(), meta.chat_topic.clone())
+                                            let _ = upsert_space_pair(mut q.desired, gid.clone(), meta.chat_topic.clone())
                                             let tracked = upsert_space_pair(mut subscribed, gid.clone(), meta.chat_topic.clone())
                                             if tracked {
                                                 if prev_topic is .Some(old_t) && old_t != meta.chat_topic {
@@ -844,16 +1181,32 @@ pub fn run_reactions_ws_loop(
                                                         break
                                                     }
                                                 }
-                                                emit_history_once(ep, gid, meta.chat_topic, out)
+                                                emit_history_once(ep, gid.clone(), meta.chat_topic, out)
+                                            }
+                                            if was_unknown {
+                                                match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
+                                                    .Ok(msgs) => {
+                                                        let _ = out.try_send(.GroupMsgs { group_id: gid.clone(), msgs: move msgs })
+                                                    }
+                                                    .Err(_) => {}
+                                                }
                                             }
                                         } else if meta.conf != .Unknown {
                                             // Security invariant: unsubscribe any Space no longer SignedPublic.
-                                            let _ = remove_space_pair(mut desired, gid.clone())
-                                            if remove_space_pair(mut subscribed, gid) is .Some(old_t) {
+                                            let _ = remove_space_pair(mut q.desired, gid.clone())
+                                            if remove_space_pair(mut subscribed, gid.clone()) is .Some(old_t) {
                                                 let uf = build_unsubscribe_frame([old_t])
                                                 if !ws.send_text(uf, std.sys.Clock.now() + PATIENCE_NS) {
                                                     socket_ok = false
                                                     break
+                                                }
+                                            }
+                                            if was_unknown && meta.conf == .SignedPublic {
+                                                match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
+                                                    .Ok(msgs) => {
+                                                        let _ = out.try_send(.GroupMsgs { group_id: gid.clone(), msgs: move msgs })
+                                                    }
+                                                    .Err(_) => {}
                                                 }
                                             }
                                         }
@@ -885,12 +1238,12 @@ pub fn run_reactions_ws_loop(
         if ep_opt.is_none() {
             cached_ep = .None
         }
-        let now_ns = std.sys.Clock.now()
-        if now_ns >= connected_at_ns && (now_ns - connected_at_ns) >= HEALTHY_CONN_RESET_NS {
+        let end_ns = std.sys.Clock.now()
+        if end_ns >= connected_at_ns && (end_ns - connected_at_ns) >= HEALTHY_CONN_RESET_NS {
             attempt = 0u64
         }
         let wait_ms = reconnect_backoff_ms(attempt)
         if attempt < 4u64 { attempt += 1u64 }
-        if !sleep_cancelable_ms(wait_ms) { return }
+        next_dial_ns = end_ns + wait_ms * 1_000_000u64
     }
 }

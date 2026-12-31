@@ -1288,7 +1288,11 @@ test "C2: Unknown Space confidentiality fails closed in UI and transient Unknown
         { s, mut v => draw(s, mut v) },
         { mut s, move m, move c => on(mut s, move m, mut c); move c },
     )
-    assert s.pending_actions.is_empty()
+    assert s.pending_actions.len() == 1
+    match s.pending_actions[0].clone() {
+        .RefreshSpaceMeta { group_id } => assert group_id == RX_GID_A
+        _ => assert false
+    }
     assert s.ws.visible_messages()[0].reactions.is_empty()
     assert s.ws.status_is_error
     assert s.ws.status_banner == "Could not verify Space confidentiality — reaction not sent"
@@ -2853,12 +2857,19 @@ test "R2-audit: queued DM poll race, rapid self-echo LWW, SelectRoom repeat/OOB 
     assert !s_lww.ws.room_reactions[0].active
 
     // 3. SelectRoom repeat-click & out-of-bounds guard:
-    //    Clicking already-selected Space does NOT push RefreshSpaceHistory or clear thread_draft;
-    //    .SelectRoom(999) pushes zero actions.
+    //    Clicking already-selected resolved SignedPublic Space with cached chat_topic pushes ZERO
+    //    pending_actions (no RefreshSpaceHistory spam) AND restores select_room behavior (clears unread,
+    //    resets thread_draft and active_thread_id); .SelectRoom(999) pushes zero actions and leaves state untouched.
     let s_sel = rx_live_space_state(RX_SENDER, "Maya", RX_GID_A)
     s_sel.ws.set_group_meta(RX_GID_A, .SignedPublic, RX_TOPIC_A)
+    s_sel.ws.apply_live_messages(RX_GID_A, [
+        ("m-sel-1", RX_RECEIVER, "First message", 1000u64, Option.None),
+        ("m-sel-2", RX_SENDER, "Second message", 1100u64, Option.None),
+    ])
     assert s_sel.ws.selected_room == 0 && !s_sel.files_open
-    s_sel.ws.thread_draft = "keep my reply draft"
+    s_sel.ws.rooms[0].unread = 4
+    s_sel.ws.thread_draft = "draft cleared on reselect"
+    s_sel.ws.active_thread_id = .Some("m-sel-2")
 
     let sc_sel = ui.Scene.open<Msg>(512, 1280.0, 800.0)
     let sh_sel = ui.FakeShell {}
@@ -2870,13 +2881,20 @@ test "R2-audit: queued DM poll race, rapid self-echo LWW, SelectRoom repeat/OOB 
         { mut st, move m, move c => on(mut st, move m, mut c); move c },
     )
     assert s_sel.pending_actions.is_empty()
-    assert s_sel.ws.thread_draft == "keep my reply draft"
+    assert s_sel.ws.rooms[0].unread == 0
+    assert s_sel.ws.thread_draft == ""
+    assert s_sel.ws.active_thread_id == .Some("m-sel-1")
 
+    s_sel.ws.rooms[0].unread = 2
+    s_sel.ws.thread_draft = "keep my reply draft"
+    s_sel.ws.active_thread_id = .Some("m-sel-2")
     let cmds = ui.Cmds.new<Msg>()
     on(mut s_sel, .SelectRoom(999), mut cmds)
     assert s_sel.pending_actions.is_empty()
     assert s_sel.ws.selected_room == 0
+    assert s_sel.ws.rooms[0].unread == 2
     assert s_sel.ws.thread_draft == "keep my reply draft"
+    assert s_sel.ws.active_thread_id == .Some("m-sel-2")
 
     // 4. parse_topic_ws_frame accepts {"type":"resync","stream":"direct_send"} as .Some(.Resynced).
     assert x0x_tight.reactions_ws.parse_topic_ws_frame(
@@ -2906,4 +2924,807 @@ test "R2-audit: queued DM poll race, rapid self-echo LWW, SelectRoom repeat/OOB 
             _ => assert false
         }
     }
+}
+
+test "R3-F1a: Space first sight Unknown (timeout/500 & reduced body awaiting_keys), later SignedPublic — messages load while Unknown, zero timer polling on steady state, and messages + reactions recover on non-timer events" {
+    let ep = rx_test_ep()
+    let topic_c = "x0x.group.cccccccccccccccc.chat/general"
+    let all_gids: Vec<str> = [RX_GID_A, RX_GID_B, RX_GID_MLS, RX_GID_C]
+
+    let known_after_1: Vec<(str, x0x_tight.live.GroupInfoMeta)> = []
+    let sub_after_1: Vec<(str, str)> = []
+
+    // Phase 1: First sight where RX_GID_A returns 500, RX_GID_B returns reduced 200 awaiting_keys,
+    // RX_GID_MLS returns mls_encrypted, and RX_GID_C returns signed_public + chat_topic.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/groups/$RX_GID_A", 500, r#"{"error":"temporary error"}"#)
+        http.ClientStubCtrl.on_get(
+            "/groups/$RX_GID_B",
+            200,
+            "{\"ok\":true,\"group_id\":\"$RX_GID_B\",\"membership_state\":\"pending_authority_commit\",\"keys_state\":\"awaiting_keys\"}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/groups/$RX_GID_MLS",
+            200,
+            "{\"ok\":true,\"policy\":{\"confidentiality\":\"mls_encrypted\"},\"chat_topic\":\"x0x.group.mls.chat/general\"}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/groups/$RX_GID_C",
+            200,
+            "{\"ok\":true,\"policy\":{\"confidentiality\":\"signed_public\"},\"chat_topic\":\"$topic_c\"}",
+        )
+        http.ClientStubCtrl.on_get("/history", 200, r#"{"ok":true,"records":[]}"#)
+
+        let r1 = x0x_tight.live.sync_space_metadata_step_bounded(ep.clone(), all_gids.clone(), [], [], [])
+        // Neither .Unknown Space (A or B) is cached in known_groups; only MLS and C are stored.
+        assert r1.known_groups.len() == 2
+        for entry in r1.known_groups {
+            assert entry.0 != RX_GID_A
+            assert entry.0 != RX_GID_B
+        }
+        assert r1.fetched_meta.len() == 4
+        assert r1.active_spaces == [(RX_GID_C, topic_c.clone())]
+
+        // Messages MUST load while Unknown and for SignedPublic, and skip ONLY known MlsEncrypted!
+        assert x0x_tight.live.should_fetch_group_messages(r1.known_groups.clone(), RX_GID_A)
+        assert x0x_tight.live.should_fetch_group_messages(r1.known_groups.clone(), RX_GID_B)
+        assert x0x_tight.live.should_fetch_group_messages(r1.known_groups.clone(), RX_GID_C)
+        assert !x0x_tight.live.should_fetch_group_messages(r1.known_groups.clone(), RX_GID_MLS)
+
+        // Phase 2: Steady-state timer cycles with skip_probe_gids = [RX_GID_A, RX_GID_B] -> ZERO GET /groups/:id requests!
+        let known = r1.known_groups.clone()
+        let sub = r1.last_subscribed.clone()
+        let reqs_before_steady = http.ClientStubCtrl.requests().len()
+        for _ in 0..3 {
+            let rs = x0x_tight.live.sync_space_metadata_step_bounded(
+                ep.clone(),
+                all_gids.clone(),
+                known,
+                sub,
+                [RX_GID_A, RX_GID_B],
+            )
+            assert rs.fetched_meta.is_empty()
+            assert rs.fetched_topic_reactions.is_empty()
+            assert !rs.spaces_changed
+            assert rs.active_spaces == [(RX_GID_C, topic_c.clone())]
+            known = rs.known_groups
+            sub = rs.last_subscribed
+        }
+        assert http.ClientStubCtrl.requests().len() == reqs_before_steady
+        known_after_1 = move known
+        sub_after_1 = move sub
+    }
+
+    // Phase 3: Non-timer retry (reconnect / skip_probe_gids = []) when A & B now return SignedPublic + chat_topic.
+    let rx_json = match x0x_tight.envelope.encode_reaction("rx-r3-f1a-1", RX_MSG_ID, "🔥", true, 4200) {
+        .Ok(j) => j
+        .Err(_) => ""
+    }
+    assert !rx_json.is_empty()
+    let rx_b64 = rx_b64_encode(rx_json)
+    let hist_a = "{\"ok\":true,\"records\":[{\"id\":1,\"msg_id\":\"h-r3-1\",\"scope\":\"topic:$RX_TOPIC_A\",\"author_agent\":\"$RX_RECEIVER\",\"sent_at_ms\":4200,\"seen_at_ms\":4210,\"payload\":\"$rx_b64\"}]}"
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/groups/$RX_GID_A",
+            200,
+            "{\"ok\":true,\"policy\":{\"confidentiality\":\"signed_public\"},\"chat_topic\":\"$RX_TOPIC_A\"}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/groups/$RX_GID_B",
+            200,
+            "{\"ok\":true,\"policy\":{\"confidentiality\":\"signed_public\"},\"chat_topic\":\"$RX_TOPIC_B\"}",
+        )
+        http.ClientStubCtrl.on_get("/history", 200, hist_a)
+
+        let r2 = x0x_tight.live.sync_space_metadata_step_bounded(
+            ep,
+            all_gids,
+            known_after_1,
+            sub_after_1,
+            [],
+        )
+        // Only the 2 previously-Unknown Spaces (A and B) were probed; MLS and C were NOT re-probed.
+        let reqs2 = http.ClientStubCtrl.requests()
+        let grp_a: u64 = 0
+        let grp_b: u64 = 0
+        let grp_mls: u64 = 0
+        let grp_c: u64 = 0
+        for r in reqs2 {
+            if r.url.ends_with("/groups/$RX_GID_A") { grp_a += 1 }
+            if r.url.ends_with("/groups/$RX_GID_B") { grp_b += 1 }
+            if r.url.ends_with("/groups/$RX_GID_MLS") { grp_mls += 1 }
+            if r.url.ends_with("/groups/$RX_GID_C") { grp_c += 1 }
+        }
+        assert grp_a == 1 && grp_b == 1 && grp_mls == 0 && grp_c == 0
+
+        assert r2.spaces_changed
+        assert r2.known_groups.len() == 4
+        assert r2.active_spaces.len() == 3
+        let has_a = false
+        let has_b = false
+        let has_c = false
+        for pair in r2.active_spaces {
+            if pair == (RX_GID_A, RX_TOPIC_A) { has_a = true }
+            if pair == (RX_GID_B, RX_TOPIC_B) { has_b = true }
+            if pair == (RX_GID_C, topic_c.clone()) { has_c = true }
+            assert pair.0 != RX_GID_MLS
+        }
+        assert has_a && has_b && has_c
+
+        // Topic reaction for RX_GID_A recovered!
+        assert r2.fetched_topic_reactions.len() == 1
+        assert r2.fetched_topic_reactions[0].0 == RX_GID_A
+        assert r2.fetched_topic_reactions[0].1.len() == 1
+        assert r2.fetched_topic_reactions[0].1[0].parent_id == RX_MSG_ID
+        assert r2.fetched_topic_reactions[0].1[0].emoji == "🔥"
+        assert r2.fetched_topic_reactions[0].1[0].reactor_id == RX_RECEIVER
+
+        assert x0x_tight.live.should_fetch_group_messages(r2.known_groups.clone(), RX_GID_A)
+        assert x0x_tight.live.should_fetch_group_messages(r2.known_groups.clone(), RX_GID_B)
+        assert x0x_tight.live.should_fetch_group_messages(r2.known_groups.clone(), RX_GID_C)
+        assert !x0x_tight.live.should_fetch_group_messages(r2.known_groups, RX_GID_MLS)
+    }
+}
+
+test "R3-F1b: Offline RefreshSpaceMeta is NEVER discarded when /ws is disconnected; offline HTTP refresh & /ws connect retry recover Unknown Space messages and reactions end-to-end" {
+    let ep = rx_test_ep()
+    let topic_c = "x0x.group.cccccccccccccccc.chat/general"
+
+    let cmds = std.sync.Channel.new<x0x_tight.reactions_ws.TopicWsCmd>(32)
+    defer std.sync.Channel.release(move cmds)
+    let out = std.sync.Channel.new<x0x_tight.reactions_ws.TopicWsReading>(64)
+    defer std.sync.Channel.release(move out)
+    let shared_known = std.sync.Shared.new_mutex<Vec<(str, x0x_tight.live.GroupInfoMeta)>>([])
+    defer std.sync.Shared.release_mutex(move shared_known)
+
+    // 1. OfflineWsQueue + drain_offline_cmds_into: SetSpaces MUST NOT wipe unknown_groups or pending_meta_refreshes!
+    let q = x0x_tight.reactions_ws.OfflineWsQueue.empty()
+    let _ = cmds.try_send(.RefreshSpaceMeta { group_id: RX_GID_A })
+    let _ = cmds.try_send(.SetUnknownSpaces([RX_GID_A]))
+    let _ = cmds.try_send(.SetSpaces([(RX_GID_B, RX_TOPIC_B)]))
+    x0x_tight.reactions_ws.drain_offline_cmds_into(cmds, mut q)
+
+    assert q.desired == [(RX_GID_B, RX_TOPIC_B)]
+    assert q.unknown_groups == [RX_GID_A]
+    assert q.pending_meta_refreshes == [RX_GID_A]
+
+    // 2. process_offline_meta_refreshes recovers Unknown Space A -> SignedPublic + messages + topic reactions while offline!
+    let rx_a_json = match x0x_tight.envelope.encode_reaction("rx-r3-f1b-a", RX_MSG_ID, "👍", true, 2100) {
+        .Ok(j) => j
+        .Err(_) => ""
+    }
+    assert !rx_a_json.is_empty()
+    let rx_a_b64 = rx_b64_encode(rx_a_json)
+    let hist_a = "{\"ok\":true,\"records\":[{\"id\":1,\"msg_id\":\"h-f1b-1\",\"scope\":\"topic:$RX_TOPIC_A\",\"author_agent\":\"$RX_RECEIVER\",\"sent_at_ms\":2100,\"seen_at_ms\":2105,\"payload\":\"$rx_a_b64\"}]}"
+    let msgs_a = std.json.encode<RxTestGroupMsgsResp>(RxTestGroupMsgsResp {
+        ok: true
+        messages: [
+            x0x_tight.live.GroupMessage {
+                msg_id: .Some(RX_MSG_ID)
+                group_id: RX_GID_A
+                author_agent_id: RX_RECEIVER
+                body: "Recovered offline message"
+                timestamp: 2000u64
+            },
+        ]
+    })
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/groups/$RX_GID_A/messages", 200, msgs_a)
+        http.ClientStubCtrl.on_get(
+            "/groups/$RX_GID_A",
+            200,
+            "{\"ok\":true,\"policy\":{\"confidentiality\":\"signed_public\"},\"chat_topic\":\"$RX_TOPIC_A\"}",
+        )
+        http.ClientStubCtrl.on_get("/history", 200, hist_a)
+
+        x0x_tight.reactions_ws.process_offline_meta_refreshes(ep.clone(), mut q, out, shared_known)
+    }
+
+    assert q.pending_meta_refreshes.is_empty()
+    assert q.unknown_groups.is_empty()
+    let has_a_desired = false
+    let has_b_desired = false
+    for p in q.desired {
+        if p == (RX_GID_A, RX_TOPIC_A) { has_a_desired = true }
+        if p == (RX_GID_B, RX_TOPIC_B) { has_b_desired = true }
+    }
+    assert has_a_desired && has_b_desired
+
+    let known_snap_1 = shared_known.with_mutex({ list => list.clone() })
+    assert known_snap_1.len() == 1
+    assert known_snap_1[0] == (RX_GID_A, x0x_tight.live.GroupInfoMeta { conf: .SignedPublic, chat_topic: RX_TOPIC_A })
+
+    let saw_meta_a = false
+    let saw_batch_a = false
+    let saw_msgs_a = false
+    while out.try_recv() is .Ok(r) {
+        match move r {
+            .GroupMetaRefresh { group_id, conf, chat_topic } => {
+                assert group_id == RX_GID_A && conf == .SignedPublic && chat_topic == RX_TOPIC_A
+                saw_meta_a = true
+            }
+            .BatchReactions { group_id, events } => {
+                assert group_id == RX_GID_A
+                assert events.len() == 1
+                assert events[0].parent_id == RX_MSG_ID && events[0].emoji == "👍" && events[0].reactor_id == RX_RECEIVER
+                saw_batch_a = true
+            }
+            .GroupMsgs { group_id, msgs } => {
+                assert group_id == RX_GID_A
+                assert msgs.len() == 1 && msgs[0].body == "Recovered offline message"
+                saw_msgs_a = true
+            }
+            _ => assert false
+        }
+    }
+    assert saw_meta_a && saw_batch_a && saw_msgs_a
+
+    // 3. refresh_unknown_on_connect recovers Space C that stayed Unknown until /ws connected,
+    //    and a subsequent UI reaction click succeeds and sends POST /publish!
+    let q2 = x0x_tight.reactions_ws.OfflineWsQueue.empty()
+    let _ = cmds.try_send(.SetUnknownSpaces([RX_GID_C]))
+    x0x_tight.reactions_ws.drain_offline_cmds_into(cmds, mut q2)
+    assert q2.unknown_groups == [RX_GID_C]
+
+    let msgs_c = std.json.encode<RxTestGroupMsgsResp>(RxTestGroupMsgsResp {
+        ok: true
+        messages: [
+            x0x_tight.live.GroupMessage {
+                msg_id: .Some(RX_MSG_ID)
+                group_id: RX_GID_C
+                author_agent_id: RX_RECEIVER
+                body: "Recovered on ws connect"
+                timestamp: 3000u64
+            },
+        ]
+    })
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/groups/$RX_GID_C/messages", 200, msgs_c)
+        http.ClientStubCtrl.on_get(
+            "/groups/$RX_GID_C",
+            200,
+            "{\"ok\":true,\"policy\":{\"confidentiality\":\"signed_public\"},\"chat_topic\":\"$topic_c\"}",
+        )
+        x0x_tight.reactions_ws.refresh_unknown_on_connect(ep.clone(), mut q2, out, shared_known)
+    }
+
+    assert q2.unknown_groups.is_empty()
+    assert q2.desired == [(RX_GID_C, topic_c.clone())]
+    let known_snap_2 = shared_known.with_mutex({ list => list.clone() })
+    let found_c_known = false
+    for entry in known_snap_2 {
+        if entry == (RX_GID_C, x0x_tight.live.GroupInfoMeta { conf: .SignedPublic, chat_topic: topic_c.clone() }) {
+            found_c_known = true
+        }
+    }
+    assert found_c_known
+
+    // Wire readings into UI State where Space C started Unknown.
+    let s = State.live()
+    s.ws.apply_live_snapshot(RX_SENDER, "Maya", 4, "0.72.0", [(RX_GID_C, "space-c", "Recovered space", 3)], [])
+    assert s.ws.lookup_group_confidentiality(RX_GID_C) == .Unknown
+    let saw_meta_c = false
+    let saw_msgs_c = false
+    while out.try_recv() is .Ok(r) {
+        match move r {
+            .GroupMetaRefresh { group_id, conf, chat_topic } => {
+                assert group_id == RX_GID_C && conf == .SignedPublic && chat_topic == topic_c
+                s.ws.set_group_meta(group_id, conf, chat_topic)
+                saw_meta_c = true
+            }
+            .GroupMsgs { group_id, msgs } => {
+                assert group_id == RX_GID_C && msgs.len() == 1
+                s.ws.apply_live_messages(group_id, rx_group_msgs_to_rows(msgs))
+                saw_msgs_c = true
+            }
+            _ => assert false
+        }
+    }
+    assert saw_meta_c && saw_msgs_c
+    assert s.ws.lookup_group_confidentiality(RX_GID_C) == .SignedPublic
+    assert s.ws.visible_messages().len() == 1
+    assert s.ws.visible_messages()[0].body == "Recovered on ws connect"
+
+    // Now UI reaction click succeeds and queues .SendReaction -> executes POST /publish!
+    let ui_cmds = ui.Cmds.new<Msg>()
+    on(mut s, .AddReaction(RX_MSG_ID, "👍"), mut ui_cmds)
+    assert s.pending_actions.len() == 1
+    match s.pending_actions[0].clone() {
+        .SendReaction { room_id, is_direct, target_id, parent_id, emoji, add, .. } => {
+            assert room_id == RX_GID_C && !is_direct && target_id == RX_GID_C && parent_id == RX_MSG_ID && emoji == "👍" && add
+        }
+        _ => assert false
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/groups/$RX_GID_C",
+            200,
+            "{\"ok\":true,\"policy\":{\"confidentiality\":\"signed_public\"},\"chat_topic\":\"$topic_c\"}",
+        )
+        http.ClientStubCtrl.on_post("/publish", 200, r#"{"ok":true}"#)
+        let resp = x0x_tight.live.send_reaction(ep.clone(), false, RX_GID_C, "rx-r3-c1", RX_MSG_ID, "👍", true, 3100)?
+        assert resp.note == "Reaction sent"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert reqs[1].method == http.Method.Post
+        assert reqs[1].url.ends_with("/publish")
+        match reqs[1].body {
+            http.ClientBody.Json { data } => {
+                let pub_req = std.json.decode<RxTestPublishReq>(data)?
+                assert pub_req.topic == topic_c
+            }
+            _ => assert false
+        }
+    }
+
+    // 4. Unknown Space that later resolves to MlsEncrypted -> should_fetch_group_messages == false,
+    //    q.desired excludes it, and UI refuses reaction with zero SendReaction and zero RefreshSpaceMeta!
+    let q3 = x0x_tight.reactions_ws.OfflineWsQueue.empty()
+    let _ = cmds.try_send(.SetUnknownSpaces([RX_GID_MLS]))
+    x0x_tight.reactions_ws.drain_offline_cmds_into(cmds, mut q3)
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/groups/$RX_GID_MLS",
+            200,
+            "{\"ok\":true,\"policy\":{\"confidentiality\":\"mls_encrypted\"},\"chat_topic\":\"x0x.group.mls.chat/should-strip\"}",
+        )
+        x0x_tight.reactions_ws.refresh_unknown_on_connect(ep, mut q3, out, shared_known)
+        // Must NOT call /groups/:id/messages for MlsEncrypted!
+        let reqs_mls = http.ClientStubCtrl.requests()
+        assert reqs_mls.len() == 1
+        assert reqs_mls[0].url.ends_with("/groups/$RX_GID_MLS")
+    }
+    assert q3.desired.is_empty()
+    assert q3.unknown_groups.is_empty()
+    let known_snap_3 = shared_known.with_mutex({ list => list.clone() })
+    assert !x0x_tight.live.should_fetch_group_messages(known_snap_3, RX_GID_MLS)
+
+    let s_mls = State.live()
+    s_mls.ws.apply_live_snapshot(RX_SENDER, "Maya", 4, "0.72.0", [(RX_GID_MLS, "exec", "Secret", 3)], [])
+    s_mls.ws.apply_live_messages(RX_GID_MLS, [(RX_MSG_ID, RX_RECEIVER, "Cached msg", 1000u64, .None)])
+    let saw_meta_mls = false
+    while out.try_recv() is .Ok(r) {
+        match move r {
+            .GroupMetaRefresh { group_id, conf, chat_topic } => {
+                assert group_id == RX_GID_MLS && conf == .MlsEncrypted && chat_topic.is_empty()
+                s_mls.ws.set_group_meta(group_id, conf, chat_topic)
+                saw_meta_mls = true
+            }
+            _ => assert false
+        }
+    }
+    assert saw_meta_mls
+    let mls_cmds = ui.Cmds.new<Msg>()
+    on(mut s_mls, .AddReaction(RX_MSG_ID, "👍"), mut mls_cmds)
+    assert s_mls.pending_actions.is_empty()
+    assert s_mls.ws.status_is_error
+    assert s_mls.ws.status_banner == "Reactions are not yet supported in encrypted Spaces (not sent)"
+}
+
+test "R3-F1c: UI triggers one-shot RefreshSpaceMeta on Unknown Space for SelectRoom (including current room!), SendComposer, SendThreadReply, and AddReaction" {
+    let cmds = ui.Cmds.new<Msg>()
+
+    // 1. Live Space on index 0 (already selected!) with conf == .Unknown.
+    let s = State.live()
+    s.ws.apply_live_snapshot(RX_SENDER, "Maya", 4, "0.72.0", [(RX_GID_A, "unknown-space", "No probe yet", 3)], [])
+    s.ws.apply_live_messages(RX_GID_A, [(RX_MSG_ID, RX_RECEIVER, "Hello", 1000u64, .None)])
+    s.ws.active_thread_id = .Some(RX_MSG_ID)
+    assert s.ws.selected_room == 0
+    assert s.ws.conn_status == .Connected
+    assert s.ws.lookup_group_confidentiality(RX_GID_A) == .Unknown
+
+    // Same-room .SelectRoom(0) pushes .RefreshSpaceMeta!
+    on(mut s, .SelectRoom(0), mut cmds)
+    assert s.pending_actions.len() == 1
+    match s.pending_actions[0].clone() {
+        .RefreshSpaceMeta { group_id } => assert group_id == RX_GID_A
+        _ => assert false
+    }
+    s.pending_actions = []
+
+    // .AddReaction fails closed (zero .SendReaction) AND pushes .RefreshSpaceMeta!
+    on(mut s, .AddReaction(RX_MSG_ID, "👍"), mut cmds)
+    assert s.pending_actions.len() == 1
+    match s.pending_actions[0].clone() {
+        .RefreshSpaceMeta { group_id } => assert group_id == RX_GID_A
+        _ => assert false
+    }
+    assert s.ws.visible_messages()[0].reactions.is_empty()
+    assert s.ws.status_is_error
+    assert s.ws.status_banner == "Could not verify Space confidentiality — reaction not sent"
+    s.pending_actions = []
+
+    // .SendComposer queues pending_send AND pushes .RefreshSpaceMeta!
+    s.ws.composer_draft = "hello while unknown"
+    on(mut s, .SendComposer, mut cmds)
+    match s.pending_send.clone() {
+        .Some((is_dir, tgt, body, root, parent)) => {
+            assert !is_dir && tgt == RX_GID_A && body == "hello while unknown" && root == .None && parent == .None
+        }
+        .None => assert false
+    }
+    assert s.pending_actions.len() == 1
+    match s.pending_actions[0].clone() {
+        .RefreshSpaceMeta { group_id } => assert group_id == RX_GID_A
+        _ => assert false
+    }
+    s.pending_send = .None
+    s.pending_actions = []
+
+    // .SendThreadReply queues pending_send AND pushes .RefreshSpaceMeta!
+    s.ws.active_thread_id = .Some(RX_MSG_ID)
+    s.ws.thread_draft = "reply while unknown"
+    on(mut s, .SendThreadReply, mut cmds)
+    match s.pending_send.clone() {
+        .Some((is_dir, tgt, body, root, parent)) => {
+            assert !is_dir && tgt == RX_GID_A && body == "reply while unknown" && root == .Some(RX_MSG_ID) && parent == .Some(RX_MSG_ID)
+        }
+        .None => assert false
+    }
+    assert s.pending_actions.len() == 1
+    match s.pending_actions[0].clone() {
+        .RefreshSpaceMeta { group_id } => assert group_id == RX_GID_A
+        _ => assert false
+    }
+    s.pending_send = .None
+    s.pending_actions = []
+
+    // 2. Live Space with conf == .SignedPublic and empty chat_topic: same-room .SelectRoom(0) and .SendComposer push .RefreshSpaceMeta.
+    s.ws.set_group_confidentiality(RX_GID_A, .SignedPublic)
+    assert s.ws.lookup_group_confidentiality(RX_GID_A) == .SignedPublic
+    assert s.ws.lookup_group_chat_topic(RX_GID_A).is_empty()
+
+    on(mut s, .SelectRoom(0), mut cmds)
+    assert s.pending_actions.len() == 1
+    match s.pending_actions[0].clone() {
+        .RefreshSpaceMeta { group_id } => assert group_id == RX_GID_A
+        _ => assert false
+    }
+    s.pending_actions = []
+
+    s.ws.composer_draft = "message without chat_topic"
+    on(mut s, .SendComposer, mut cmds)
+    match s.pending_send.clone() {
+        .Some((is_dir, tgt, body, root, parent)) => {
+            assert !is_dir && tgt == RX_GID_A && body == "message without chat_topic" && root == .None && parent == .None
+        }
+        .None => assert false
+    }
+    assert s.pending_actions.len() == 1
+    match s.pending_actions[0].clone() {
+        .RefreshSpaceMeta { group_id } => assert group_id == RX_GID_A
+        _ => assert false
+    }
+    s.pending_send = .None
+    s.pending_actions = []
+
+    // 3. Live Space with conf == .MlsEncrypted: .SelectRoom(0), .AddReaction, .SendComposer, .SendThreadReply
+    //    push ZERO .RefreshSpaceMeta and ZERO .SendReaction / pending_send.
+    let s_mls = State.live()
+    s_mls.ws.apply_live_snapshot(RX_SENDER, "Maya", 4, "0.72.0", [(RX_GID_MLS, "exec", "Encrypted", 3)], [])
+    s_mls.ws.set_group_confidentiality(RX_GID_MLS, .MlsEncrypted)
+    s_mls.ws.apply_live_messages(RX_GID_MLS, [(RX_MSG_ID, RX_RECEIVER, "Encrypted msg", 1000u64, .None)])
+    s_mls.ws.active_thread_id = .Some(RX_MSG_ID)
+
+    on(mut s_mls, .SelectRoom(0), mut cmds)
+    assert s_mls.pending_actions.is_empty()
+    assert s_mls.pending_send.is_none()
+
+    on(mut s_mls, .AddReaction(RX_MSG_ID, "👍"), mut cmds)
+    assert s_mls.pending_actions.is_empty()
+    assert s_mls.pending_send.is_none()
+    assert s_mls.ws.status_is_error
+
+    s_mls.ws.composer_draft = "cannot send to mls"
+    on(mut s_mls, .SendComposer, mut cmds)
+    assert s_mls.pending_actions.is_empty()
+    assert s_mls.pending_send.is_none()
+    assert s_mls.ws.status_is_error
+
+    s_mls.ws.thread_draft = "cannot reply to mls"
+    on(mut s_mls, .SendThreadReply, mut cmds)
+    assert s_mls.pending_actions.is_empty()
+    assert s_mls.pending_send.is_none()
+    assert s_mls.ws.status_is_error
+
+    // 4. Demo mode: .SelectRoom(0) and .AddReaction stay strictly offline with ZERO pending_actions.
+    let s_demo = State.starter()
+    on(mut s_demo, .SelectRoom(0), mut cmds)
+    assert s_demo.pending_actions.is_empty()
+    on(mut s_demo, .AddReaction("m-1", "👍"), mut cmds)
+    assert s_demo.pending_actions.is_empty()
+}
+
+test "R3-F2: DM apply_live_messages / apply_live_direct shows non-envelope text as plain text while hiding positively decoded reactions and edits" {
+    let w = x0x_tight.model.live_empty()
+    w.apply_live_snapshot(
+        RX_SENDER,
+        "Maya",
+        4,
+        "0.72.0",
+        [(RX_GID_A, "engineering", "Public space", 3)],
+        [
+            (RX_RECEIVER, "Rowan", "trusted", true),
+            (RX_THIRD, "Tessa", "trusted", true),
+        ],
+    )
+    w.set_group_meta(RX_GID_A, .SignedPublic, RX_TOPIC_A)
+
+    let target_id = "m-dm-r3-1"
+    let text_env_json = match x0x_tight.envelope.encode_text(target_id, "Original DM text", .None, 1000) {
+        .Ok(j) => j
+        .Err(_) => ""
+    }
+    let rx_v1_json = match x0x_tight.envelope.encode_reaction("rx-dm-r3-1", target_id, "👍", true, 1060) {
+        .Ok(j) => j
+        .Err(_) => ""
+    }
+    assert !text_env_json.is_empty() && !rx_v1_json.is_empty()
+    let legit_edit_json = "{\"schema\":\"x0x.msg.v1\",\"kind\":\"edit\",\"id\":\"e-dm-r3-1\",\"replaces_id\":\"$target_id\",\"body\":\"Edited DM text\",\"ts\":1070}"
+    let spoof_edit_json = "{\"schema\":\"x0x.msg.v1\",\"kind\":\"edit\",\"id\":\"e-dm-r3-2\",\"replaces_id\":\"$target_id\",\"body\":\"Spoofed edit body\",\"ts\":1071}"
+    let legacy_rx_json = "{\"type\":\"reaction\",\"msg_id\":\"$target_id\",\"emoji\":\"🔥\",\"action\":\"add\",\"timestamp\":1080}"
+
+    // Populate another DM and a Space with the SAME message ID to verify reaction isolation.
+    w.apply_live_messages(RX_GID_A, [(target_id.clone(), RX_RECEIVER, "Space twin", 900u64, .None)])
+    w.apply_live_messages("dm-$RX_THIRD", [
+        ("d-other-1", RX_THIRD, text_env_json.clone(), 950u64, .None),
+        ("d-other-2", RX_THIRD, "{hello-from-direct-api}", 960u64, .None),
+        ("d-other-3", RX_THIRD, "   ", 970u64, .None),
+    ])
+
+    // Feed target DM room via apply_live_direct with all 10 cases.
+    w.apply_live_direct(RX_RECEIVER, [
+        // 1. Valid x0x.msg.v1 kind: "text"
+        x0x_tight.live.DirectLine { id: "dm-1", author: RX_RECEIVER, body: text_env_json, sent_at_ms: 1000, note: "", daemon_msg_id: "d-1" },
+        // 2a + 10. Malformed brace text "{hello}" with delivery note "waiting to be sent"
+        x0x_tight.live.DirectLine { id: "dm-2", author: RX_SENDER, body: "{hello}", sent_at_ms: 1010, note: "waiting to be sent", daemon_msg_id: "d-2" },
+        // 2b. Malformed brace text "{not json"
+        x0x_tight.live.DirectLine { id: "dm-3", author: RX_RECEIVER, body: "{not json", sent_at_ms: 1020, note: "", daemon_msg_id: "d-3" },
+        // 3a, 3b, 3c. Non-envelope JSON objects
+        x0x_tight.live.DirectLine { id: "dm-4", author: RX_RECEIVER, body: r#"{"foo":"bar"}"#, sent_at_ms: 1030, note: "", daemon_msg_id: "d-4" },
+        x0x_tight.live.DirectLine { id: "dm-5", author: RX_RECEIVER, body: r#"{"v":1,"kind":"other"}"#, sent_at_ms: 1031, note: "", daemon_msg_id: "d-5" },
+        x0x_tight.live.DirectLine { id: "dm-6", author: RX_RECEIVER, body: "{}", sent_at_ms: 1032, note: "", daemon_msg_id: "d-6" },
+        // 4a, 4b. Bodies starting with x0x- and X0X-
+        x0x_tight.live.DirectLine { id: "dm-7", author: RX_RECEIVER, body: "x0x-applications is great", sent_at_ms: 1040, note: "", daemon_msg_id: "d-7" },
+        x0x_tight.live.DirectLine { id: "dm-8", author: RX_RECEIVER, body: "X0X-123 status", sent_at_ms: 1041, note: "", daemon_msg_id: "d-8" },
+        // 5. Control-character text (sanitized via clean_to)
+        x0x_tight.live.DirectLine { id: "dm-9", author: RX_RECEIVER, body: "bell\u{0007}frame", sent_at_ms: 1050, note: "", daemon_msg_id: "d-9" },
+        // 6. Valid x0x.msg.v1 kind: "reaction" targeting message #1
+        x0x_tight.live.DirectLine { id: "dm-10", author: RX_SENDER, body: rx_v1_json, sent_at_ms: 1060, note: "", daemon_msg_id: "d-10" },
+        // 7a. Valid x0x.msg.v1 kind: "edit" from same authenticated author RX_RECEIVER
+        x0x_tight.live.DirectLine { id: "dm-11", author: RX_RECEIVER, body: legit_edit_json, sent_at_ms: 1070, note: "", daemon_msg_id: "d-11" },
+        // 7b. Spoofed edit from wrong author RX_THIRD
+        x0x_tight.live.DirectLine { id: "dm-12", author: RX_THIRD, body: spoof_edit_json, sent_at_ms: 1071, note: "", daemon_msg_id: "d-12" },
+        // 8. Valid legacy type: "reaction" targeting message #1
+        x0x_tight.live.DirectLine { id: "dm-13", author: RX_RECEIVER, body: legacy_rx_json, sent_at_ms: 1080, note: "", daemon_msg_id: "d-13" },
+        // 9. Blank whitespace
+        x0x_tight.live.DirectLine { id: "dm-14", author: RX_RECEIVER, body: "   ", sent_at_ms: 1090, note: "", daemon_msg_id: "d-14" },
+    ])
+
+    assert w.select_room_by_id("dm-$RX_RECEIVER")
+    let msgs = w.visible_messages()
+    // Exactly 9 visible messages (items 1, 2a, 2b, 3a, 3b, 3c, 4a, 4b, 5); items 6, 7a, 7b, 8, 9 are hidden.
+    assert msgs.len() == 9
+    assert msgs[0].id == target_id
+    assert msgs[0].body == "Edited DM text"
+    assert msgs[0].reactions.len() == 2
+    assert msgs[0].reactions[0] == x0x_tight.model.Reaction { emoji: "👍", count: 1, reacted_by_me: true }
+    assert msgs[0].reactions[1] == x0x_tight.model.Reaction { emoji: "🔥", count: 1, reacted_by_me: false }
+
+    assert msgs[1].id == "d-2"
+    assert msgs[1].body == "{hello}"
+    assert msgs[1].ts == "waiting to be sent"
+
+    assert msgs[2].body == "{not json"
+    assert msgs[3].body == r#"{"foo":"bar"}"#
+    assert msgs[4].body == r#"{"v":1,"kind":"other"}"#
+    assert msgs[5].body == "{}"
+    assert msgs[6].body == "x0x-applications is great"
+    assert msgs[7].body == "X0X-123 status"
+    assert msgs[8].body == "bellframe"
+
+    // Verify zero reaction leakage to the Space or the other DM room (which also tested apply_live_messages directly).
+    assert w.select_room_by_id(RX_GID_A)
+    let space_msgs = w.visible_messages()
+    assert space_msgs.len() == 1
+    assert space_msgs[0].id == target_id
+    assert space_msgs[0].reactions.is_empty()
+
+    assert w.select_room_by_id("dm-$RX_THIRD")
+    let other_dm_msgs = w.visible_messages()
+    assert other_dm_msgs.len() == 2
+    assert other_dm_msgs[0].id == target_id
+    assert other_dm_msgs[0].body == "Original DM text"
+    assert other_dm_msgs[0].reactions.is_empty()
+    assert other_dm_msgs[1].body == "{hello-from-direct-api}"
+}
+
+test "R3-F3: SelectRoom on current room restores clearing unread and resetting thread without RefreshSpaceHistory spam" {
+    let s = State.live()
+    s.ws.apply_live_snapshot(
+        RX_SENDER,
+        "Maya",
+        4,
+        "0.72.0",
+        [(RX_GID_A, "engineering", "Public space", 3)],
+        [(RX_RECEIVER, "Rowan", "trusted", true)],
+    )
+    s.ws.set_group_meta(RX_GID_A, .SignedPublic, RX_TOPIC_A)
+    s.ws.apply_live_messages(RX_GID_A, [
+        ("m-1", RX_RECEIVER, "First top-level", 1000u64, .None),
+        ("m-2", RX_SENDER, "Second top-level", 1100u64, .None),
+    ])
+    s.ws.apply_live_messages("dm-$RX_RECEIVER", [
+        ("dm-m-1", RX_RECEIVER, "DM first", 2000u64, .None),
+        ("dm-m-2", RX_SENDER, "DM second", 2100u64, .None),
+    ])
+
+    let cmds = ui.Cmds.new<Msg>()
+
+    // 1. Live SignedPublic Space (index 0, already selected, cached chat_topic).
+    assert s.ws.selected_room == 0 && !s.files_open
+    s.ws.rooms[0].unread = 3
+    s.ws.rail_tab = .Requests
+    s.ws.thread_draft = "old draft"
+    s.ws.active_thread_id = .Some("m-2")
+
+    on(mut s, .SelectRoom(0), mut cmds)
+    assert s.ws.rooms[0].unread == 0
+    assert s.ws.rail_tab == .Home
+    assert s.ws.thread_draft == ""
+    assert s.ws.active_thread_id == .Some("m-1")
+    assert s.pending_actions.is_empty()
+
+    // 2. DM room on current room (index 1).
+    let dm_idx: u64 = 1
+    assert s.ws.rooms.len() == 2 && s.ws.rooms[dm_idx].kind.is_direct()
+    s.ws.select_room(dm_idx)
+    s.pending_actions = []
+    assert s.ws.selected_room == dm_idx
+    s.ws.rooms[dm_idx].unread = 5
+    s.ws.rail_tab = .Home
+    s.ws.thread_draft = "dm old draft"
+    s.ws.active_thread_id = .Some("dm-m-2")
+
+    on(mut s, .SelectRoom(dm_idx), mut cmds)
+    assert s.ws.rooms[dm_idx].unread == 0
+    assert s.ws.rail_tab == .Dms
+    assert s.ws.thread_draft == ""
+    assert s.ws.active_thread_id == .Some("dm-m-1")
+    assert s.pending_actions.is_empty()
+}
+
+test "R3-audit: stale SetSpaces/SetUnknownSpaces reconciliation, transient Unknown guard on known Spaces, and MlsPrivateSpace SelectRoom defense-in-depth" {
+    let ep = rx_test_ep()
+
+    let cmds = std.sync.Channel.new<x0x_tight.reactions_ws.TopicWsCmd>(32)
+    defer std.sync.Channel.release(move cmds)
+    let out = std.sync.Channel.new<x0x_tight.reactions_ws.TopicWsReading>(64)
+    defer std.sync.Channel.release(move out)
+    let shared_known = std.sync.Shared.new_mutex<Vec<(str, x0x_tight.live.GroupInfoMeta)>>([
+        (RX_GID_A, x0x_tight.live.GroupInfoMeta { conf: .SignedPublic, chat_topic: RX_TOPIC_A }),
+        (RX_GID_MLS, x0x_tight.live.GroupInfoMeta { conf: .MlsEncrypted, chat_topic: "" }),
+    ])
+    defer std.sync.Shared.release_mutex(move shared_known)
+
+    // 1. merge_spaces_with_known:
+    //    - preserves newly recovered SignedPublic Space A from shared_known even when stale SetSpaces omits it
+    //    - excludes MlsEncrypted Space MLS in shared_known even when stale SetSpaces includes it
+    let merged1 = x0x_tight.reactions_ws.merge_spaces_with_known(
+        [(RX_GID_B, RX_TOPIC_B), (RX_GID_MLS, "x0x.group.mls.chat/stale")],
+        shared_known,
+    )
+    assert merged1.len() == 2
+    let has_a_1 = false
+    let has_b_1 = false
+    for p in merged1 {
+        if p == (RX_GID_A, RX_TOPIC_A) { has_a_1 = true }
+        if p == (RX_GID_B, RX_TOPIC_B) { has_b_1 = true }
+        assert p.0 != RX_GID_MLS
+    }
+    assert has_a_1 && has_b_1
+
+    //    - removes Space A when genuinely pruned from both SetSpaces and shared_known
+    shared_known.with_mutex({ mut list =>
+        list = [(RX_GID_MLS, x0x_tight.live.GroupInfoMeta { conf: .MlsEncrypted, chat_topic: "" })]
+    })
+    let merged2 = x0x_tight.reactions_ws.merge_spaces_with_known([(RX_GID_B, RX_TOPIC_B)], shared_known)
+    assert merged2 == [(RX_GID_B, RX_TOPIC_B)]
+
+    // Restore Space A + MLS in shared_known for steps 2 & 3.
+    shared_known.with_mutex({ mut list =>
+        list = [
+            (RX_GID_A, x0x_tight.live.GroupInfoMeta { conf: .SignedPublic, chat_topic: RX_TOPIC_A }),
+            (RX_GID_MLS, x0x_tight.live.GroupInfoMeta { conf: .MlsEncrypted, chat_topic: "" }),
+        ]
+    })
+
+    // 2. filter_unknown_against_known & drain_offline_cmds_with_known:
+    //    stale SetUnknownSpaces omits Spaces already authoritative (SignedPublic or MlsEncrypted)
+    //    in shared_known while keeping genuinely unknown Spaces.
+    let filtered_unk = x0x_tight.reactions_ws.filter_unknown_against_known(
+        [RX_GID_A, RX_GID_MLS, RX_GID_C],
+        shared_known,
+    )
+    assert filtered_unk == [RX_GID_C]
+
+    let q = x0x_tight.reactions_ws.OfflineWsQueue.empty()
+    let _ = cmds.try_send(.SetSpaces([(RX_GID_B, RX_TOPIC_B), (RX_GID_MLS, "x0x.group.mls.chat/stale")]))
+    let _ = cmds.try_send(.SetUnknownSpaces([RX_GID_A, RX_GID_MLS, RX_GID_C]))
+    let _ = cmds.try_send(.RefreshSpaceMeta { group_id: RX_GID_C })
+    x0x_tight.reactions_ws.drain_offline_cmds_with_known(cmds, mut q, shared_known)
+
+    assert q.desired.len() == 2
+    let has_a_q = false
+    let has_b_q = false
+    for p in q.desired {
+        if p == (RX_GID_A, RX_TOPIC_A) { has_a_q = true }
+        if p == (RX_GID_B, RX_TOPIC_B) { has_b_q = true }
+        assert p.0 != RX_GID_MLS
+    }
+    assert has_a_q && has_b_q
+    assert q.unknown_groups == [RX_GID_C]
+    assert q.pending_meta_refreshes == [RX_GID_C]
+
+    // 3. Transient .Unknown in process_offline_meta_refreshes on Spaces already authoritative
+    //    in shared_known does NOT push them into q.unknown_groups and does NOT downgrade shared_known.
+    let q_tr = x0x_tight.reactions_ws.OfflineWsQueue.empty()
+    let _ = cmds.try_send(.RefreshSpaceMeta { group_id: RX_GID_A })
+    let _ = cmds.try_send(.RefreshSpaceMeta { group_id: RX_GID_MLS })
+    x0x_tight.reactions_ws.drain_offline_cmds_with_known(cmds, mut q_tr, shared_known)
+    assert q_tr.pending_meta_refreshes == [RX_GID_A, RX_GID_MLS]
+    assert q_tr.unknown_groups.is_empty()
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/groups/$RX_GID_A", 500, r#"{"error":"transient failure"}"#)
+        http.ClientStubCtrl.on_get("/groups/$RX_GID_MLS", 500, r#"{"error":"transient failure"}"#)
+        x0x_tight.reactions_ws.process_offline_meta_refreshes(ep, mut q_tr, out, shared_known)
+    }
+
+    assert q_tr.pending_meta_refreshes.is_empty()
+    assert q_tr.unknown_groups.is_empty()
+    let known_after_tr = shared_known.with_mutex({ list => list.clone() })
+    assert known_after_tr == [
+        (RX_GID_A, x0x_tight.live.GroupInfoMeta { conf: .SignedPublic, chat_topic: RX_TOPIC_A }),
+        (RX_GID_MLS, x0x_tight.live.GroupInfoMeta { conf: .MlsEncrypted, chat_topic: "" }),
+    ]
+
+    // 4. SelectRoom on an .MlsPrivateSpace room whose group_confidentiality map happens to be .Unknown
+    //    pushes ZERO pending_actions (both cross-room and same-room).
+    let s_mls = State.live()
+    s_mls.ws.apply_live_snapshot(
+        RX_SENDER,
+        "Maya",
+        4,
+        "0.72.0",
+        [
+            (RX_GID_MLS, "exec", "Encrypted space", 3),
+            (RX_GID_A, "engineering", "Public space", 4),
+        ],
+        [],
+    )
+    assert s_mls.ws.rooms.len() == 2
+    let mls_idx: u64 = if s_mls.ws.rooms[0].id == RX_GID_MLS { 0 } else { 1 }
+    let pub_idx: u64 = if mls_idx == 0 { 1 } else { 0 }
+    assert s_mls.ws.rooms[mls_idx].id == RX_GID_MLS
+    assert s_mls.ws.rooms[pub_idx].id == RX_GID_A
+    assert s_mls.ws.lookup_group_confidentiality(RX_GID_MLS) == .Unknown
+    s_mls.ws.rooms[mls_idx].kind = .MlsPrivateSpace
+    s_mls.ws.set_group_meta(RX_GID_A, .SignedPublic, RX_TOPIC_A)
+    s_mls.ws.select_room(pub_idx)
+    s_mls.pending_actions = []
+
+    let ui_cmds = ui.Cmds.new<Msg>()
+    // Cross-room selection onto .MlsPrivateSpace with .Unknown confidentiality map -> ZERO pending_actions.
+    on(mut s_mls, .SelectRoom(mls_idx), mut ui_cmds)
+    assert s_mls.ws.selected_room == mls_idx
+    assert s_mls.pending_actions.is_empty()
+
+    // Same-room selection on .MlsPrivateSpace with .Unknown confidentiality map -> ZERO pending_actions.
+    on(mut s_mls, .SelectRoom(mls_idx), mut ui_cmds)
+    assert s_mls.ws.selected_room == mls_idx
+    assert s_mls.pending_actions.is_empty()
 }

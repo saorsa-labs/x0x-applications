@@ -68,11 +68,15 @@ priv fn poll_once(
     topic_cmds: std.sync.Channel<x0x_tight.reactions_ws.TopicWsCmd>,
     shared_known: std.sync.Shared<std.sync.Mutex<Vec<(str, x0x_tight.live.GroupInfoMeta)>>>,
     mut last_subscribed_topics: Vec<(str, str)>,
+    mut attempted_unknown: Vec<str>,
+    mut last_unknown_gids: Vec<str>,
 ) -> str needs { http.Client, voice_box.Native, picture_box.Native, std.tasks.Tasks, std.sys.Clock } {
     match ep_opt {
         .None => {
             shared_known.with_mutex({ mut k => k = [] })
             last_subscribed_topics = []
+            attempted_unknown = []
+            last_unknown_gids = []
             let _ = feed.try_send(.Offline("No local x0xd api-token found"))
             ""
         }
@@ -81,6 +85,8 @@ priv fn poll_once(
                 .Err(x0x_tight.daemon.Trouble { why }) => {
                     shared_known.with_mutex({ mut k => k = [] })
                     last_subscribed_topics = []
+                    attempted_unknown = []
+                    last_unknown_gids = []
                     let _ = feed.try_send(.Offline(why))
                     ""
                 }
@@ -154,16 +160,37 @@ priv fn poll_once(
                     // merging atomically so concurrent updates from reactions_ws/reaction_worker are preserved.
                     if (try std.tasks.sleep(std.time.millis(0))).is_err() { return me }
                     let prev_known = shared_known.with_mutex({ mut k => k.clone() })
-                    let sync_res = x0x_tight.live.sync_space_metadata_step(
+                    let pruned_attempted: Vec<str> = []
+                    for agid in attempted_unknown {
+                        let still_present = false
+                        for g in gids {
+                            if g == agid { still_present = true; break }
+                        }
+                        if !still_present { continue }
+                        let already_known = false
+                        for entry in prev_known {
+                            if entry.0 == agid && entry.1.conf != .Unknown {
+                                already_known = true
+                                break
+                            }
+                        }
+                        if !already_known && pruned_attempted.len() < 512u64 {
+                            pruned_attempted.push(agid.clone())
+                        }
+                    }
+                    attempted_unknown = move pruned_attempted
+                    let sync_res = x0x_tight.live.sync_space_metadata_step_bounded(
                         ep,
                         gids.clone(),
                         prev_known,
                         last_subscribed_topics.clone(),
+                        attempted_unknown.clone(),
                     )
                     let merged_known: Vec<(str, x0x_tight.live.GroupInfoMeta)> = shared_known.with_mutex({ mut k =>
                         let pruned: Vec<(str, x0x_tight.live.GroupInfoMeta)> = []
                         for entry in k {
                             let (kgid, kmeta) = entry.clone()
+                            if kmeta.conf == .Unknown { continue }
                             let still_present = false
                             for g in gids {
                                 if g == kgid { still_present = true; break }
@@ -174,6 +201,7 @@ priv fn poll_once(
                         }
                         for item in sync_res.fetched_meta {
                             let (fgid, fmeta) = item.clone()
+                            if fmeta.conf == .Unknown { continue }
                             let has_authoritative = false
                             for entry in pruned {
                                 let (kgid, kmeta) = entry.clone()
@@ -189,6 +217,48 @@ priv fn poll_once(
                         k = pruned.clone()
                         pruned
                     })
+                    for item in sync_res.fetched_meta {
+                        let (fgid, fmeta) = item.clone()
+                        if fmeta.conf == .Unknown {
+                            let exists = false
+                            for a in attempted_unknown {
+                                if a == fgid { exists = true; break }
+                            }
+                            if !exists && attempted_unknown.len() < 512u64 {
+                                attempted_unknown.push(fgid)
+                            }
+                        } else {
+                            let kept: Vec<str> = []
+                            for a in attempted_unknown {
+                                if a != fgid { kept.push(a.clone()) }
+                            }
+                            attempted_unknown = move kept
+                        }
+                    }
+                    let unknown_gids: Vec<str> = []
+                    for gid in gids {
+                        if unknown_gids.len() >= 64u64 { break }
+                        let is_known = false
+                        for entry in merged_known {
+                            if entry.0 == gid && entry.1.conf != .Unknown {
+                                is_known = true
+                                break
+                            }
+                        }
+                        if !is_known {
+                            let dup = false
+                            for u in unknown_gids {
+                                if u == gid { dup = true; break }
+                            }
+                            if !dup {
+                                unknown_gids.push(gid.clone())
+                            }
+                        }
+                    }
+                    if unknown_gids != last_unknown_gids {
+                        last_unknown_gids = unknown_gids.clone()
+                        let _ = topic_cmds.try_send(.SetUnknownSpaces(unknown_gids))
+                    }
                     let active_spaces: Vec<(str, str)> = []
                     for entry in merged_known {
                         let (kgid, kmeta) = entry.clone()
@@ -213,10 +283,19 @@ priv fn poll_once(
                     last_subscribed_topics = active_spaces.clone()
                     for item in sync_res.fetched_meta {
                         let (gid, meta) = item.clone()
+                        let eff_conf = meta.conf
+                        let eff_topic = meta.chat_topic
+                        for entry in merged_known {
+                            if entry.0 == gid && entry.1.conf != .Unknown {
+                                eff_conf = entry.1.conf
+                                eff_topic = entry.1.chat_topic.clone()
+                                break
+                            }
+                        }
                         let _ = feed.try_send(.GroupMeta {
                             group_id: gid
-                            conf: meta.conf
-                            chat_topic: meta.chat_topic
+                            conf: eff_conf
+                            chat_topic: eff_topic
                         })
                     }
                     for item in sync_res.fetched_topic_reactions {
@@ -236,15 +315,7 @@ priv fn poll_once(
                     for gid in gids {
                         let stop = try { std.tasks.sleep(std.time.millis(0))?; false } catch { std.tasks.Cancelled {} => true }
                         if stop { return me }
-                        let is_signed_public = false
-                        for entry in merged_known {
-                            let (kgid, kmeta) = entry.clone()
-                            if kgid == gid {
-                                is_signed_public = kmeta.conf == .SignedPublic
-                                break
-                            }
-                        }
-                        if is_signed_public {
+                        if x0x_tight.live.should_fetch_group_messages(merged_known.clone(), gid.clone()) {
                             match try x0x_tight.live.fetch_group_messages(ep, gid.clone()) {
                                 .Ok(msgs) => {
                                     let _ = feed.try_send(.GroupMsgs { group_id: gid.clone(), msgs: move msgs })
@@ -289,9 +360,19 @@ priv fn watch(
 ) needs { http.Client, voice_box.Native, picture_box.Native, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     if demo_env { return }
     let last_subscribed_topics: Vec<(str, str)> = []
+    let attempted_unknown: Vec<str> = []
+    let last_unknown_gids: Vec<str> = []
     loop {
         let cur_ep = resolve_endpoint(ep_opt.clone(), data_dir.clone())
-        let me = poll_once(cur_ep, feed, topic_cmds, shared_known, mut last_subscribed_topics)
+        let me = poll_once(
+            cur_ep,
+            feed,
+            topic_cmds,
+            shared_known,
+            mut last_subscribed_topics,
+            mut attempted_unknown,
+            mut last_unknown_gids,
+        )
         for _ in 0..20 {
             let done = try { std.tasks.sleep(std.time.millis(250))?; false } catch { std.tasks.Cancelled {} => true }
             if done { return }
@@ -755,6 +836,28 @@ priv fn reaction_worker(
     }
 }
 
+priv fn apply_group_msgs(
+    mut s: x0x_tight.view.State,
+    group_id: str,
+    msgs: Vec<x0x_tight.live.GroupMessage>,
+) {
+    if s.ws.data_mode != .Live { return }
+    let rows: Vec<(str, str, str, u64, Option<str>)> = []
+    for idx in 0..msgs.len() {
+        let m = msgs[idx].clone()
+        let mid = match m.msg_id.clone() {
+            .Some(id) => if !id.trim().is_empty() { id } else { "${m.timestamp}-${x0x_tight.model.pad_u64_12(idx)}" }
+            .None => "${m.timestamp}-${x0x_tight.model.pad_u64_12(idx)}"
+        }
+        let parent = match m.thread_parent.clone() {
+            .Some(p) => Option.Some(p)
+            .None => m.thread_root.clone()
+        }
+        rows.push((mid, m.author_agent_id.clone(), m.body.clone(), m.timestamp, parent))
+    }
+    s.ws.apply_live_messages(group_id, rows)
+}
+
 priv fn apply_topic_ws_reading(mut s: x0x_tight.view.State, move got: x0x_tight.reactions_ws.TopicWsReading) {
     if s.ws.data_mode != .Live { return }
     match move got {
@@ -799,6 +902,9 @@ priv fn apply_topic_ws_reading(mut s: x0x_tight.view.State, move got: x0x_tight.
         }
         .GroupMetaRefresh { group_id, conf, chat_topic } => {
             s.ws.set_group_meta(group_id, conf, chat_topic)
+        }
+        .GroupMsgs { group_id, msgs } => {
+            apply_group_msgs(mut s, group_id, msgs)
         }
         .Resynced => {}
     }
@@ -900,22 +1006,7 @@ priv fn apply_reading(mut s: x0x_tight.view.State, move got: Reading) {
             let _ = s.ws.board.merge_card(card)
         }
         .GroupMsgs { group_id, msgs } => {
-            if s.ws.data_mode == .Live {
-                let rows: Vec<(str, str, str, u64, Option<str>)> = []
-                for idx in 0..msgs.len() {
-                    let m = msgs[idx].clone()
-                    let mid = match m.msg_id.clone() {
-                        .Some(id) => if !id.trim().is_empty() { id } else { "${m.timestamp}-${x0x_tight.model.pad_u64_12(idx)}" }
-                        .None => "${m.timestamp}-${x0x_tight.model.pad_u64_12(idx)}"
-                    }
-                    let parent = match m.thread_parent.clone() {
-                        .Some(p) => Option.Some(p)
-                        .None => m.thread_root.clone()
-                    }
-                    rows.push((mid, m.author_agent_id.clone(), m.body.clone(), m.timestamp, parent))
-                }
-                s.ws.apply_live_messages(group_id, rows)
-            }
+            apply_group_msgs(mut s, group_id, msgs)
         }
         .DirectMsgs { peer, lines } => {
             if s.ws.data_mode == .Live {
