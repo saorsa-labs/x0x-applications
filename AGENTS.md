@@ -1,64 +1,32 @@
 # x0x-applications
 
 Blood apps that talk to a local `x0xd` over HTTP. One package per folder in `apps/`; shared
-Blood library packages live in `packages/` (`packages/x0x_base`, which stays 100% FFI-free,
-`packages/x0x_win_sandbox`, which statically links the C11 Win32 AppContainer/LPAC sandbox shim on
-Windows with a no-op stub on macOS/Linux, and `packages/x0x_wasm_host`, which links the plain C11
-runtime-probed macOS WKWebView host shim via `libobjc` + `dlopen` with a clean stub on
-Linux/Windows and zero link-time WebKit/AppKit/Network dependency).
+Blood library packages live in `packages/`:
+- `packages/x0x_base`: shared core that stays 100% FFI-free.
+- `packages/x0x_win_sandbox`: static C11 Win32 AppContainer/LPAC shim on Windows (no-op stub on macOS/Linux).
+- `packages/x0x_wasm_host`: runtime-probed C11 host shim for macOS WKWebView via `libobjc` + `dlopen` and for Windows WebView2 (stub on Linux; zero link-time WebKit/AppKit/Network/WebView2 dependency).
 
+## Commands
 - Blood syntax: `blood guide`, `blood guide std`, `blood guide list`.
-- After an edit: `blood check && scripts/prebuild-wasm-helpers.sh && blood test`. For a UI change, also `scripts/build.sh APP`,
-  `scripts/package.sh APP` and `scripts/smoke.sh APP`, then look at `dist/pictures/`.
-- Every app in this repository MUST implement safe, verified auto-upgrade and MUST auto-install
-  `x0x`/`x0xd` on startup if missing (building on `packages/x0x_base`). Constellation's
-  auto-upgrade and `x0x` auto-install are a tracked follow-up; in App Store, startup journal
-  recovery, post-render startup health confirmation (`upgrade.confirm_startup_health`),
-  once-per-launch `x0x` auto-install / stopped-daemon startup, on-demand `ant` bootstrap
-  (`x0x_base.ant_bootstrap`), and the App Store self-upgrade engine + UI panel
-  (`apps/app-store/self_upgrade.blood`, `view.blood`, `main.blood`: automatic background
-  check/download/verify/stage, explicit two-step preview + "Apply & Restart" confirmation,
-  pre-apply trust re-verification, post-close swap + 60 s v1 watchdog, rollback/`bad_seq`
-  surfacing across `macos-aarch64`, `linux-x86_64`, `linux-aarch64`, and `windows-x86_64`) are
-  wired end-to-end into normal launches — staying inactive in shipped builds
-  while `ReleaseKeyPin.UnsetPreAlpha` and `ChecksumPin.UnsetPreAlpha` remain active with zero
-  network calls (`--picture` and `--help` remain strictly passive and offline), waiting only on
-  the real launch release-key pin for unattended auto-apply. App Store also provides signed
-  manifest publishing (`apps/app-store/publish.blood` + pre-alpha POC Publish panel with zero
-  Autonomi upload capability), confirmed `self_keyed` store joining, reviewer attestation and
-  manual heartbeat publishing, a Developer DM panel with held-request Accept Once / Drop and
-  opt-in crash incident reports (`apps/app-store/incident.blood`), fail-closed OS-sandboxed CLI
-  launching (`packages/x0x_base/sandbox.blood` on macOS Seatbelt / Linux `bwrap`,
-  `packages/x0x_win_sandbox` AppContainer/LPAC on Windows, `apps/app-store/launch.blood`, empty
-  shipped first-party allowlist `FIRST_PARTY_DEV_AGENTS_COUNT = 0`), payments core + UI
-  (`apps/app-store/payments.blood`,
-  `apps/app-store/payments_tests.blood`: Publish panel optional `payout_addr`/`recovery_key`
-  inputs, off-UI-thread local archive inspect, 5-minute bound read-only ANT/ETH cost estimates,
-  display-only external upload notice; Tip Developer POC simulation replacing the Donations stub
-  with pair-bound changed-payout acknowledgement, fail-closed `payout-pins.json`, 0% cut, hidden
-  totals, zero copy/QR/wallet/upload affordances), and a non-shipping local devnet proof harness
-  (`fixtures/toy-hello/`, `fixtures/toy-calc/`, `fixtures/toy-notes/`, `fixtures/hostile-probe/`,
-  `fixtures/upgrade-probe/`, `fixtures/wasm-web-toy/`, `apps/app-store/devnet_runner.blood`,
-  `scripts/devnet-proof.sh`), plus v1.1 WebAssembly (`wasm-web`) support (Slices 11a–11d): early
-  zero-token helper modes at the top of `apps/app-store/main.blood` before UI/HOME/`x0xd` init
-  (archive-bound `--wasm-serve-helper` hardened dual-stack loopback server and `--wasm-host-helper`
-  runtime-probed macOS WKWebView host via `packages/x0x_wasm_host`), `wasm-web` install enabled
-  with auto-apply off, parent launch orchestrator `apps/app-store/wasm_launch.blood`, live
-  off-UI-thread `*.localhost` headless isolation probe + exact-probed-binary browser launch without
-  OS default-handler fallback, target-bound Reset App Storage, and `app-store`-only macOS
-  hardened-runtime media entitlements (`constellation` untouched), while
-  `FIRST_PARTY_DEV_AGENTS_COUNT = 0`, `ReleaseKeyPin.UnsetPreAlpha`, `AppManifest` v1 11 fields,
-  and `wasm-wasi`/`connectivity: "x0x"` refusals remain active.
-- The Blood version is pinned in `workspace.blood` and `scripts/toolchain.env`; change both, then
-  run `blood pkg update`.
-- Pictures committed here come from `smoke.py`, never from a live network: real agent and space
-  names are private.
-- Names from the network are untrusted. Pass them through `sky.clean` (or `x0x_base.text.clean`)
-  before drawing them.
+- After an edit: `blood check && scripts/prebuild-wasm-helpers.sh && blood test`.
+- For a UI change: also `scripts/build.sh APP`, `scripts/package.sh APP`, and `scripts/smoke.sh APP`, then inspect `dist/pictures/`.
+- Blood version is pinned in `workspace.blood` and `scripts/toolchain.env`; change both, then run `blood pkg update`.
+
+## Standing invariants
+- This repository contains separate apps only. Make zero changes to `x0x` or `ant` core.
+- All new code for live updates must use push or subscribe only, never polling. All nine apps (`agent_guild`, `app-store`, `citizen_press`, `constellation`, `dead_drop_arcade`, `mesh_dj`, `secret_vault`, `swarm_studio`, and `tight`) still have legacy polling loops that are being migrated to push or subscribe. Do not add new polling or copy these loops.
+- David and Ben's own lab communications over `x0x` must use DMs or encrypted shares only (standing rule, 29 Dec 2026). For these lab communications, never use public shares or public stores, and never create new public `x0x` shares or stores. The App Store catalog is public by design: its listing, ranking, and directory stores are public, and this private-only rule does not apply to them.
+- Every app MUST implement safe, verified auto-upgrade and MUST auto-install `x0x`/`x0xd` on startup if missing (building on `packages/x0x_base`). App Store attempts `x0x` auto-install once per launch. The eight apps other than App Store install missing `x0x` at startup through `x0x_base.app_lifecycle.startup_with_version`, which also runs startup journal recovery and, on non-passive launches, checks GitHub over HTTPS for a newer release to show a notification, without downloading it. Full in-app self-upgrade with download, staging, and swap is not yet implemented in those eight apps and remains a tracked follow-up.
+- App Store self-upgrade keeps startup journal recovery, post-render startup health confirmation, explicit two-step preview and "Apply & Restart" confirmation, pre-apply trust re-verification, post-close swap with a 60 s v1 watchdog, and rollback/`bad_seq` surfacing.
+- In shipped App Store builds, `x0x` auto-install is active. When `x0x` is missing, a normal launch attempts to install the compiled-in pinned `x0x` release from `packages/x0x_base/bootstrap.blood` (currently 0.70.0), which pins a SHA-256 checksum for each supported target and verifies the archive and release manifest before installing. Other paths remain disabled separately: on-demand `ant` bootstrap is inactive with zero network calls while its checksums are `ChecksumPin.UnsetPreAlpha`, and App Store self-upgrade is inactive with zero network calls while `ReleaseKeyPin.UnsetPreAlpha` remains active. Unattended auto-apply stays off until the real launch release-key pin lands. Starting an already installed but stopped `x0xd`, once per normal launch, is separate; App Store communicates with that daemon only over local loopback. App Store `--picture` and `--help` always remain strictly passive and offline.
+- No public third-party apps until secure sandboxing exists for all launch paths and is signed off for public use. External submissions stay held, and the shipped first-party allowlist stays empty (`FIRST_PARTY_DEV_AGENTS_COUNT = 0`).
+- App Store OS-sandboxed CLI launching (`packages/x0x_base/sandbox.blood` on macOS Seatbelt / Linux `bwrap`, `packages/x0x_win_sandbox` AppContainer/LPAC on Windows, `apps/app-store/launch.blood`) is fail-closed and never launches unsandboxed.
+- App Store `wasm-web` support dispatches early zero-token helper modes at the top of `apps/app-store/main.blood` before UI/HOME/`x0xd` init: the archive-bound `--wasm-serve-helper` hardened dual-stack loopback server, and the `--wasm-host-helper` runtime-probed native WebView host via `packages/x0x_wasm_host` (macOS WKWebView and Windows WebView2). Browser launch requires a live off-UI-thread `*.localhost` headless isolation probe and opens the exact probed binary, without OS default-handler fallback. Reset App Storage is target-bound.
+- App Store `wasm-web` install is enabled with auto-apply off; launches stay gated by the empty first-party allowlist (`FIRST_PARTY_DEV_AGENTS_COUNT = 0` in shipped builds); `wasm-wasi` and `connectivity: "x0x"` remain refused. `AppManifest` v1 stays at 11 fields; macOS hardened-runtime media entitlements (camera and audio-input) apply only to `app-store` and `tight`; all other apps, including `constellation`, are signed without these entitlements.
+- App Store Publish remains a pre-alpha POC for signed manifest publishing to the public catalog stores, with optional payout and recovery inputs, local off-UI-thread archive inspection, read-only ANT/ETH cost estimates bounded to 5 minutes, a display-only external upload notice, and zero Autonomi upload capability. Tip Developer remains a POC simulation with pair-bound changed-payout acknowledgement, 0% cut, and hidden totals. Neither panel offers uploads. Tip Developer has zero copy, QR, wallet, or upload affordances, and `payout-pins.json` is fail-closed.
+- App Store joins existing `self_keyed` catalog stores only after user confirmation. Joining subscribes the local `x0xd` to the store (`x0xd` has no leave route) and reads catalog records without publishing records, installing, or launching anything; the join code verifies that the store uses the `self_keyed` policy. Developer DM requests are held for explicit Accept Once / Drop. Crash incident reports are strictly opt-in. Every App Store store write requires explicit user confirmation; heartbeats are published manually.
+- Non-shipping local devnet proofs live in `fixtures/`, `apps/app-store/devnet_runner.blood`, and `scripts/devnet-proof.sh`.
+- Pictures committed here come from `smoke.py`, never from a live network: real agent and space names are private.
+- Names from the network are untrusted. Pass them through `sky.clean` (or `x0x_base.text.clean`) before drawing them.
 - Secrets are used only by jobs in the `release` environment in `release.yml`.
-- **Colour scheme (standing rule, 26 Dec 2026):** All apps use the Saorsa Labs / MootStone
-  **Loch & Sandstone** Scottish pastel palette (`packages/x0x_base/palette.blood`, **defaulting to
-  `ThemePref.System` / Auto** with 3-way `Auto · Light · Dark` toggle; light tokens `--bg #F7F4EE`,
-  `--bg-alt #ECE7DE`, `--surface #FCFBF8`, `--ink #213034`, `--muted #415358`, `--accent #256265`,
-  `--btn-bg #245B5E` / `--btn-ink #F9F7F3`, `--heather #8C4E51`, `--line #D5CFC4`; paired dark
-  tokens in `palette.dark()`). Avoid generic dark navy or neon accents.
+- **Colour scheme (standing rule, 26 Dec 2026):** All apps use the Saorsa Labs / MootStone **Loch & Sandstone** Scottish pastel palette (`packages/x0x_base/palette.blood`). Light mode is the lead look, with a paired dark mode. Apps default to **`ThemePref.System` / Auto** with 3-way `Auto · Light · Dark` toggle; light tokens `--bg #F7F4EE`, `--bg-alt #ECE7DE`, `--surface #FCFBF8`, `--ink #213034`, `--muted #415358`, `--accent #256265`, `--btn-bg #245B5E` / `--btn-ink #F9F7F3`, `--heather #8C4E51`, `--line #D5CFC4`; paired dark tokens in `palette.dark()`. Text pairings must meet WCAG 2.2 AA. Avoid generic dark navy or neon accents.
