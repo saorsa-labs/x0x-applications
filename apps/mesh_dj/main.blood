@@ -6,31 +6,97 @@ enum Reading {
     Offline(str)
 }
 
-priv fn poll_once(ep_opt: Option<x0x_base.daemon.Endpoint>, feed: std.sync.Channel<Reading>) needs { http.Client } {
-    match ep_opt {
-        .None => {
-            let _ = feed.try_send(.Offline("No local x0xd api-token found"))
-        }
-        .Some(ep) => {
-            match try x0x_mesh_dj.live.probe_snapshot(ep) {
-                .Err(x0x_base.daemon.Trouble { why }) => {
-                    let _ = feed.try_send(.Offline(why))
-                }
-                .Ok(snap) => {
-                    let _ = feed.try_send(.Snapshot(move snap))
-                }
+/// Returns true iff an `x0xd` WebSocket event type should trigger a snapshot resync.
+// TODO(push-gap): x0xd emits no group.* event when this daemon locally creates a non-MLS group; refreshed on connect/reconnect and other matching events (no timer).
+fn should_resync_event(event_type: str) -> bool {
+    x0x_base.push.matches_any(
+        event_type,
+        [
+            "group.member_changed",
+            "group.updated",
+            "group.join_status",
+            "group.join_request_outcome",
+            "group.keys_ready",
+            "owner.synced",
+            "system.health_verdict",
+            "system.network_resume",
+        ],
+    )
+}
+
+/// Pure UI state reducer applying a live watcher `Reading` to `State.conn`.
+fn apply_reading(mut s: x0x_mesh_dj.view.State, move r: Reading) {
+    if s.conn is .Demo { return }
+    match move r {
+        .Snapshot(snap) => {
+            let ver = (snap.health.version ?? "").clone()
+            s.conn = .Connected {
+                version: ver
+                group_count: snap.groups.len()
             }
+        }
+        .Offline(why) => {
+            s.conn = .Offline { why: x0x_mesh_dj.room.clean_to(why, 64) }
         }
     }
 }
 
-priv fn watch(ep_opt: Option<x0x_base.daemon.Endpoint>, feed: std.sync.Channel<Reading>, demo_env: bool) needs { http.Client, std.tasks.Tasks } {
+/// Push-only background watcher subscribing to `x0xd` `/ws` events (`StreamKind.Events`).
+fn watch_push(
+    cfg: x0x_base.push.LoopConfig,
+    locate_ep: () -> Option<x0x_base.daemon.Endpoint>,
+    feed: std.sync.Channel<Reading>,
+    should_stop: () -> bool,
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    x0x_base.push.run_loop(
+        cfg,
+        locate_ep,
+        |ep, reason| -> bool {
+            match try x0x_mesh_dj.live.probe_snapshot(ep) {
+                .Ok(snap) => {
+                    let _ = x0x_base.push.send_latest(feed, .Snapshot(move snap))
+                    true
+                }
+                .Err(x0x_base.daemon.Trouble { why }) => {
+                    if reason is .Connected {
+                        let _ = x0x_base.push.send_latest(feed, .Offline(why))
+                    }
+                    false
+                }
+            }
+        },
+        |_ep, frame| -> x0x_base.push.LoopAction {
+            if should_resync_event(frame.event_type) {
+                .Resync
+            } else {
+                .Continue
+            }
+        },
+        |why| -> bool {
+            let _ = x0x_base.push.send_latest(feed, .Offline(why.clone()))
+            true
+        },
+        || -> x0x_base.push.IdleAction {
+            if should_stop() { .Stop } else { .Continue }
+        },
+    )
+}
+
+priv fn watch(
+    data_dir: str,
+    feed: std.sync.Channel<Reading>,
+    demo_env: bool,
+) needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     if demo_env { return }
-    loop {
-        poll_once(ep_opt.clone(), feed)
-        let done = try { std.tasks.sleep(std.time.millis(10000))?; false } catch { std.tasks.Cancelled {} => true }
-        if done { break }
-    }
+    watch_push(
+        x0x_base.push.LoopConfig {
+            stream: .Events
+            event_cooldown_ns: 150_000_000u64
+        },
+        || -> Option<x0x_base.daemon.Endpoint> { x0x_mesh_dj.live.locate_daemon_in(data_dir.clone()) },
+        feed,
+        || -> bool { false },
+    )
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
@@ -38,11 +104,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { ui.WindowHost, http.DnsLookup, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(cfg) } {
         let lifecycle = x0x_base.app_lifecycle.startup_with_version("mesh_dj", "0.1.6", 1, demo_env)
-        let ep_opt: Option<x0x_base.daemon.Endpoint> = if demo_env { .None } else { x0x_mesh_dj.live.locate_daemon() }
+        let data_dir = if demo_env { "" } else { x0x_mesh_dj.live.daemon_data_dir() }
         let feed = std.sync.Channel.new<Reading>(16)
         defer std.sync.Channel.release(move feed)
         scope {
-            let reader = fork { watch(ep_opt.clone(), feed, demo_env) }
+            let reader = fork { watch(data_dir.clone(), feed, demo_env) }
             let r = ui.app.Runner.open<ui.app.Main, x0x_mesh_dj.view.Msg>()
             defer r.close()
             let s = x0x_mesh_dj.view.State {
@@ -63,22 +129,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 { mut s, move msg, mut cmds =>
                     if msg is .Tick {
                         while feed.try_recv() is .Ok(got) {
-                            match move got {
-                                .Snapshot(snap) => {
-                                    if !(s.conn is .Demo) {
-                                        let ver = (snap.health.version ?? "").clone()
-                                        s.conn = .Connected {
-                                            version: ver
-                                            group_count: snap.groups.len()
-                                        }
-                                    }
-                                }
-                                .Offline(why) => {
-                                    if !(s.conn is .Demo) {
-                                        s.conn = .Offline { why: x0x_mesh_dj.room.clean_to(why, 64) }
-                                    }
-                                }
-                            }
+                            apply_reading(mut s, move got)
                         }
                     }
                     x0x_mesh_dj.view.on(mut s, msg, mut cmds)
