@@ -1,7 +1,8 @@
 // Linux microphone and speaker via PipeWire (pipewire-pulse) / PulseAudio.
-// Uses runtime dlopen with async pa_threaded_mainloop + pa_stream so builds succeed without
-// libpulse-dev, works on Ubuntu 22.04 (PulseAudio) and 24.04 (PipeWire via pipewire-pulse)
-// without root, and stop() never deadlocks under box.door.
+// Uses runtime dlopen with async pa_threaded_mainloop + pa_stream. All streaming ABI types
+// and constants are declared locally so the real backend always compiles without libpulse-dev,
+// works on Ubuntu 22.04 (PulseAudio) and 24.04 (PipeWire via pipewire-pulse) without root,
+// and stop() never deadlocks under box.door.
 #if !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -9,17 +10,84 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdatomic.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 
 #if defined(__has_include)
 #if __has_include(<pulse/pulseaudio.h>)
 #include <pulse/pulseaudio.h>
 #define VB_HAVE_PULSE_HEADERS 1
 #endif
+#endif
+
+#if !defined(VB_HAVE_PULSE_HEADERS)
+// Minimal frozen PulseAudio async streaming ABI (stable since PulseAudio 0.9).
+typedef struct pa_threaded_mainloop pa_threaded_mainloop;
+typedef struct pa_mainloop pa_mainloop;
+typedef struct pa_mainloop_api pa_mainloop_api;
+typedef struct pa_context pa_context;
+typedef struct pa_stream pa_stream;
+typedef struct pa_channel_map pa_channel_map;
+typedef struct pa_cvolume pa_cvolume;
+typedef struct pa_spawn_api pa_spawn_api;
+
+typedef void (*pa_context_notify_cb_t)(pa_context *c, void *userdata);
+typedef void (*pa_stream_notify_cb_t)(pa_stream *p, void *userdata);
+typedef void (*pa_stream_request_cb_t)(pa_stream *p, size_t nbytes, void *userdata);
+typedef void (*pa_free_cb_t)(void *p);
+
+typedef enum {
+    PA_SAMPLE_FLOAT32LE = 5,
+} pa_sample_format_t;
+
+typedef struct {
+    pa_sample_format_t format;
+    uint32_t rate;
+    uint8_t channels;
+} pa_sample_spec;
+
+typedef struct {
+    uint32_t maxlength;
+    uint32_t tlength;
+    uint32_t prebuf;
+    uint32_t minreq;
+    uint32_t fragsize;
+} pa_buffer_attr;
+
+typedef enum {
+    PA_CONTEXT_UNCONNECTED = 0,
+    PA_CONTEXT_CONNECTING = 1,
+    PA_CONTEXT_AUTHORIZING = 2,
+    PA_CONTEXT_SETTING_NAME = 3,
+    PA_CONTEXT_READY = 4,
+    PA_CONTEXT_FAILED = 5,
+    PA_CONTEXT_TERMINATED = 6,
+} pa_context_state_t;
+
+typedef enum {
+    PA_STREAM_UNCONNECTED = 0,
+    PA_STREAM_CREATING = 1,
+    PA_STREAM_READY = 2,
+    PA_STREAM_FAILED = 3,
+    PA_STREAM_TERMINATED = 4,
+} pa_stream_state_t;
+
+typedef enum {
+    PA_CONTEXT_NOFLAGS = 0x0000U,
+    PA_CONTEXT_NOAUTOSPAWN = 0x0001U,
+} pa_context_flags_t;
+
+typedef enum {
+    PA_STREAM_ADJUST_LATENCY = 0x2000U,
+    PA_STREAM_AUTO_TIMING_UPDATE = 0x0008U,
+} pa_stream_flags_t;
+
+typedef enum {
+    PA_SEEK_RELATIVE = 0,
+} pa_seek_mode_t;
+
+#define PA_CONTEXT_IS_GOOD(x) ((x) == PA_CONTEXT_CONNECTING || (x) == PA_CONTEXT_AUTHORIZING || (x) == PA_CONTEXT_SETTING_NAME || (x) == PA_CONTEXT_READY)
+#define PA_STREAM_IS_GOOD(x) ((x) == PA_STREAM_CREATING || (x) == PA_STREAM_READY)
 #endif
 
 enum {
@@ -37,26 +105,10 @@ static const char NO_SPEAKER[] = "There is no speaker.";
 static const char NOT_STARTED[] = "The microphone and the speaker could not be started.";
 static const char NO_ANSWER[] = "The microphone stopped answering, so it was closed.";
 
-static void sleep_ms(long ms) {
-    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
-    nanosleep(&ts, NULL);
-}
-
-static bool pipewire_socket_present(void) {
-    const char *dir = getenv("PIPEWIRE_RUNTIME_DIR");
-    if (!dir || !*dir) dir = getenv("XDG_RUNTIME_DIR");
-    if (!dir || !*dir) return false;
-    char path[512];
-    int n = snprintf(path, sizeof path, "%s/pipewire-0", dir);
-    return n > 0 && (size_t)n < sizeof path && access(path, F_OK) == 0;
-}
-
 static const char *allowed(bool ask) {
     (void)ask;
     return NULL;
 }
-
-#if defined(VB_HAVE_PULSE_HEADERS)
 
 static struct {
     bool ready;
@@ -71,23 +123,12 @@ static struct {
     void (*tloop_signal)(pa_threaded_mainloop *m, int wait_for_accept);
     pa_mainloop_api *(*tloop_get_api)(pa_threaded_mainloop *m);
 
-    pa_mainloop *(*mloop_new)(void);
-    void (*mloop_free)(pa_mainloop *m);
-    pa_mainloop_api *(*mloop_get_api)(pa_mainloop *m);
-    int (*mloop_iterate)(pa_mainloop *m, int block, int *retval);
-
     pa_context *(*ctx_new)(pa_mainloop_api *api, const char *name);
     void (*ctx_unref)(pa_context *c);
     int (*ctx_connect)(pa_context *c, const char *server, pa_context_flags_t flags, const pa_spawn_api *api);
     void (*ctx_disconnect)(pa_context *c);
     pa_context_state_t (*ctx_get_state)(const pa_context *c);
     void (*ctx_set_state_cb)(pa_context *c, pa_context_notify_cb_t cb, void *userdata);
-    pa_operation *(*ctx_get_server_info)(pa_context *c, pa_server_info_cb_t cb, void *userdata);
-    pa_operation *(*ctx_get_source_info_list)(pa_context *c, pa_source_info_cb_t cb, void *userdata);
-    pa_operation *(*ctx_get_sink_info_list)(pa_context *c, pa_sink_info_cb_t cb, void *userdata);
-
-    pa_operation_state_t (*op_get_state)(const pa_operation *o);
-    void (*op_unref)(pa_operation *o);
 
     pa_stream *(*stream_new)(pa_context *c, const char *name, const pa_sample_spec *ss, const pa_channel_map *map);
     void (*stream_unref)(pa_stream *s);
@@ -104,6 +145,18 @@ static struct {
     int (*stream_begin_write)(pa_stream *s, void **data, size_t *nbytes);
     int (*stream_write)(pa_stream *s, const void *data, size_t nbytes, pa_free_cb_t free_cb, int64_t offset,
                         pa_seek_mode_t seek);
+
+#if defined(VB_HAVE_PULSE_HEADERS)
+    pa_mainloop *(*mloop_new)(void);
+    void (*mloop_free)(pa_mainloop *m);
+    pa_mainloop_api *(*mloop_get_api)(pa_mainloop *m);
+    int (*mloop_iterate)(pa_mainloop *m, int block, int *retval);
+    pa_operation *(*ctx_get_server_info)(pa_context *c, pa_server_info_cb_t cb, void *userdata);
+    pa_operation *(*ctx_get_source_info_list)(pa_context *c, pa_source_info_cb_t cb, void *userdata);
+    pa_operation *(*ctx_get_sink_info_list)(pa_context *c, pa_sink_info_cb_t cb, void *userdata);
+    pa_operation_state_t (*op_get_state)(const pa_operation *o);
+    void (*op_unref)(pa_operation *o);
+#endif
 } pa;
 
 #define LOAD_PA_SYM(field, sym_name)                                \
@@ -131,23 +184,12 @@ static void load_pulse_impl(void) {
     LOAD_PA_SYM(tloop_signal, "pa_threaded_mainloop_signal");
     LOAD_PA_SYM(tloop_get_api, "pa_threaded_mainloop_get_api");
 
-    LOAD_PA_SYM(mloop_new, "pa_mainloop_new");
-    LOAD_PA_SYM(mloop_free, "pa_mainloop_free");
-    LOAD_PA_SYM(mloop_get_api, "pa_mainloop_get_api");
-    LOAD_PA_SYM(mloop_iterate, "pa_mainloop_iterate");
-
     LOAD_PA_SYM(ctx_new, "pa_context_new");
     LOAD_PA_SYM(ctx_unref, "pa_context_unref");
     LOAD_PA_SYM(ctx_connect, "pa_context_connect");
     LOAD_PA_SYM(ctx_disconnect, "pa_context_disconnect");
     LOAD_PA_SYM(ctx_get_state, "pa_context_get_state");
     LOAD_PA_SYM(ctx_set_state_cb, "pa_context_set_state_callback");
-    LOAD_PA_SYM(ctx_get_server_info, "pa_context_get_server_info");
-    LOAD_PA_SYM(ctx_get_source_info_list, "pa_context_get_source_info_list");
-    LOAD_PA_SYM(ctx_get_sink_info_list, "pa_context_get_sink_info_list");
-
-    LOAD_PA_SYM(op_get_state, "pa_operation_get_state");
-    LOAD_PA_SYM(op_unref, "pa_operation_unref");
 
     LOAD_PA_SYM(stream_new, "pa_stream_new");
     LOAD_PA_SYM(stream_unref, "pa_stream_unref");
@@ -162,6 +204,18 @@ static void load_pulse_impl(void) {
     LOAD_PA_SYM(stream_drop, "pa_stream_drop");
     LOAD_PA_SYM(stream_begin_write, "pa_stream_begin_write");
     LOAD_PA_SYM(stream_write, "pa_stream_write");
+
+#if defined(VB_HAVE_PULSE_HEADERS)
+    LOAD_PA_SYM(mloop_new, "pa_mainloop_new");
+    LOAD_PA_SYM(mloop_free, "pa_mainloop_free");
+    LOAD_PA_SYM(mloop_get_api, "pa_mainloop_get_api");
+    LOAD_PA_SYM(mloop_iterate, "pa_mainloop_iterate");
+    LOAD_PA_SYM(ctx_get_server_info, "pa_context_get_server_info");
+    LOAD_PA_SYM(ctx_get_source_info_list, "pa_context_get_source_info_list");
+    LOAD_PA_SYM(ctx_get_sink_info_list, "pa_context_get_sink_info_list");
+    LOAD_PA_SYM(op_get_state, "pa_operation_get_state");
+    LOAD_PA_SYM(op_unref, "pa_operation_unref");
+#endif
 
     if (!ok) {
         dlclose(pa.handle);
@@ -308,7 +362,6 @@ static void stop(void) {
 }
 
 static const char *start(uint32_t ticket, Choice *choice, const char **note) {
-    (void)pipewire_socket_present();
     if (!load_pulse()) return NO_AUDIO;
 
     g_ml = pa.tloop_new();
@@ -397,6 +450,12 @@ static Health check(const Choice *choice, const char **why) {
         return GIVE_UP;
     }
     return ALL_WELL;
+}
+
+#if defined(VB_HAVE_PULSE_HEADERS)
+static void sleep_ms(long ms) {
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
 }
 
 typedef struct {
@@ -493,30 +552,11 @@ static size_t devices(uint8_t *text, size_t room) {
     pa.mloop_free(ml);
     return st.used;
 }
-
 #else
-
-static const char *start(uint32_t ticket, Choice *choice, const char **note) {
-    (void)ticket, (void)choice, (void)note;
-    (void)pipewire_socket_present();
-    (void)MICROPHONE_GONE, (void)SPEAKER_GONE, (void)CHOICE_REFUSED;
-    (void)NO_MICROPHONE, (void)NO_SPEAKER, (void)NOT_STARTED, (void)NO_ANSWER;
-    (void)sleep_ms;
-    return NO_AUDIO;
-}
-
-static void stop(void) {}
-
-static Health check(const Choice *choice, const char **why) {
-    (void)choice, (void)why;
-    return GIVE_UP;
-}
-
 static size_t devices(uint8_t *text, size_t room) {
     (void)text, (void)room;
     return 0;
 }
-
 #endif
 
 const Device real_device = {allowed, start, stop, check, devices};

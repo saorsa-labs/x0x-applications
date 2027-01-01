@@ -1,5 +1,5 @@
 // Portable Opus codec for Linux and Windows with identical wire framing to opus_mac.c.
-// Uses libopus loaded dynamically at runtime (dlopen / LoadLibraryW) by default so builds
+// Uses libopus loaded dynamically at runtime (dlopen / LoadLibraryExW) by default so builds
 // need zero extra link-time libraries; compile with -DVOICE_BOX_LINK_LIBOPUS=1 to link directly.
 #include "engine.h"
 #include <string.h>
