@@ -713,7 +713,7 @@ pub fn resolve_x0x_keygen_with_env(
     match explicit_path {
         .Some(raw) => {
             let p = raw.trim()
-            if p.is_empty() { return .None }
+            if !is_strict_abs_path(os, p.clone()) { return .None }
             if is_regular_file(p.clone()) { return .Some(p) }
             return .None
         }
@@ -792,6 +792,21 @@ priv fn decode_and_verify_release_pubkey() -> Result<Vec<u8>, SelfUpdateError> {
     .Ok(pk_bytes)
 }
 
+priv fn keygen_verify_env(os: std.os.Os, env_vars: Vec<(str, str)>) -> Vec<str> {
+    if os == .Windows {
+        let out: Vec<str> = ["LANG=C.UTF-8"]
+        for pair in env_vars {
+            let (k, v) = pair
+            if (k == "SystemRoot" || k == "SYSTEMROOT") && !v.trim().is_empty() {
+                out.push("SystemRoot=$v")
+                break
+            }
+        }
+        return out
+    }
+    ["PATH=/usr/bin:/bin", "LANG=C.UTF-8"]
+}
+
 /// Verifies a detached FIPS 204 ML-DSA-65 signature over `SHA256SUMS.txt` under
 /// `"x0x-applications-v1"` by invoking `x0x-keygen verify` directly (no shell interpolation),
 /// staging inputs in a private `0700` temp directory under `tmp_base` that is always removed
@@ -817,10 +832,11 @@ pub fn verify_sha256sums_with_x0x_keygen_in(
             "x0x-keygen not found; install x0x or use Open Release Page"
         ))
     }
-    if tmp_base.trim().is_empty() {
-        return .Err(.IoError("no temporary directory available for x0x-keygen verify"))
+    let tb = tmp_base.trim()
+    if !is_strict_abs_path(std.os.target(), tb.clone()) {
+        return .Err(.IoError("temporary directory must be an absolute path"))
     }
-    let tmp_dir = create_private_verify_dir(tmp_base)?
+    let tmp_dir = create_private_verify_dir(tb)?
     defer {
         let _ = try std.sys.Fs.remove_tree(tmp_dir)
     }
@@ -840,6 +856,7 @@ pub fn verify_sha256sums_with_x0x_keygen_in(
     try { std.sys.Fs.write_atomic(sig_path.clone(), sig_bytes)? } catch {
         _ => return .Err(.IoError("failed to write SHA256SUMS.txt.sig for verification"))
     }
+    let env_list = keygen_verify_env(std.os.target(), std.sys.Env.vars())
     let cmd = std.sys.Command {
         program: keygen_bin
         args: [
@@ -850,7 +867,7 @@ pub fn verify_sha256sums_with_x0x_keygen_in(
             "--context", SIGN_CONTEXT,
         ]
         cwd: ""
-        env: .Some(["PATH=/usr/bin:/bin", "LANG=C.UTF-8"])
+        env: .Some(env_list)
         stdout: .Capture
         stderr: .Capture
         timeout_ns: KEYGEN_VERIFY_TIMEOUT_NS
@@ -917,6 +934,138 @@ priv fn fetch_release_bytes(url: str, app_slug: str, max_bytes: u64) -> Result<V
     .Ok(resp.body)
 }
 
+priv struct ReleaseUrls {
+    sums_url: str
+    sig_url: str
+    asset_url: str
+}
+
+priv fn validate_release_request(
+    app_slug: str,
+    tag: str,
+    asset_name: str,
+    pin: ReleaseKeyPin,
+) -> Result<ReleaseUrls, SelfUpdateError> {
+    verify_release_key_pin(pin)?
+    let ver = match parse_app_release_tag(tag.clone(), app_slug.clone()) {
+        .Some(v) => v
+        .None => return .Err(.InvalidTag)
+    }
+    if !is_safe_path_token(asset_name.clone()) {
+        return .Err(.InvalidAssetName)
+    }
+    if archive_format_for_asset(asset_name.clone()).is_none() {
+        return .Err(.ArchiveFormatUnsupported)
+    }
+    let os = std.os.target()
+    let arch = match x0x_base.bootstrap.current_arch() {
+        .Some(a) => a
+        .None => return .Err(.UnsupportedPlatform)
+    }
+    let expected = expected_asset_name(app_slug, format_semver(ver), os, arch)
+    if expected.is_empty() || asset_name != expected {
+        return .Err(.InvalidAssetName)
+    }
+    let sums_url = match release_asset_download_url(tag.clone(), SHA256SUMS_FILENAME) {
+        .Some(u) => u
+        .None => return .Err(.UnsafeUrl)
+    }
+    let sig_url = match release_asset_download_url(tag.clone(), SHA256SUMS_SIG_FILENAME) {
+        .Some(u) => u
+        .None => return .Err(.UnsafeUrl)
+    }
+    let asset_url = match release_asset_download_url(tag, asset_name) {
+        .Some(u) => u
+        .None => return .Err(.UnsafeUrl)
+    }
+    .Ok(ReleaseUrls {
+        sums_url: sums_url
+        sig_url: sig_url
+        asset_url: asset_url
+    })
+}
+
+priv fn expected_sha256_from_sums(sums_bytes: [u8], asset_name: str) -> Result<str, SelfUpdateError> {
+    let sums_text = try {
+        std.text.from_utf8_slice(sums_bytes)?
+    } catch {
+        _ => return .Err(.MissingChecksum)
+    }
+    match parse_sha256sums_for_asset(sums_text, asset_name) {
+        .Some(h) => .Ok(h)
+        .None => .Err(.MissingChecksum)
+    }
+}
+
+priv fn write_verified_artifact(
+    app_slug: str,
+    tag: str,
+    asset_name: str,
+    dest_archive_path: str,
+    sums_bytes: [u8],
+    asset_bytes: [u8],
+    expected_sha: str,
+) -> Result<VerifiedReleaseArtifact, SelfUpdateError> needs { std.sys.Fs } {
+    if !x0x_base.bootstrap.verify_sha256(asset_bytes, expected_sha.clone()) {
+        return .Err(.ChecksumMismatch)
+    }
+    let parent = std.path.parent(dest_archive_path.clone()) ?? ""
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            _ => return .Err(.IoError("failed to create download destination directory"))
+        }
+    }
+    try { std.sys.Fs.write_atomic(dest_archive_path.clone(), asset_bytes)? } catch {
+        _ => return .Err(.IoError("failed to atomically write verified archive"))
+    }
+    let sums_sha = std.enc.hex_32(std.crypto.sha256(sums_bytes))
+    .Ok(VerifiedReleaseArtifact {
+        app_slug: app_slug.clone()
+        tag: tag.clone()
+        asset_name: asset_name.clone()
+        sha256_hex: expected_sha.clone()
+        byte_size: asset_bytes.len
+        archive_path: dest_archive_path.clone()
+        sums_sha256_hex: sums_sha
+    })
+}
+
+priv fn fetch_sums_and_sig_remote(
+    urls: ReleaseUrls,
+    app_slug: str,
+) -> Result<(Vec<u8>, Vec<u8>), SelfUpdateError> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let remote_cfg = production_fetch_config()
+    provide { http.ClientFetch(remote_cfg) } {
+        let sb = fetch_release_bytes(urls.sums_url, app_slug.clone(), MAX_SHA256SUMS_BYTES)?
+        let sigb = fetch_release_bytes(urls.sig_url, app_slug, MAX_SIGNATURE_BYTES)?
+        .Ok((move sb, move sigb))
+    }
+}
+
+priv fn fetch_and_write_verified_asset_remote(
+    asset_url: str,
+    app_slug: str,
+    tag: str,
+    asset_name: str,
+    dest_archive_path: str,
+    sums_bytes: [u8],
+) -> Result<VerifiedReleaseArtifact, SelfUpdateError> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let expected_sha = expected_sha256_from_sums(sums_bytes, asset_name.clone())?
+    let remote_cfg = production_fetch_config()
+    let asset_bytes = provide { http.ClientFetch(remote_cfg) } {
+        fetch_release_bytes(asset_url, app_slug.clone(), MAX_RELEASE_ASSET_BYTES)?
+    }
+    write_verified_artifact(
+        app_slug,
+        tag,
+        asset_name,
+        dest_archive_path,
+        sums_bytes,
+        asset_bytes.view_of(),
+        expected_sha,
+    )
+}
+
 /// Client-injectable core of `download_and_verify_release` (for stubbed unit tests).
 /// Production callers MUST use `download_and_verify_release`, which separates the strict
 /// HTTPS-only `http.ClientFetch` scope for GitHub downloads from the loopback `x0xd`
@@ -929,31 +1078,10 @@ pub fn download_and_verify_release_with_client(
     pin: ReleaseKeyPin,
     verify_endpoint: Option<x0x_base.daemon.Endpoint>,
 ) -> Result<VerifiedReleaseArtifact, SelfUpdateError> needs { http.Client, std.sys.Fs } {
-    verify_release_key_pin(pin.clone())?
-    if parse_app_release_tag(tag.clone(), app_slug.clone()).is_none() {
-        return .Err(.InvalidTag)
-    }
-    if !is_safe_path_token(asset_name.clone()) {
-        return .Err(.InvalidAssetName)
-    }
-    if archive_format_for_asset(asset_name.clone()).is_none() {
-        return .Err(.ArchiveFormatUnsupported)
-    }
-    let sums_url = match release_asset_download_url(tag.clone(), SHA256SUMS_FILENAME) {
-        .Some(u) => u
-        .None => return .Err(.UnsafeUrl)
-    }
-    let sig_url = match release_asset_download_url(tag.clone(), SHA256SUMS_SIG_FILENAME) {
-        .Some(u) => u
-        .None => return .Err(.UnsafeUrl)
-    }
-    let asset_url = match release_asset_download_url(tag.clone(), asset_name.clone()) {
-        .Some(u) => u
-        .None => return .Err(.UnsafeUrl)
-    }
+    let urls = validate_release_request(app_slug.clone(), tag.clone(), asset_name.clone(), pin.clone())?
 
-    let sums_bytes = fetch_release_bytes(sums_url, app_slug.clone(), MAX_SHA256SUMS_BYTES)?
-    let sig_bytes = fetch_release_bytes(sig_url, app_slug.clone(), MAX_SIGNATURE_BYTES)?
+    let sums_bytes = fetch_release_bytes(urls.sums_url, app_slug.clone(), MAX_SHA256SUMS_BYTES)?
+    let sig_bytes = fetch_release_bytes(urls.sig_url, app_slug.clone(), MAX_SIGNATURE_BYTES)?
 
     // Fail closed on missing verifier or bad ML-DSA-65 signature BEFORE downloading the asset.
     verify_sha256sums_signature_mldsa65(
@@ -963,40 +1091,17 @@ pub fn download_and_verify_release_with_client(
         verify_endpoint,
     )?
 
-    let sums_text = try {
-        std.text.from_utf8_slice(sums_bytes.view_of())?
-    } catch {
-        _ => return .Err(.MissingChecksum)
-    }
-    let expected_sha = match parse_sha256sums_for_asset(sums_text, asset_name.clone()) {
-        .Some(h) => h
-        .None => return .Err(.MissingChecksum)
-    }
-
-    let asset_bytes = fetch_release_bytes(asset_url, app_slug.clone(), MAX_RELEASE_ASSET_BYTES)?
-    if !x0x_base.bootstrap.verify_sha256(asset_bytes.view_of(), expected_sha.clone()) {
-        return .Err(.ChecksumMismatch)
-    }
-
-    let parent = std.path.parent(dest_archive_path.clone()) ?? ""
-    if !parent.is_empty() {
-        try { std.sys.Fs.make_dir_all(parent)? } catch {
-            _ => return .Err(.IoError("failed to create download destination directory"))
-        }
-    }
-    try { std.sys.Fs.write_atomic(dest_archive_path.clone(), asset_bytes.view_of())? } catch {
-        _ => return .Err(.IoError("failed to atomically write verified archive"))
-    }
-    let sums_sha = std.enc.hex_32(std.crypto.sha256(sums_bytes.view_of()))
-    .Ok(VerifiedReleaseArtifact {
-        app_slug: app_slug.clone()
-        tag: tag.clone()
-        asset_name: asset_name.clone()
-        sha256_hex: expected_sha
-        byte_size: asset_bytes.len()
-        archive_path: dest_archive_path.clone()
-        sums_sha256_hex: sums_sha
-    })
+    let expected_sha = expected_sha256_from_sums(sums_bytes.view_of(), asset_name.clone())?
+    let asset_bytes = fetch_release_bytes(urls.asset_url, app_slug.clone(), MAX_RELEASE_ASSET_BYTES)?
+    write_verified_artifact(
+        app_slug,
+        tag,
+        asset_name,
+        dest_archive_path,
+        sums_bytes.view_of(),
+        asset_bytes.view_of(),
+        expected_sha,
+    )
 }
 
 /// Downloads `SHA256SUMS.txt`, `SHA256SUMS.txt.sig`, and the exact release asset over a
@@ -1012,35 +1117,9 @@ pub fn download_and_verify_release(
     pin: ReleaseKeyPin,
     verify_endpoint: Option<x0x_base.daemon.Endpoint>,
 ) -> Result<VerifiedReleaseArtifact, SelfUpdateError> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
-    verify_release_key_pin(pin.clone())?
-    if parse_app_release_tag(tag.clone(), app_slug.clone()).is_none() {
-        return .Err(.InvalidTag)
-    }
-    if !is_safe_path_token(asset_name.clone()) {
-        return .Err(.InvalidAssetName)
-    }
-    if archive_format_for_asset(asset_name.clone()).is_none() {
-        return .Err(.ArchiveFormatUnsupported)
-    }
-    let sums_url = match release_asset_download_url(tag.clone(), SHA256SUMS_FILENAME) {
-        .Some(u) => u
-        .None => return .Err(.UnsafeUrl)
-    }
-    let sig_url = match release_asset_download_url(tag.clone(), SHA256SUMS_SIG_FILENAME) {
-        .Some(u) => u
-        .None => return .Err(.UnsafeUrl)
-    }
-    let asset_url = match release_asset_download_url(tag.clone(), asset_name.clone()) {
-        .Some(u) => u
-        .None => return .Err(.UnsafeUrl)
-    }
-
-    let remote_cfg = production_fetch_config()
-    let (sums_bytes, sig_bytes) = provide { http.ClientFetch(remote_cfg) } {
-        let sb = fetch_release_bytes(sums_url, app_slug.clone(), MAX_SHA256SUMS_BYTES)?
-        let sigb = fetch_release_bytes(sig_url, app_slug.clone(), MAX_SIGNATURE_BYTES)?
-        (move sb, move sigb)
-    }
+    let urls = validate_release_request(app_slug.clone(), tag.clone(), asset_name.clone(), pin.clone())?
+    let asset_url = urls.asset_url.clone()
+    let (sums_bytes, sig_bytes) = fetch_sums_and_sig_remote(urls, app_slug.clone())?
 
     // Separate loopback-capable ClientFetch scope strictly for local x0xd /agent/verify.
     let loopback_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
@@ -1053,42 +1132,14 @@ pub fn download_and_verify_release(
         )?
     }
 
-    let sums_text = try {
-        std.text.from_utf8_slice(sums_bytes.view_of())?
-    } catch {
-        _ => return .Err(.MissingChecksum)
-    }
-    let expected_sha = match parse_sha256sums_for_asset(sums_text, asset_name.clone()) {
-        .Some(h) => h
-        .None => return .Err(.MissingChecksum)
-    }
-
-    let asset_bytes = provide { http.ClientFetch(remote_cfg) } {
-        fetch_release_bytes(asset_url, app_slug.clone(), MAX_RELEASE_ASSET_BYTES)?
-    }
-    if !x0x_base.bootstrap.verify_sha256(asset_bytes.view_of(), expected_sha.clone()) {
-        return .Err(.ChecksumMismatch)
-    }
-
-    let parent = std.path.parent(dest_archive_path.clone()) ?? ""
-    if !parent.is_empty() {
-        try { std.sys.Fs.make_dir_all(parent)? } catch {
-            _ => return .Err(.IoError("failed to create download destination directory"))
-        }
-    }
-    try { std.sys.Fs.write_atomic(dest_archive_path.clone(), asset_bytes.view_of())? } catch {
-        _ => return .Err(.IoError("failed to atomically write verified archive"))
-    }
-    let sums_sha = std.enc.hex_32(std.crypto.sha256(sums_bytes.view_of()))
-    .Ok(VerifiedReleaseArtifact {
-        app_slug: app_slug.clone()
-        tag: tag.clone()
-        asset_name: asset_name.clone()
-        sha256_hex: expected_sha
-        byte_size: asset_bytes.len()
-        archive_path: dest_archive_path.clone()
-        sums_sha256_hex: sums_sha
-    })
+    fetch_and_write_verified_asset_remote(
+        asset_url,
+        app_slug,
+        tag,
+        asset_name,
+        dest_archive_path,
+        sums_bytes.view_of(),
+    )
 }
 
 /// Maps a release asset filename to its pure-Blood extractable `ArchiveFormat`.
@@ -1182,35 +1233,9 @@ pub fn verify_and_stage_release_with_keygen(
     reviewer_heartbeats: std.BTreeMap<str, u64>,
     sync_age_secs: u64,
 ) -> Result<(VerifiedReleaseArtifact, x0x_base.upgrade.StageState), SelfUpdateError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
-    verify_release_key_pin(pin.clone())?
-    if parse_app_release_tag(tag.clone(), app_slug.clone()).is_none() {
-        return .Err(.InvalidTag)
-    }
-    if !is_safe_path_token(asset_name.clone()) {
-        return .Err(.InvalidAssetName)
-    }
-    if archive_format_for_asset(asset_name.clone()).is_none() {
-        return .Err(.ArchiveFormatUnsupported)
-    }
-    let sums_url = match release_asset_download_url(tag.clone(), SHA256SUMS_FILENAME) {
-        .Some(u) => u
-        .None => return .Err(.UnsafeUrl)
-    }
-    let sig_url = match release_asset_download_url(tag.clone(), SHA256SUMS_SIG_FILENAME) {
-        .Some(u) => u
-        .None => return .Err(.UnsafeUrl)
-    }
-    let asset_url = match release_asset_download_url(tag.clone(), asset_name.clone()) {
-        .Some(u) => u
-        .None => return .Err(.UnsafeUrl)
-    }
-
-    let remote_cfg = production_fetch_config()
-    let (sums_bytes, sig_bytes) = provide { http.ClientFetch(remote_cfg) } {
-        let sb = fetch_release_bytes(sums_url, app_slug.clone(), MAX_SHA256SUMS_BYTES)?
-        let sigb = fetch_release_bytes(sig_url, app_slug.clone(), MAX_SIGNATURE_BYTES)?
-        (move sb, move sigb)
-    }
+    let urls = validate_release_request(app_slug.clone(), tag.clone(), asset_name.clone(), pin.clone())?
+    let asset_url = urls.asset_url.clone()
+    let (sums_bytes, sig_bytes) = fetch_sums_and_sig_remote(urls, app_slug.clone())?
 
     // Fail closed via x0x-keygen verify BEFORE downloading the release asset.
     verify_sha256sums_with_x0x_keygen(
@@ -1220,43 +1245,15 @@ pub fn verify_and_stage_release_with_keygen(
         keygen_path,
     )?
 
-    let sums_text = try {
-        std.text.from_utf8_slice(sums_bytes.view_of())?
-    } catch {
-        _ => return .Err(.MissingChecksum)
-    }
-    let expected_sha = match parse_sha256sums_for_asset(sums_text, asset_name.clone()) {
-        .Some(h) => h
-        .None => return .Err(.MissingChecksum)
-    }
-
-    let asset_bytes = provide { http.ClientFetch(remote_cfg) } {
-        fetch_release_bytes(asset_url, app_slug.clone(), MAX_RELEASE_ASSET_BYTES)?
-    }
-    if !x0x_base.bootstrap.verify_sha256(asset_bytes.view_of(), expected_sha.clone()) {
-        return .Err(.ChecksumMismatch)
-    }
-
-    let parent = std.path.parent(dest_archive_path.clone()) ?? ""
-    if !parent.is_empty() {
-        try { std.sys.Fs.make_dir_all(parent)? } catch {
-            _ => return .Err(.IoError("failed to create download destination directory"))
-        }
-    }
-    try { std.sys.Fs.write_atomic(dest_archive_path.clone(), asset_bytes.view_of())? } catch {
-        _ => return .Err(.IoError("failed to atomically write verified archive"))
-    }
-    let sums_sha = std.enc.hex_32(std.crypto.sha256(sums_bytes.view_of()))
-    let artifact = VerifiedReleaseArtifact {
-        app_slug: app_slug.clone()
-        tag: tag.clone()
-        asset_name: asset_name.clone()
-        sha256_hex: expected_sha
-        byte_size: asset_bytes.len()
-        archive_path: dest_archive_path.clone()
-        sums_sha256_hex: sums_sha
-    }
-    let staged = stage_verified_release(
+    let artifact = fetch_and_write_verified_asset_remote(
+        asset_url,
+        app_slug,
+        tag,
+        asset_name,
+        dest_archive_path.clone(),
+        sums_bytes.view_of(),
+    )?
+    match stage_verified_release(
         artifact.clone(),
         live_path,
         journal_path,
@@ -1268,6 +1265,11 @@ pub fn verify_and_stage_release_with_keygen(
         counted_attesters,
         reviewer_heartbeats,
         sync_age_secs,
-    )?
-    .Ok((artifact, move staged))
+    ) {
+        .Ok(staged) => .Ok((artifact, move staged))
+        .Err(err) => {
+            let _ = try std.sys.Fs.remove(dest_archive_path)
+            .Err(err)
+        }
+    }
 }
