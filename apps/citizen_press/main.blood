@@ -1,36 +1,118 @@
 /// Verifiable Citizen Press: censorship-resistant ML-DSA-65 micro-publishing feed.
 namespace x0x_citizen_press
 
-enum Reading {
+pub enum Reading {
     Snapshot(x0x_citizen_press.live.Snapshot)
     Offline(str)
 }
 
-priv fn poll_once(ep_opt: Option<x0x_base.daemon.Endpoint>, feed: std.sync.Channel<Reading>) needs { http.Client } {
-    match ep_opt {
-        .None => {
-            let _ = feed.try_send(.Offline("No local x0xd api-token found"))
-        }
-        .Some(ep) => {
-            match try x0x_citizen_press.live.probe_snapshot(ep) {
-                .Err(x0x_base.daemon.Trouble { why }) => {
-                    let _ = feed.try_send(.Offline(why))
-                }
-                .Ok(snap) => {
-                    let _ = feed.try_send(.Snapshot(move snap))
-                }
+// TODO(push-gap): x0xd emits no group.* event when this daemon locally creates a non-MLS group; refreshed on connect/reconnect and other matching events (no timer).
+/// Returns true iff an `x0xd` WebSocket event type should trigger a live snapshot resync.
+pub fn should_resync_event(event_type: str) -> bool {
+    x0x_base.push.matches_any(
+        event_type,
+        [
+            "group.member_changed",
+            "group.updated",
+            "group.join_status",
+            "group.join_request_outcome",
+            "group.keys_ready",
+            "system.health_verdict",
+            "system.network_resume",
+        ],
+    )
+}
+
+/// Pure reducer applying a background push `Reading` to UI state (no-op in demo mode).
+pub fn apply_reading(mut s: x0x_citizen_press.view.State, move r: Reading) {
+    if s.is_demo { return }
+    match move r {
+        .Snapshot(snap) => {
+            s.conn_status = .Connected
+            s.live_version = (snap.health.version ?? "").clone()
+            s.live_groups = snap.groups.len()
+            s.live_agent = match snap.agent {
+                .Some(a) => a.agent_id
+                .None => ""
             }
+        }
+        .Offline(why) => {
+            s.conn_status = .Offline { why: x0x_citizen_press.feed.clean_to(why, 120) }
         }
     }
 }
 
-priv fn watch(ep_opt: Option<x0x_base.daemon.Endpoint>, feed: std.sync.Channel<Reading>, demo_env: bool) needs { http.Client, std.tasks.Tasks } {
-    if demo_env { return }
-    loop {
-        poll_once(ep_opt.clone(), feed)
-        let done = try { std.tasks.sleep(std.time.millis(10000))?; false } catch { std.tasks.Cancelled {} => true }
-        if done { break }
+/// Locates the live daemon endpoint for `watch()`. When `data_dir` is non-empty, only fresh
+/// reads from `data_dir` are accepted (never falling back to a stale startup `ep_opt`).
+pub fn locate_endpoint(
+    data_dir: str,
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+) -> Option<x0x_base.daemon.Endpoint> needs { std.sys.Fs } {
+    if !data_dir.trim().is_empty() {
+        x0x_citizen_press.live.locate_daemon_in(data_dir)
+    } else {
+        ep_opt
     }
+}
+
+/// Push-only background watcher subscribing to `x0xd` `GET /ws` via `x0x_base.push.run_loop`.
+/// Performs one snapshot resync on connect, on matching pushed events, and on daemon `resync`
+/// frames, with zero periodic HTTP polling while idle.
+pub fn watch_push(
+    cfg: x0x_base.push.LoopConfig,
+    locate_ep: () -> Option<x0x_base.daemon.Endpoint>,
+    feed: std.sync.Channel<Reading>,
+    should_stop: () -> bool,
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    x0x_base.push.run_loop(
+        cfg,
+        locate_ep,
+        |ep, reason| -> bool {
+            match try x0x_citizen_press.live.probe_snapshot(ep) {
+                .Ok(snap) => {
+                    let _ = x0x_base.push.send_latest(feed, .Snapshot(move snap))
+                    true
+                }
+                .Err(x0x_base.daemon.Trouble { why }) => {
+                    if reason is .Connected {
+                        let _ = x0x_base.push.send_latest(feed, .Offline(why))
+                    }
+                    false
+                }
+            }
+        },
+        |_ep, frame| -> x0x_base.push.LoopAction {
+            if should_resync_event(frame.event_type) {
+                .Resync
+            } else {
+                .Continue
+            }
+        },
+        |why| -> bool {
+            let _ = x0x_base.push.send_latest(feed, .Offline(why.clone()))
+            true
+        },
+        || -> x0x_base.push.IdleAction {
+            if should_stop() { .Stop } else { .Continue }
+        },
+    )
+}
+
+priv fn watch(
+    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    data_dir: str,
+    feed: std.sync.Channel<Reading>,
+    demo_env: bool,
+) needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if demo_env { return }
+    watch_push(
+        x0x_base.push.LoopConfig { stream: .Events },
+        || -> Option<x0x_base.daemon.Endpoint> {
+            locate_endpoint(data_dir.clone(), ep_opt.clone())
+        },
+        feed,
+        || -> bool { false },
+    )
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
@@ -38,11 +120,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { ui.WindowHost, http.DnsLookup, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(cfg) } {
         let lifecycle = x0x_base.app_lifecycle.startup_with_version("citizen_press", "0.1.6", 1, demo_env)
-        let ep_opt: Option<x0x_base.daemon.Endpoint> = if demo_env { .None } else { x0x_citizen_press.live.locate_daemon() }
+        let data_dir = if demo_env { "" } else { x0x_base.places.data_dir(std.os.target(), x0x_base.places.homes()) }
         let feed = std.sync.Channel.new<Reading>(32)
         defer std.sync.Channel.release(move feed)
         scope {
-            let reader = fork { watch(ep_opt.clone(), feed, demo_env) }
+            let reader = fork { watch(.None, data_dir.clone(), feed, demo_env) }
             let r = ui.app.Runner.open<ui.app.Main, x0x_citizen_press.view.Msg>()
             defer r.close()
             let s = x0x_citizen_press.view.State {
@@ -64,24 +146,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 { mut s, move msg, mut cmds =>
                     if msg is .Tick {
                         while feed.try_recv() is .Ok(got) {
-                            match move got {
-                                .Snapshot(snap) => {
-                                    if !s.is_demo {
-                                        s.conn_status = .Connected
-                                        s.live_version = (snap.health.version ?? "").clone()
-                                        s.live_groups = snap.groups.len()
-                                        s.live_agent = match snap.agent {
-                                            .Some(a) => a.agent_id
-                                            .None => ""
-                                        }
-                                    }
-                                }
-                                .Offline(why) => {
-                                    if !s.is_demo {
-                                        s.conn_status = .Offline { why: x0x_citizen_press.feed.clean_to(why, 120) }
-                                    }
-                                }
-                            }
+                            apply_reading(mut s, move got)
                         }
                     }
                     x0x_citizen_press.view.on(mut s, msg, mut cmds)
