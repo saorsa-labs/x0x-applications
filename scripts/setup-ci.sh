@@ -44,6 +44,31 @@ if [[ "$PLATFORM" == windows-x86_64 ]]; then
   cp "$WV2_SRC" "$WORK/x0x-webview2/WebView2Loader.dll"
   rm -rf "$WORK/webview2" "$WORK/webview2.nupkg"
   echo "X0X_WEBVIEW2_LOADER_DLL=$(cygpath -m "$WORK/x0x-webview2/WebView2Loader.dll")" >> "$GITHUB_ENV"
+  SYS_ROOT="$(cygpath -u "${SYSTEMROOT:-${WINDIR:-C:/Windows}}")"
+  SYS_TAR="$SYS_ROOT/System32/tar.exe"
+  [[ -f "$SYS_TAR" ]] || { echo "built-in Windows tar missing at $SYS_TAR" >&2; exit 1; }
+  WIN_TAR_DIR="$WORK/win-tar"
+  mkdir -p "$WIN_TAR_DIR"
+  cp "$SYS_TAR" "$WIN_TAR_DIR/tar.exe"
+  WIN_TAR_WIN="$(cygpath -w "$WIN_TAR_DIR")"
+  echo "$WIN_TAR_WIN" >> "$GITHUB_PATH"
+  WIN_TAR_POSIX="$(cygpath -u "$WIN_TAR_WIN")"
+  WIN_TAR_Q="$(printf '%q' "$WIN_TAR_POSIX")"
+  : > "$WORK/win-tar-env.sh"
+  if [[ -n "${BASH_ENV:-}" ]]; then
+    PREV_BASH_ENV="$(cygpath -au "$BASH_ENV")"
+    if [[ -f "$PREV_BASH_ENV" ]]; then
+      printf '. %q\n' "$PREV_BASH_ENV" >> "$WORK/win-tar-env.sh"
+    fi
+  fi
+  cat >> "$WORK/win-tar-env.sh" <<EOF
+case "\${PATH:-}" in
+  ${WIN_TAR_Q}:*|${WIN_TAR_Q}) ;;
+  "") export PATH=${WIN_TAR_Q} ;;
+  *) export PATH=${WIN_TAR_Q}:"\$PATH" ;;
+esac
+EOF
+  echo "BASH_ENV=$(cygpath -m "$WORK/win-tar-env.sh")" >> "$GITHUB_ENV"
 fi
 
 if [[ "$(uname -s)" == Linux ]]; then

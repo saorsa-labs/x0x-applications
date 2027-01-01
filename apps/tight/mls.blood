@@ -320,6 +320,356 @@ pub fn join_space_by_invite(
     }
 }
 
+/// Validates and normalizes a public Space ID for `POST /groups/:id/open-join`.
+/// Accepts a bare 64 lowercase hex ID or `x0x://group/<64-lower-hex>`.
+pub fn parse_open_join_group_id(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    let candidate = if trimmed.starts_with("x0x://group/") {
+        trimmed[12..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    if x0x_base.dm.is_64_lower_hex(candidate.clone()) {
+        .Ok(candidate)
+    } else {
+        .Err("Enter an x0x://invite/... link or 64-hex public Space ID")
+    }
+}
+
+@derive(std.Json)
+struct OpenJoinReqNamed {
+    display_name: str
+}
+
+/// Requests authority-committed membership in an OpenJoin + SignedPublic Space
+/// (`POST /groups/:id/open-join`).
+pub fn join_open_space(
+    ep: x0x_base.daemon.Endpoint,
+    group_id: str,
+    display_name: str = "",
+) -> Result<JoinSpaceResp, str> needs { http.Client } {
+    let gid = match parse_open_join_group_id(group_id) {
+        .Ok(id) => id
+        .Err(why) => return .Err(why)
+    }
+    let clean_name = x0x_base.text.clean(display_name.trim(), 64u64)
+    let body = if clean_name.is_empty() {
+        "{}"
+    } else {
+        std.json.encode<OpenJoinReqNamed>(OpenJoinReqNamed { display_name: clean_name })
+    }
+    match exec_raw(ep, .Post, "/groups/$gid/open-join", .Some(body)) {
+        .Ok((st, text)) => {
+            if !ok_status(st) { return .Err(extract_http_error(st, text)) }
+            match try std.json.decode<JoinSpaceResp>(text) {
+                .Ok(resp) => .Ok(move resp)
+                .Err(_) => .Err("malformed open-join reply")
+            }
+        }
+        .Err(why) => .Err(why)
+    }
+}
+
+// ── Public Space discovery (`GET /groups/discover` + `/nearby`) ─────────────
+
+@derive(std.Json)
+struct DiscoverPolicySummaryWire {
+    discoverability: Option<str> = .None
+    admission: Option<str> = .None
+    confidentiality: Option<str> = .None
+}
+
+@derive(std.Json)
+struct DiscoveredSpaceWire {
+    group_id: str = ""
+    name: Option<str> = .None
+    description: Option<str> = .None
+    member_count: Option<u64> = .None
+    withdrawn: Option<bool> = .None
+    policy_summary: Option<DiscoverPolicySummaryWire> = .None
+}
+
+/// Sanitized public Space card returned by `GET /groups/discover` or `/groups/discover/nearby`.
+@derive(Eq, Show)
+pub struct DiscoveredSpace {
+    pub group_id: str
+    pub name: str
+    pub description: str
+    pub member_count: u64
+}
+
+/// Returns the first 8 characters of a Space ID for compact UI display.
+pub fn short_space_id(group_id: str) -> str {
+    x0x_base.text.short_id(group_id, 8u64)
+}
+
+priv fn is_open_public_policy(ps: Option<DiscoverPolicySummaryWire>) -> bool {
+    match ps {
+        .Some(p) => {
+            p.discoverability == .Some("public_directory")
+                && p.admission == .Some("open_join")
+                && p.confidentiality == .Some("signed_public")
+        }
+        .None => false
+    }
+}
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn skip_json_ws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && is_json_ws(s.byte(i)) {
+        i += 1u64
+    }
+    i
+}
+
+/// Advances from the opening quote of a JSON string to the index just past its closing quote.
+priv fn skip_json_str(s: str, start: u64) -> Option<u64> {
+    if start >= s.len() || s.byte(start) != 34u8 { return .None }
+    let i = start + 1u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch == 92u8 {
+            i += 2u64
+            continue
+        }
+        if ch == 34u8 {
+            return .Some(i + 1u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Advances from the start of a JSON value (object, array, string, or primitive) to the index after it.
+priv fn skip_json_val(s: str, start: u64) -> Option<u64> {
+    let i = skip_json_ws(s, start)
+    if i >= s.len() { return .None }
+    let first = s.byte(i)
+    if first == 34u8 {
+        return skip_json_str(s, i)
+    }
+    if first == 123u8 || first == 91u8 {
+        let depth: u64 = 0u64
+        while i < s.len() {
+            let ch = s.byte(i)
+            if ch == 34u8 {
+                match skip_json_str(s, i) {
+                    .Some(next) => { i = next; continue }
+                    .None => return .None
+                }
+            }
+            if ch == 123u8 || ch == 91u8 {
+                depth += 1u64
+            } else if ch == 125u8 || ch == 93u8 {
+                depth -= 1u64
+                if depth == 0u64 {
+                    return .Some(i + 1u64)
+                }
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    let prim_start = i
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch == 44u8 || ch == 125u8 || ch == 93u8 || is_json_ws(ch) {
+            break
+        }
+        i += 1u64
+    }
+    if i == prim_start {
+        return .None
+    }
+    .Some(i)
+}
+
+/// Splits a top-level `{"ok": ..., "groups": [ ... ]}` payload into raw per-element JSON slices
+/// so an undecodable card (e.g. `OwnerCertified` object-valued `admission`) cannot break the whole reply.
+priv fn extract_discover_group_elements(body: str) -> Result<(Option<bool>, Vec<str>), str> {
+    let i = skip_json_ws(body, 0u64)
+    if i >= body.len() || body.byte(i) != 123u8 {
+        return .Err("malformed discover reply")
+    }
+    i += 1u64
+    let ok_val: Option<bool> = .None
+    let elements: Vec<str> = []
+    let saw_end = false
+    while i < body.len() {
+        i = skip_json_ws(body, i)
+        if i >= body.len() { return .Err("malformed discover reply") }
+        let ch = body.byte(i)
+        if ch == 125u8 {
+            saw_end = true
+            break
+        }
+        if ch == 44u8 {
+            i += 1u64
+            continue
+        }
+        let key_end = match skip_json_str(body, i) {
+            .Some(e) => e
+            .None => return .Err("malformed discover reply")
+        }
+        let key_raw = body[i + 1u64 .. key_end - 1u64].clone()
+        i = skip_json_ws(body, key_end)
+        if i >= body.len() || body.byte(i) != 58u8 {
+            return .Err("malformed discover reply")
+        }
+        let val_start = skip_json_ws(body, i + 1u64)
+        let val_end = match skip_json_val(body, val_start) {
+            .Some(e) => e
+            .None => return .Err("malformed discover reply")
+        }
+        if key_raw == "ok" {
+            let v = body[val_start..val_end].clone()
+            if v == "true" {
+                ok_val = .Some(true)
+            } else if v == "false" {
+                ok_val = .Some(false)
+            }
+        } else if key_raw == "groups" && val_start < body.len() && body.byte(val_start) == 91u8 {
+            let j = skip_json_ws(body, val_start + 1u64)
+            while j < val_end {
+                j = skip_json_ws(body, j)
+                if j >= val_end { break }
+                let e_ch = body.byte(j)
+                if e_ch == 93u8 { break }
+                if e_ch == 44u8 {
+                    j += 1u64
+                    continue
+                }
+                let e_end = match skip_json_val(body, j) {
+                    .Some(ne) => ne
+                    .None => return .Err("malformed discover reply")
+                }
+                if e_end <= j {
+                    return .Err("malformed discover reply")
+                }
+                elements.push(body[j..e_end].clone())
+                j = e_end
+            }
+        }
+        i = val_end
+    }
+    if !saw_end {
+        return .Err("malformed discover reply")
+    }
+    .Ok((ok_val, elements))
+}
+
+/// Decodes a `GET /groups/discover` or `/groups/discover/nearby` JSON payload.
+/// Rejects `ok: false`, parses each card independently so non-string `admission`
+/// variants (e.g. `OwnerCertified`) cannot fail the entire response, drops withdrawn
+/// cards, non-open/non-public cards, and invalid non-64-lower-hex IDs, deduplicates
+/// by `group_id`, and cleans untrusted `name` and `description` via `x0x_base.text.clean_capped`.
+pub fn decode_discover_reply(body: str) -> Result<Vec<DiscoveredSpace>, str> {
+    let (ok_val, elements) = match extract_discover_group_elements(body) {
+        .Ok(res) => res
+        .Err(why) => return .Err(why)
+    }
+    if ok_val == .Some(false) {
+        return .Err("discover request failed")
+    }
+    let out: Vec<DiscoveredSpace> = []
+    for raw_elem in elements {
+        let e = match try std.json.decode<DiscoveredSpaceWire>(raw_elem) {
+            .Ok(card) => move card
+            .Err(_) => continue
+        }
+        if e.withdrawn == .Some(true) { continue }
+        if !is_open_public_policy(e.policy_summary) { continue }
+        let gid = e.group_id.trim().clone()
+        if !x0x_base.dm.is_64_lower_hex(gid.clone()) { continue }
+        let seen = false
+        for existing in out {
+            if existing.group_id == gid {
+                seen = true
+                break
+            }
+        }
+        if seen { continue }
+        let clean_name = x0x_base.text.clean_capped((e.name ?? "").trim(), 80u64)
+        let clean_desc = x0x_base.text.clean_capped((e.description ?? "").trim(), 160u64)
+        let members = e.member_count ?? 0u64
+        out.push(DiscoveredSpace {
+            group_id: gid
+            name: clean_name
+            description: clean_desc
+            member_count: members
+        })
+    }
+    .Ok(out)
+}
+
+/// Fetches discoverable public Spaces from `GET /groups/discover`, falling back to
+/// `GET /groups/discover/nearby` if the primary endpoint fails or returns no entries.
+pub fn fetch_discoverable_spaces(ep: x0x_base.daemon.Endpoint) -> Result<Vec<DiscoveredSpace>, str> needs { http.Client } {
+    let primary_res: Result<Vec<DiscoveredSpace>, str> = match exec_raw(ep, .Get, "/groups/discover", .None) {
+        .Ok((st, text)) => {
+            if ok_status(st) {
+                decode_discover_reply(text)
+            } else {
+                .Err(extract_http_error(st, text))
+            }
+        }
+        .Err(why) => .Err(why)
+    }
+    match primary_res {
+        .Ok(list) if !list.is_empty() => .Ok(list)
+        .Ok(_) => {
+            match exec_raw(ep, .Get, "/groups/discover/nearby", .None) {
+                .Ok((st, text)) => {
+                    if ok_status(st) {
+                        match decode_discover_reply(text) {
+                            .Ok(nearby) => .Ok(nearby)
+                            .Err(_) => .Ok([])
+                        }
+                    } else {
+                        .Ok([])
+                    }
+                }
+                .Err(_) => .Ok([])
+            }
+        }
+        .Err(primary_err) => {
+            let err_copy = primary_err.clone()
+            match exec_raw(ep, .Get, "/groups/discover/nearby", .None) {
+                .Ok((st, text)) => {
+                    if ok_status(st) {
+                        decode_discover_reply(text)
+                    } else {
+                        .Err(err_copy)
+                    }
+                }
+                .Err(_) => .Err(err_copy)
+            }
+        }
+    }
+}
+
+/// Filters out discovered Spaces whose `group_id` is already in `joined_ids`.
+pub fn filter_unjoined_spaces(spaces: Vec<DiscoveredSpace>, joined_ids: Vec<str>) -> Vec<DiscoveredSpace> {
+    let out: Vec<DiscoveredSpace> = []
+    for sp in spaces {
+        let joined = false
+        for jid in joined_ids {
+            if !jid.is_empty() && jid == sp.group_id {
+                joined = true
+                break
+            }
+        }
+        if !joined {
+            out.push(sp.clone())
+        }
+    }
+    out
+}
+
 @derive(std.Json)
 struct AddMemberBodyBase {
     agent_id: str
@@ -1834,7 +2184,7 @@ pub fn run_mls_ws_loop(
     cmd_rx: std.sync.Channel<MlsCommand>,
     out: std.sync.Channel<MlsReading>,
     demo_env: bool,
-) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, tls.Tls } {
     if demo_env { return }
 
     let cached_ep: Option<x0x_base.daemon.Endpoint> = ep_opt.clone()
