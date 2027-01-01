@@ -13,6 +13,8 @@ pub const MAX_ENDED_CALL_IDS: u64 = 64u64
 pub const MAX_RESYNC_CALLS: u64 = 128u64
 pub const MAX_WAITING_INCOMING: u64 = 16u64
 pub const MAX_ABANDONED_OUTGOING: u64 = 16u64
+pub const MAX_AUDIO_CONNECT_RETRIES: u64 = 4u64
+pub const MEDIA_CONNECT_DEADLINE_MS: u64 = 15_000u64
 pub const MAX_WS_FRAME_BYTES: u64 = 65_536u64
 const CALLS_RESYNC_COOLDOWN_NS: u64 = 2_000_000_000u64
 const CALLS_HEALTHY_CONN_RESET_NS: u64 = 10_000_000_000u64
@@ -91,8 +93,15 @@ pub enum CallReading {
 
 @derive(Eq, Show)
 pub struct CallTransition {
+    pub open_media: bool = false
+    pub retry_audio: bool = false
+    pub open_call_id: str = ""
+    pub open_with_video: bool = false
+    pub open_seq: u64 = 0
+    pub seen_connected_seq: u64 = 0
     pub release_media: bool = false
     pub release_seq: u64 = 0
+    pub hangup_remote: bool = false
     pub ended_call_id: str = ""
     pub status_banner: str = ""
 }
@@ -100,6 +109,11 @@ pub struct CallTransition {
 @derive(Eq, Show)
 pub struct CallStartedOutcome {
     pub accepted: bool = false
+    pub open_media: bool = false
+    pub open_call_id: str = ""
+    pub open_with_video: bool = false
+    pub open_seq: u64 = 0
+    pub seen_connected_seq: u64 = 0
     pub orphan_hangup: bool = false
     pub release_media: bool = false
     pub release_seq: u64 = 0
@@ -108,13 +122,29 @@ pub struct CallStartedOutcome {
 
 @derive(Eq, Show)
 pub enum AudioCmd {
-    Start { call_id: str, gen: u64 }
+    Start { call_id: str, gen: u64, attempt_seq: u64 = 0u64, seen_connected_seq: u64 = 0u64 }
     Stop
 }
 
 @derive(Eq, Show)
+pub enum AudioBridgeOutcome {
+    Clean
+    NormalClose
+    NotAccepted
+    Ended(str)
+}
+
+pub enum AudioConnectOutcome {
+    Connected(calls.line.Line)
+    Clean
+    NotAccepted
+    Ended(str)
+}
+
+@derive(Eq, Show)
 pub enum MediaOp {
-    Open { call_id: str, with_video: bool, attempt_seq: u64 }
+    Open { call_id: str, with_video: bool, attempt_seq: u64, seen_connected_seq: u64 = 0u64 }
+    RetryAudio { call_id: str, attempt_seq: u64, seen_connected_seq: u64 = 0u64 }
     Release { up_to_seq: u64 }
     SetMuted { on: bool, attempt_seq: u64 }
     SetCamera { on: bool, attempt_seq: u64 }
@@ -124,6 +154,7 @@ pub enum MediaOp {
 @derive(Eq, Show)
 pub struct MediaWorkerState {
     pub opened_seq: u64 = 0
+    pub pretend: bool = false
 }
 
 @derive(Eq, Show)
@@ -152,6 +183,16 @@ pub struct MediaState {
     pub active_call_id_speculative: bool = false
     pub active_is_outgoing_attempt: bool = false
     pub abandoned_unbound_outgoing: Vec<(u64, str)> = []
+    pub local_media_armed: bool = false
+    pub call_connected: bool = false
+    pub accept_pending: bool = false
+    pub media_opened_seq: u64 = 0
+    pub connected_event_seq: u64 = 0
+    pub audio_retry_pending: bool = false
+    pub audio_retry_count: u64 = 0
+    pub audio_connected: bool = false
+    pub media_connect_elapsed_ms: u64 = 0
+    pub mic_permission_pending: bool = false
 }
 
 pub fn MediaState.can_call(m: MediaState) -> bool {
@@ -314,9 +355,17 @@ pub fn MediaState.remember_ended(mut m: MediaState, call_id: str) {
     m.ended_call_ids.push(call_id.clone())
 }
 
+pub fn MediaState.is_local_media_ready(m: MediaState) -> bool {
+    m.phase == .Active
+        && !m.accept_pending
+        && m.local_media_armed
+        && m.call_connected
+        && !m.active_call_id_speculative
+}
+
 pub fn MediaState.should_show_audio_note(m: MediaState, call_id: str) -> bool {
     if call_id.is_empty() || m.is_ended(call_id.clone()) { return false }
-    if m.phase != .Outgoing && m.phase != .Active { return false }
+    if m.phase != .Active || m.accept_pending || m.active_call_id_speculative { return false }
     m.active_call_id == call_id
 }
 
@@ -405,6 +454,16 @@ priv fn MediaState.promote_next_waiting_incoming(mut m: MediaState) -> bool {
         m.active_updated_at_ms = next.updated_at_ms
         m.active_call_id_speculative = false
         m.active_is_outgoing_attempt = false
+        m.local_media_armed = false
+        m.call_connected = false
+        m.accept_pending = false
+        m.media_opened_seq = 0u64
+        m.connected_event_seq = 0u64
+        m.audio_retry_pending = false
+        m.audio_retry_count = 0u64
+        m.audio_connected = false
+        m.media_connect_elapsed_ms = 0u64
+        m.mic_permission_pending = false
         return true
     }
     false
@@ -436,6 +495,16 @@ pub fn MediaState.reset_call_state(mut m: MediaState, note: str = "") {
     m.active_updated_at_ms = 0u64
     m.active_call_id_speculative = false
     m.active_is_outgoing_attempt = false
+    m.local_media_armed = false
+    m.call_connected = false
+    m.accept_pending = false
+    m.media_opened_seq = 0u64
+    m.connected_event_seq = 0u64
+    m.audio_retry_pending = false
+    m.audio_retry_count = 0u64
+    m.audio_connected = false
+    m.media_connect_elapsed_ms = 0u64
+    m.mic_permission_pending = false
     m.status_note = x0x_tight.model.clean_line_to(note, 96)
 }
 
@@ -452,6 +521,16 @@ pub fn MediaState.begin_outgoing(mut m: MediaState, peer_id: str, with_video: bo
     m.active_updated_at_ms = 0u64
     m.active_call_id_speculative = false
     m.active_is_outgoing_attempt = true
+    m.local_media_armed = true
+    m.call_connected = false
+    m.accept_pending = false
+    m.media_opened_seq = 0u64
+    m.connected_event_seq = 0u64
+    m.audio_retry_pending = false
+    m.audio_retry_count = 0u64
+    m.audio_connected = false
+    m.media_connect_elapsed_ms = 0u64
+    m.mic_permission_pending = false
     m.status_note = ""
     m.call_attempt_seq
 }
@@ -468,8 +547,274 @@ pub fn MediaState.begin_accept(mut m: MediaState, call_id: str, with_video: bool
     m.peer_level = 0.0
     m.active_call_id_speculative = false
     m.active_is_outgoing_attempt = false
+    m.local_media_armed = true
+    m.call_connected = false
+    m.accept_pending = true
+    m.media_opened_seq = 0u64
+    m.connected_event_seq = 0u64
+    m.audio_retry_pending = false
+    m.audio_retry_count = 0u64
+    m.audio_connected = false
+    m.media_connect_elapsed_ms = 0u64
+    m.mic_permission_pending = false
     m.status_note = ""
     m.call_attempt_seq
+}
+
+priv fn MediaState.try_open_or_retry_media(mut m: MediaState) -> CallTransition {
+    if !m.local_media_armed
+        || !m.call_connected
+        || m.phase != .Active
+        || m.active_call_id_speculative
+        || m.call_attempt_seq == 0u64
+    {
+        return CallTransition {}
+    }
+    if !x0x_base.dm.is_32_lower_hex(m.active_call_id.clone())
+        || m.is_ended(m.active_call_id.clone())
+    {
+        return CallTransition {}
+    }
+    if m.media_opened_seq != m.call_attempt_seq {
+        m.media_opened_seq = m.call_attempt_seq
+        m.audio_retry_pending = false
+        m.audio_connected = false
+        m.media_connect_elapsed_ms = 0u64
+        m.mic_permission_pending = false
+        return CallTransition {
+            open_media: true
+            open_call_id: m.active_call_id.clone()
+            open_with_video: m.camera_on
+            open_seq: m.call_attempt_seq
+            seen_connected_seq: m.connected_event_seq
+            status_banner: "Call connected"
+        }
+    }
+    if m.audio_retry_pending && m.audio_retry_count < MAX_AUDIO_CONNECT_RETRIES {
+        m.audio_retry_count += 1u64
+        m.audio_retry_pending = false
+        return CallTransition {
+            retry_audio: true
+            open_call_id: m.active_call_id.clone()
+            open_seq: m.call_attempt_seq
+            seen_connected_seq: m.connected_event_seq
+        }
+    }
+    CallTransition {}
+}
+
+pub fn MediaState.apply_call_accepted(
+    mut m: MediaState,
+    call_id: str,
+    attempt_seq: u64,
+    connected: bool = true,
+) -> CallTransition {
+    if attempt_seq != m.call_attempt_seq
+        || m.phase != .Active
+        || m.active_call_id != call_id
+        || m.is_ended(call_id.clone())
+        || !m.local_media_armed
+    {
+        return CallTransition {}
+    }
+    if !connected {
+        return CallTransition {}
+    }
+    m.call_connected = true
+    m.accept_pending = false
+    m.connected_event_seq += 1u64
+    let tr = m.try_open_or_retry_media()
+    tr.status_banner = "Call connected"
+    tr
+}
+
+pub fn MediaState.apply_audio_not_accepted(
+    mut m: MediaState,
+    call_id: str,
+    attempt_seq: u64,
+    seen_connected_seq: u64 = 0u64,
+) -> CallTransition {
+    if attempt_seq == 0u64 || attempt_seq != m.call_attempt_seq {
+        return CallTransition {}
+    }
+    if call_id.is_empty() || m.active_call_id != call_id || m.is_ended(call_id.clone()) {
+        return CallTransition {}
+    }
+    if !m.local_media_armed
+        || !m.call_connected
+        || m.phase != .Active
+        || m.media_opened_seq != attempt_seq
+        || m.audio_connected
+    {
+        return CallTransition {}
+    }
+    if m.audio_retry_count >= MAX_AUDIO_CONNECT_RETRIES {
+        m.call_attempt_seq += 1u64
+        let note = "Audio connection not ready — call not accepted"
+        m.reset_call_state(note.clone())
+        let _ = m.promote_next_waiting_incoming()
+        return CallTransition {
+            release_media: true
+            release_seq: m.call_attempt_seq
+            hangup_remote: true
+            ended_call_id: call_id.clone()
+            status_banner: note
+        }
+    }
+    if m.connected_event_seq > seen_connected_seq {
+        m.audio_retry_count += 1u64
+        m.audio_retry_pending = false
+        return CallTransition {
+            retry_audio: true
+            open_call_id: call_id.clone()
+            open_seq: m.call_attempt_seq
+            seen_connected_seq: m.connected_event_seq
+        }
+    }
+    m.audio_retry_pending = true
+    CallTransition {}
+}
+
+pub fn MediaState.apply_audio_connected(mut m: MediaState, call_id: str, attempt_seq: u64) {
+    if attempt_seq == 0u64 || attempt_seq != m.call_attempt_seq {
+        return
+    }
+    if call_id.is_empty() || m.active_call_id != call_id || m.is_ended(call_id.clone()) {
+        return
+    }
+    if !m.local_media_armed
+        || !m.call_connected
+        || m.phase != .Active
+        || m.media_opened_seq != attempt_seq
+    {
+        return
+    }
+    m.audio_connected = true
+    m.audio_retry_pending = false
+    m.media_connect_elapsed_ms = 0u64
+    m.mic_permission_pending = false
+}
+
+pub fn MediaState.apply_audio_connect_failed(
+    mut m: MediaState,
+    call_id: str,
+    attempt_seq: u64,
+    note: str,
+) -> CallTransition {
+    if attempt_seq == 0u64 || attempt_seq != m.call_attempt_seq {
+        return CallTransition {}
+    }
+    if call_id.is_empty() || m.active_call_id != call_id || m.is_ended(call_id.clone()) {
+        return CallTransition {}
+    }
+    if !m.local_media_armed
+        || !m.call_connected
+        || m.phase != .Active
+        || m.media_opened_seq != attempt_seq
+        || m.audio_connected
+    {
+        return CallTransition {}
+    }
+    m.call_attempt_seq += 1u64
+    let clean = x0x_tight.model.clean_line_to(note, 96)
+    let msg = if clean.is_empty() { "Audio connection failed — call ended" } else { clean }
+    m.reset_call_state(msg.clone())
+    let _ = m.promote_next_waiting_incoming()
+    CallTransition {
+        release_media: true
+        release_seq: m.call_attempt_seq
+        hangup_remote: true
+        ended_call_id: call_id.clone()
+        status_banner: msg
+    }
+}
+
+pub fn MediaState.apply_audio_ended(
+    mut m: MediaState,
+    call_id: str,
+    note: str,
+    attempt_seq: u64 = 0u64,
+) -> CallTransition {
+    if note.trim().is_empty() {
+        return CallTransition {}
+    }
+    if !m.should_show_audio_note(call_id.clone()) {
+        return CallTransition {}
+    }
+    let clean = x0x_tight.model.clean_line_to(note, 100)
+    if attempt_seq != 0u64 {
+        if attempt_seq != m.call_attempt_seq {
+            return CallTransition {}
+        }
+        if m.local_media_armed && m.media_opened_seq == attempt_seq {
+            m.call_attempt_seq += 1u64
+            m.reset_call_state(clean.clone())
+            let _ = m.promote_next_waiting_incoming()
+            return CallTransition {
+                release_media: true
+                release_seq: m.call_attempt_seq
+                hangup_remote: true
+                ended_call_id: call_id.clone()
+                status_banner: clean
+            }
+        }
+    }
+    CallTransition { status_banner: clean }
+}
+
+pub fn MediaState.apply_audio_closed_normal(mut m: MediaState, call_id: str, attempt_seq: u64) -> CallTransition {
+    if attempt_seq == 0u64 || attempt_seq != m.call_attempt_seq {
+        return CallTransition {}
+    }
+    if call_id.is_empty() || m.active_call_id != call_id || m.is_ended(call_id.clone()) {
+        return CallTransition {}
+    }
+    if !m.local_media_armed
+        || !m.call_connected
+        || m.phase != .Active
+        || m.media_opened_seq != attempt_seq
+    {
+        return CallTransition {}
+    }
+    m.call_attempt_seq += 1u64
+    let note = "Call ended"
+    m.reset_call_state(note.clone())
+    let _ = m.promote_next_waiting_incoming()
+    CallTransition {
+        release_media: true
+        release_seq: m.call_attempt_seq
+        hangup_remote: false
+        ended_call_id: call_id.clone()
+        status_banner: note
+    }
+}
+
+pub fn MediaState.tick_media_connect_deadline(mut m: MediaState, delta_ms: u64) -> CallTransition {
+    if m.phase != .Active
+        || !m.local_media_armed
+        || m.media_opened_seq == 0u64
+        || m.media_opened_seq != m.call_attempt_seq
+        || m.audio_connected
+        || m.mic_permission_pending
+    {
+        return CallTransition {}
+    }
+    m.media_connect_elapsed_ms = m.media_connect_elapsed_ms.saturating_add(delta_ms)
+    if m.media_connect_elapsed_ms < MEDIA_CONNECT_DEADLINE_MS {
+        return CallTransition {}
+    }
+    let prev_id = m.active_call_id.clone()
+    m.call_attempt_seq += 1u64
+    let note = "Audio did not connect — microphone released"
+    m.reset_call_state(note.clone())
+    let _ = m.promote_next_waiting_incoming()
+    CallTransition {
+        release_media: true
+        release_seq: m.call_attempt_seq
+        hangup_remote: true
+        ended_call_id: prev_id
+        status_banner: note
+    }
 }
 
 pub fn MediaState.apply_call_accept_failed(mut m: MediaState, call_id: str, attempt_seq: u64, note: str) -> CallTransition {
@@ -517,7 +862,7 @@ pub fn MediaState.local_hangup(mut m: MediaState, call_id: str) -> u64 {
 }
 
 /// Applies the HTTP reply of `POST /calls` to `MediaState`.
-pub fn MediaState.apply_call_started(mut m: MediaState, call_id: str, attempt_seq: u64) -> CallStartedOutcome {
+pub fn MediaState.apply_call_started(mut m: MediaState, call_id: str, attempt_seq: u64, connected: bool = false) -> CallStartedOutcome {
     m.remove_abandoned_outgoing_seq(attempt_seq)
     if !x0x_base.dm.is_32_lower_hex(call_id.clone()) { return CallStartedOutcome {} }
     if m.is_ended(call_id.clone()) {
@@ -541,6 +886,13 @@ pub fn MediaState.apply_call_started(mut m: MediaState, call_id: str, attempt_se
                 m.active_call_id = ""
                 m.active_updated_at_ms = 0u64
                 m.active_call_id_speculative = false
+                m.call_connected = false
+                m.connected_event_seq = 0u64
+                m.audio_retry_pending = false
+                m.audio_retry_count = 0u64
+                m.audio_connected = false
+                m.media_connect_elapsed_ms = 0u64
+                m.mic_permission_pending = false
                 if m.phase == .Active {
                     m.phase = .Outgoing
                 }
@@ -568,6 +920,13 @@ pub fn MediaState.apply_call_started(mut m: MediaState, call_id: str, attempt_se
                 m.active_call_id = ""
                 m.active_updated_at_ms = 0u64
                 m.active_call_id_speculative = false
+                m.call_connected = false
+                m.connected_event_seq = 0u64
+                m.audio_retry_pending = false
+                m.audio_retry_count = 0u64
+                m.audio_connected = false
+                m.media_connect_elapsed_ms = 0u64
+                m.mic_permission_pending = false
                 if m.phase == .Active {
                     m.phase = .Outgoing
                 }
@@ -601,6 +960,14 @@ pub fn MediaState.apply_call_started(mut m: MediaState, call_id: str, attempt_se
             return CallStartedOutcome {}
         }
         m.active_updated_at_ms = 0u64
+        m.call_connected = false
+        m.connected_event_seq = 0u64
+        m.media_opened_seq = 0u64
+        m.audio_retry_pending = false
+        m.audio_retry_count = 0u64
+        m.audio_connected = false
+        m.media_connect_elapsed_ms = 0u64
+        m.mic_permission_pending = false
         if m.active_is_outgoing_attempt && m.phase == .Active {
             m.phase = .Outgoing
         }
@@ -608,8 +975,19 @@ pub fn MediaState.apply_call_started(mut m: MediaState, call_id: str, attempt_se
     m.active_call_id = call_id.clone()
     m.active_call_id_speculative = false
     m.active_is_outgoing_attempt = false
+    if connected {
+        m.phase = .Active
+        m.call_connected = true
+        m.connected_event_seq += 1u64
+    }
+    let tr = m.try_open_or_retry_media()
     CallStartedOutcome {
         accepted: true
+        open_media: tr.open_media
+        open_call_id: tr.open_call_id
+        open_with_video: tr.open_with_video
+        open_seq: tr.open_seq
+        seen_connected_seq: tr.seen_connected_seq
         orphan_hangup: false
         release_media: false
         release_seq: 0u64
@@ -703,7 +1081,9 @@ pub fn MediaState.apply_call_ws_frame(mut m: MediaState, frame: CallWsFrame) -> 
                 if !m.active_peer_id.is_empty() && snap.peer_id != m.active_peer_id {
                     return CallTransition {}
                 }
-                if snap.updated_at_ms > 0u64
+                let is_forward_connect = !m.call_connected && (snap.stage == .Connecting || snap.stage == .Active)
+                if !is_forward_connect
+                    && snap.updated_at_ms > 0u64
                     && m.active_updated_at_ms > 0u64
                     && snap.updated_at_ms < m.active_updated_at_ms
                 {
@@ -717,6 +1097,10 @@ pub fn MediaState.apply_call_ws_frame(mut m: MediaState, frame: CallWsFrame) -> 
                 }
                 if snap.stage == .Connecting || snap.stage == .Active {
                     m.phase = .Active
+                    m.call_connected = true
+                    m.accept_pending = false
+                    m.connected_event_seq += 1u64
+                    return m.try_open_or_retry_media()
                 }
                 return CallTransition {}
             }
@@ -728,6 +1112,8 @@ pub fn MediaState.apply_call_ws_frame(mut m: MediaState, frame: CallWsFrame) -> 
                         m.active_updated_at_ms = snap.updated_at_ms
                         if snap.stage == .Connecting || snap.stage == .Active {
                             m.phase = .Active
+                            m.call_connected = true
+                            m.connected_event_seq += 1u64
                         }
                     }
                     return CallTransition {}
@@ -752,6 +1138,16 @@ pub fn MediaState.apply_call_ws_frame(mut m: MediaState, frame: CallWsFrame) -> 
             m.active_updated_at_ms = snap.updated_at_ms
             m.active_call_id_speculative = false
             m.active_is_outgoing_attempt = false
+            m.local_media_armed = false
+            m.call_connected = snap.stage == .Connecting || snap.stage == .Active
+            m.accept_pending = false
+            m.media_opened_seq = 0u64
+            m.connected_event_seq = 0u64
+            m.audio_retry_pending = false
+            m.audio_retry_count = 0u64
+            m.audio_connected = false
+            m.media_connect_elapsed_ms = 0u64
+            m.mic_permission_pending = false
             m.phase = match snap.stage {
                 .Connecting | .Active => .Active
                 .Ringing => if snap.incoming { .Incoming } else { .Outgoing }
@@ -823,13 +1219,16 @@ pub fn MediaState.apply_calls_resync(mut m: MediaState, calls: Vec<CallSnapshot>
                 }
                 .Connecting | .Active => {
                     m.phase = .Active
+                    m.call_connected = true
+                    m.accept_pending = false
+                    m.connected_event_seq += 1u64
                     if c.updated_at_ms > m.active_updated_at_ms {
                         m.active_updated_at_ms = c.updated_at_ms
                     }
                     if m.active_peer_id.is_empty() && x0x_base.dm.is_64_lower_hex(c.peer_id.clone()) {
                         m.active_peer_id = c.peer_id
                     }
-                    CallTransition {}
+                    m.try_open_or_retry_media()
                 }
                 .Ringing => {
                     if c.updated_at_ms > m.active_updated_at_ms {
@@ -1171,30 +1570,74 @@ pub fn run_audio_bridge(
     stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     audio_gen: std.sync.Shared<std.sync.Mutex<u64>>,
 ) -> str needs { http.Client, voice_box.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    if !x0x_base.dm.is_32_lower_hex(call_id.clone()) { return "invalid call_id" }
+    match run_audio_bridge_outcome(ep, call_id, my_gen, muted_flag, stop_flag, audio_gen) {
+        .Clean | .NormalClose => ""
+        .NotAccepted => calls.words.no(.NotNow, "peer")
+        .Ended(note) => note
+    }
+}
+
+/// Connects the `/calls/:id/media?type=audio` WebSocket without opening or pumping `voice_box`.
+pub fn connect_audio_line(
+    ep: x0x_base.daemon.Endpoint,
+    call_id: str,
+    my_gen: u64,
+    stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    audio_gen: std.sync.Shared<std.sync.Mutex<u64>>,
+) -> AudioConnectOutcome needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if !x0x_base.dm.is_32_lower_hex(call_id.clone()) { return .Ended("invalid call_id") }
     if std.tasks.scope_cancelled()
         || stop_flag.with_mutex({ s => s })
         || audio_gen.with_mutex({ g => g != my_gen })
     {
-        return ""
+        return .Clean
     }
-    let line = match try calls.line.sound(ep, call_id) {
-        .Ok(l) => move l
+    match try calls.line.sound(ep, call_id) {
+        .Ok(l) => {
+            if std.tasks.scope_cancelled()
+                || stop_flag.with_mutex({ s => s })
+                || audio_gen.with_mutex({ g => g != my_gen })
+            {
+                l.close()
+                return .Clean
+            }
+            .Connected(move l)
+        }
+        .Err(.NotNow) => {
+            if std.tasks.scope_cancelled()
+                || stop_flag.with_mutex({ s => s })
+                || audio_gen.with_mutex({ g => g != my_gen })
+            {
+                return .Clean
+            }
+            .NotAccepted
+        }
         .Err(no) => {
             if std.tasks.scope_cancelled()
                 || stop_flag.with_mutex({ s => s })
                 || audio_gen.with_mutex({ g => g != my_gen })
             {
-                return ""
+                return .Clean
             }
-            return calls.words.no(no, "peer")
+            .Ended(calls.words.no(no, "peer"))
         }
     }
+}
+
+/// Pumps live Opus audio frames between `voice_box` and an already-connected `/calls/:id/media?type=audio` line.
+pub fn pump_audio_line(
+    move line: calls.line.Line,
+    my_gen: u64,
+    muted_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    audio_gen: std.sync.Shared<std.sync.Mutex<u64>>,
+) -> AudioBridgeOutcome needs { voice_box.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let jitter = calls.jitter.Jitter.new()
     let seq: u32 = 0
     let waits_ms: u64 = 0
     let last_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000u64
     let end_note = ""
+    let normal_close = false
     loop {
         if std.tasks.scope_cancelled()
             || stop_flag.with_mutex({ s => s })
@@ -1213,7 +1656,12 @@ pub fn run_audio_bridge(
                     }
                 }
                 .Closed(code) => {
-                    end_note = if code == 1000u16 { "" } else { "Audio closed ($code)" }
+                    if code == 1000u16 {
+                        normal_close = true
+                        end_note = ""
+                    } else {
+                        end_note = "Audio closed ($code)"
+                    }
                     closed = true
                     break
                 }
@@ -1279,12 +1727,36 @@ pub fn run_audio_bridge(
         || stop_flag.with_mutex({ s => s })
         || audio_gen.with_mutex({ g => g != my_gen })
     {
-        end_note = ""
+        return .Clean
     }
-    end_note
+    if !end_note.is_empty() {
+        return .Ended(end_note)
+    }
+    if normal_close {
+        return .NormalClose
+    }
+    .Clean
 }
 
-pub fn start_call_remote(ep: x0x_base.daemon.Endpoint, peer_id: str, with_video: bool) -> Result<str, str> needs { http.Client } {
+/// Typed variant of `run_audio_bridge` distinguishing clean shutdown, transient 409/not-accepted,
+/// and fatal end notes.
+pub fn run_audio_bridge_outcome(
+    ep: x0x_base.daemon.Endpoint,
+    call_id: str,
+    my_gen: u64,
+    muted_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    audio_gen: std.sync.Shared<std.sync.Mutex<u64>>,
+) -> AudioBridgeOutcome needs { http.Client, voice_box.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    match connect_audio_line(ep, call_id, my_gen, stop_flag, audio_gen) {
+        .Connected(line) => pump_audio_line(move line, my_gen, muted_flag, stop_flag, audio_gen)
+        .Clean => .Clean
+        .NotAccepted => .NotAccepted
+        .Ended(note) => .Ended(note)
+    }
+}
+
+pub fn start_call_remote_detail(ep: x0x_base.daemon.Endpoint, peer_id: str, with_video: bool) -> Result<(str, bool), str> needs { http.Client } {
     if !x0x_base.dm.is_64_lower_hex(peer_id.clone()) { return .Err("invalid peer agent_id") }
     let told = match try calls.wire.ring(ep, peer_id, with_video) {
         .Ok(t) => move t
@@ -1293,10 +1765,17 @@ pub fn start_call_remote(ep: x0x_base.daemon.Endpoint, peer_id: str, with_video:
     if told.stage is .Ended(e) {
         return .Err(end_reason_from_calls(e).note())
     }
-    .Ok(told.id)
+    .Ok((told.id, told.stage == .Accepted))
 }
 
-pub fn accept_call_remote(ep: x0x_base.daemon.Endpoint, call_id: str, with_video: bool) -> Result<(), str> needs { http.Client } {
+pub fn start_call_remote(ep: x0x_base.daemon.Endpoint, peer_id: str, with_video: bool) -> Result<str, str> needs { http.Client } {
+    match start_call_remote_detail(ep, peer_id, with_video) {
+        .Ok((call_id, _)) => .Ok(call_id)
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn accept_call_remote_detail(ep: x0x_base.daemon.Endpoint, call_id: str, with_video: bool) -> Result<bool, str> needs { http.Client } {
     if !x0x_base.dm.is_32_lower_hex(call_id.clone()) { return .Err("invalid call_id") }
     let told = match try calls.wire.accept(ep, call_id, with_video) {
         .Ok(t) => move t
@@ -1305,29 +1784,40 @@ pub fn accept_call_remote(ep: x0x_base.daemon.Endpoint, call_id: str, with_video
     if told.stage is .Ended(e) {
         return .Err(end_reason_from_calls(e).note())
     }
-    .Ok(())
+    .Ok(told.stage == .Accepted)
 }
 
-pub fn start_call(ep: x0x_base.daemon.Endpoint, peer_id: str, with_video: bool) -> Result<str, str> needs { http.Client, voice_box.Native, picture_box.Native } {
-    let call_id = match start_call_remote(ep, peer_id, with_video) {
-        .Ok(id) => id
+pub fn accept_call_remote(ep: x0x_base.daemon.Endpoint, call_id: str, with_video: bool) -> Result<(), str> needs { http.Client } {
+    match accept_call_remote_detail(ep, call_id, with_video) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn start_call(ep: x0x_base.daemon.Endpoint, peer_id: str, with_video: bool, pretend: bool = false) -> Result<str, str> needs { http.Client, voice_box.Native, picture_box.Native } {
+    let (call_id, connected) = match start_call_remote_detail(ep, peer_id, with_video) {
+        .Ok(pair) => pair
         .Err(e) => return .Err(e)
     }
-    let _ = try { voice_box.open("", "", false)?; true } catch { _ => false }
-    if with_video {
-        picture_box.open(.Camera, false)
+    if connected {
+        let _ = try { voice_box.open("", "", pretend)?; true } catch { _ => false }
+        if with_video {
+            picture_box.open(.Camera, pretend)
+        }
     }
     .Ok(call_id)
 }
 
-pub fn accept_call(ep: x0x_base.daemon.Endpoint, call_id: str, with_video: bool) -> Result<(), str> needs { http.Client, voice_box.Native, picture_box.Native } {
-    match accept_call_remote(ep, call_id, with_video) {
-        .Ok(_) => {}
+pub fn accept_call(ep: x0x_base.daemon.Endpoint, call_id: str, with_video: bool, pretend: bool = false) -> Result<(), str> needs { http.Client, voice_box.Native, picture_box.Native } {
+    let connected = match accept_call_remote_detail(ep, call_id, with_video) {
+        .Ok(c) => c
         .Err(e) => return .Err(e)
     }
-    let _ = try { voice_box.open("", "", false)?; true } catch { _ => false }
-    if with_video {
-        picture_box.open(.Camera, false)
+    if connected {
+        let _ = try { voice_box.open("", "", pretend)?; true } catch { _ => false }
+        if with_video {
+            picture_box.open(.Camera, pretend)
+        }
     }
     .Ok(())
 }
@@ -1361,9 +1851,9 @@ pub fn set_muted(on: bool) needs { voice_box.Native } {
     voice_box.mute(on)
 }
 
-pub fn set_camera(on: bool) -> str needs { picture_box.Native } {
+pub fn set_camera(on: bool, pretend: bool = false) -> str needs { picture_box.Native } {
     if on {
-        picture_box.open(.Camera, false)
+        picture_box.open(.Camera, pretend)
         picture_box.why(.Camera)
     } else {
         picture_box.end(.Camera)
@@ -1371,9 +1861,9 @@ pub fn set_camera(on: bool) -> str needs { picture_box.Native } {
     }
 }
 
-pub fn set_screen(on: bool) -> str needs { picture_box.Native } {
+pub fn set_screen(on: bool, pretend: bool = false) -> str needs { picture_box.Native } {
     if on {
-        picture_box.open(.Screen, false)
+        picture_box.open(.Screen, pretend)
         picture_box.why(.Screen)
     } else {
         picture_box.end(.Screen)
@@ -1381,11 +1871,35 @@ pub fn set_screen(on: bool) -> str needs { picture_box.Native } {
     }
 }
 
-pub fn close_all_media() needs { voice_box.Native, picture_box.Native } {
+priv service VoiceDevice {
+    fn open(pretend: bool) -> bool
+    fn is_closed() -> bool
+    fn mute(on: bool)
+    fn close()
+}
+
+priv fn close_all_media_with(
+    mute_voice: bool -> (),
+    close_voice: () -> (),
+) needs { picture_box.Native } {
     picture_box.end(.Camera)
     picture_box.end(.Screen)
-    voice_box.mute(false)
-    voice_box.close()
+    mute_voice(false)
+    close_voice()
+}
+
+priv fn close_all_media_with_voice() needs { VoiceDevice, picture_box.Native } {
+    close_all_media_with(
+        { on => VoiceDevice.mute(on) },
+        { => VoiceDevice.close() },
+    )
+}
+
+pub fn close_all_media() needs { voice_box.Native, picture_box.Native } {
+    close_all_media_with(
+        { on => voice_box.mute(on) },
+        { => voice_box.close() },
+    )
 }
 
 /// Non-blocking audio bridge halt safe to run on the UI thread (zero native FFI calls).
@@ -1401,6 +1915,18 @@ pub fn halt_audio_bridge_nonblocking(
     let _ = audio_cmd.try_send(.Stop)
 }
 
+priv fn release_call_media_with(
+    muted_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    audio_gen: std.sync.Shared<std.sync.Mutex<u64>>,
+    audio_cmd: std.sync.Channel<AudioCmd>,
+    mute_voice: bool -> (),
+    close_voice: () -> (),
+) needs { picture_box.Native } {
+    halt_audio_bridge_nonblocking(muted_flag, stop_flag, audio_gen, audio_cmd)
+    close_all_media_with(mute_voice, close_voice)
+}
+
 /// Unified call media teardown: stops the audio bridge, bumps audio generation, resets mute,
 /// sends `AudioCmd.Stop`, and closes camera, screen, and microphone/speaker immediately.
 pub fn release_call_media(
@@ -1409,8 +1935,139 @@ pub fn release_call_media(
     audio_gen: std.sync.Shared<std.sync.Mutex<u64>>,
     audio_cmd: std.sync.Channel<AudioCmd>,
 ) needs { voice_box.Native, picture_box.Native } {
-    halt_audio_bridge_nonblocking(muted_flag, stop_flag, audio_gen, audio_cmd)
-    close_all_media()
+    release_call_media_with(
+        muted_flag,
+        stop_flag,
+        audio_gen,
+        audio_cmd,
+        { on => voice_box.mute(on) },
+        { => voice_box.close() },
+    )
+}
+
+priv fn apply_media_op_with(
+    mut st: MediaWorkerState,
+    move op: MediaOp,
+    latest_seq: std.sync.Shared<std.sync.Mutex<u64>>,
+    muted_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    audio_gen: std.sync.Shared<std.sync.Mutex<u64>>,
+    audio_cmd: std.sync.Channel<AudioCmd>,
+    open_voice: bool -> bool,
+    is_voice_closed: () -> bool,
+    mute_voice: bool -> (),
+    close_voice: () -> (),
+) -> str needs { picture_box.Native } {
+    match move op {
+        .Open { call_id, with_video, attempt_seq, seen_connected_seq } => {
+            let cur = latest_seq.with_mutex({ g => g })
+            if attempt_seq < cur || !x0x_base.dm.is_32_lower_hex(call_id.clone()) {
+                return ""
+            }
+            let _ = open_voice(st.pretend)
+            if attempt_seq < latest_seq.with_mutex({ g => g }) {
+                close_all_media_with(mute_voice, close_voice)
+                return ""
+            }
+            mute_voice(muted_flag.with_mutex({ m => m }))
+            if with_video {
+                picture_box.open(.Camera, st.pretend)
+            }
+            st.opened_seq = attempt_seq
+            let gen = audio_gen.with_mutex({ mut g =>
+                g = g.wrapping_add(1u64)
+                g
+            })
+            stop_flag.with_mutex({ mut s => s = false })
+            while audio_cmd.try_recv() is .Ok(_) {}
+            let _ = audio_cmd.try_send(.Start { call_id, gen, attempt_seq, seen_connected_seq })
+            ""
+        }
+        .RetryAudio { call_id, attempt_seq, seen_connected_seq } => {
+            let cur = latest_seq.with_mutex({ g => g })
+            if attempt_seq < cur || !x0x_base.dm.is_32_lower_hex(call_id.clone()) {
+                return ""
+            }
+            let need_open = st.opened_seq != attempt_seq || is_voice_closed()
+            if need_open {
+                let _ = open_voice(st.pretend)
+                if attempt_seq < latest_seq.with_mutex({ g => g }) {
+                    close_all_media_with(mute_voice, close_voice)
+                    return ""
+                }
+            }
+            mute_voice(muted_flag.with_mutex({ m => m }))
+            if attempt_seq > st.opened_seq {
+                st.opened_seq = attempt_seq
+            }
+            let gen = audio_gen.with_mutex({ mut g =>
+                g = g.wrapping_add(1u64)
+                g
+            })
+            stop_flag.with_mutex({ mut s => s = false })
+            while audio_cmd.try_recv() is .Ok(_) {}
+            let _ = audio_cmd.try_send(.Start { call_id, gen, attempt_seq, seen_connected_seq })
+            ""
+        }
+        .Release { up_to_seq } => {
+            if st.opened_seq > up_to_seq {
+                return ""
+            }
+            release_call_media_with(muted_flag, stop_flag, audio_gen, audio_cmd, mute_voice, close_voice)
+            st.opened_seq = 0u64
+            ""
+        }
+        .SetMuted { on, attempt_seq } => {
+            if attempt_seq < latest_seq.with_mutex({ g => g }) {
+                return ""
+            }
+            muted_flag.with_mutex({ mut m => m = on })
+            mute_voice(on)
+            ""
+        }
+        .SetCamera { on, attempt_seq } => {
+            if attempt_seq < latest_seq.with_mutex({ g => g }) {
+                return ""
+            }
+            if on && attempt_seq > st.opened_seq {
+                st.opened_seq = attempt_seq
+            }
+            set_camera(on, st.pretend)
+        }
+        .SetScreenShare { on, attempt_seq } => {
+            if attempt_seq < latest_seq.with_mutex({ g => g }) {
+                return ""
+            }
+            if on && attempt_seq > st.opened_seq {
+                st.opened_seq = attempt_seq
+            }
+            set_screen(on, st.pretend)
+        }
+    }
+}
+
+priv fn apply_media_op_with_voice(
+    mut st: MediaWorkerState,
+    move op: MediaOp,
+    latest_seq: std.sync.Shared<std.sync.Mutex<u64>>,
+    muted_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    audio_gen: std.sync.Shared<std.sync.Mutex<u64>>,
+    audio_cmd: std.sync.Channel<AudioCmd>,
+) -> str needs { VoiceDevice, picture_box.Native } {
+    apply_media_op_with(
+        mut st,
+        move op,
+        latest_seq,
+        muted_flag,
+        stop_flag,
+        audio_gen,
+        audio_cmd,
+        { pretend => VoiceDevice.open(pretend) },
+        { => VoiceDevice.is_closed() },
+        { on => VoiceDevice.mute(on) },
+        { => VoiceDevice.close() },
+    )
 }
 
 /// Generation-ordered local media worker step.
@@ -1423,59 +2080,17 @@ pub fn apply_media_op(
     audio_gen: std.sync.Shared<std.sync.Mutex<u64>>,
     audio_cmd: std.sync.Channel<AudioCmd>,
 ) -> str needs { voice_box.Native, picture_box.Native } {
-    match move op {
-        .Open { call_id, with_video, attempt_seq } => {
-            let cur = latest_seq.with_mutex({ g => g })
-            if attempt_seq < cur || !x0x_base.dm.is_32_lower_hex(call_id.clone()) {
-                return ""
-            }
-            let _ = try { voice_box.open("", "", false)?; true } catch { _ => false }
-            if with_video {
-                picture_box.open(.Camera, false)
-            }
-            st.opened_seq = attempt_seq
-            let gen = audio_gen.with_mutex({ mut g =>
-                g = g.wrapping_add(1u64)
-                g
-            })
-            stop_flag.with_mutex({ mut s => s = false })
-            while audio_cmd.try_recv() is .Ok(_) {}
-            let _ = audio_cmd.try_send(.Start { call_id, gen })
-            ""
-        }
-        .Release { up_to_seq } => {
-            if st.opened_seq > up_to_seq {
-                return ""
-            }
-            release_call_media(muted_flag, stop_flag, audio_gen, audio_cmd)
-            st.opened_seq = 0u64
-            ""
-        }
-        .SetMuted { on, attempt_seq } => {
-            if attempt_seq < latest_seq.with_mutex({ g => g }) {
-                return ""
-            }
-            muted_flag.with_mutex({ mut m => m = on })
-            set_muted(on)
-            ""
-        }
-        .SetCamera { on, attempt_seq } => {
-            if attempt_seq < latest_seq.with_mutex({ g => g }) {
-                return ""
-            }
-            if on && attempt_seq > st.opened_seq {
-                st.opened_seq = attempt_seq
-            }
-            set_camera(on)
-        }
-        .SetScreenShare { on, attempt_seq } => {
-            if attempt_seq < latest_seq.with_mutex({ g => g }) {
-                return ""
-            }
-            if on && attempt_seq > st.opened_seq {
-                st.opened_seq = attempt_seq
-            }
-            set_screen(on)
-        }
-    }
+    apply_media_op_with(
+        mut st,
+        move op,
+        latest_seq,
+        muted_flag,
+        stop_flag,
+        audio_gen,
+        audio_cmd,
+        { pretend => try { voice_box.open("", "", pretend)?; true } catch { _ => false } },
+        { => voice_box.take() is .Closed },
+        { on => voice_box.mute(on) },
+        { => voice_box.close() },
+    )
 }
