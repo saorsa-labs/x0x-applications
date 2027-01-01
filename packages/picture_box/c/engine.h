@@ -1,10 +1,12 @@
-// Between the parts of the picture box, on macOS.
+// Between the parts of the picture box.
 #pragma once
 #include "picture_box.h"
-#include <CoreVideo/CoreVideo.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#ifdef __APPLE__
+#include <CoreVideo/CoreVideo.h>
+#include <pthread.h>
+#endif
 
 enum {
     SLOTS = 4,
@@ -55,6 +57,13 @@ typedef struct {
 // False when it is not acceptable. `now` is what the last keyframe said, or zeros. No slices: nothing to show in it.
 bool parse_message(const uint8_t *bytes, size_t len, const Sps *now, Message *out);
 
+// Pure C11 limited-range NV12 <-> RGBA converter (BT.709 when bt601 is false, BT.601 when true).
+bool convert_c_rgba_to_nv12(const uint8_t *rgba, uint32_t w, uint32_t h,
+                            uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride, bool bt601);
+bool convert_c_nv12_to_rgba(const uint8_t *y, size_t y_stride, const uint8_t *uv, size_t uv_stride,
+                            uint32_t w, uint32_t h, uint8_t *rgba, bool bt601);
+
+#ifdef __APPLE__
 // A dictionary with one entry, and the one that says 420v: light in full, colour at half the size. The caller releases them.
 CFDictionaryRef engine_one(CFStringRef key, CFTypeRef value);
 CFDictionaryRef engine_video_form(void);
@@ -65,3 +74,4 @@ bool convert_out(CVPixelBufferRef from, uint8_t *pixels);
 
 // Where the camera comes in: the buffer is of the size of the encoder and is only retained, not copied.
 bool engine_encode(int32_t handle, CVPixelBufferRef picture, uint64_t at_ms, bool key);
+#endif
