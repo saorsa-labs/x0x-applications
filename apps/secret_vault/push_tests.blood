@@ -1,0 +1,1124 @@
+namespace x0x_secret_vault
+
+// ── Unit tests for should_resync_event / should_resync_frame ─────────────────
+
+test "should_resync_event matches secret vault owner/key/health events and ignores others" {
+    assert should_resync_event("owner.synced")
+    assert should_resync_event("identity.revoked")
+    assert should_resync_event("key_move.started")
+    assert should_resync_event("key_move.completed")
+    assert should_resync_event("status")
+    assert should_resync_event("system.health_verdict")
+    assert should_resync_event("system.network_resume")
+
+    assert !should_resync_event("")
+    assert !should_resync_event("key_move")
+    assert !should_resync_event("status.extra")
+    assert !should_resync_event("owner.synced.extra")
+    assert !should_resync_event("group.updated")
+    assert !should_resync_event("presence.online")
+    assert !should_resync_event("direct_message")
+    assert !should_resync_event("kv:changed")
+}
+
+test "should_resync_frame filters owner.synced registers and falls back conservatively" {
+    let f_devices = x0x_base.push.parse_frame(r#"{"type":"owner.synced","data":{"registers":["names","devices"]}}"#)
+    let f_home = x0x_base.push.parse_frame(r#"{"type":"owner.synced","data":{"registers":["home"]}}"#)
+    let f_names = x0x_base.push.parse_frame(r#"{"type":"owner.synced","data":{"registers":["names","profile"]}}"#)
+    let f_no_regs = x0x_base.push.parse_frame(r#"{"type":"owner.synced","data":{}}"#)
+    let f_presence = x0x_base.push.parse_frame(r#"{"type":"presence.online","data":{"agent_id":"a2"}}"#)
+    let f_revoked = x0x_base.push.parse_frame(r#"{"type":"identity.revoked","data":{"machine_id":"m2"}}"#)
+
+    assert should_resync_frame(f_devices)
+    assert should_resync_frame(f_home)
+    assert !should_resync_frame(f_names)
+    assert should_resync_frame(f_no_regs)
+    assert !should_resync_frame(f_presence)
+    assert should_resync_frame(f_revoked)
+}
+
+test "apply_snapshot updates view.State daemon metadata, home_state, and live devices" {
+    let s = x0x_secret_vault.view.State {
+        vault: x0x_secret_vault.vault.Vault.live_empty()
+        demo_mode: false
+        daemon_status: "Connecting…"
+    }
+    let snap = x0x_secret_vault.live.Snapshot {
+        health: x0x_base.daemon.Health { ok: .Some(true), status: .Some("healthy"), version: .Some("0.73.0") }
+        agent: x0x_base.daemon.AgentInfo { agent_id: "a1", machine_id: "m1" }
+        devices: [
+            x0x_secret_vault.live.SyncDeviceEntry {
+                machine_id: "0123456789abcdef0123456789abcdef"
+                enrolled_at_ms: 1000u64
+                is_this_machine: true
+                record_source: .Some("local")
+                record_writer_machine_id: .Some("m1")
+            },
+            x0x_secret_vault.live.SyncDeviceEntry {
+                machine_id: "m2-peer"
+                enrolled_at_ms: 2000u64
+                last_session_ok: .Some(true)
+                is_this_machine: false
+                record_source: .Some("synced")
+                record_writer_machine_id: .Some("m1")
+            },
+            x0x_secret_vault.live.SyncDeviceEntry {
+                machine_id: "m3-stale"
+                enrolled_at_ms: 3000u64
+                last_session_ok: .Some(false)
+                is_this_machine: false
+                record_source: .None
+                record_writer_machine_id: .None
+            },
+        ]
+        home: .Some(x0x_secret_vault.live.HomeInfo {
+            ok: .Some(true)
+            state: .Some("active")
+            owner_user_id: .Some("u1")
+            group_id: .Some("g1")
+            name: .Some("Home")
+        })
+    }
+
+    apply_snapshot(mut s, snap)
+
+    assert s.daemon_online
+    assert s.daemon_status == "Connected"
+    assert s.daemon_version == "0.73.0"
+    assert s.home_state == "active"
+    assert s.vault.devices.len() == 3
+
+    assert s.vault.devices[0].name == "This machine"
+    assert s.vault.devices[0].machine_id == "0123456789ab…cdef"
+    assert s.vault.devices[0].online
+    assert s.vault.devices[0].verified
+    assert s.vault.devices[0].trust_badge() == "Trusted · Online"
+
+    assert s.vault.devices[1].name == "Enrolled device"
+    assert s.vault.devices[1].machine_id == "m2-peer"
+    assert s.vault.devices[1].online
+    assert s.vault.devices[1].verified
+    assert s.vault.devices[1].trust_badge() == "Trusted · Online"
+
+    assert s.vault.devices[2].name == "Enrolled device"
+    assert s.vault.devices[2].machine_id == "m3-stale"
+    assert !s.vault.devices[2].online
+    assert !s.vault.devices[2].verified
+    assert s.vault.devices[2].trust_badge() == "Unverified"
+}
+
+test "send_latest overfill on 16-slot feed channel preserves newest snapshot" {
+    let feed = std.sync.Channel.new<Reading>(16)
+    defer std.sync.Channel.release(move feed)
+
+    for i in 0u64..25u64 {
+        let snap = x0x_secret_vault.live.Snapshot {
+            health: x0x_base.daemon.Health { ok: .Some(true), status: .Some("healthy"), version: .Some("0.73.$i") }
+            agent: x0x_base.daemon.AgentInfo { agent_id: "a1", machine_id: "m1" }
+            devices: []
+            home: .None
+        }
+        assert x0x_base.push.send_latest(feed, .Snapshot(move snap))
+    }
+
+    let count: u64 = 0u64
+    let last_version = ""
+    while feed.try_recv() is .Ok(got) {
+        count += 1u64
+        match move got {
+            .Snapshot(snap) => { last_version = (snap.health.version ?? "").clone() }
+            .Offline(_) => assert false
+        }
+    }
+    assert count == 16u64
+    assert last_version == "0.73.24"
+}
+
+// ── Local loopback fake x0xd WebSocket + HTTP server tests ───────────────────
+
+const VAULT_TEST_TOKEN: str = "vault-push-test-token"
+const INIT_DEVICES_JSON: str = r#"{"owner_user_id":"u1","this_machine_id":"m1","devices":[{"machine_id":"m1","enrolled_at_ms":1000,"is_this_machine":true,"record_source":"local","record_writer_machine_id":"m1"}]}"#
+const UPDATED_DEVICES_JSON: str = r#"{"owner_user_id":"u1","this_machine_id":"m1","devices":[{"machine_id":"m1","enrolled_at_ms":1000,"is_this_machine":true,"record_source":"local","record_writer_machine_id":"m1"},{"machine_id":"m2","enrolled_at_ms":2000,"last_session_ok":true,"is_this_machine":false,"record_source":"synced","record_writer_machine_id":"m1"}]}"#
+const INIT_HOME_JSON: str = r#"{"ok":true,"state":"active","owner_user_id":"u1","group_id":"g1","name":"Home"}"#
+const UPDATED_HOME_JSON: str = r#"{"ok":true,"state":"synced","owner_user_id":"u1","group_id":"g1","name":"Home"}"#
+
+struct FakeConn {
+    fd: i32
+    is_ws: bool = false
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    done: bool = false
+}
+
+struct FakeVaultState {
+    stop: bool = false
+    saw_requests: Vec<str> = []
+    ws_hits: u64 = 0u64
+    agent_hits: u64 = 0u64
+    devices_hits: u64 = 0u64
+    home_hits: u64 = 0u64
+    fail_devices_remaining: u64 = 0u64
+    fail_home_remaining: u64 = 0u64
+    devices_status: u16 = 200u16
+    home_status: u16 = 200u16
+    close_ws_now: bool = false
+    devices_json: str = ""
+    home_json: str = ""
+    outgoing_ws: Vec<str> = []
+}
+
+priv fn http_json(status: u16, body: str) -> str {
+    let reason = if status == 200u16 {
+        "OK"
+    } else if status == 401u16 {
+        "Unauthorized"
+    } else if status == 403u16 {
+        "Forbidden"
+    } else if status == 404u16 {
+        "Not Found"
+    } else if status == 409u16 {
+        "Conflict"
+    } else if status == 500u16 {
+        "Internal Server Error"
+    } else if status == 503u16 {
+        "Service Unavailable"
+    } else {
+        "Error"
+    }
+    "HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn serve_fake_vault_x0xd(
+    door_raw: i32,
+    shared: std.sync.Shared<std.sync.Mutex<FakeVaultState>>,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    let conns: Vec<FakeConn> = []
+    let t = http.SocketTransport { listener: 0 }
+    while !std.sync.Shared.with_mutex(shared, { mut st => st.stop }) {
+        let door: std.os.Fd = std.os.from_raw(door_raw)
+        if (try std.sys.Net.accept_nonblocking(door)) is .Ok(fd) {
+            conns.push(FakeConn { fd: std.os.into_raw(move fd) })
+        }
+        let _ = std.os.into_raw(move door)
+
+        let to_push: Vec<str> = []
+        let do_close_ws = false
+        std.sync.Shared.with_mutex(shared, { mut st =>
+            to_push = std.mem.take(mut st.outgoing_ws)
+            if st.close_ws_now {
+                do_close_ws = true
+                st.close_ws_now = false
+            }
+        })
+
+        for i in 0..conns.len() {
+            if conns[i].is_ws && !conns[i].done {
+                for msg in to_push {
+                    http.ws_encode_frame_into(mut conns[i].tx, true, http.WS_OPCODE_TEXT, std.bytes.of_str(msg), .None)
+                }
+                if do_close_ws {
+                    http.ws_encode_frame_into(mut conns[i].tx, true, http.WS_OPCODE_CLOSE, [0x03u8, 0xe9u8], .None)
+                    conns[i].done = true
+                }
+            }
+
+            if !conns[i].done {
+                if t.read(conns[i].fd, mut conns[i].rx) is .Ended | .Failed {
+                    conns[i].done = true
+                }
+            }
+
+            while !conns[i].done && !conns[i].rx.is_empty() {
+                if !conns[i].is_ws {
+                    let text = conns[i].rx.to_str() ?? break
+                    let at = text.find("\r\n\r\n") ?? break
+                    let head = text[..at].clone()
+                    let lines = head.split("\r\n")
+                    let first = lines[0].split(" ")
+                    let method = first[0].clone()
+                    let target = first[1].clone()
+                    let auth_tok = ""
+                    let ws_key = ""
+                    let has_origin = false
+                    for l in lines {
+                        let low = l.lower()
+                        if low.starts_with("authorization: bearer ") { auth_tok = l[22..].clone() }
+                        if low.starts_with("sec-websocket-key: ") { ws_key = l[19..].clone() }
+                        if low.starts_with("origin:") { has_origin = true }
+                    }
+                    let authed = auth_tok == VAULT_TEST_TOKEN
+                    let mark = "$method $target${if authed { " AUTH" } else { " NOAUTH" }}${if has_origin { " ORIGIN" } else { "" }}"
+                    std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.push(mark) })
+                    conns[i].rx.clear()
+
+                    if target == "/health" {
+                        conns[i].tx.push_str(http_json(200u16, r#"{"ok":true,"status":"healthy","version":"0.73.0"}"#))
+                        conns[i].done = true
+                    } else if !authed {
+                        conns[i].tx.push_str(http_json(401u16, r#"{"ok":false,"error":"unauthorized"}"#))
+                        conns[i].done = true
+                    } else if target == "/ws" {
+                        std.sync.Shared.with_mutex(shared, { mut st => st.ws_hits += 1u64 })
+                        let _ = http.write_websocket_upgrade(mut conns[i].tx, ws_key, "", std.bytes.of_str("Thu, 31 Dec 2026 00:00:00 GMT"))
+                        conns[i].is_ws = true
+                        http.ws_encode_frame_into(
+                            mut conns[i].tx,
+                            true,
+                            http.WS_OPCODE_TEXT,
+                            b"{\"type\":\"connected\",\"session_id\":\"s-vault\",\"agent_id\":\"a1\"}",
+                            .None,
+                        )
+                    } else if target == "/agent" {
+                        std.sync.Shared.with_mutex(shared, { mut st => st.agent_hits += 1u64 })
+                        conns[i].tx.push_str(http_json(200u16, r#"{"agent_id":"a1","machine_id":"m1","display_name":"Vault Host"}"#))
+                        conns[i].done = true
+                    } else if target == "/sync/devices" {
+                        let fail_now = false
+                        let status = 200u16
+                        let body = std.sync.Shared.with_mutex(shared, { mut st =>
+                            st.devices_hits += 1u64
+                            if st.fail_devices_remaining > 0u64 {
+                                st.fail_devices_remaining -= 1u64
+                                fail_now = true
+                                ""
+                            } else {
+                                status = st.devices_status
+                                st.devices_json.clone()
+                            }
+                        })
+                        if fail_now {
+                            conns[i].tx.push_str(http_json(503u16, r#"{"ok":false,"error":"warming up"}"#))
+                        } else {
+                            conns[i].tx.push_str(http_json(status, body))
+                        }
+                        conns[i].done = true
+                    } else if target == "/home" {
+                        let fail_now = false
+                        let status = 200u16
+                        let body = std.sync.Shared.with_mutex(shared, { mut st =>
+                            st.home_hits += 1u64
+                            if st.fail_home_remaining > 0u64 {
+                                st.fail_home_remaining -= 1u64
+                                fail_now = true
+                                ""
+                            } else {
+                                status = st.home_status
+                                st.home_json.clone()
+                            }
+                        })
+                        if fail_now {
+                            conns[i].tx.push_str(http_json(503u16, r#"{"ok":false,"error":"home warming up"}"#))
+                        } else {
+                            conns[i].tx.push_str(http_json(status, body))
+                        }
+                        conns[i].done = true
+                    } else {
+                        conns[i].tx.push_str(http_json(404u16, r#"{"ok":false,"error":"not found"}"#))
+                        conns[i].done = true
+                    }
+                    break
+                }
+
+                match http.ws_decode_frame(conns[i].rx, 1_048_576) {
+                    .Frame { frame, consumed } => {
+                        conns[i].rx.consume(consumed)
+                        if frame.opcode == http.WS_OPCODE_CLOSE {
+                            http.ws_encode_frame_into(mut conns[i].tx, true, http.WS_OPCODE_CLOSE, [0x03u8, 0xe8u8], .None)
+                            conns[i].done = true
+                        }
+                    }
+                    .Incomplete => break
+                    _ => {
+                        conns[i].done = true
+                    }
+                }
+            }
+        }
+
+        for i in 0..conns.len() {
+            if conns[i].fd < 0 { continue }
+            if !conns[i].tx.is_empty() {
+                if t.write(conns[i].fd, conns[i].tx, 0) is .Moved { n } {
+                    conns[i].tx.consume(n)
+                }
+            }
+            if conns[i].done && conns[i].tx.is_empty() {
+                t.close(conns[i].fd)
+                conns[i].fd = -1
+            }
+        }
+        conns.retain({ c => c.fd >= 0 })
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(2))
+    }
+    for c in conns { t.close(c.fd) }
+}
+
+priv fn wait_reading(
+    feed: std.sync.Channel<Reading>,
+    timeout_ms: u64,
+) -> Option<Reading> needs { std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if feed.try_recv() is .Ok(got) {
+            return .Some(move got)
+        }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+priv fn wait_snapshot(
+    feed: std.sync.Channel<Reading>,
+    timeout_ms: u64,
+) -> Option<x0x_secret_vault.live.Snapshot> needs { std.sys.Clock, std.tasks.Tasks } {
+    match wait_reading(feed, timeout_ms) {
+        .Some(.Snapshot(snap)) => .Some(move snap)
+        _ => .None
+    }
+}
+
+priv fn wait_offline(
+    feed: std.sync.Channel<Reading>,
+    timeout_ms: u64,
+) -> Option<str> needs { std.sys.Clock, std.tasks.Tasks } {
+    match wait_reading(feed, timeout_ms) {
+        .Some(.Offline(why)) => .Some(why)
+        _ => .None
+    }
+}
+
+priv fn wait_snapshot_after_offline(
+    feed: std.sync.Channel<Reading>,
+    timeout_ms: u64,
+) -> Option<x0x_secret_vault.live.Snapshot> needs { std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if feed.try_recv() is .Ok(got) {
+            match move got {
+                .Snapshot(snap) => return .Some(move snap)
+                .Offline(_) => {}
+            }
+        }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+priv fn fast_test_loop_config() -> x0x_base.push.LoopConfig {
+    x0x_base.push.LoopConfig {
+        stream: .Events
+        read_slice_ms: 40u64
+        resync_cooldown_ns: 0u64
+        backoff: x0x_base.push.Backoff { initial_ms: 50u64, max_ms: 200u64, healthy_reset_ns: 10_000_000_000u64, attempt: 0u64 }
+    }
+}
+
+@timeout(ms: 30000)
+test "watch_push opens /ws after /health, stays idle >= 1100ms, ignores unrelated frames, reacts to owner.synced/resync, and delivers latest on full feed" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: VAULT_TEST_TOKEN }
+
+            let shared = std.sync.Shared.new_mutex<FakeVaultState>(FakeVaultState {
+                devices_json: INIT_DEVICES_JSON
+                home_json: INIT_HOME_JSON
+            })
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let loop_stop = std.sync.Shared.share(stop_flag)
+            defer std.sync.Shared.release_mutex(move loop_stop)
+
+            let feed = std.sync.Channel.new<Reading>(16)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let srv = fork { serve_fake_vault_x0xd(door_raw, srv_state) }
+                let worker = fork {
+                    watch_push(
+                        || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
+                        feed,
+                        fast_test_loop_config(),
+                        loop_stop,
+                    )
+                }
+
+                // Initial connect -> /health (no auth) -> /ws (auth) -> initial resync (/agent, /sync/devices, /home) -> .Snapshot.
+                let snap1 = wait_snapshot(feed, 5000u64) ?? {
+                    std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                    worker.join()
+                    std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                    srv.join()
+                    assert false
+                    return
+                }
+                assert snap1.agent.agent_id == "a1"
+                assert snap1.devices.len() == 1
+                assert snap1.devices[0].machine_id == "m1"
+                let home1_state = match snap1.home {
+                    .Some(h) => h.state ?? ""
+                    .None => ""
+                }
+                assert home1_state == "active"
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.agent_hits == 1u64 && st.devices_hits == 1u64 && st.home_hits == 1u64 })
+
+                // Idle >= 1100 ms: ZERO additional HTTP requests.
+                let reqs_before_idle = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(1200))
+                let reqs_after_idle = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
+                assert reqs_after_idle == reqs_before_idle
+                assert feed.try_recv().is_err()
+
+                // Non-matching event (presence.online) and irrelevant owner.synced (registers: ["names"]) trigger ZERO HTTP requests.
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.outgoing_ws.push(r#"{"type":"presence.online","data":{"agent_id":"a2"}}"#)
+                    st.outgoing_ws.push(r#"{"type":"owner.synced","data":{"registers":["names"]}}"#)
+                })
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(300))
+                let reqs_after_ignored = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
+                assert reqs_after_ignored == reqs_after_idle
+                assert feed.try_recv().is_err()
+
+                // Relevant owner.synced (registers: ["devices"]) -> triggers ONE resync with updated devices/home.
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.devices_json = UPDATED_DEVICES_JSON
+                    st.home_json = UPDATED_HOME_JSON
+                    st.outgoing_ws.push(r#"{"type":"owner.synced","data":{"registers":["devices"]}}"#)
+                })
+                let snap2 = wait_snapshot(feed, 5000u64) ?? {
+                    std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                    worker.join()
+                    std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                    srv.join()
+                    assert false
+                    return
+                }
+                assert snap2.devices.len() == 2
+                assert snap2.devices[1].machine_id == "m2"
+                let home2_state = match snap2.home {
+                    .Some(h) => h.state ?? ""
+                    .None => ""
+                }
+                assert home2_state == "synced"
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.agent_hits == 2u64 && st.devices_hits == 2u64 && st.home_hits == 2u64 })
+
+                // Daemon resync frame -> triggers ONE resync.
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.outgoing_ws.push(r#"{"type":"resync","stream":"broadcast"}"#)
+                })
+                let snap3 = wait_snapshot(feed, 5000u64) ?? {
+                    std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                    worker.join()
+                    std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                    srv.join()
+                    assert false
+                    return
+                }
+                assert snap3.devices.len() == 2
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.agent_hits == 3u64 && st.devices_hits == 3u64 && st.home_hits == 3u64 })
+
+                // Overfill the 16-slot feed channel without draining, then trigger an owner.synced home resync:
+                // send_latest must evict oldest stale items so the newest .Snapshot is delivered.
+                for _ in 0u64..16u64 {
+                    let _ = feed.try_send(.Offline("stale"))
+                }
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.home_json = r#"{"ok":true,"state":"latest-wins","owner_user_id":"u1","group_id":"g1","name":"Home"}"#
+                    st.outgoing_ws.push(r#"{"type":"owner.synced","data":{"registers":["home"]}}"#)
+                })
+                let wait_deadline = std.sys.Clock.now() + 5_000_000_000u64
+                while std.sys.Clock.now() < wait_deadline {
+                    if std.sync.Shared.with_mutex(shared, { mut st => st.home_hits >= 4u64 }) { break }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.home_hits >= 4u64 })
+
+                // Stop worker cleanly so the in-flight probe_snapshot + send_latest completes on the
+                // full 16-slot channel before draining (avoids fixed sleeps or premature drains).
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                worker.join()
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                srv.join()
+
+                let drained_count: u64 = 0u64
+                let saw_latest = false
+                while feed.try_recv() is .Ok(got) {
+                    drained_count += 1u64
+                    if got is .Snapshot(sn) {
+                        let hs = match sn.home {
+                            .Some(h) => h.state ?? ""
+                            .None => ""
+                        }
+                        if hs == "latest-wins" { saw_latest = true }
+                    }
+                }
+                assert drained_count == 16u64
+                assert saw_latest
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+            // Verify ordering & security invariants: /health (no auth) -> /ws (auth) -> initial resync (/agent, /sync/devices, /home).
+            let saw = std.sync.Shared.with_mutex(shared, { mut st => std.mem.take(mut st.saw_requests) })
+            assert saw.len() >= 6
+            assert saw[0] == "GET /health NOAUTH"
+            assert saw[1] == "GET /ws AUTH"
+            let has_agent = false
+            let has_devices = false
+            let has_home = false
+            for r in saw {
+                if r == "GET /agent AUTH" { has_agent = true }
+                if r == "GET /sync/devices AUTH" { has_devices = true }
+                if r == "GET /home AUTH" { has_home = true }
+                assert !r.contains("ORIGIN")
+                assert !r.contains("token=")
+                if r.contains("NOAUTH") { assert r.starts_with("GET /health ") }
+            }
+            assert has_agent && has_devices && has_home
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "watch_push recovers from first /sync/devices 503 via backoff with no pushed event and keeps last snapshot on mid-session 503" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: VAULT_TEST_TOKEN }
+
+            let shared = std.sync.Shared.new_mutex<FakeVaultState>(FakeVaultState {
+                fail_devices_remaining: 1u64
+                devices_json: INIT_DEVICES_JSON
+                home_json: INIT_HOME_JSON
+            })
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let loop_stop = std.sync.Shared.share(stop_flag)
+            defer std.sync.Shared.release_mutex(move loop_stop)
+
+            let feed = std.sync.Channel.new<Reading>(16)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let srv = fork { serve_fake_vault_x0xd(door_raw, srv_state) }
+                let worker = fork {
+                    watch_push(
+                        || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
+                        feed,
+                        fast_test_loop_config(),
+                        loop_stop,
+                    )
+                }
+
+                // Attempt 1 fails on /sync/devices 503 -> .Offline emitted -> automatic backoff reconnect with NO pushed event -> .Snapshot!
+                let off1 = wait_offline(feed, 5000u64) ?? {
+                    std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                    worker.join()
+                    std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                    srv.join()
+                    assert false
+                    return
+                }
+                assert !off1.is_empty()
+
+                let snap1 = wait_snapshot_after_offline(feed, 5000u64) ?? {
+                    std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                    worker.join()
+                    std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                    srv.join()
+                    assert false
+                    return
+                }
+                assert snap1.devices.len() == 1
+                assert snap1.devices[0].machine_id == "m1"
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.ws_hits == 2u64 && st.devices_hits == 2u64 })
+
+                // Post-connect /sync/devices 503 on event resync: must NOT emit .Offline (keeps last good snapshot)
+                // and must close + reconnect through backoff to recover the fresh snapshot.
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.fail_devices_remaining = 1u64
+                    st.devices_json = UPDATED_DEVICES_JSON
+                    st.outgoing_ws.push(r#"{"type":"owner.synced","data":{"registers":["devices"]}}"#)
+                })
+                let next_reading = wait_reading(feed, 5000u64) ?? {
+                    std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                    worker.join()
+                    std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                    srv.join()
+                    assert false
+                    return
+                }
+                match move next_reading {
+                    .Snapshot(snap2) => {
+                        assert snap2.devices.len() == 2
+                        assert snap2.devices[1].machine_id == "m2"
+                    }
+                    .Offline(_) => {
+                        std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                        worker.join()
+                        std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                        srv.join()
+                        assert false
+                        return
+                    }
+                }
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.ws_hits == 3u64 && st.devices_hits == 4u64 })
+
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                worker.join()
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                srv.join()
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "watch_push re-locates daemon on reconnect when locate_ep becomes available later" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: VAULT_TEST_TOKEN }
+
+            let shared = std.sync.Shared.new_mutex<FakeVaultState>(FakeVaultState {
+                devices_json: INIT_DEVICES_JSON
+                home_json: INIT_HOME_JSON
+            })
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let ep_box = std.sync.Shared.new_mutex<Option<x0x_base.daemon.Endpoint>>(.None)
+            defer std.sync.Shared.release_mutex(move ep_box)
+            let ep_worker = std.sync.Shared.share(ep_box)
+            defer std.sync.Shared.release_mutex(move ep_worker)
+
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let loop_stop = std.sync.Shared.share(stop_flag)
+            defer std.sync.Shared.release_mutex(move loop_stop)
+
+            let feed = std.sync.Channel.new<Reading>(16)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let srv = fork { serve_fake_vault_x0xd(door_raw, srv_state) }
+                let worker = fork {
+                    watch_push(
+                        || -> Option<x0x_base.daemon.Endpoint> {
+                            std.sync.Shared.with_mutex(ep_worker, { mut cur => cur.clone() })
+                        },
+                        feed,
+                        fast_test_loop_config(),
+                        loop_stop,
+                    )
+                }
+
+                // Initially locate_ep returns .None -> emits .Offline.
+                let off = wait_offline(feed, 5000u64) ?? {
+                    std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                    worker.join()
+                    std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                    srv.join()
+                    assert false
+                    return
+                }
+                assert off.contains("api-token")
+
+                // Daemon endpoint appears -> next backoff retry discovers it, connects, and delivers .Snapshot.
+                std.sync.Shared.with_mutex(ep_box, { mut cur => cur = .Some(ep.clone()) })
+                let snap = wait_snapshot_after_offline(feed, 5000u64) ?? {
+                    std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                    worker.join()
+                    std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                    srv.join()
+                    assert false
+                    return
+                }
+                assert snap.agent.agent_id == "a1"
+                assert snap.devices.len() == 1
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.ws_hits == 1u64 && st.devices_hits == 1u64 })
+
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                worker.join()
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                srv.join()
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "watch_push emits Offline on server-side WS close, reconnects, and resyncs once" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: VAULT_TEST_TOKEN }
+
+            let shared = std.sync.Shared.new_mutex<FakeVaultState>(FakeVaultState {
+                devices_json: INIT_DEVICES_JSON
+                home_json: INIT_HOME_JSON
+            })
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let loop_stop = std.sync.Shared.share(stop_flag)
+            defer std.sync.Shared.release_mutex(move loop_stop)
+
+            let feed = std.sync.Channel.new<Reading>(16)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let srv = fork { serve_fake_vault_x0xd(door_raw, srv_state) }
+                let worker = fork {
+                    watch_push(
+                        || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
+                        feed,
+                        fast_test_loop_config(),
+                        loop_stop,
+                    )
+                }
+
+                let snap1 = wait_snapshot(feed, 5000u64) ?? {
+                    std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                    worker.join()
+                    std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                    srv.join()
+                    assert false
+                    return
+                }
+                assert snap1.devices.len() == 1
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.ws_hits == 1u64 && st.agent_hits == 1u64 && st.devices_hits == 1u64 && st.home_hits == 1u64 })
+
+                // Server closes the WebSocket -> .Offline -> automatic reconnect -> single resync -> updated .Snapshot.
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.devices_json = UPDATED_DEVICES_JSON
+                    st.close_ws_now = true
+                })
+
+                let off = wait_offline(feed, 5000u64) ?? {
+                    std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                    worker.join()
+                    std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                    srv.join()
+                    assert false
+                    return
+                }
+                assert !off.is_empty()
+
+                let snap2 = wait_snapshot_after_offline(feed, 5000u64) ?? {
+                    std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                    worker.join()
+                    std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                    srv.join()
+                    assert false
+                    return
+                }
+                assert snap2.devices.len() == 2
+                assert snap2.devices[1].machine_id == "m2"
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.ws_hits == 2u64 && st.agent_hits == 2u64 && st.devices_hits == 2u64 && st.home_hits == 2u64 })
+
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                worker.join()
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                srv.join()
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "watch_push handles un-owned install (/sync/devices 409 and /home 404) with one Snapshot and zero reconnect loop" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: VAULT_TEST_TOKEN }
+
+            let shared = std.sync.Shared.new_mutex<FakeVaultState>(FakeVaultState {
+                devices_status: 409u16
+                devices_json: r#"{"ok":false,"error":"no owner identity configured"}"#
+                home_status: 404u16
+                home_json: r#"{"ok":false,"error":"no Home provisioned"}"#
+            })
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let loop_stop = std.sync.Shared.share(stop_flag)
+            defer std.sync.Shared.release_mutex(move loop_stop)
+
+            let feed = std.sync.Channel.new<Reading>(16)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let srv = fork { serve_fake_vault_x0xd(door_raw, srv_state) }
+                let worker = fork {
+                    watch_push(
+                        || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
+                        feed,
+                        fast_test_loop_config(),
+                        loop_stop,
+                    )
+                }
+
+                let first = wait_reading(feed, 5000u64) ?? {
+                    std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                    worker.join()
+                    std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                    srv.join()
+                    assert false
+                    return
+                }
+                match move first {
+                    .Snapshot(snap) => {
+                        assert snap.agent.agent_id == "a1"
+                        assert snap.devices.is_empty()
+                        assert snap.home.is_none()
+                    }
+                    .Offline(_) => {
+                        std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                        worker.join()
+                        std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                        srv.join()
+                        assert false
+                        return
+                    }
+                }
+
+                assert std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.ws_hits == 1u64 && st.agent_hits == 1u64 && st.devices_hits == 1u64 && st.home_hits == 1u64
+                })
+
+                // Idle >= 1200 ms: ZERO further HTTP or WS requests and ZERO .Offline / extra .Snapshot events.
+                let reqs_before_idle = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(1250))
+                let reqs_after_idle = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
+                assert reqs_after_idle == reqs_before_idle
+                assert std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.ws_hits == 1u64 && st.agent_hits == 1u64 && st.devices_hits == 1u64 && st.home_hits == 1u64
+                })
+                assert feed.try_recv().is_err()
+
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                worker.join()
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                srv.join()
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "watch_push handles owned install without Home (/sync/devices 200 and /home 404) preserving devices with zero reconnect loop" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: VAULT_TEST_TOKEN }
+
+            let shared = std.sync.Shared.new_mutex<FakeVaultState>(FakeVaultState {
+                devices_status: 200u16
+                devices_json: UPDATED_DEVICES_JSON
+                home_status: 404u16
+                home_json: r#"{"ok":false,"error":"no Home provisioned"}"#
+            })
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let loop_stop = std.sync.Shared.share(stop_flag)
+            defer std.sync.Shared.release_mutex(move loop_stop)
+
+            let feed = std.sync.Channel.new<Reading>(16)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let srv = fork { serve_fake_vault_x0xd(door_raw, srv_state) }
+                let worker = fork {
+                    watch_push(
+                        || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
+                        feed,
+                        fast_test_loop_config(),
+                        loop_stop,
+                    )
+                }
+
+                let first = wait_reading(feed, 5000u64) ?? {
+                    std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                    worker.join()
+                    std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                    srv.join()
+                    assert false
+                    return
+                }
+                match move first {
+                    .Snapshot(snap) => {
+                        assert snap.agent.agent_id == "a1"
+                        assert snap.devices.len() == 2
+                        assert snap.devices[0].machine_id == "m1"
+                        assert snap.devices[1].machine_id == "m2"
+                        assert snap.home.is_none()
+                    }
+                    .Offline(_) => {
+                        std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                        worker.join()
+                        std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                        srv.join()
+                        assert false
+                        return
+                    }
+                }
+
+                assert std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.ws_hits == 1u64 && st.agent_hits == 1u64 && st.devices_hits == 1u64 && st.home_hits == 1u64
+                })
+
+                // Idle >= 1200 ms: ZERO further HTTP or WS requests and ZERO .Offline / extra .Snapshot events.
+                let reqs_before_idle = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(1250))
+                let reqs_after_idle = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
+                assert reqs_after_idle == reqs_before_idle
+                assert std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.ws_hits == 1u64 && st.agent_hits == 1u64 && st.devices_hits == 1u64 && st.home_hits == 1u64
+                })
+                assert feed.try_recv().is_err()
+
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                worker.join()
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                srv.join()
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "probe_snapshot fails on 401/403/500/503, wrong absent status, and invalid JSON on /sync/devices and /home" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: VAULT_TEST_TOKEN }
+
+            let shared = std.sync.Shared.new_mutex<FakeVaultState>(FakeVaultState {
+                devices_status: 200u16
+                devices_json: INIT_DEVICES_JSON
+                home_status: 200u16
+                home_json: INIT_HOME_JSON
+            })
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            scope {
+                let srv = fork { serve_fake_vault_x0xd(door_raw, srv_state) }
+
+                // /sync/devices non-409 failures (401, 403, 404, 500, 503) must fail probe_snapshot.
+                for bad_status in [401u16, 403u16, 404u16, 500u16, 503u16] {
+                    std.sync.Shared.with_mutex(shared, { mut st =>
+                        st.devices_status = bad_status
+                        st.devices_json = r#"{"ok":false,"error":"boom"}"#
+                        st.home_status = 200u16
+                        st.home_json = INIT_HOME_JSON
+                    })
+                    assert (try x0x_secret_vault.live.probe_snapshot(ep.clone())).is_err()
+                }
+
+                // /sync/devices 200 with invalid JSON must fail probe_snapshot.
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.devices_status = 200u16
+                    st.devices_json = "not-json"
+                    st.home_status = 200u16
+                    st.home_json = INIT_HOME_JSON
+                })
+                assert (try x0x_secret_vault.live.probe_snapshot(ep.clone())).is_err()
+
+                // /home non-404 failures (401, 403, 409, 500, 503) must fail probe_snapshot even when /sync/devices is 409.
+                for bad_status in [401u16, 403u16, 409u16, 500u16, 503u16] {
+                    std.sync.Shared.with_mutex(shared, { mut st =>
+                        st.devices_status = 409u16
+                        st.devices_json = r#"{"ok":false,"error":"no owner"}"#
+                        st.home_status = bad_status
+                        st.home_json = r#"{"ok":false,"error":"boom"}"#
+                    })
+                    assert (try x0x_secret_vault.live.probe_snapshot(ep.clone())).is_err()
+                }
+
+                // /home 200 with invalid JSON must fail probe_snapshot.
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.devices_status = 200u16
+                    st.devices_json = INIT_DEVICES_JSON
+                    st.home_status = 200u16
+                    st.home_json = "not-json"
+                })
+                assert (try x0x_secret_vault.live.probe_snapshot(ep.clone())).is_err()
+
+                // Sanity check: /sync/devices 409 + /home 404 succeeds with empty devices and None home.
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.devices_status = 409u16
+                    st.devices_json = r#"{"ok":false,"error":"no owner"}"#
+                    st.home_status = 404u16
+                    st.home_json = r#"{"ok":false,"error":"no home"}"#
+                })
+                let ok_res = try x0x_secret_vault.live.probe_snapshot(ep.clone())
+
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                srv.join()
+
+                match move ok_res {
+                    .Ok(ok_snap) => {
+                        assert ok_snap.devices.is_empty()
+                        assert ok_snap.home.is_none()
+                    }
+                    .Err(_) => assert false
+                }
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+        }
+    }
+}

@@ -1,4 +1,4 @@
-/// Live loopback `x0xd` HTTP client helpers for background polling in Secret Vault.
+/// Live loopback `x0xd` HTTP client helpers for push-triggered resync reads in Secret Vault.
 /// Reuses `x0x_base.daemon` and `x0x_base.places` so bearer tokens never leave `127.0.0.1`
 /// and `/health` is probed unauthenticated before any authenticated request is sent.
 namespace x0x_secret_vault.live
@@ -58,14 +58,24 @@ pub struct Snapshot {
     pub home: Option<HomeInfo>
 }
 
-/// Locates the local `x0xd` endpoint using the standard per-OS data directory.
-pub fn locate_daemon() -> Option<x0x_base.daemon.Endpoint> needs { std.sys.Env, std.sys.Fs } {
-    let dir = x0x_base.places.data_dir(std.os.target(), x0x_base.places.homes())
+/// Resolves the standard per-OS `x0xd` data directory once from process environment variables.
+pub fn daemon_data_dir() -> str needs { std.sys.Env } {
+    x0x_base.places.data_dir(std.os.target(), x0x_base.places.homes())
+}
+
+/// Locates the local `x0xd` endpoint by re-reading `api.port` and `api-token` in `dir`.
+/// Uses only `std.sys.Fs` so background worker tasks can re-locate `x0xd` on every reconnect.
+pub fn locate_daemon_in(dir: str) -> Option<x0x_base.daemon.Endpoint> needs { std.sys.Fs } {
     if dir.trim().is_empty() { return .None }
     match try x0x_base.daemon.locate(dir) {
         .Ok(ep) => .Some(move ep)
         .Err(_) => .None
     }
+}
+
+/// Locates the local `x0xd` endpoint using the standard per-OS data directory.
+pub fn locate_daemon() -> Option<x0x_base.daemon.Endpoint> needs { std.sys.Env, std.sys.Fs } {
+    locate_daemon_in(daemon_data_dir())
 }
 
 priv fn default_timeouts() -> http.ClientTimeout {
@@ -88,8 +98,33 @@ priv fn get_auth_json<T: std.Json>(
     }
 }
 
+priv fn get_optional_auth_json<T: std.Json>(
+    ep: x0x_base.daemon.Endpoint,
+    path: str,
+    absent_status: u16,
+) -> Option<T> needs { http.Client } fails { Trouble } {
+    let req = try { x0x_base.daemon.build_auth_request(ep, .Get, path)? } catch {
+        x0x_base.daemon.Trouble { why } => fail Trouble { why }
+    }
+    let bounded = (move req).with_timeout(default_timeouts())
+    try {
+        let resp = http.Client.execute(bounded)?
+        if resp.status == absent_status {
+            .None
+        } else {
+            .Some((move resp).filter_status_ok()?.json<T>()?)
+        }
+    } catch {
+        http.ClientError.Request { .. } => fail Trouble { why: "x0xd is not answering" }
+        http.ClientError.Response { status, .. } => fail Trouble { why: "x0xd answered $path with status $status" }
+    }
+}
+
 /// Probes unauthenticated `GET /health` first, verifies it looks like a real `x0xd`,
-/// and only then reads authenticated `/agent`, best-effort `/sync/devices`, and best-effort `/home`.
+/// and only then reads authenticated `/agent`, `/sync/devices`, and `/home`.
+/// Treats expected absent-state replies (`409` on `/sync/devices` when no owner identity is
+/// configured, `404` on `/home` when no Home is provisioned) as empty/None while propagating
+/// all transport, auth, server, unexpected status, and JSON decode failures.
 pub fn probe_snapshot(
     ep: x0x_base.daemon.Endpoint,
 ) -> Snapshot needs { http.Client } fails { Trouble } {
@@ -106,14 +141,11 @@ pub fn probe_snapshot(
         fail Trouble { why: "listener did not return a valid x0xd /health reply" }
     }
     let agent = get_auth_json<x0x_base.daemon.AgentInfo>(ep, "/agent")?
-    let devices: Vec<SyncDeviceEntry> = match try get_auth_json<SyncDevicesData>(ep, "/sync/devices") {
-        .Ok(env) => move env.devices
-        .Err(_) => []
+    let devices = match get_optional_auth_json<SyncDevicesData>(ep, "/sync/devices", 409u16)? {
+        .Some(d) => move d.devices
+        .None => []
     }
-    let home: Option<HomeInfo> = match try get_auth_json<HomeInfo>(ep, "/home") {
-        .Ok(info) => .Some(move info)
-        .Err(_) => .None
-    }
+    let home = get_optional_auth_json<HomeInfo>(ep, "/home", 404u16)?
     Snapshot {
         health: move health
         agent: move agent
