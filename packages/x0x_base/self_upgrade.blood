@@ -25,6 +25,7 @@ pub const MAX_RELEASES_RESPONSE_BYTES: u64 = 1_048_576  // 1 MiB
 pub const MAX_SHA256SUMS_BYTES: u64 = 65_536            // 64 KiB
 pub const MAX_SIGNATURE_BYTES: u64 = 8_192              // 8 KiB (ML-DSA-65 sig is 3309 B)
 pub const MAX_RELEASE_ASSET_BYTES: u64 = x0x_base.ant.MAX_DOWNLOAD_BYTES
+pub const KEYGEN_VERIFY_TIMEOUT_NS: u64 = 15_000_000_000u64
 pub const SIGN_CONTEXT: str = "x0x-applications-v1"
 pub const PRE_ALPHA_AUTO_APPLY_NOTE: str = "Auto-apply inactive until release key is pinned"
 
@@ -680,6 +681,212 @@ pub fn verify_sha256sums_signature_mldsa65(
     }
 }
 
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind == std.sys.FileKind.File
+        .Err(_) => false
+    }
+}
+
+priv fn is_strict_abs_path(os: std.os.Os, p: str) -> bool {
+    if p.is_empty() { return false }
+    match os {
+        .Windows => {
+            if p.len() < 3 { return false }
+            let b0 = p.byte(0)
+            let is_alpha = (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122)
+            let b2 = p.byte(2)
+            is_alpha && p.byte(1) == ':' && (b2 == '\\' || b2 == '/')
+        }
+        _ => p.starts_with("/")
+    }
+}
+
+/// Resolves `x0x-keygen` using an explicit override, then `<user_bin_dir>/x0x-keygen`,
+/// then strictly absolute `PATH` directories. Never returns a relative or bare name.
+pub fn resolve_x0x_keygen_with_env(
+    os: std.os.Os,
+    homes: x0x_base.places.Homes,
+    env_vars: Vec<(str, str)>,
+    explicit_path: Option<str> = .None,
+) -> Option<str> needs { std.sys.Fs } {
+    match explicit_path {
+        .Some(raw) => {
+            let p = raw.trim()
+            if p.is_empty() { return .None }
+            if is_regular_file(p.clone()) { return .Some(p) }
+            return .None
+        }
+        .None => {}
+    }
+    let win = os == .Windows
+    let flavor: std.path.PathFlavor = if win { .Windows } else { .Posix }
+    let exe = if win { "x0x-keygen.exe" } else { "x0x-keygen" }
+    let bin_dir = x0x_base.places.user_bin_dir(os, homes)
+    if !bin_dir.is_empty() && is_strict_abs_path(os, bin_dir.clone()) {
+        let user_cand = std.path.join_in(flavor, bin_dir, exe)
+        if is_regular_file(user_cand.clone()) {
+            return .Some(user_cand)
+        }
+    }
+    for pair in env_vars {
+        let (k, v) = pair
+        let matches = if win { k == "PATH" || k == "Path" || k == "path" } else { k == "PATH" }
+        if !matches { continue }
+        for dir in std.path.split_paths_in(flavor, v) {
+            if !is_strict_abs_path(os, dir.clone()) { continue }
+            let cand = std.path.join_in(flavor, dir, exe)
+            if is_regular_file(cand.clone()) {
+                return .Some(cand)
+            }
+        }
+    }
+    .None
+}
+
+pub fn resolve_x0x_keygen(explicit_path: Option<str> = .None) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    resolve_x0x_keygen_with_env(std.os.target(), x0x_base.places.homes(), std.sys.Env.vars(), explicit_path)
+}
+
+priv fn default_verify_tmp_base(os: std.os.Os, env_vars: Vec<(str, str)>) -> Option<str> {
+    let win = os == .Windows
+    for pair in env_vars {
+        let (k, v) = pair
+        let wanted = if win { k == "TEMP" || k == "TMP" } else { k == "TMPDIR" }
+        if wanted && is_strict_abs_path(os, v.clone()) {
+            return .Some(v.clone())
+        }
+    }
+    if win { .None } else { .Some("/tmp") }
+}
+
+priv fn create_private_verify_dir(tmp_base: str) -> Result<str, SelfUpdateError> needs { std.sys.Fs } {
+    let flavor: std.path.PathFlavor = match std.os.target() {
+        .Windows => .Windows
+        _ => .Posix
+    }
+    let (pid, seed) = std.sys.Fs.temp_seed(tmp_base.clone())
+    for attempt in 0..16u64 {
+        let leaf = ".x0x-keygen-verify-$pid-$seed-$attempt"
+        let dir = std.path.join_in(flavor, tmp_base.clone(), leaf)
+        match try std.sys.Fs.create_dir_mode(dir.clone(), x0x_base.sandbox.PRIVATE_DIR_MODE) {
+            .Ok(_) => return .Ok(dir)
+            .Err(_) => continue
+        }
+    }
+    .Err(.IoError("failed to create private 0700 temp directory for x0x-keygen verify"))
+}
+
+priv fn decode_and_verify_release_pubkey() -> Result<Vec<u8>, SelfUpdateError> {
+    let pk_bytes = try {
+        std.enc.base64_decode_vec_with(RELEASE_SIGNING_KEY_B64, .Standard, .Strict)?
+    } catch {
+        _ => return .Err(.KeyPinMismatch)
+    }
+    if pk_bytes.len() != x0x_base.identity.ML_DSA_65_PUBKEY_LEN {
+        return .Err(.KeyPinMismatch)
+    }
+    if !x0x_base.bootstrap.verify_sha256(pk_bytes.view_of(), RELEASE_SIGNING_KEY_SHA256) {
+        return .Err(.KeyPinMismatch)
+    }
+    .Ok(pk_bytes)
+}
+
+/// Verifies a detached FIPS 204 ML-DSA-65 signature over `SHA256SUMS.txt` under
+/// `"x0x-applications-v1"` by invoking `x0x-keygen verify` directly (no shell interpolation),
+/// staging inputs in a private `0700` temp directory under `tmp_base` that is always removed
+/// via `defer`. Fails closed if the binary is absent, cannot execute, times out, or exits non-zero.
+pub fn verify_sha256sums_with_x0x_keygen_in(
+    tmp_base: str,
+    sums_bytes: [u8],
+    sig_bytes: [u8],
+    pin: ReleaseKeyPin,
+    keygen_path: Option<str> = .None,
+) -> Result<(), SelfUpdateError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    verify_release_key_pin(pin)?
+    if sums_bytes.len == 0 || sums_bytes.len > MAX_SHA256SUMS_BYTES {
+        return .Err(.SignatureInvalid("SHA256SUMS.txt size out of bounds"))
+    }
+    if sig_bytes.len != x0x_base.identity.ML_DSA_65_SIG_LEN {
+        return .Err(.SignatureInvalid("ML-DSA-65 signature length must be 3309 bytes"))
+    }
+    let pk_bytes = decode_and_verify_release_pubkey()?
+    let keygen_bin = match resolve_x0x_keygen(keygen_path) {
+        .Some(p) => p
+        .None => return .Err(.VerifierUnavailable(
+            "x0x-keygen not found; install x0x or use Open Release Page"
+        ))
+    }
+    if tmp_base.trim().is_empty() {
+        return .Err(.IoError("no temporary directory available for x0x-keygen verify"))
+    }
+    let tmp_dir = create_private_verify_dir(tmp_base)?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(tmp_dir)
+    }
+    let flavor: std.path.PathFlavor = match std.os.target() {
+        .Windows => .Windows
+        _ => .Posix
+    }
+    let pk_path = std.path.join_in(flavor, tmp_dir.clone(), "public.key")
+    let sums_path = std.path.join_in(flavor, tmp_dir.clone(), SHA256SUMS_FILENAME)
+    let sig_path = std.path.join_in(flavor, tmp_dir.clone(), SHA256SUMS_SIG_FILENAME)
+    try { std.sys.Fs.write_atomic(pk_path.clone(), pk_bytes.view_of())? } catch {
+        _ => return .Err(.IoError("failed to write release public key for verification"))
+    }
+    try { std.sys.Fs.write_atomic(sums_path.clone(), sums_bytes)? } catch {
+        _ => return .Err(.IoError("failed to write SHA256SUMS.txt for verification"))
+    }
+    try { std.sys.Fs.write_atomic(sig_path.clone(), sig_bytes)? } catch {
+        _ => return .Err(.IoError("failed to write SHA256SUMS.txt.sig for verification"))
+    }
+    let cmd = std.sys.Command {
+        program: keygen_bin
+        args: [
+            "verify",
+            "--key", pk_path,
+            "--input", sums_path,
+            "--signature", sig_path,
+            "--context", SIGN_CONTEXT,
+        ]
+        cwd: ""
+        env: .Some(["PATH=/usr/bin:/bin", "LANG=C.UTF-8"])
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: KEYGEN_VERIFY_TIMEOUT_NS
+        raw_win_args: .None
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        _ => return .Err(.VerifierUnavailable("failed to execute x0x-keygen verify"))
+    }
+    if out.timed_out {
+        return .Err(.VerifierUnavailable("x0x-keygen verify timed out"))
+    }
+    match out.status {
+        .Code { code: 0u8 } => .Ok(())
+        .Code { code } => {
+            let detail = x0x_base.text.clean(out.stderr, 160)
+            .Err(.SignatureInvalid("x0x-keygen verify failed (exit $code): $detail"))
+        }
+        _ => .Err(.SignatureInvalid("x0x-keygen verify terminated abnormally"))
+    }
+}
+
+/// Verifies `SHA256SUMS.txt` against `SHA256SUMS.txt.sig` using `x0x-keygen verify`
+/// with the compiled-in release signing key and a private `0700` temp directory.
+pub fn verify_sha256sums_with_x0x_keygen(
+    sums_bytes: [u8],
+    sig_bytes: [u8],
+    pin: ReleaseKeyPin,
+    keygen_path: Option<str> = .None,
+) -> Result<(), SelfUpdateError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let tmp_base = match default_verify_tmp_base(std.os.target(), std.sys.Env.vars()) {
+        .Some(b) => b
+        .None => return .Err(.IoError("no temporary directory configured"))
+    }
+    verify_sha256sums_with_x0x_keygen_in(tmp_base, sums_bytes, sig_bytes, pin, keygen_path)
+}
+
 priv fn fetch_release_bytes(url: str, app_slug: str, max_bytes: u64) -> Result<Vec<u8>, SelfUpdateError> needs { http.Client } {
     if !url.starts_with("$GITHUB_RELEASE_DOWNLOAD_BASE/") {
         return .Err(.UnsafeUrl)
@@ -950,4 +1157,117 @@ pub fn stage_verified_release(
         }
     }
     .Ok(move staged)
+}
+
+/// Downloads `SHA256SUMS.txt`, `SHA256SUMS.txt.sig`, and the exact release asset over strict
+/// HTTPS (`production_fetch_config()`), verifies the detached FIPS 204 ML-DSA-65 signature
+/// with `x0x-keygen verify` BEFORE downloading the archive, verifies constant-time SHA-256,
+/// writes the archive atomically, and stages it via `stage_verified_release` (which runs
+/// `codesign --verify --strict` on macOS).
+pub fn verify_and_stage_release_with_keygen(
+    app_slug: str,
+    tag: str,
+    asset_name: str,
+    dest_archive_path: str,
+    pin: ReleaseKeyPin,
+    keygen_path: Option<str>,
+    live_path: str,
+    journal_path: str,
+    nonce: str,
+    candidate_seq: u64,
+    installed_seq: u64,
+    now: u64,
+    expires_at: u64,
+    counted_attesters: Vec<str>,
+    reviewer_heartbeats: std.BTreeMap<str, u64>,
+    sync_age_secs: u64,
+) -> Result<(VerifiedReleaseArtifact, x0x_base.upgrade.StageState), SelfUpdateError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    verify_release_key_pin(pin.clone())?
+    if parse_app_release_tag(tag.clone(), app_slug.clone()).is_none() {
+        return .Err(.InvalidTag)
+    }
+    if !is_safe_path_token(asset_name.clone()) {
+        return .Err(.InvalidAssetName)
+    }
+    if archive_format_for_asset(asset_name.clone()).is_none() {
+        return .Err(.ArchiveFormatUnsupported)
+    }
+    let sums_url = match release_asset_download_url(tag.clone(), SHA256SUMS_FILENAME) {
+        .Some(u) => u
+        .None => return .Err(.UnsafeUrl)
+    }
+    let sig_url = match release_asset_download_url(tag.clone(), SHA256SUMS_SIG_FILENAME) {
+        .Some(u) => u
+        .None => return .Err(.UnsafeUrl)
+    }
+    let asset_url = match release_asset_download_url(tag.clone(), asset_name.clone()) {
+        .Some(u) => u
+        .None => return .Err(.UnsafeUrl)
+    }
+
+    let remote_cfg = production_fetch_config()
+    let (sums_bytes, sig_bytes) = provide { http.ClientFetch(remote_cfg) } {
+        let sb = fetch_release_bytes(sums_url, app_slug.clone(), MAX_SHA256SUMS_BYTES)?
+        let sigb = fetch_release_bytes(sig_url, app_slug.clone(), MAX_SIGNATURE_BYTES)?
+        (move sb, move sigb)
+    }
+
+    // Fail closed via x0x-keygen verify BEFORE downloading the release asset.
+    verify_sha256sums_with_x0x_keygen(
+        sums_bytes.view_of(),
+        sig_bytes.view_of(),
+        pin,
+        keygen_path,
+    )?
+
+    let sums_text = try {
+        std.text.from_utf8_slice(sums_bytes.view_of())?
+    } catch {
+        _ => return .Err(.MissingChecksum)
+    }
+    let expected_sha = match parse_sha256sums_for_asset(sums_text, asset_name.clone()) {
+        .Some(h) => h
+        .None => return .Err(.MissingChecksum)
+    }
+
+    let asset_bytes = provide { http.ClientFetch(remote_cfg) } {
+        fetch_release_bytes(asset_url, app_slug.clone(), MAX_RELEASE_ASSET_BYTES)?
+    }
+    if !x0x_base.bootstrap.verify_sha256(asset_bytes.view_of(), expected_sha.clone()) {
+        return .Err(.ChecksumMismatch)
+    }
+
+    let parent = std.path.parent(dest_archive_path.clone()) ?? ""
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            _ => return .Err(.IoError("failed to create download destination directory"))
+        }
+    }
+    try { std.sys.Fs.write_atomic(dest_archive_path.clone(), asset_bytes.view_of())? } catch {
+        _ => return .Err(.IoError("failed to atomically write verified archive"))
+    }
+    let sums_sha = std.enc.hex_32(std.crypto.sha256(sums_bytes.view_of()))
+    let artifact = VerifiedReleaseArtifact {
+        app_slug: app_slug.clone()
+        tag: tag.clone()
+        asset_name: asset_name.clone()
+        sha256_hex: expected_sha
+        byte_size: asset_bytes.len()
+        archive_path: dest_archive_path.clone()
+        sums_sha256_hex: sums_sha
+    }
+    let staged = stage_verified_release(
+        artifact.clone(),
+        live_path,
+        journal_path,
+        nonce,
+        candidate_seq,
+        installed_seq,
+        now,
+        expires_at,
+        counted_attesters,
+        reviewer_heartbeats,
+        sync_age_secs,
+    )?
+    .Ok((artifact, move staged))
 }
