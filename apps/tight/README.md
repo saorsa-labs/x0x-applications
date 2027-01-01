@@ -174,8 +174,10 @@ scripts/package.sh tight
 
 Packaged outputs land in `dist/`:
 - **macOS:** `dist/Tight.app` (ad-hoc signed locally; `scripts/sign-mac.sh` signs/notarizes for distribution)
-- **Linux:** `dist/tight-<version>-linux-<arch>.tar.gz` (bundles `libwgpu_native.so` and `.desktop` entry)
+- **Linux:** `dist/tight-<version>-linux-<arch>.tar.gz` (bundles `libwgpu_native.so`, `tight-launch`, and `.desktop` entry)
 - **Windows:** `dist/tight-<version>-windows-x64.zip`
+
+On GNOME Wayland sessions with XWayland (`DISPLAY` set), `tight-launch` unsets `WAYLAND_DISPLAY` so Tight gets a title bar; set `X0X_APPS_NATIVE_WAYLAND=1` to keep native Wayland, or run `env -u WAYLAND_DISPLAY ./tight` when starting the binary directly.
 
 `scripts/smoke.sh tight` verifies the packaged binary via `apps/tight/smoke.py`.
 

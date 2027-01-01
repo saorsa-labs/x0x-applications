@@ -139,8 +139,10 @@ scripts/smoke.sh <app>
 
 `scripts/package.sh` writes platform bundles to `dist/`:
 - **macOS:** `dist/<Name>.app` (converting `bundle/icon.png` into `icon.icns` and ad-hoc signing for local runs)
-- **Linux:** `dist/<app>-<version>-linux-<arch>.tar.gz` (bundling `libwgpu_native.so` and `.desktop` metadata)
+- **Linux:** `dist/<app>-<version>-linux-<arch>.tar.gz` (bundling `libwgpu_native.so`, `<app>-launch`, and `.desktop` metadata)
 - **Windows:** `dist/<app>-<version>-windows-x64.zip`
+
+On Ubuntu/GNOME Wayland sessions where `DISPLAY` is set, the packaged `<app>-launch` script (used by the `.desktop` entry) unsets `WAYLAND_DISPLAY` so windows open via XWayland with a title bar (workaround for [anomalyco/blood#13425](https://github.com/anomalyco/blood/issues/13425)). Other desktops (KDE Plasma, Sway, etc.) stay on Wayland. Note that XWayland provides weaker isolation between X11 clients than native Wayland; set `X0X_APPS_NATIVE_WAYLAND=1` to opt out, or run `env -u WAYLAND_DISPLAY ./<app>` when launching the binary directly on GNOME.
 
 ## Add an App
 
