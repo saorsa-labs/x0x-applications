@@ -1,9 +1,16 @@
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#if !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <pthread.h>
+#include <time.h>
+#endif
 #include "engine.h"
 #include <math.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
-#include <time.h>
 
 enum {
     RING = 16384,
@@ -27,11 +34,47 @@ typedef struct {
     float at[RING];
 } Ring;
 
+#if defined(_WIN32)
+typedef struct {
+    SRWLOCK raw;
+} VbMutex;
+typedef struct {
+    CONDITION_VARIABLE raw;
+} VbCond;
+#define VB_MUTEX_INIT {SRWLOCK_INIT}
+#define VB_COND_INIT {CONDITION_VARIABLE_INIT}
+static void vb_lock(VbMutex *m) { AcquireSRWLockExclusive(&m->raw); }
+static void vb_unlock(VbMutex *m) { ReleaseSRWLockExclusive(&m->raw); }
+static void vb_cond_wait(VbCond *c, VbMutex *m) { SleepConditionVariableSRW(&c->raw, &m->raw, INFINITE, 0); }
+static void vb_cond_signal(VbCond *c) { WakeConditionVariable(&c->raw); }
+static bool vb_spawn_keeper(void *(*fn)(void *)) {
+    HANDLE h = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void *)fn, NULL, 0, NULL);
+    if (!h) return false;
+    CloseHandle(h);
+    return true;
+}
+#else
+typedef pthread_mutex_t VbMutex;
+typedef pthread_cond_t VbCond;
+#define VB_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+#define VB_COND_INIT PTHREAD_COND_INITIALIZER
+static void vb_lock(VbMutex *m) { pthread_mutex_lock(m); }
+static void vb_unlock(VbMutex *m) { pthread_mutex_unlock(m); }
+static void vb_cond_wait(VbCond *c, VbMutex *m) { pthread_cond_wait(c, m); }
+static void vb_cond_signal(VbCond *c) { pthread_cond_signal(c); }
+static bool vb_spawn_keeper(void *(*fn)(void *)) {
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, fn, NULL)) return false;
+    pthread_detach(thread);
+    return true;
+}
+#endif
+
 static struct {
     // The door is for opening and closing, the desk for all that take and give touch.
     // Whoever needs both takes the door first. The audio callback takes neither.
-    pthread_mutex_t door, desk;
-    pthread_cond_t opened;
+    VbMutex door, desk;
+    VbCond opened;
     bool kept;
     const Device *device;
     Choice choice;
@@ -45,16 +88,35 @@ static struct {
 
     int toc, lost, hushed;
     float gain;
-} box = {.door = PTHREAD_MUTEX_INITIALIZER, .desk = PTHREAD_MUTEX_INITIALIZER, .opened = PTHREAD_COND_INITIALIZER, .why = ""};
+} box = {.door = VB_MUTEX_INIT, .desk = VB_MUTEX_INIT, .opened = VB_COND_INIT, .why = ""};
 
 // Goes on while the computer sleeps, so that nothing outlives a sleep.
 static int64_t now_ns(void) {
+#if defined(_WIN32)
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER count;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&count);
+    return freq.QuadPart ? (int64_t)((double)count.QuadPart * 1e9 / (double)freq.QuadPart) : 0;
+#else
     struct timespec t;
+#if defined(CLOCK_MONOTONIC_RAW)
     clock_gettime(CLOCK_MONOTONIC_RAW, &t);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &t);
+#endif
     return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+#endif
 }
 
-static void rest(long us) { nanosleep(&(struct timespec){0, us * 1000}, NULL); }
+static void rest(long us) {
+#if defined(_WIN32)
+    DWORD ms = (DWORD)((us + 999) / 1000);
+    Sleep(ms ? ms : 1);
+#else
+    nanosleep(&(struct timespec){0, us * 1000}, NULL);
+#endif
+}
 
 static uint32_t least(size_t a, size_t b) { return (uint32_t)(a < b ? a : b); }
 
@@ -157,9 +219,9 @@ static void clear_desk(void) {
 static void stop_locked(void) {
     shut_gate();
     box.device->stop();
-    pthread_mutex_lock(&box.desk);
+    vb_lock(&box.desk);
     clear_desk();
-    pthread_mutex_unlock(&box.desk);
+    vb_unlock(&box.desk);
 }
 
 static void shut_locked(const char *why) {
@@ -183,12 +245,12 @@ static const char *start_device_locked(const char **note) {
 // The dead man's switch. It has a thread of its own, so it works when nothing in Blood does.
 static void *keep(void *unused) {
     (void)unused;
-    pthread_mutex_lock(&box.door);
+    vb_lock(&box.door);
     for (;;) {
-        while (!atomic_load(&box.session)) pthread_cond_wait(&box.opened, &box.door);
-        pthread_mutex_unlock(&box.door);
+        while (!atomic_load(&box.session)) vb_cond_wait(&box.opened, &box.door);
+        vb_unlock(&box.door);
         rest(100000);
-        pthread_mutex_lock(&box.door);
+        vb_lock(&box.door);
         if (!atomic_load(&box.session)) continue;
         if (now_ns() - atomic_load(&box.asked) > PATIENCE_NS) {
             shut_locked(NOBODY_ASKED);
@@ -209,11 +271,7 @@ static void *keep(void *unused) {
 }
 
 static bool keeper_locked(void) {
-    pthread_t thread;
-    if (!box.kept && !pthread_create(&thread, NULL, keep, NULL)) {
-        pthread_detach(thread);
-        box.kept = true;
-    }
+    if (!box.kept && vb_spawn_keeper(keep)) box.kept = true;
     return box.kept;
 }
 
@@ -222,10 +280,10 @@ static const char *start_locked(const Device *device, const Choice *choice, cons
     box.device = device;
     box.choice = *choice;
     atomic_store(&box.gone, 0);
-    pthread_mutex_lock(&box.desk);
+    vb_lock(&box.desk);
     clear_desk();
     bool ready = opus_open();
-    pthread_mutex_unlock(&box.desk);
+    vb_unlock(&box.desk);
     const char *why = ready ? start_device_locked(note) : NO_OPUS;
     if (why) {
         stop_locked();
@@ -233,7 +291,7 @@ static const char *start_locked(const Device *device, const Choice *choice, cons
     }
     atomic_store(&box.asked, now_ns());
     atomic_store(&box.session, box.tickets);
-    pthread_cond_signal(&box.opened);
+    vb_cond_signal(&box.opened);
     return NULL;
 }
 
@@ -257,23 +315,23 @@ int32_t voice_box_open(const uint8_t *microphone, size_t microphone_len, const u
     const char *why, *note = "";
     while ((why = device->allowed(true)) == STILL_ASKING && atomic_load(&box.attempt) == attempt) rest(100000);
 
-    pthread_mutex_lock(&box.door);
+    vb_lock(&box.door);
     if (atomic_load(&box.attempt) != attempt) {
         if (!atomic_load(&box.session)) atomic_store(&box.why, CLOSED_EARLY);
-        pthread_mutex_unlock(&box.door);
+        vb_unlock(&box.door);
         return 0;
     }
     shut_locked(NULL);
     if (!why) why = start_locked(device, &choice, &note);
     atomic_store(&box.why, why ? why : note);
-    pthread_mutex_unlock(&box.door);
+    vb_unlock(&box.door);
     return !why;
 }
 
 void engine_shut(const char *why) {
-    pthread_mutex_lock(&box.door);
+    vb_lock(&box.door);
     shut_locked(why);
-    pthread_mutex_unlock(&box.door);
+    vb_unlock(&box.door);
 }
 
 void voice_box_close(void) {
@@ -289,14 +347,14 @@ int32_t voice_box_take(uint8_t *packet, size_t room) {
     int64_t now = now_ns();
     // After a sleep this may be here before the keeper is.
     if (now - atomic_exchange(&box.asked, now) > PATIENCE_NS) {
-        pthread_mutex_lock(&box.door);
+        vb_lock(&box.door);
         if (atomic_load(&box.session) == session) shut_locked(NOBODY_ASKED);
-        pthread_mutex_unlock(&box.door);
+        vb_unlock(&box.door);
         return -1;
     }
     float samples[FRAME];
     size_t len = 0;
-    pthread_mutex_lock(&box.desk);
+    vb_lock(&box.desk);
     bool open = atomic_load(&box.session) == session;
     if (open) {
         // Whoever was away for long goes on with what is new, or every word stays late.
@@ -310,12 +368,12 @@ int32_t voice_box_take(uint8_t *packet, size_t room) {
             len = opus_encode(samples, packet);
         }
     }
-    pthread_mutex_unlock(&box.desk);
+    vb_unlock(&box.desk);
     return open ? (int32_t)len : -1;
 }
 
 void voice_box_mute(uint32_t on) {
-    pthread_mutex_lock(&box.desk);
+    vb_lock(&box.desk);
     if (!!on != atomic_load(&box.muted)) {
         atomic_store(&box.changed, 1);
         atomic_store(&box.muted, !!on);
@@ -326,7 +384,7 @@ void voice_box_mute(uint32_t on) {
         box.hushed = on ? 0 : FRAMES_HUSHED;
         atomic_store(&box.mine, 0);
     }
-    pthread_mutex_unlock(&box.desk);
+    vb_unlock(&box.desk);
 }
 
 // From a packet to the speaker.
@@ -366,7 +424,7 @@ static void conceal(float samples[FRAME]) {
 static uint32_t play(const uint8_t *packet, size_t len, bool silence) {
     float samples[FRAME] = {0};
     uint32_t ms = 0;
-    pthread_mutex_lock(&box.desk);
+    vb_lock(&box.desk);
     if (atomic_load(&box.session)) {
         int toc = empty_like(packet, len);
         if (toc >= 0 && opus_decode(packet, len, samples)) {
@@ -380,7 +438,7 @@ static uint32_t play(const uint8_t *packet, size_t len, bool silence) {
         if (waiting(&box.speaker) + FRAME <= MOST_WAITING) put(&box.speaker, samples, FRAME);
         ms = waiting(&box.speaker) / MS;
     }
-    pthread_mutex_unlock(&box.desk);
+    vb_unlock(&box.desk);
     return ms;
 }
 
