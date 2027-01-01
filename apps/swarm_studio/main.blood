@@ -1,48 +1,118 @@
 /// Swarm Studio: collaborative vector whiteboard and diagramming canvas.
 namespace x0x_swarm_studio
 
-enum Reading {
+pub enum Reading {
     Snapshot(x0x_swarm_studio.live.Snapshot)
     Offline(str)
 }
 
-priv fn poll_once(ep_opt: Option<x0x_base.daemon.Endpoint>, feed: std.sync.Channel<Reading>) needs { http.Client } {
-    match ep_opt {
-        .None => {
-            let _ = feed.try_send(.Offline("No local x0xd api-token found"))
-        }
-        .Some(ep) => {
-            match try x0x_swarm_studio.live.probe_snapshot(ep) {
-                .Err(x0x_base.daemon.Trouble { why }) => {
-                    let _ = feed.try_send(.Offline(why))
-                }
-                .Ok(snap) => {
-                    let _ = feed.try_send(.Snapshot(move snap))
-                }
-            }
-        }
+// TODO(push-gap): x0xd emits no group.* event when this daemon locally creates a non-MLS group; refreshed on connect/reconnect and other matching events (no timer).
+pub fn should_resync_event(event_type: str) -> bool {
+    x0x_base.push.matches_any(
+        event_type,
+        [
+            "group.member_changed",
+            "group.updated",
+            "group.join_status",
+            "group.join_request_outcome",
+            "group.keys_ready",
+            "owner.synced",
+            "status",
+            "system.health_verdict",
+            "system.network_resume",
+        ],
+    )
+}
+
+priv fn short_offline_note(why: str) -> str {
+    if why == "x0xd event stream disconnected; reconnecting" {
+        "x0xd stream disconnected; reconnecting"
+    } else {
+        why.clone()
     }
 }
 
-priv fn watch(ep_opt: Option<x0x_base.daemon.Endpoint>, feed: std.sync.Channel<Reading>, demo_env: bool) needs { http.Client, std.tasks.Tasks } {
-    if demo_env { return }
-    loop {
-        poll_once(ep_opt.clone(), feed)
-        let done = try { std.tasks.sleep(std.time.millis(10000))?; false } catch { std.tasks.Cancelled {} => true }
-        if done { break }
+pub fn watch_push(
+    locate_ep: () -> Option<x0x_base.daemon.Endpoint>,
+    feed: std.sync.Channel<Reading>,
+    cfg: x0x_base.push.LoopConfig,
+    stop: std.sync.Shared<std.sync.Mutex<bool>>,
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    x0x_base.push.run_loop(
+        cfg,
+        locate_ep,
+        |ep, reason| -> bool {
+            match try x0x_swarm_studio.live.probe_snapshot(ep) {
+                .Err(x0x_base.daemon.Trouble { why }) => {
+                    if reason is .Connected {
+                        let _ = x0x_base.push.send_latest(feed, .Offline(short_offline_note(why)))
+                    }
+                    false
+                }
+                .Ok(snap) => {
+                    let _ = x0x_base.push.send_latest(feed, .Snapshot(move snap))
+                    true
+                }
+            }
+        },
+        |_ep, frame| -> x0x_base.push.LoopAction {
+            if should_resync_event(frame.event_type) {
+                .Resync
+            } else {
+                .Continue
+            }
+        },
+        |why| -> bool {
+            let _ = x0x_base.push.send_latest(feed, .Offline(short_offline_note(why.clone())))
+            !std.sync.Shared.with_mutex(stop, { mut b => b })
+        },
+        || -> x0x_base.push.IdleAction {
+            if std.sync.Shared.with_mutex(stop, { mut b => b }) { .Stop } else { .Continue }
+        },
+    )
+}
+
+priv fn watch(
+    data_dir: str,
+    feed: std.sync.Channel<Reading>,
+    passive: bool,
+    stop: std.sync.Shared<std.sync.Mutex<bool>>,
+) needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if passive { return }
+    watch_push(
+        || -> Option<x0x_base.daemon.Endpoint> { x0x_swarm_studio.live.locate_daemon_in(data_dir.clone()) },
+        feed,
+        x0x_base.push.LoopConfig { stream: .Events, event_cooldown_ns: 150_000_000u64 },
+        stop,
+    )
+}
+
+priv fn collect_args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) {
+        out.push(a.clone())
+        i += 1
     }
+    out
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    let demo_env = (std.sys.Env.var("X0X_DEMO_MODE") ?? "") == "1"
+    let demo_raw = std.sys.Env.var("X0X_DEMO_MODE") ?? ""
+    let demo_env = demo_raw == "1"
+    let passive = x0x_base.app_lifecycle.is_passive_launch(collect_args(), demo_raw)
     let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { ui.WindowHost, http.DnsLookup, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(cfg) } {
-        let lifecycle = x0x_base.app_lifecycle.startup_with_version("swarm_studio", "0.1.6", 1, demo_env)
-        let ep_opt: Option<x0x_base.daemon.Endpoint> = if demo_env { .None } else { x0x_swarm_studio.live.locate_daemon() }
+        let lifecycle = x0x_base.app_lifecycle.startup_with_version("swarm_studio", "0.1.6", 1, passive)
+        let data_dir = if passive { "" } else { x0x_swarm_studio.live.daemon_data_dir() }
         let feed = std.sync.Channel.new<Reading>(16)
         defer std.sync.Channel.release(move feed)
+        let stop = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move stop)
+        let worker_stop = std.sync.Shared.share(stop)
+        defer std.sync.Shared.release_mutex(move worker_stop)
         scope {
-            let reader = fork { watch(ep_opt.clone(), feed, demo_env) }
+            let reader = fork { watch(data_dir.clone(), feed, passive, worker_stop) }
             let r = ui.app.Runner.open<ui.app.Main, x0x_swarm_studio.view.Msg>()
             defer r.close()
             let s = if demo_env { x0x_swarm_studio.view.starter() } else { x0x_swarm_studio.view.live() }
@@ -87,6 +157,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     let _ = x0x_base.self_upgrade.open_release_url(x0x_base.self_upgrade.update_url(s.app_update.clone()))
                 }
             }
+            std.sync.Shared.with_mutex(stop, { mut b => b = true })
             std.tasks.Task.cancel(move reader)
         }
         0
