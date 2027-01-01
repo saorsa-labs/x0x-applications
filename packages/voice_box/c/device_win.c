@@ -1,6 +1,10 @@
 // Windows microphone and speaker using WASAPI shared mode, 48 kHz mono float32, 20 ms frames.
+// All COM objects are created, started, pumped, stopped, and released exclusively on audio_worker
+// so apartment affinity is always consistent and CoUninitialize() never races another thread.
 #include "engine.h"
 #include <windows.h>
+#include <objbase.h>
+#include <propsys.h>
 #include <audioclient.h>
 #include <mmdeviceapi.h>
 #include <stdatomic.h>
@@ -33,16 +37,21 @@ static const GUID VB_IID_IAudioRenderClient = {
 static const PROPERTYKEY VB_PKEY_Device_FriendlyName = {
     {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
 
-static IAudioClient *cap_client;
-static IAudioCaptureClient *cap_svc;
-static IAudioClient *ren_client;
-static IAudioRenderClient *ren_svc;
-static UINT32 ren_buffer_frames;
-static HANDLE stop_event;
+typedef struct {
+    uint32_t ticket;
+    Choice choice;
+    HANDLE ready_event;
+    HANDLE stop_event;
+    const char *err;
+    const char *note;
+    bool mic_cleared;
+    bool spk_cleared;
+} WorkerCtx;
+
+static WorkerCtx g_ctx;
 static HANDLE worker_thread;
 static _Atomic bool running;
 static _Atomic uint32_t beats;
-static uint32_t active_ticket;
 static uint32_t last_beat;
 static int still, starts;
 static float silence_buf[FRAME * 4];
@@ -85,84 +94,6 @@ static HRESULT open_endpoint(IMMDeviceEnumerator *en, EDataFlow flow, const char
     return hr;
 }
 
-static void stop(void) {
-    atomic_store(&running, false);
-    if (stop_event) SetEvent(stop_event);
-    if (worker_thread) {
-        WaitForSingleObject(worker_thread, INFINITE);
-        CloseHandle(worker_thread);
-        worker_thread = NULL;
-    }
-    if (stop_event) {
-        CloseHandle(stop_event);
-        stop_event = NULL;
-    }
-    if (cap_client) {
-        IAudioClient_Stop(cap_client);
-        if (cap_svc) {
-            IAudioCaptureClient_Release(cap_svc);
-            cap_svc = NULL;
-        }
-        IAudioClient_Release(cap_client);
-        cap_client = NULL;
-    }
-    if (ren_client) {
-        IAudioClient_Stop(ren_client);
-        if (ren_svc) {
-            IAudioRenderClient_Release(ren_svc);
-            ren_svc = NULL;
-        }
-        IAudioClient_Release(ren_client);
-        ren_client = NULL;
-    }
-    ren_buffer_frames = 0;
-}
-
-static DWORD WINAPI audio_worker(LPVOID unused) {
-    (void)unused;
-    bool did_init = false;
-    (void)init_com(&did_init);
-    while (atomic_load(&running)) {
-        UINT32 packet_len = 0;
-        while (atomic_load(&running) && SUCCEEDED(IAudioCaptureClient_GetNextPacketSize(cap_svc, &packet_len)) &&
-               packet_len > 0) {
-            BYTE *data = NULL;
-            UINT32 frames = 0;
-            DWORD flags = 0;
-            if (FAILED(IAudioCaptureClient_GetBuffer(cap_svc, &data, &frames, &flags, NULL, NULL))) break;
-            if (frames > 0) {
-                atomic_fetch_add_explicit(&beats, 1, memory_order_relaxed);
-                if (flags & AUDCLNT_BUFFERFLAGS_SILENT || !data) {
-                    UINT32 left = frames;
-                    while (left > 0) {
-                        UINT32 chunk = left < FRAME * 4 ? left : FRAME * 4;
-                        engine_record(active_ticket, silence_buf, chunk);
-                        left -= chunk;
-                    }
-                } else {
-                    engine_record(active_ticket, (const float *)data, frames);
-                }
-            }
-            IAudioCaptureClient_ReleaseBuffer(cap_svc, frames);
-        }
-
-        UINT32 padding = 0;
-        if (SUCCEEDED(IAudioClient_GetCurrentPadding(ren_client, &padding)) && ren_buffer_frames > padding) {
-            UINT32 avail = ren_buffer_frames - padding;
-            if (avail > FRAME) avail = FRAME;
-            BYTE *out = NULL;
-            if (avail > 0 && SUCCEEDED(IAudioRenderClient_GetBuffer(ren_svc, avail, &out)) && out) {
-                engine_play(active_ticket, (float *)out, avail);
-                IAudioRenderClient_ReleaseBuffer(ren_svc, avail, 0);
-            }
-        }
-
-        if (WaitForSingleObject(stop_event, 5) == WAIT_OBJECT_0) break;
-    }
-    if (did_init) CoUninitialize();
-    return 0;
-}
-
 static HRESULT start_client(IMMDevice *dev, bool is_capture, IAudioClient **client_out, void **svc_out,
                             UINT32 *buf_frames_out) {
     IAudioClient *cl = NULL;
@@ -191,93 +122,183 @@ static HRESULT start_client(IMMDevice *dev, bool is_capture, IAudioClient **clie
     return S_OK;
 }
 
-static const char *start(uint32_t ticket, Choice *choice, const char **note) {
-    bool did_init = false;
-    if (FAILED(init_com(&did_init))) return NOT_STARTED;
+static HRESULT open_and_start_side(IMMDeviceEnumerator *en, EDataFlow flow, bool is_capture, char *id_buf,
+                                   bool *cleared_out, IAudioClient **client_out, void **svc_out,
+                                   UINT32 *buf_frames_out) {
+    IMMDevice *dev = NULL;
+    HRESULT hr = open_endpoint(en, flow, id_buf, &dev);
+    if (SUCCEEDED(hr) && dev) {
+        hr = start_client(dev, is_capture, client_out, svc_out, buf_frames_out);
+        IMMDevice_Release(dev);
+        dev = NULL;
+        if (SUCCEEDED(hr) || hr == E_ACCESSDENIED || !*id_buf) return hr;
+    }
+    if (!*id_buf) return hr;
 
+    // Chosen device was unplugged or refused; clear it and retry with system default.
+    *id_buf = 0;
+    *cleared_out = true;
+    hr = open_endpoint(en, flow, NULL, &dev);
+    if (FAILED(hr) || !dev) return hr;
+    hr = start_client(dev, is_capture, client_out, svc_out, buf_frames_out);
+    IMMDevice_Release(dev);
+    return hr;
+}
+
+static DWORD WINAPI audio_worker(LPVOID unused) {
+    (void)unused;
+    bool did_init = false;
     IMMDeviceEnumerator *en = NULL;
+    IAudioClient *cap_client = NULL;
+    IAudioCaptureClient *cap_svc = NULL;
+    IAudioClient *ren_client = NULL;
+    IAudioRenderClient *ren_svc = NULL;
+    UINT32 ren_buffer_frames = 0;
+
+    if (FAILED(init_com(&did_init))) {
+        g_ctx.err = NOT_STARTED;
+        SetEvent(g_ctx.ready_event);
+        return 0;
+    }
     HRESULT hr = CoCreateInstance(&VB_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &VB_IID_IMMDeviceEnumerator,
                                   (void **)&en);
     if (FAILED(hr) || !en) {
-        if (did_init) CoUninitialize();
-        return NOT_STARTED;
+        g_ctx.err = NOT_STARTED;
+        SetEvent(g_ctx.ready_event);
+        goto cleanup;
     }
 
-    IMMDevice *cap_dev = NULL, *ren_dev = NULL;
-    bool mic_fallback = false, spk_fallback = false;
-    const char *err = NULL;
-
-    if (FAILED(open_endpoint(en, eCapture, choice->microphone, &cap_dev))) {
-        if (*choice->microphone) {
-            *choice->microphone = 0;
-            mic_fallback = true;
-            hr = open_endpoint(en, eCapture, NULL, &cap_dev);
-        }
-        if (!cap_dev) {
-            err = NO_MICROPHONE;
-            goto fail;
-        }
-    }
-    if (FAILED(open_endpoint(en, eRender, choice->speaker, &ren_dev))) {
-        if (*choice->speaker) {
-            *choice->speaker = 0;
-            spk_fallback = true;
-            hr = open_endpoint(en, eRender, NULL, &ren_dev);
-        }
-        if (!ren_dev) {
-            err = NO_SPEAKER;
-            goto fail;
-        }
-    }
-
-    hr = start_client(cap_dev, true, &cap_client, (void **)&cap_svc, NULL);
+    hr = open_and_start_side(en, eCapture, true, g_ctx.choice.microphone, &g_ctx.mic_cleared, &cap_client,
+                             (void **)&cap_svc, NULL);
     if (FAILED(hr)) {
-        err = hr == E_ACCESSDENIED ? NOT_ALLOWED : NO_MICROPHONE;
-        goto fail;
+        g_ctx.err = hr == E_ACCESSDENIED ? NOT_ALLOWED : NO_MICROPHONE;
+        SetEvent(g_ctx.ready_event);
+        goto cleanup;
     }
-    hr = start_client(ren_dev, false, &ren_client, (void **)&ren_svc, &ren_buffer_frames);
+
+    hr = open_and_start_side(en, eRender, false, g_ctx.choice.speaker, &g_ctx.spk_cleared, &ren_client,
+                             (void **)&ren_svc, &ren_buffer_frames);
     if (FAILED(hr)) {
-        err = hr == E_ACCESSDENIED ? NOT_ALLOWED : NO_SPEAKER;
-        goto fail;
+        g_ctx.err = hr == E_ACCESSDENIED ? NOT_ALLOWED : NO_SPEAKER;
+        SetEvent(g_ctx.ready_event);
+        goto cleanup;
     }
 
     if (FAILED(IAudioClient_Start(cap_client)) || FAILED(IAudioClient_Start(ren_client))) {
-        err = NOT_STARTED;
-        goto fail;
+        g_ctx.err = NOT_STARTED;
+        SetEvent(g_ctx.ready_event);
+        goto cleanup;
     }
 
-    active_ticket = ticket;
-    stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!stop_event) {
-        err = NOT_STARTED;
-        goto fail;
+    if (g_ctx.mic_cleared && g_ctx.spk_cleared) g_ctx.note = CHOICE_REFUSED;
+    else if (g_ctx.mic_cleared) g_ctx.note = MICROPHONE_GONE;
+    else if (g_ctx.spk_cleared) g_ctx.note = SPEAKER_GONE;
+
+    g_ctx.err = NULL;
+    atomic_store(&running, true);
+    SetEvent(g_ctx.ready_event);
+
+    while (atomic_load(&running)) {
+        UINT32 packet_len = 0;
+        while (atomic_load(&running) && SUCCEEDED(IAudioCaptureClient_GetNextPacketSize(cap_svc, &packet_len)) &&
+               packet_len > 0) {
+            BYTE *data = NULL;
+            UINT32 frames = 0;
+            DWORD flags = 0;
+            if (FAILED(IAudioCaptureClient_GetBuffer(cap_svc, &data, &frames, &flags, NULL, NULL))) break;
+            if (frames > 0) {
+                atomic_fetch_add_explicit(&beats, 1, memory_order_relaxed);
+                if (flags & AUDCLNT_BUFFERFLAGS_SILENT || !data) {
+                    UINT32 left = frames;
+                    while (left > 0) {
+                        UINT32 chunk = left < FRAME * 4 ? left : FRAME * 4;
+                        engine_record(g_ctx.ticket, silence_buf, chunk);
+                        left -= chunk;
+                    }
+                } else {
+                    engine_record(g_ctx.ticket, (const float *)data, frames);
+                }
+            }
+            IAudioCaptureClient_ReleaseBuffer(cap_svc, frames);
+        }
+
+        UINT32 padding = 0;
+        if (SUCCEEDED(IAudioClient_GetCurrentPadding(ren_client, &padding)) && ren_buffer_frames > padding) {
+            UINT32 avail = ren_buffer_frames - padding;
+            if (avail > FRAME) avail = FRAME;
+            BYTE *out = NULL;
+            if (avail > 0 && SUCCEEDED(IAudioRenderClient_GetBuffer(ren_svc, avail, &out)) && out) {
+                engine_play(g_ctx.ticket, (float *)out, avail);
+                IAudioRenderClient_ReleaseBuffer(ren_svc, avail, 0);
+            }
+        }
+
+        if (WaitForSingleObject(g_ctx.stop_event, 5) == WAIT_OBJECT_0) break;
     }
+
+cleanup:
+    if (cap_client) {
+        IAudioClient_Stop(cap_client);
+        if (cap_svc) IAudioCaptureClient_Release(cap_svc);
+        IAudioClient_Release(cap_client);
+    }
+    if (ren_client) {
+        IAudioClient_Stop(ren_client);
+        if (ren_svc) IAudioRenderClient_Release(ren_svc);
+        IAudioClient_Release(ren_client);
+    }
+    if (en) IMMDeviceEnumerator_Release(en);
+    if (did_init) CoUninitialize();
+    return 0;
+}
+
+static void stop(void) {
+    atomic_store(&running, false);
+    if (g_ctx.stop_event) SetEvent(g_ctx.stop_event);
+    if (worker_thread) {
+        WaitForSingleObject(worker_thread, INFINITE);
+        CloseHandle(worker_thread);
+        worker_thread = NULL;
+    }
+    if (g_ctx.stop_event) {
+        CloseHandle(g_ctx.stop_event);
+        g_ctx.stop_event = NULL;
+    }
+    if (g_ctx.ready_event) {
+        CloseHandle(g_ctx.ready_event);
+        g_ctx.ready_event = NULL;
+    }
+}
+
+static const char *start(uint32_t ticket, Choice *choice, const char **note) {
+    memset(&g_ctx, 0, sizeof g_ctx);
+    g_ctx.ticket = ticket;
+    g_ctx.choice = *choice;
+    g_ctx.ready_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_ctx.stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_ctx.ready_event || !g_ctx.stop_event) {
+        stop();
+        return NOT_STARTED;
+    }
+
     last_beat = atomic_load(&beats);
     still = starts = 0;
-    atomic_store(&running, true);
     worker_thread = CreateThread(NULL, 0, audio_worker, NULL, 0, NULL);
     if (!worker_thread) {
-        err = NOT_STARTED;
-        goto fail;
+        stop();
+        return NOT_STARTED;
     }
 
-    if (mic_fallback && spk_fallback) *note = CHOICE_REFUSED;
-    else if (mic_fallback) *note = MICROPHONE_GONE;
-    else if (spk_fallback) *note = SPEAKER_GONE;
-
-    IMMDevice_Release(cap_dev);
-    IMMDevice_Release(ren_dev);
-    IMMDeviceEnumerator_Release(en);
-    if (did_init) CoUninitialize();
+    WaitForSingleObject(g_ctx.ready_event, INFINITE);
+    if (g_ctx.mic_cleared) *choice->microphone = 0;
+    if (g_ctx.spk_cleared) *choice->speaker = 0;
+    if (g_ctx.note) *note = g_ctx.note;
+    if (g_ctx.err) {
+        const char *err = g_ctx.err;
+        stop();
+        return err;
+    }
     return NULL;
-
-fail:
-    stop();
-    if (cap_dev) IMMDevice_Release(cap_dev);
-    if (ren_dev) IMMDevice_Release(ren_dev);
-    IMMDeviceEnumerator_Release(en);
-    if (did_init) CoUninitialize();
-    return err;
 }
 
 static Health check(const Choice *choice, const char **why) {

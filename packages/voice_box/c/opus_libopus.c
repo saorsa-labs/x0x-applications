@@ -55,13 +55,13 @@ static void set_bitrate(VbOpusEncoder *enc, int32_t bps) {
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 #endif
 
 typedef struct OpusEncoder VbOpusEncoder;
 typedef struct OpusDecoder VbOpusDecoder;
 
 static struct {
-    bool tried;
     bool ready;
     void *handle;
     VbOpusEncoder *(*encoder_create)(int32_t fs, int channels, int application, int *error);
@@ -73,39 +73,79 @@ static struct {
     int (*decode_float)(VbOpusDecoder *st, const uint8_t *data, int32_t len, float *pcm, int frame_size, int decode_fec);
 } lib;
 
-static void *sym(void *handle, const char *name) {
+static void *load_sym(void *handle, const char *name) {
 #if defined(_WIN32)
-    return (void *)(uintptr_t)GetProcAddress((HMODULE)handle, name);
+    FARPROC p = GetProcAddress((HMODULE)handle, name);
+    void *out = NULL;
+    memcpy(&out, &p, sizeof out);
+    return out;
 #else
     return dlsym(handle, name);
 #endif
 }
 
-static bool load_opus(void) {
-    if (lib.tried) return lib.ready;
-    lib.tried = true;
+static void close_lib(void *handle) {
+    if (!handle) return;
 #if defined(_WIN32)
-    HMODULE h = LoadLibraryW(L"opus.dll");
-    if (!h) h = LoadLibraryW(L"libopus-0.dll");
+    FreeLibrary((HMODULE)handle);
+#else
+    dlclose(handle);
+#endif
+}
+
+static void load_opus_impl(void) {
+#if defined(_WIN32)
+    // Restrict lookup to the application directory to prevent DLL planting via CWD or PATH.
+    HMODULE h = LoadLibraryExW(L"opus.dll", NULL, LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+    if (!h) h = LoadLibraryExW(L"libopus-0.dll", NULL, LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
     lib.handle = (void *)h;
 #else
     lib.handle = dlopen("libopus.so.0", RTLD_LAZY | RTLD_LOCAL);
     if (!lib.handle) lib.handle = dlopen("libopus.so", RTLD_LAZY | RTLD_LOCAL);
 #endif
-    if (!lib.handle) return false;
+    if (!lib.handle) return;
 
-    *(void **)&lib.encoder_create = sym(lib.handle, "opus_encoder_create");
-    *(void **)&lib.encoder_destroy = sym(lib.handle, "opus_encoder_destroy");
-    *(void **)&lib.encoder_ctl = sym(lib.handle, "opus_encoder_ctl");
-    *(void **)&lib.encode_float = sym(lib.handle, "opus_encode_float");
-    *(void **)&lib.decoder_create = sym(lib.handle, "opus_decoder_create");
-    *(void **)&lib.decoder_destroy = sym(lib.handle, "opus_decoder_destroy");
-    *(void **)&lib.decode_float = sym(lib.handle, "opus_decode_float");
+    void *p_ec = load_sym(lib.handle, "opus_encoder_create");
+    void *p_ed = load_sym(lib.handle, "opus_encoder_destroy");
+    void *p_ect = load_sym(lib.handle, "opus_encoder_ctl");
+    void *p_ef = load_sym(lib.handle, "opus_encode_float");
+    void *p_dc = load_sym(lib.handle, "opus_decoder_create");
+    void *p_dd = load_sym(lib.handle, "opus_decoder_destroy");
+    void *p_df = load_sym(lib.handle, "opus_decode_float");
 
-    lib.ready = lib.encoder_create && lib.encoder_destroy && lib.encoder_ctl && lib.encode_float &&
-                lib.decoder_create && lib.decoder_destroy && lib.decode_float;
+    if (!p_ec || !p_ed || !p_ect || !p_ef || !p_dc || !p_dd || !p_df) {
+        close_lib(lib.handle);
+        lib.handle = NULL;
+        return;
+    }
+    memcpy(&lib.encoder_create, &p_ec, sizeof lib.encoder_create);
+    memcpy(&lib.encoder_destroy, &p_ed, sizeof lib.encoder_destroy);
+    memcpy(&lib.encoder_ctl, &p_ect, sizeof lib.encoder_ctl);
+    memcpy(&lib.encode_float, &p_ef, sizeof lib.encode_float);
+    memcpy(&lib.decoder_create, &p_dc, sizeof lib.decoder_create);
+    memcpy(&lib.decoder_destroy, &p_dd, sizeof lib.decoder_destroy);
+    memcpy(&lib.decode_float, &p_df, sizeof lib.decode_float);
+    lib.ready = true;
+}
+
+#if defined(_WIN32)
+static INIT_ONCE opus_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK opus_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once, (void)param, (void)ctx;
+    load_opus_impl();
+    return TRUE;
+}
+static bool load_opus(void) {
+    InitOnceExecuteOnce(&opus_once, opus_once_cb, NULL, NULL);
     return lib.ready;
 }
+#else
+static pthread_once_t opus_once = PTHREAD_ONCE_INIT;
+static bool load_opus(void) {
+    pthread_once(&opus_once, load_opus_impl);
+    return lib.ready;
+}
+#endif
 
 static void set_bitrate(VbOpusEncoder *enc, int32_t bps) {
     if (lib.encoder_ctl) (void)lib.encoder_ctl(enc, VB_OPUS_SET_BITRATE_REQUEST, bps);

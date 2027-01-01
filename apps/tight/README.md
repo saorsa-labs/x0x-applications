@@ -140,7 +140,7 @@ Per **ADR A13**, voice, video, and screen-share media work is **currently parked
 - [Blood](https://github.com/anomalyco/blood) `0.0.28` on `PATH` (e.g. `export PATH="$HOME/.blood/bin:$PATH"`)
 - **macOS:** Apple Silicon, macOS 15+, Xcode Command Line Tools 16.3+
 - **Linux:** x64 or arm64, glibc 2.39+, Vulkan driver, Wayland or X11 (`scripts/setup-ci.sh` installs build prerequisites). Runtime call audio uses `libopus0` (`libopus.so.0`) and `libpulse0` (`libpulse-simple.so.0`, served by `pipewire-pulse` on Ubuntu 24.04 or PulseAudio on Ubuntu 22.04); both are loaded dynamically with `dlopen` so builds do not require `-dev` headers.
-- **Windows:** x64, Windows 10+. Runtime call audio uses built-in WASAPI shared mode (`ole32`, `uuid`) and dynamically loaded `opus.dll` (or `libopus-0.dll`) alongside the executable or on `PATH`.
+- **Windows:** x64, Windows 10+. Runtime call audio uses built-in WASAPI shared mode (`ole32`, `uuid`) and dynamically loaded `opus.dll` (or `libopus-0.dll`) placed alongside the executable.
 
 Fetch Blood dependencies once from the repository root:
 

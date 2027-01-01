@@ -1,7 +1,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #else
-#if !defined(_POSIX_C_SOURCE)
+#if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <pthread.h>
@@ -47,8 +47,13 @@ static void vb_lock(VbMutex *m) { AcquireSRWLockExclusive(&m->raw); }
 static void vb_unlock(VbMutex *m) { ReleaseSRWLockExclusive(&m->raw); }
 static void vb_cond_wait(VbCond *c, VbMutex *m) { SleepConditionVariableSRW(&c->raw, &m->raw, INFINITE, 0); }
 static void vb_cond_signal(VbCond *c) { WakeConditionVariable(&c->raw); }
-static bool vb_spawn_keeper(void *(*fn)(void *)) {
-    HANDLE h = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void *)fn, NULL, 0, NULL);
+static void *keep(void *unused);
+static DWORD WINAPI vb_keeper_trampoline(LPVOID arg) {
+    (void)keep(arg);
+    return 0;
+}
+static bool vb_spawn_keeper(void) {
+    HANDLE h = CreateThread(NULL, 0, vb_keeper_trampoline, NULL, 0, NULL);
     if (!h) return false;
     CloseHandle(h);
     return true;
@@ -62,9 +67,10 @@ static void vb_lock(VbMutex *m) { pthread_mutex_lock(m); }
 static void vb_unlock(VbMutex *m) { pthread_mutex_unlock(m); }
 static void vb_cond_wait(VbCond *c, VbMutex *m) { pthread_cond_wait(c, m); }
 static void vb_cond_signal(VbCond *c) { pthread_cond_signal(c); }
-static bool vb_spawn_keeper(void *(*fn)(void *)) {
+static void *keep(void *unused);
+static bool vb_spawn_keeper(void) {
     pthread_t thread;
-    if (pthread_create(&thread, NULL, fn, NULL)) return false;
+    if (pthread_create(&thread, NULL, keep, NULL)) return false;
     pthread_detach(thread);
     return true;
 }
@@ -90,17 +96,33 @@ static struct {
     float gain;
 } box = {.door = VB_MUTEX_INIT, .desk = VB_MUTEX_INIT, .opened = VB_COND_INIT, .why = ""};
 
+#if defined(_WIN32)
+static INIT_ONCE vb_freq_once = INIT_ONCE_STATIC_INIT;
+static LARGE_INTEGER vb_freq;
+static BOOL CALLBACK vb_init_freq(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once, (void)param, (void)ctx;
+    QueryPerformanceFrequency(&vb_freq);
+    return TRUE;
+}
+#endif
+
 // Goes on while the computer sleeps, so that nothing outlives a sleep.
 static int64_t now_ns(void) {
 #if defined(_WIN32)
-    static LARGE_INTEGER freq;
+    InitOnceExecuteOnce(&vb_freq_once, vb_init_freq, NULL, NULL);
     LARGE_INTEGER count;
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&count);
-    return freq.QuadPart ? (int64_t)((double)count.QuadPart * 1e9 / (double)freq.QuadPart) : 0;
+    int64_t f = (int64_t)vb_freq.QuadPart;
+    if (f <= 0) return 0;
+    int64_t c = (int64_t)count.QuadPart;
+    int64_t sec = c / f;
+    int64_t rem = c % f;
+    return sec * 1000000000 + (rem * 1000000000) / f;
 #else
     struct timespec t;
-#if defined(CLOCK_MONOTONIC_RAW)
+#if defined(__linux__) && defined(CLOCK_BOOTTIME)
+    clock_gettime(CLOCK_BOOTTIME, &t);
+#elif defined(__APPLE__) && defined(CLOCK_MONOTONIC_RAW)
     clock_gettime(CLOCK_MONOTONIC_RAW, &t);
 #else
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -271,7 +293,7 @@ static void *keep(void *unused) {
 }
 
 static bool keeper_locked(void) {
-    if (!box.kept && vb_spawn_keeper(keep)) box.kept = true;
+    if (!box.kept && vb_spawn_keeper()) box.kept = true;
     return box.kept;
 }
 

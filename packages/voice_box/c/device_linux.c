@@ -1,6 +1,7 @@
 // Linux microphone and speaker via PipeWire (pipewire-pulse) / PulseAudio.
-// Uses runtime dlopen so builds succeed without libpulse-dev; works on Ubuntu 22.04 (PulseAudio)
-// and Ubuntu 24.04 (PipeWire via pipewire-pulse) without root privileges.
+// Uses runtime dlopen with async pa_threaded_mainloop + pa_stream so builds succeed without
+// libpulse-dev, works on Ubuntu 22.04 (PulseAudio) and 24.04 (PipeWire via pipewire-pulse)
+// without root, and stop() never deadlocks under box.door.
 #if !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -11,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__has_include)
@@ -21,28 +23,10 @@
 #endif
 
 enum {
-    PA_STREAM_PLAYBACK_VAL = 1,
-    PA_STREAM_RECORD_VAL = 2,
-    PA_SAMPLE_FLOAT32LE_VAL = 5,
     STILL_FOR = 30,
     STARTS_MOST = 3,
+    CONNECT_TIMEOUT_STEPS = 100, // 100 × 5 ms = 500 ms fail-fast on headless systems
 };
-
-typedef struct pa_simple pa_simple;
-
-typedef struct {
-    int format;
-    uint32_t rate;
-    uint8_t channels;
-} VbPaSampleSpec;
-
-typedef struct {
-    uint32_t maxlength;
-    uint32_t tlength;
-    uint32_t prebuf;
-    uint32_t minreq;
-    uint32_t fragsize;
-} VbPaBufferAttr;
 
 static const char MICROPHONE_GONE[] = "The chosen microphone is not there. The system's own is used now.";
 static const char SPEAKER_GONE[] = "The chosen speaker is not there. The system's own is used now.";
@@ -53,68 +37,9 @@ static const char NO_SPEAKER[] = "There is no speaker.";
 static const char NOT_STARTED[] = "The microphone and the speaker could not be started.";
 static const char NO_ANSWER[] = "The microphone stopped answering, so it was closed.";
 
-static struct {
-    bool tried;
-    bool ready;
-    void *simple_handle;
-    pa_simple *(*simple_new)(const char *server, const char *name, int dir, const char *dev, const char *stream_name,
-                             const VbPaSampleSpec *ss, const void *map, const VbPaBufferAttr *attr, int *error);
-    void (*simple_free)(pa_simple *s);
-    int (*simple_read)(pa_simple *s, void *data, size_t bytes, int *error);
-    int (*simple_write)(pa_simple *s, const void *data, size_t bytes, int *error);
-#if defined(VB_HAVE_PULSE_HEADERS)
-    void *pulse_handle;
-    pa_mainloop *(*mainloop_new)(void);
-    void (*mainloop_free)(pa_mainloop *m);
-    pa_mainloop_api *(*mainloop_get_api)(pa_mainloop *m);
-    int (*mainloop_iterate)(pa_mainloop *m, int block, int *retval);
-    pa_context *(*context_new)(pa_mainloop_api *api, const char *name);
-    void (*context_unref)(pa_context *c);
-    int (*context_connect)(pa_context *c, const char *server, pa_context_flags_t flags, const pa_spawn_api *api);
-    void (*context_disconnect)(pa_context *c);
-    pa_context_state_t (*context_get_state)(const pa_context *c);
-    pa_operation *(*context_get_server_info)(pa_context *c, pa_server_info_cb_t cb, void *userdata);
-    pa_operation *(*context_get_source_info_list)(pa_context *c, pa_source_info_cb_t cb, void *userdata);
-    pa_operation *(*context_get_sink_info_list)(pa_context *c, pa_sink_info_cb_t cb, void *userdata);
-    pa_operation_state_t (*operation_get_state)(const pa_operation *o);
-    void (*operation_unref)(pa_operation *o);
-#endif
-} pa;
-
-static bool load_pulse(void) {
-    if (pa.tried) return pa.ready;
-    pa.tried = true;
-    pa.simple_handle = dlopen("libpulse-simple.so.0", RTLD_LAZY | RTLD_LOCAL);
-    if (!pa.simple_handle) pa.simple_handle = dlopen("libpulse-simple.so", RTLD_LAZY | RTLD_LOCAL);
-    if (!pa.simple_handle) return false;
-
-    *(void **)&pa.simple_new = dlsym(pa.simple_handle, "pa_simple_new");
-    *(void **)&pa.simple_free = dlsym(pa.simple_handle, "pa_simple_free");
-    *(void **)&pa.simple_read = dlsym(pa.simple_handle, "pa_simple_read");
-    *(void **)&pa.simple_write = dlsym(pa.simple_handle, "pa_simple_write");
-    pa.ready = pa.simple_new && pa.simple_free && pa.simple_read && pa.simple_write;
-
-#if defined(VB_HAVE_PULSE_HEADERS)
-    pa.pulse_handle = dlopen("libpulse.so.0", RTLD_LAZY | RTLD_LOCAL);
-    if (!pa.pulse_handle) pa.pulse_handle = dlopen("libpulse.so", RTLD_LAZY | RTLD_LOCAL);
-    if (pa.pulse_handle) {
-        *(void **)&pa.mainloop_new = dlsym(pa.pulse_handle, "pa_mainloop_new");
-        *(void **)&pa.mainloop_free = dlsym(pa.pulse_handle, "pa_mainloop_free");
-        *(void **)&pa.mainloop_get_api = dlsym(pa.pulse_handle, "pa_mainloop_get_api");
-        *(void **)&pa.mainloop_iterate = dlsym(pa.pulse_handle, "pa_mainloop_iterate");
-        *(void **)&pa.context_new = dlsym(pa.pulse_handle, "pa_context_new");
-        *(void **)&pa.context_unref = dlsym(pa.pulse_handle, "pa_context_unref");
-        *(void **)&pa.context_connect = dlsym(pa.pulse_handle, "pa_context_connect");
-        *(void **)&pa.context_disconnect = dlsym(pa.pulse_handle, "pa_context_disconnect");
-        *(void **)&pa.context_get_state = dlsym(pa.pulse_handle, "pa_context_get_state");
-        *(void **)&pa.context_get_server_info = dlsym(pa.pulse_handle, "pa_context_get_server_info");
-        *(void **)&pa.context_get_source_info_list = dlsym(pa.pulse_handle, "pa_context_get_source_info_list");
-        *(void **)&pa.context_get_sink_info_list = dlsym(pa.pulse_handle, "pa_context_get_sink_info_list");
-        *(void **)&pa.operation_get_state = dlsym(pa.pulse_handle, "pa_operation_get_state");
-        *(void **)&pa.operation_unref = dlsym(pa.pulse_handle, "pa_operation_unref");
-    }
-#endif
-    return pa.ready;
+static void sleep_ms(long ms) {
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
 }
 
 static bool pipewire_socket_present(void) {
@@ -126,97 +51,327 @@ static bool pipewire_socket_present(void) {
     return n > 0 && (size_t)n < sizeof path && access(path, F_OK) == 0;
 }
 
-static pa_simple *rec_stream;
-static pa_simple *play_stream;
-static pthread_t worker_thread;
-static bool worker_started;
-static _Atomic bool running;
+static const char *allowed(bool ask) {
+    (void)ask;
+    return NULL;
+}
+
+#if defined(VB_HAVE_PULSE_HEADERS)
+
+static struct {
+    bool ready;
+    void *handle;
+    pa_threaded_mainloop *(*tloop_new)(void);
+    void (*tloop_free)(pa_threaded_mainloop *m);
+    int (*tloop_start)(pa_threaded_mainloop *m);
+    void (*tloop_stop)(pa_threaded_mainloop *m);
+    void (*tloop_lock)(pa_threaded_mainloop *m);
+    void (*tloop_unlock)(pa_threaded_mainloop *m);
+    void (*tloop_wait)(pa_threaded_mainloop *m);
+    void (*tloop_signal)(pa_threaded_mainloop *m, int wait_for_accept);
+    pa_mainloop_api *(*tloop_get_api)(pa_threaded_mainloop *m);
+
+    pa_mainloop *(*mloop_new)(void);
+    void (*mloop_free)(pa_mainloop *m);
+    pa_mainloop_api *(*mloop_get_api)(pa_mainloop *m);
+    int (*mloop_iterate)(pa_mainloop *m, int block, int *retval);
+
+    pa_context *(*ctx_new)(pa_mainloop_api *api, const char *name);
+    void (*ctx_unref)(pa_context *c);
+    int (*ctx_connect)(pa_context *c, const char *server, pa_context_flags_t flags, const pa_spawn_api *api);
+    void (*ctx_disconnect)(pa_context *c);
+    pa_context_state_t (*ctx_get_state)(const pa_context *c);
+    void (*ctx_set_state_cb)(pa_context *c, pa_context_notify_cb_t cb, void *userdata);
+    pa_operation *(*ctx_get_server_info)(pa_context *c, pa_server_info_cb_t cb, void *userdata);
+    pa_operation *(*ctx_get_source_info_list)(pa_context *c, pa_source_info_cb_t cb, void *userdata);
+    pa_operation *(*ctx_get_sink_info_list)(pa_context *c, pa_sink_info_cb_t cb, void *userdata);
+
+    pa_operation_state_t (*op_get_state)(const pa_operation *o);
+    void (*op_unref)(pa_operation *o);
+
+    pa_stream *(*stream_new)(pa_context *c, const char *name, const pa_sample_spec *ss, const pa_channel_map *map);
+    void (*stream_unref)(pa_stream *s);
+    int (*stream_connect_record)(pa_stream *s, const char *dev, const pa_buffer_attr *attr, pa_stream_flags_t flags);
+    int (*stream_connect_playback)(pa_stream *s, const char *dev, const pa_buffer_attr *attr, pa_stream_flags_t flags,
+                                   const pa_cvolume *volume, pa_stream *sync_stream);
+    int (*stream_disconnect)(pa_stream *s);
+    pa_stream_state_t (*stream_get_state)(const pa_stream *s);
+    void (*stream_set_state_cb)(pa_stream *s, pa_stream_notify_cb_t cb, void *userdata);
+    void (*stream_set_read_cb)(pa_stream *s, pa_stream_request_cb_t cb, void *userdata);
+    void (*stream_set_write_cb)(pa_stream *s, pa_stream_request_cb_t cb, void *userdata);
+    int (*stream_peek)(pa_stream *s, const void **data, size_t *nbytes);
+    int (*stream_drop)(pa_stream *s);
+    int (*stream_begin_write)(pa_stream *s, void **data, size_t *nbytes);
+    int (*stream_write)(pa_stream *s, const void *data, size_t nbytes, pa_free_cb_t free_cb, int64_t offset,
+                        pa_seek_mode_t seek);
+} pa;
+
+#define LOAD_PA_SYM(field, sym_name)                                \
+    do {                                                            \
+        void *p__ = dlsym(pa.handle, sym_name);                     \
+        if (!p__) ok = false;                                       \
+        else memcpy(&pa.field, &p__, sizeof pa.field);              \
+    } while (0)
+
+static pthread_once_t pulse_once = PTHREAD_ONCE_INIT;
+
+static void load_pulse_impl(void) {
+    pa.handle = dlopen("libpulse.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!pa.handle) pa.handle = dlopen("libpulse.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!pa.handle) return;
+
+    bool ok = true;
+    LOAD_PA_SYM(tloop_new, "pa_threaded_mainloop_new");
+    LOAD_PA_SYM(tloop_free, "pa_threaded_mainloop_free");
+    LOAD_PA_SYM(tloop_start, "pa_threaded_mainloop_start");
+    LOAD_PA_SYM(tloop_stop, "pa_threaded_mainloop_stop");
+    LOAD_PA_SYM(tloop_lock, "pa_threaded_mainloop_lock");
+    LOAD_PA_SYM(tloop_unlock, "pa_threaded_mainloop_unlock");
+    LOAD_PA_SYM(tloop_wait, "pa_threaded_mainloop_wait");
+    LOAD_PA_SYM(tloop_signal, "pa_threaded_mainloop_signal");
+    LOAD_PA_SYM(tloop_get_api, "pa_threaded_mainloop_get_api");
+
+    LOAD_PA_SYM(mloop_new, "pa_mainloop_new");
+    LOAD_PA_SYM(mloop_free, "pa_mainloop_free");
+    LOAD_PA_SYM(mloop_get_api, "pa_mainloop_get_api");
+    LOAD_PA_SYM(mloop_iterate, "pa_mainloop_iterate");
+
+    LOAD_PA_SYM(ctx_new, "pa_context_new");
+    LOAD_PA_SYM(ctx_unref, "pa_context_unref");
+    LOAD_PA_SYM(ctx_connect, "pa_context_connect");
+    LOAD_PA_SYM(ctx_disconnect, "pa_context_disconnect");
+    LOAD_PA_SYM(ctx_get_state, "pa_context_get_state");
+    LOAD_PA_SYM(ctx_set_state_cb, "pa_context_set_state_callback");
+    LOAD_PA_SYM(ctx_get_server_info, "pa_context_get_server_info");
+    LOAD_PA_SYM(ctx_get_source_info_list, "pa_context_get_source_info_list");
+    LOAD_PA_SYM(ctx_get_sink_info_list, "pa_context_get_sink_info_list");
+
+    LOAD_PA_SYM(op_get_state, "pa_operation_get_state");
+    LOAD_PA_SYM(op_unref, "pa_operation_unref");
+
+    LOAD_PA_SYM(stream_new, "pa_stream_new");
+    LOAD_PA_SYM(stream_unref, "pa_stream_unref");
+    LOAD_PA_SYM(stream_connect_record, "pa_stream_connect_record");
+    LOAD_PA_SYM(stream_connect_playback, "pa_stream_connect_playback");
+    LOAD_PA_SYM(stream_disconnect, "pa_stream_disconnect");
+    LOAD_PA_SYM(stream_get_state, "pa_stream_get_state");
+    LOAD_PA_SYM(stream_set_state_cb, "pa_stream_set_state_callback");
+    LOAD_PA_SYM(stream_set_read_cb, "pa_stream_set_read_callback");
+    LOAD_PA_SYM(stream_set_write_cb, "pa_stream_set_write_callback");
+    LOAD_PA_SYM(stream_peek, "pa_stream_peek");
+    LOAD_PA_SYM(stream_drop, "pa_stream_drop");
+    LOAD_PA_SYM(stream_begin_write, "pa_stream_begin_write");
+    LOAD_PA_SYM(stream_write, "pa_stream_write");
+
+    if (!ok) {
+        dlclose(pa.handle);
+        memset(&pa, 0, sizeof pa);
+        return;
+    }
+    pa.ready = true;
+}
+
+static bool load_pulse(void) {
+    pthread_once(&pulse_once, load_pulse_impl);
+    return pa.ready;
+}
+
+static pa_threaded_mainloop *g_ml;
+static pa_context *g_ctx;
+static pa_stream *g_rec;
+static pa_stream *g_play;
 static _Atomic uint32_t beats;
 static uint32_t active_ticket;
 static uint32_t last_beat;
 static int still, starts;
-static float rec_buf[FRAME];
-static float play_buf[FRAME];
+static float silence_buf[FRAME * 2];
 
-static const char *allowed(bool ask) {
-    (void)ask;
-    // Desktop PipeWire / PulseAudio requires no root or OS-level permission prompt.
-    return NULL;
+static void on_ctx_state(pa_context *c, void *userdata) {
+    (void)c, (void)userdata;
+    if (g_ml) pa.tloop_signal(g_ml, 0);
 }
 
-static void *audio_worker(void *unused) {
-    (void)unused;
-    while (atomic_load(&running)) {
-        int err = 0;
-        if (pa.simple_read(rec_stream, rec_buf, sizeof rec_buf, &err) < 0) break;
-        if (!atomic_load(&running)) break;
-        atomic_fetch_add_explicit(&beats, 1, memory_order_relaxed);
-        engine_record(active_ticket, rec_buf, FRAME);
+static void on_stream_state(pa_stream *s, void *userdata) {
+    (void)s, (void)userdata;
+    if (g_ml) pa.tloop_signal(g_ml, 0);
+}
 
-        engine_play(active_ticket, play_buf, FRAME);
-        if (pa.simple_write(play_stream, play_buf, sizeof play_buf, &err) < 0) break;
+static void on_stream_read(pa_stream *s, size_t nbytes, void *userdata) {
+    (void)nbytes, (void)userdata;
+    for (;;) {
+        const void *data = NULL;
+        size_t len = 0;
+        if (pa.stream_peek(s, &data, &len) < 0) return;
+        if (!len) {
+            if (data) pa.stream_drop(s);
+            return;
+        }
+        size_t samples = len / sizeof(float);
+        if (samples > 0) {
+            atomic_fetch_add_explicit(&beats, 1, memory_order_relaxed);
+            if (!data) {
+                while (samples > 0) {
+                    size_t chunk = samples < FRAME * 2 ? samples : FRAME * 2;
+                    engine_record(active_ticket, silence_buf, chunk);
+                    samples -= chunk;
+                }
+            } else {
+                engine_record(active_ticket, (const float *)data, samples);
+            }
+        }
+        pa.stream_drop(s);
     }
-    return NULL;
 }
 
-static pa_simple *open_stream(int dir, const char *device_id) {
-    VbPaSampleSpec ss = {PA_SAMPLE_FLOAT32LE_VAL, RATE, 1};
-    VbPaBufferAttr attr = {
+static void on_stream_write(pa_stream *s, size_t nbytes, void *userdata) {
+    (void)userdata;
+    while (nbytes >= sizeof(float)) {
+        void *out = NULL;
+        size_t chunk = nbytes;
+        if (pa.stream_begin_write(s, &out, &chunk) < 0 || !out || chunk < sizeof(float)) return;
+        size_t samples = chunk / sizeof(float);
+        engine_play(active_ticket, (float *)out, samples);
+        pa.stream_write(s, out, samples * sizeof(float), NULL, 0, PA_SEEK_RELATIVE);
+        nbytes -= chunk < nbytes ? chunk : nbytes;
+    }
+}
+
+static bool wait_stream_ready(pa_stream *s) {
+    for (;;) {
+        pa_stream_state_t st = pa.stream_get_state(s);
+        if (st == PA_STREAM_READY) return true;
+        if (!PA_STREAM_IS_GOOD(st)) return false;
+        pa.tloop_wait(g_ml);
+    }
+}
+
+static pa_stream *open_stream_locked(bool is_record, const char *dev) {
+    pa_sample_spec ss = {PA_SAMPLE_FLOAT32LE, RATE, 1};
+    pa_buffer_attr attr = {
         (uint32_t)-1,
         (uint32_t)(2 * FRAME * sizeof(float)),
         (uint32_t)-1,
         (uint32_t)-1,
         (uint32_t)(FRAME * sizeof(float)),
     };
-    const char *dev = (device_id && *device_id) ? device_id : NULL;
-    int err = 0;
-    return pa.simple_new(NULL, "Tight", dir, dev, dir == PA_STREAM_RECORD_VAL ? "Call microphone" : "Call speaker", &ss,
-                         NULL, &attr, &err);
+    pa_stream *s = pa.stream_new(g_ctx, is_record ? "Call microphone" : "Call speaker", &ss, NULL);
+    if (!s) return NULL;
+    pa.stream_set_state_cb(s, on_stream_state, NULL);
+    const char *target = (dev && *dev) ? dev : NULL;
+    pa_stream_flags_t flags = (pa_stream_flags_t)(PA_STREAM_ADJUST_LATENCY | PA_STREAM_AUTO_TIMING_UPDATE);
+    int rc;
+    if (is_record) {
+        pa.stream_set_read_cb(s, on_stream_read, NULL);
+        rc = pa.stream_connect_record(s, target, &attr, flags);
+    } else {
+        pa.stream_set_write_cb(s, on_stream_write, NULL);
+        rc = pa.stream_connect_playback(s, target, &attr, flags, NULL, NULL);
+    }
+    if (rc < 0 || !wait_stream_ready(s)) {
+        pa.stream_set_read_cb(s, NULL, NULL);
+        pa.stream_set_write_cb(s, NULL, NULL);
+        pa.stream_disconnect(s);
+        pa.stream_unref(s);
+        return NULL;
+    }
+    return s;
 }
 
 static void stop(void) {
-    atomic_store(&running, false);
-    if (worker_started) {
-        pthread_join(worker_thread, NULL);
-        worker_started = false;
+    if (!g_ml) return;
+    pa.tloop_lock(g_ml);
+    if (g_rec) {
+        pa.stream_set_read_cb(g_rec, NULL, NULL);
+        pa.stream_set_state_cb(g_rec, NULL, NULL);
+        pa.stream_disconnect(g_rec);
+        pa.stream_unref(g_rec);
+        g_rec = NULL;
     }
-    if (rec_stream) {
-        pa.simple_free(rec_stream);
-        rec_stream = NULL;
+    if (g_play) {
+        pa.stream_set_write_cb(g_play, NULL, NULL);
+        pa.stream_set_state_cb(g_play, NULL, NULL);
+        pa.stream_disconnect(g_play);
+        pa.stream_unref(g_play);
+        g_play = NULL;
     }
-    if (play_stream) {
-        pa.simple_free(play_stream);
-        play_stream = NULL;
+    if (g_ctx) {
+        pa.ctx_set_state_cb(g_ctx, NULL, NULL);
+        pa.ctx_disconnect(g_ctx);
+        pa.ctx_unref(g_ctx);
+        g_ctx = NULL;
     }
-    memset(rec_buf, 0, sizeof rec_buf);
-    memset(play_buf, 0, sizeof play_buf);
+    pa.tloop_signal(g_ml, 0);
+    pa.tloop_unlock(g_ml);
+    pa.tloop_stop(g_ml);
+    pa.tloop_free(g_ml);
+    g_ml = NULL;
 }
 
 static const char *start(uint32_t ticket, Choice *choice, const char **note) {
     (void)pipewire_socket_present();
     if (!load_pulse()) return NO_AUDIO;
 
+    g_ml = pa.tloop_new();
+    if (!g_ml) return NOT_STARTED;
+
+    pa.tloop_lock(g_ml);
+    g_ctx = pa.ctx_new(pa.tloop_get_api(g_ml), "Tight");
+    if (!g_ctx) {
+        pa.tloop_unlock(g_ml);
+        stop();
+        return NOT_STARTED;
+    }
+    pa.ctx_set_state_cb(g_ctx, on_ctx_state, NULL);
+    if (pa.ctx_connect(g_ctx, NULL, PA_CONTEXT_NOAUTOSPAWN, NULL) < 0) {
+        pa.tloop_unlock(g_ml);
+        stop();
+        return NO_AUDIO;
+    }
+    if (pa.tloop_start(g_ml) < 0) {
+        pa.tloop_unlock(g_ml);
+        stop();
+        return NOT_STARTED;
+    }
+
+    for (;;) {
+        pa_context_state_t st = pa.ctx_get_state(g_ctx);
+        if (st == PA_CONTEXT_READY) break;
+        if (!PA_CONTEXT_IS_GOOD(st)) {
+            pa.tloop_unlock(g_ml);
+            stop();
+            return NO_AUDIO;
+        }
+        pa.tloop_wait(g_ml);
+    }
+
     active_ticket = ticket;
     bool mic_fallback = false, spk_fallback = false;
 
-    rec_stream = open_stream(PA_STREAM_RECORD_VAL, choice->microphone);
-    if (!rec_stream && *choice->microphone) {
+    g_rec = open_stream_locked(true, choice->microphone);
+    if (!g_rec && *choice->microphone) {
         *choice->microphone = 0;
         mic_fallback = true;
-        rec_stream = open_stream(PA_STREAM_RECORD_VAL, NULL);
+        g_rec = open_stream_locked(true, NULL);
     }
-    if (!rec_stream) return NO_MICROPHONE;
+    if (!g_rec) {
+        pa.tloop_unlock(g_ml);
+        stop();
+        return NO_MICROPHONE;
+    }
 
-    play_stream = open_stream(PA_STREAM_PLAYBACK_VAL, choice->speaker);
-    if (!play_stream && *choice->speaker) {
+    g_play = open_stream_locked(false, choice->speaker);
+    if (!g_play && *choice->speaker) {
         *choice->speaker = 0;
         spk_fallback = true;
-        play_stream = open_stream(PA_STREAM_PLAYBACK_VAL, NULL);
+        g_play = open_stream_locked(false, NULL);
     }
-    if (!play_stream) {
+    if (!g_play) {
+        pa.tloop_unlock(g_ml);
         stop();
         return NO_SPEAKER;
     }
+
+    pa.tloop_unlock(g_ml);
 
     if (mic_fallback && spk_fallback) *note = CHOICE_REFUSED;
     else if (mic_fallback) *note = MICROPHONE_GONE;
@@ -224,12 +379,6 @@ static const char *start(uint32_t ticket, Choice *choice, const char **note) {
 
     last_beat = atomic_load(&beats);
     still = starts = 0;
-    atomic_store(&running, true);
-    if (pthread_create(&worker_thread, NULL, audio_worker, NULL)) {
-        stop();
-        return NOT_STARTED;
-    }
-    worker_started = true;
     return NULL;
 }
 
@@ -250,16 +399,12 @@ static Health check(const Choice *choice, const char **why) {
     return ALL_WELL;
 }
 
-#if defined(VB_HAVE_PULSE_HEADERS)
 typedef struct {
     uint8_t *text;
     size_t room;
     size_t used;
     char default_source[ID_ROOM];
     char default_sink[ID_ROOM];
-    bool server_done;
-    bool sources_done;
-    bool sinks_done;
 } EnumState;
 
 static void copy_cstr(char dst[ID_ROOM], const char *src) {
@@ -280,18 +425,12 @@ static void on_server_info(pa_context *c, const pa_server_info *info, void *user
         copy_cstr(st->default_source, info->default_source_name);
         copy_cstr(st->default_sink, info->default_sink_name);
     }
-    st->server_done = true;
 }
 
 static void on_source_info(pa_context *c, const pa_source_info *info, int eol, void *userdata) {
     (void)c;
     EnumState *st = userdata;
-    if (eol > 0) {
-        st->sources_done = true;
-        return;
-    }
-    if (!info || !info->name || strpbrk(info->name, "\t\r\n")) return;
-    // Skip monitor sources created for output sinks.
+    if (eol > 0 || !info || !info->name || strpbrk(info->name, "\t\r\n")) return;
     if (info->monitor_of_sink != PA_INVALID_INDEX) return;
     unsigned marks = IS_MICROPHONE | (strcmp(info->name, st->default_source) == 0 ? DEFAULT_MICROPHONE : 0);
     const char *desc = (info->description && *info->description) ? info->description : info->name;
@@ -301,11 +440,7 @@ static void on_source_info(pa_context *c, const pa_source_info *info, int eol, v
 static void on_sink_info(pa_context *c, const pa_sink_info *info, int eol, void *userdata) {
     (void)c;
     EnumState *st = userdata;
-    if (eol > 0) {
-        st->sinks_done = true;
-        return;
-    }
-    if (!info || !info->name || strpbrk(info->name, "\t\r\n")) return;
+    if (eol > 0 || !info || !info->name || strpbrk(info->name, "\t\r\n")) return;
     unsigned marks = IS_SPEAKER | (strcmp(info->name, st->default_sink) == 0 ? DEFAULT_SPEAKER : 0);
     const char *desc = (info->description && *info->description) ? info->description : info->name;
     st->used = engine_line(st->text, st->room, st->used, marks, info->name, desc);
@@ -313,56 +448,75 @@ static void on_sink_info(pa_context *c, const pa_sink_info *info, int eol, void 
 
 static void wait_op(pa_mainloop *ml, pa_operation *op) {
     if (!op) return;
-    for (int i = 0; i < 200 && pa.operation_get_state(op) == PA_OPERATION_RUNNING; i++) {
+    for (int i = 0; i < CONNECT_TIMEOUT_STEPS && pa.op_get_state(op) == PA_OPERATION_RUNNING; i++) {
         int ret = 0;
-        if (pa.mainloop_iterate(ml, 0, &ret) < 0) break;
-        usleep(5000);
+        if (pa.mloop_iterate(ml, 0, &ret) < 0) break;
+        sleep_ms(5);
     }
-    pa.operation_unref(op);
+    pa.op_unref(op);
 }
 
 static size_t devices(uint8_t *text, size_t room) {
-    if (!load_pulse() || !pa.mainloop_new || !pa.context_new || !pa.context_connect) return 0;
-    pa_mainloop *ml = pa.mainloop_new();
+    if (!load_pulse()) return 0;
+    pa_mainloop *ml = pa.mloop_new();
     if (!ml) return 0;
-    pa_context *ctx = pa.context_new(pa.mainloop_get_api(ml), "Tight");
+    pa_context *ctx = pa.ctx_new(pa.mloop_get_api(ml), "Tight");
     if (!ctx) {
-        pa.mainloop_free(ml);
+        pa.mloop_free(ml);
         return 0;
     }
-    if (pa.context_connect(ctx, NULL, PA_CONTEXT_NOFAIL, NULL) < 0) {
-        pa.context_unref(ctx);
-        pa.mainloop_free(ml);
+    if (pa.ctx_connect(ctx, NULL, PA_CONTEXT_NOAUTOSPAWN, NULL) < 0) {
+        pa.ctx_unref(ctx);
+        pa.mloop_free(ml);
         return 0;
     }
-    for (int i = 0; i < 200; i++) {
-        pa_context_state_t s = pa.context_get_state(ctx);
+    for (int i = 0; i < CONNECT_TIMEOUT_STEPS; i++) {
+        pa_context_state_t s = pa.ctx_get_state(ctx);
         if (s == PA_CONTEXT_READY) break;
         if (!PA_CONTEXT_IS_GOOD(s)) {
-            pa.context_unref(ctx);
-            pa.mainloop_free(ml);
+            pa.ctx_unref(ctx);
+            pa.mloop_free(ml);
             return 0;
         }
         int ret = 0;
-        if (pa.mainloop_iterate(ml, 0, &ret) < 0) break;
-        usleep(5000);
+        if (pa.mloop_iterate(ml, 0, &ret) < 0) break;
+        sleep_ms(5);
     }
     EnumState st = {.text = text, .room = room};
-    if (pa.context_get_state(ctx) == PA_CONTEXT_READY) {
-        wait_op(ml, pa.context_get_server_info(ctx, on_server_info, &st));
-        wait_op(ml, pa.context_get_source_info_list(ctx, on_source_info, &st));
-        wait_op(ml, pa.context_get_sink_info_list(ctx, on_sink_info, &st));
+    if (pa.ctx_get_state(ctx) == PA_CONTEXT_READY) {
+        wait_op(ml, pa.ctx_get_server_info(ctx, on_server_info, &st));
+        wait_op(ml, pa.ctx_get_source_info_list(ctx, on_source_info, &st));
+        wait_op(ml, pa.ctx_get_sink_info_list(ctx, on_sink_info, &st));
     }
-    pa.context_disconnect(ctx);
-    pa.context_unref(ctx);
-    pa.mainloop_free(ml);
+    pa.ctx_disconnect(ctx);
+    pa.ctx_unref(ctx);
+    pa.mloop_free(ml);
     return st.used;
 }
+
 #else
+
+static const char *start(uint32_t ticket, Choice *choice, const char **note) {
+    (void)ticket, (void)choice, (void)note;
+    (void)pipewire_socket_present();
+    (void)MICROPHONE_GONE, (void)SPEAKER_GONE, (void)CHOICE_REFUSED;
+    (void)NO_MICROPHONE, (void)NO_SPEAKER, (void)NOT_STARTED, (void)NO_ANSWER;
+    (void)sleep_ms;
+    return NO_AUDIO;
+}
+
+static void stop(void) {}
+
+static Health check(const Choice *choice, const char **why) {
+    (void)choice, (void)why;
+    return GIVE_UP;
+}
+
 static size_t devices(uint8_t *text, size_t room) {
     (void)text, (void)room;
     return 0;
 }
+
 #endif
 
 const Device real_device = {allowed, start, stop, check, devices};
