@@ -4,6 +4,7 @@
 #include <stdlib.h>
 
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "line %d: %s\n", __LINE__, #cond); return 1; } } while (0)
+#define CHECK_GOTO(cond, label) do { if (!(cond)) { fprintf(stderr, "line %d: %s\n", __LINE__, #cond); goto label; } } while (0)
 
 static int abs_diff(int a, int b) {
     return a > b ? a - b : b - a;
@@ -14,11 +15,12 @@ static int check_matrix(bool bt601, const char *name) {
     const size_t n_rgba = (size_t)W * H * 4;
     const size_t y_stride = W + 8;   // exercise non-tight stride
     const size_t uv_stride = W + 16;
+    int rc = 1;
     uint8_t *src = malloc(n_rgba);
     uint8_t *dst = malloc(n_rgba);
     uint8_t *y = calloc(y_stride * H, 1);
     uint8_t *uv = calloc(uv_stride * (H / 2), 1);
-    CHECK(src && dst && y && uv);
+    CHECK_GOTO(src && dst && y && uv, cleanup);
 
     // 2x2 uniform colour blocks covering primaries, secondaries, greys, and skin/mid tones.
     int max_err = 0;
@@ -36,15 +38,15 @@ static int check_matrix(bool bt601, const char *name) {
         }
     }
 
-    CHECK(convert_c_rgba_to_nv12(src, W, H, y, y_stride, uv, uv_stride, bt601));
-    CHECK(convert_c_nv12_to_rgba(y, y_stride, uv, uv_stride, W, H, dst, bt601));
+    CHECK_GOTO(convert_c_rgba_to_nv12(src, W, H, y, y_stride, uv, uv_stride, bt601), cleanup);
+    CHECK_GOTO(convert_c_nv12_to_rgba(y, y_stride, uv, uv_stride, W, H, dst, bt601), cleanup);
 
     for (size_t i = 0; i < (size_t)W * H; i++) {
         for (int c = 0; c < 3; c++) {
             int err = abs_diff(src[i * 4 + c], dst[i * 4 + c]);
             if (err > max_err) max_err = err;
         }
-        CHECK(dst[i * 4 + 3] == 255);
+        CHECK_GOTO(dst[i * 4 + 3] == 255, cleanup);
     }
 
     // Check explicit endpoints: black, white, pure R/G/B.
@@ -63,23 +65,25 @@ static int check_matrix(bool bt601, const char *name) {
             s_rgba[p * 4 + 2] = solids[k][2];
             s_rgba[p * 4 + 3] = 123;
         }
-        CHECK(convert_c_rgba_to_nv12(s_rgba, 2, 2, s_y, 2, s_uv, 2, bt601));
-        CHECK(convert_c_nv12_to_rgba(s_y, 2, s_uv, 2, 2, 2, d_rgba, bt601));
+        CHECK_GOTO(convert_c_rgba_to_nv12(s_rgba, 2, 2, s_y, 2, s_uv, 2, bt601), cleanup);
+        CHECK_GOTO(convert_c_nv12_to_rgba(s_y, 2, s_uv, 2, 2, 2, d_rgba, bt601), cleanup);
         for (int c = 0; c < 3; c++) {
             int err = abs_diff(s_rgba[c], d_rgba[c]);
             if (err > max_err) max_err = err;
         }
-        CHECK(d_rgba[3] == 255);
+        CHECK_GOTO(d_rgba[3] == 255, cleanup);
     }
 
+    printf("%s max round-trip error: %d\n", name, max_err);
+    CHECK_GOTO(max_err <= 2, cleanup);
+    rc = 0;
+
+cleanup:
     free(src);
     free(dst);
     free(y);
     free(uv);
-
-    printf("%s max round-trip error: %d\n", name, max_err);
-    CHECK(max_err <= 2);
-    return 0;
+    return rc;
 }
 
 int main(void) {

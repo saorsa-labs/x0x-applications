@@ -22,6 +22,8 @@ build shutter "$SHUTTER" -DSTILL_MS=1000 -fsanitize=address,undefined -fno-sanit
 build shutters "$SHUTTER" -DSTILL_MS=1000 -fsanitize=thread &
 for ONE in camera_mac.m screen_mac.m; do /usr/bin/clang -Wall -Wextra -Wno-unused-parameter -Werror -fobjc-arc -c "$ONE" -o "$OUT/$ONE.o"; done
 /usr/bin/clang -std=c11 -Wall -Wextra -Werror -c away.c -o "$OUT/away.o"
+/usr/bin/clang -std=c11 -Wall -Wextra -Werror -g -O1 convert_c.c tests/convert_c_test.c -o "$OUT/convert_c_test" &
+/usr/bin/clang -std=c11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all convert_c.c tests/convert_c_test.c -o "$OUT/convert_c_test_asan" &
 wait
 
 # Runs all its arguments at once, each a program with what it is to do, and fails if one of them does.
@@ -33,6 +35,10 @@ together() {
     done
     for run in "${runs[@]}"; do wait "$run"; done
 }
+
+# Pure C11 limited-range NV12 <-> RGBA converter round-trip test.
+"$OUT/convert_c_test"
+"$OUT/convert_c_test_asan"
 
 # Alone, because it measures.
 "$OUT/plain" timing

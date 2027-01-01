@@ -2,6 +2,9 @@
 #include "engine.h"
 
 // Fixed-point scale 2^16 = 65536; rounding bias = 1 << 15 = 32768.
+// Parity note: right-shifting signed int32_t by FP_SHIFT relies on arithmetic
+// (sign-extending) shift, which is implementation-defined in C11 (6.5.7p5) and
+// guaranteed by Clang, GCC, MSVC (two's-complement targets), and C23.
 enum { FP_SHIFT = 16, FP_HALF = 1 << 15 };
 
 static inline uint8_t clamp_u8(int32_t v, int32_t lo, int32_t hi) {
