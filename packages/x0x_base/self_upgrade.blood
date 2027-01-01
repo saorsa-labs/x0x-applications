@@ -48,7 +48,13 @@ pub enum ReleaseKeyPin {
     UnsetPreAlpha
 }
 
-pub const PRODUCTION_RELEASE_KEY_PIN: ReleaseKeyPin = ReleaseKeyPin.Pinned(RELEASE_SIGNING_KEY_SHA256)
+/// - Note: `PRODUCTION_RELEASE_KEY_PIN` stays `ReleaseKeyPin.UnsetPreAlpha` until a verifier
+///   matching `x0x-keygen`'s FIPS 204 `sign_with_context` framing is available. `release.yml`
+///   signs `SHA256SUMS.txt` with `x0x-keygen sign --context x0x-applications-v1` (raw FIPS 204
+///   `sign_with_context`), whereas `x0xd` `POST /agent/verify` wraps payloads with
+///   `[0xF0] || "x0x.external-agent-sign.v1" || len || context || payload`, so the two are
+///   cryptographically incompatible. The real public key constants remain compiled in below.
+pub const PRODUCTION_RELEASE_KEY_PIN: ReleaseKeyPin = ReleaseKeyPin.UnsetPreAlpha
 
 @derive(Eq, Show)
 pub enum SelfUpdateError {
@@ -667,6 +673,9 @@ pub fn verify_sha256sums_signature_mldsa65(
         SIGN_CONTEXT,
     ) {
         .Ok(_) => .Ok(())
+        .Err(x0x_base.identity.VerifyError.NonLoopbackEndpoint) => .Err(.VerifierUnavailable("verify endpoint must be loopback"))
+        .Err(x0x_base.identity.VerifyError.BadToken) => .Err(.VerifierUnavailable("verify endpoint token invalid"))
+        .Err(x0x_base.identity.VerifyError.HttpError) => .Err(.VerifierUnavailable("x0xd /agent/verify unreachable or returned non-200"))
         .Err(err) => .Err(.SignatureInvalid("ML-DSA-65 verification failed: ${std.text.show(err)}"))
     }
 }
@@ -701,12 +710,11 @@ priv fn fetch_release_bytes(url: str, app_slug: str, max_bytes: u64) -> Result<V
     .Ok(resp.body)
 }
 
-/// Downloads `SHA256SUMS.txt`, `SHA256SUMS.txt.sig`, and the exact release asset over strict
-/// HTTPS (`allow_http: false, allow_private_ips: false` when provided with `production_fetch_config()`),
-/// verifies the ML-DSA-65 signature over `SHA256SUMS.txt` under `"x0x-applications-v1"` BEFORE
-/// downloading the asset, verifies constant-time SHA-256 of the asset bytes, and atomically
-/// writes the verified archive to `dest_archive_path`.
-pub fn download_and_verify_release(
+/// Client-injectable core of `download_and_verify_release` (for stubbed unit tests).
+/// Production callers MUST use `download_and_verify_release`, which separates the strict
+/// HTTPS-only `http.ClientFetch` scope for GitHub downloads from the loopback `x0xd`
+/// `http.ClientFetch` scope for `/agent/verify`.
+pub fn download_and_verify_release_with_client(
     app_slug: str,
     tag: str,
     asset_name: str,
@@ -720,6 +728,9 @@ pub fn download_and_verify_release(
     }
     if !is_safe_path_token(asset_name.clone()) {
         return .Err(.InvalidAssetName)
+    }
+    if archive_format_for_asset(asset_name.clone()).is_none() {
+        return .Err(.ArchiveFormatUnsupported)
     }
     let sums_url = match release_asset_download_url(tag.clone(), SHA256SUMS_FILENAME) {
         .Some(u) => u
@@ -756,6 +767,98 @@ pub fn download_and_verify_release(
     }
 
     let asset_bytes = fetch_release_bytes(asset_url, app_slug.clone(), MAX_RELEASE_ASSET_BYTES)?
+    if !x0x_base.bootstrap.verify_sha256(asset_bytes.view_of(), expected_sha.clone()) {
+        return .Err(.ChecksumMismatch)
+    }
+
+    let parent = std.path.parent(dest_archive_path.clone()) ?? ""
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            _ => return .Err(.IoError("failed to create download destination directory"))
+        }
+    }
+    try { std.sys.Fs.write_atomic(dest_archive_path.clone(), asset_bytes.view_of())? } catch {
+        _ => return .Err(.IoError("failed to atomically write verified archive"))
+    }
+    let sums_sha = std.enc.hex_32(std.crypto.sha256(sums_bytes.view_of()))
+    .Ok(VerifiedReleaseArtifact {
+        app_slug: app_slug.clone()
+        tag: tag.clone()
+        asset_name: asset_name.clone()
+        sha256_hex: expected_sha
+        byte_size: asset_bytes.len()
+        archive_path: dest_archive_path.clone()
+        sums_sha256_hex: sums_sha
+    })
+}
+
+/// Downloads `SHA256SUMS.txt`, `SHA256SUMS.txt.sig`, and the exact release asset over a
+/// dedicated strict HTTPS-only `http.ClientFetch` scope (`allow_http: false, allow_private_ips: false`),
+/// verifies the ML-DSA-65 signature over `SHA256SUMS.txt` under `"x0x-applications-v1"` using a
+/// separate loopback-only `http.ClientFetch` scope BEFORE downloading the asset, verifies
+/// constant-time SHA-256 of the asset bytes, and atomically writes the verified archive.
+pub fn download_and_verify_release(
+    app_slug: str,
+    tag: str,
+    asset_name: str,
+    dest_archive_path: str,
+    pin: ReleaseKeyPin,
+    verify_endpoint: Option<x0x_base.daemon.Endpoint>,
+) -> Result<VerifiedReleaseArtifact, SelfUpdateError> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    verify_release_key_pin(pin.clone())?
+    if parse_app_release_tag(tag.clone(), app_slug.clone()).is_none() {
+        return .Err(.InvalidTag)
+    }
+    if !is_safe_path_token(asset_name.clone()) {
+        return .Err(.InvalidAssetName)
+    }
+    if archive_format_for_asset(asset_name.clone()).is_none() {
+        return .Err(.ArchiveFormatUnsupported)
+    }
+    let sums_url = match release_asset_download_url(tag.clone(), SHA256SUMS_FILENAME) {
+        .Some(u) => u
+        .None => return .Err(.UnsafeUrl)
+    }
+    let sig_url = match release_asset_download_url(tag.clone(), SHA256SUMS_SIG_FILENAME) {
+        .Some(u) => u
+        .None => return .Err(.UnsafeUrl)
+    }
+    let asset_url = match release_asset_download_url(tag.clone(), asset_name.clone()) {
+        .Some(u) => u
+        .None => return .Err(.UnsafeUrl)
+    }
+
+    let remote_cfg = production_fetch_config()
+    let (sums_bytes, sig_bytes) = provide { http.ClientFetch(remote_cfg) } {
+        let sb = fetch_release_bytes(sums_url, app_slug.clone(), MAX_SHA256SUMS_BYTES)?
+        let sigb = fetch_release_bytes(sig_url, app_slug.clone(), MAX_SIGNATURE_BYTES)?
+        (move sb, move sigb)
+    }
+
+    // Separate loopback-capable ClientFetch scope strictly for local x0xd /agent/verify.
+    let loopback_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.ClientFetch(loopback_cfg) } {
+        verify_sha256sums_signature_mldsa65(
+            sums_bytes.view_of(),
+            sig_bytes.view_of(),
+            pin,
+            verify_endpoint,
+        )?
+    }
+
+    let sums_text = try {
+        std.text.from_utf8_slice(sums_bytes.view_of())?
+    } catch {
+        _ => return .Err(.MissingChecksum)
+    }
+    let expected_sha = match parse_sha256sums_for_asset(sums_text, asset_name.clone()) {
+        .Some(h) => h
+        .None => return .Err(.MissingChecksum)
+    }
+
+    let asset_bytes = provide { http.ClientFetch(remote_cfg) } {
+        fetch_release_bytes(asset_url, app_slug.clone(), MAX_RELEASE_ASSET_BYTES)?
+    }
     if !x0x_base.bootstrap.verify_sha256(asset_bytes.view_of(), expected_sha.clone()) {
         return .Err(.ChecksumMismatch)
     }
@@ -841,7 +944,7 @@ pub fn stage_verified_release(
         match try x0x_base.upgrade.verify_macos_codesign(target_bundle.clone()) {
             .Ok(_) => {}
             .Err(err) => {
-                let _ = try std.sys.Fs.remove_tree(target_bundle)
+                x0x_base.upgrade.remove_staged_dir_safe(target_bundle, live_path)
                 return .Err(.StageFailed(err))
             }
         }
