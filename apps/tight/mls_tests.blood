@@ -2803,3 +2803,119 @@ test "merge-integration: MLS GroupInfo and reaction confidentiality stay synchro
         _ => assert false
     }
 }
+
+test "fetch_discoverable_spaces decodes /groups/discover, sanitizes, drops withdrawn/invalid, and falls back to /nearby" {
+    let ep = test_ep()
+    let gid_withdrawn = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    let payload = "{\"ok\":true,\"next_after\":null,\"groups\":[{\"group_id\":\"$TEST_GID\",\"name\":\"Public\\u0007 Town\\nHall\",\"description\":\"Open\\u001b chat\\tfor everyone\",\"tags\":[\"public\"],\"policy_summary\":{\"discoverability\":\"public_directory\",\"admission\":\"open_join\",\"confidentiality\":\"signed_public\",\"read_access\":\"public\",\"write_access\":\"members_only\"},\"owner_agent_id\":\"$TEST_AID\",\"admin_count\":1,\"member_count\":7,\"created_at\":1700000000000,\"updated_at\":1700000001000,\"request_access_enabled\":false,\"withdrawn\":false},{\"group_id\":\"$TEST_GID\",\"name\":\"Duplicate Entry\",\"description\":\"ignored\",\"member_count\":99,\"withdrawn\":false},{\"group_id\":\"$gid_withdrawn\",\"name\":\"Deleted Space\",\"description\":\"should drop\",\"member_count\":2,\"withdrawn\":true},{\"group_id\":\"not-a-hex-id\",\"name\":\"Bad ID\",\"description\":\"drop me\",\"member_count\":1,\"withdrawn\":false},{\"group_id\":\"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\",\"name\":\"Upper Hex\",\"description\":\"drop me\",\"member_count\":1,\"withdrawn\":false}]}"
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/groups/discover", 200u16, payload)
+        match fetch_discoverable_spaces(ep) {
+            .Ok(list) => {
+                assert list.len() == 1u64
+                assert list[0].group_id == TEST_GID
+                assert list[0].member_count == 7u64
+                assert !list[0].name.contains("\n")
+                assert !list[0].name.contains("\u{0007}")
+                assert list[0].name.contains("Public") && list[0].name.contains("Hall")
+                assert !list[0].description.contains("\u{001b}")
+                assert list[0].description.contains("Open") && list[0].description.contains("everyone")
+            }
+            .Err(_) => assert false
+        }
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].method == .Get && reqs[0].url.ends_with("/groups/discover")
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer mls-test-tok")
+    }
+
+    // Fallback to /groups/discover/nearby when /groups/discover is empty.
+    let nearby_payload = "{\"ok\":true,\"groups\":[{\"group_id\":\"$TEST_GID_B\",\"name\":\"Nearby Commons\",\"description\":\"Shard discovery\",\"member_count\":3,\"withdrawn\":false}]}"
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/groups/discover", 200u16, "{\"ok\":true,\"groups\":[],\"next_after\":null}")
+        http.ClientStubCtrl.on_get("/groups/discover/nearby", 200u16, nearby_payload)
+        match fetch_discoverable_spaces(ep) {
+            .Ok(list) => {
+                assert list.len() == 1u64
+                assert list[0].group_id == TEST_GID_B
+                assert list[0].name == "Nearby Commons"
+                assert list[0].member_count == 3u64
+            }
+            .Err(_) => assert false
+        }
+    }
+
+    // Fallback to /groups/discover/nearby when /groups/discover returns HTTP error.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/groups/discover", 500u16, "{\"error\":\"boom\"}")
+        http.ClientStubCtrl.on_get("/groups/discover/nearby", 200u16, nearby_payload)
+        match fetch_discoverable_spaces(ep) {
+            .Ok(list) => {
+                assert list.len() == 1u64
+                assert list[0].group_id == TEST_GID_B
+            }
+            .Err(_) => assert false
+        }
+    }
+
+    // Returns error when both endpoints fail.
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/groups/discover", 503u16, "{\"error\":\"unavailable\"}")
+        http.ClientStubCtrl.on_get("/groups/discover/nearby", 503u16, "{\"error\":\"unavailable\"}")
+        assert fetch_discoverable_spaces(ep) == .Err("unavailable")
+    }
+}
+
+test "filter_unjoined_spaces removes already-joined Spaces and short_space_id truncates" {
+    let a = DiscoveredSpace { group_id: TEST_GID, name: "Alpha", description: "", member_count: 2u64 }
+    let b = DiscoveredSpace { group_id: TEST_GID_B, name: "Beta", description: "Public", member_count: 5u64 }
+    let filtered = filter_unjoined_spaces([a, b], [TEST_GID])
+    assert filtered.len() == 1u64
+    assert filtered[0].group_id == TEST_GID_B
+    assert short_space_id(TEST_GID).len() == 8u64
+    assert short_space_id("abcd") == "abcd"
+}
+
+test "view ToggleJoinSpace and JoinDiscoveredSpace dispatch DiscoverSpaces and JoinSpace" {
+    let s = x0x_tight.view.State.live()
+    let cmds = ui.Cmds.new<x0x_tight.view.Msg>()
+
+    // Opening Join Space triggers a single one-shot DiscoverSpaces action.
+    x0x_tight.view.on(mut s, .ToggleJoinSpace, mut cmds)
+    assert s.ws.join_space_open
+    assert s.ws.discover_loading
+    assert s.pending_actions.len() == 1u64
+    match s.pending_actions[0].clone() {
+        x0x_tight.view.PendingAction.DiscoverSpaces => {}
+        _ => assert false
+    }
+
+    // Explicit Refresh triggers another one-shot DiscoverSpaces action.
+    x0x_tight.view.on(mut s, .RefreshDiscoverSpaces, mut cmds)
+    assert s.ws.discover_loading
+    assert s.pending_actions.len() == 2u64
+    match s.pending_actions[1].clone() {
+        x0x_tight.view.PendingAction.DiscoverSpaces => {}
+        _ => assert false
+    }
+
+    // Clicking Join on an invalid ID is rejected without queueing JoinSpace.
+    x0x_tight.view.on(mut s, .JoinDiscoveredSpace("not-valid"), mut cmds)
+    assert s.pending_actions.len() == 2u64
+    assert s.ws.status_is_error
+
+    // Clicking Join on a valid 64-hex ID dispatches PendingAction.JoinSpace with the optional display name.
+    s.ws.join_space_name_draft = "Callie"
+    x0x_tight.view.on(mut s, .JoinDiscoveredSpace(TEST_GID), mut cmds)
+    assert !s.ws.join_space_open
+    assert !s.ws.discover_loading
+    assert s.pending_actions.len() == 3u64
+    match s.pending_actions[2].clone() {
+        x0x_tight.view.PendingAction.JoinSpace { invite, display_name } => {
+            assert invite == TEST_GID
+            assert display_name == "Callie"
+        }
+        _ => assert false
+    }
+}
