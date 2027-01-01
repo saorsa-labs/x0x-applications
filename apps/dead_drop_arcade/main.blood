@@ -1,62 +1,140 @@
 /// Dead-Drop Arcade: serverless peer-to-peer signed chess over x0x.
 namespace x0x_dead_drop_arcade
 
-enum Reading {
+pub enum Reading {
     Snapshot(x0x_dead_drop_arcade.live.Snapshot)
     Offline(str)
 }
 
-priv fn poll_once(
-    ep_opt: Option<x0x_base.daemon.Endpoint>,
-    feed: std.sync.Channel<Reading>,
-) needs { http.Client } {
-    match ep_opt {
-        .None => {
-            let _ = feed.try_send(.Offline("No local x0xd api-token found"))
-        }
-        .Some(ep) => {
-            match try x0x_dead_drop_arcade.live.probe_snapshot(ep) {
-                .Err(x0x_base.daemon.Trouble { why }) => {
-                    let _ = feed.try_send(.Offline(why))
-                }
-                .Ok(snap) => {
-                    let _ = feed.try_send(.Snapshot(move snap))
-                }
+/// Returns true iff an `x0xd` WebSocket event type should trigger a snapshot resync.
+// TODO(push-gap): direct `/contacts` REST mutations emit no event in `x0xd` (no `contacts.changed`),
+// so contacts refresh on connect/reconnect, `names.*`, `direct.request.accepted`/`dropped`, `resync`,
+// and opportunistic `owner.synced`/`identity.revoked`/`status`/`system.health_verdict`/
+// `system.network_resume` events (no timer).
+pub fn should_resync_event(event_type: str) -> bool {
+    x0x_base.push.matches_any(
+        event_type,
+        [
+            "owner.synced",
+            "names.",
+            "identity.revoked",
+            "direct.request.accepted",
+            "direct.request.dropped",
+            "status",
+            "system.health_verdict",
+            "system.network_resume",
+        ],
+    )
+}
+
+/// Applies a single daemon watcher `Reading` to the UI view state.
+pub fn apply_reading(mut s: x0x_dead_drop_arcade.view.State, move r: Reading) {
+    if s.demo_mode { return }
+    match move r {
+        .Snapshot(snap) => {
+            let raw_ver = (snap.health.version ?? "").trim()
+            let ver = x0x_base.text.clean(raw_ver, 20)
+            let n = snap.contacts.len()
+            s.live_connected = true
+            s.daemon_status = if ver.is_empty() {
+                "x0xd live · $n contacts"
+            } else {
+                "x0xd v$ver · $n contacts"
             }
         }
+        .Offline(_) => {
+            s.live_connected = false
+            s.daemon_status = "x0xd offline · Hotseat"
+        }
     }
+}
+
+/// Push-only background watcher subscribing to `x0xd` `/ws` events (`StreamKind.Events`).
+pub fn watch_push(
+    cfg: x0x_base.push.LoopConfig,
+    locate_ep: () -> Option<x0x_base.daemon.Endpoint>,
+    feed: std.sync.Channel<Reading>,
+    should_stop: () -> bool,
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } {
+    x0x_base.push.run_loop(
+        cfg,
+        locate_ep,
+        |ep, reason| -> bool {
+            match try x0x_dead_drop_arcade.live.probe_snapshot(ep) {
+                .Ok(snap) => {
+                    let _ = x0x_base.push.send_latest(feed, .Snapshot(move snap))
+                    true
+                }
+                .Err(x0x_base.daemon.Trouble { why }) => {
+                    // Emit .Offline only on initial-connect resync failure; on post-connect resync
+                    // failure keep the last good snapshot while run_loop closes and reconnects via
+                    // normal backoff (emitting .Offline only if the subsequent reconnect fails).
+                    if reason is .Connected {
+                        let _ = x0x_base.push.send_latest(feed, .Offline(why))
+                    }
+                    false
+                }
+            }
+        },
+        |_ep, frame| -> x0x_base.push.LoopAction {
+            if should_resync_event(frame.event_type) {
+                .Resync
+            } else {
+                .Continue
+            }
+        },
+        |why| -> bool {
+            let _ = x0x_base.push.send_latest(feed, .Offline(why.clone()))
+            true
+        },
+        || -> x0x_base.push.IdleAction {
+            if should_stop() { .Stop } else { .Continue }
+        },
+    )
 }
 
 priv fn watch(
-    ep_opt: Option<x0x_base.daemon.Endpoint>,
+    data_dir: str,
     feed: std.sync.Channel<Reading>,
-    demo_env: bool,
-) needs { http.Client, std.tasks.Tasks } {
-    if demo_env { return }
-    loop {
-        poll_once(ep_opt.clone(), feed)
-        let done = try { std.tasks.sleep(std.time.millis(10000))?; false } catch { std.tasks.Cancelled {} => true }
-        if done { break }
+    passive: bool,
+) needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } {
+    if passive { return }
+    watch_push(
+        x0x_base.push.LoopConfig { stream: .Events },
+        || -> Option<x0x_base.daemon.Endpoint> { x0x_dead_drop_arcade.live.locate_daemon_in(data_dir.clone()) },
+        feed,
+        || -> bool { false },
+    )
+}
+
+priv fn collect_args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) {
+        out.push(a.clone())
+        i += 1
     }
+    out
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    let demo_env = (std.sys.Env.var("X0X_DEMO_MODE") ?? "") == "1"
+    let demo_env = std.sys.Env.var("X0X_DEMO_MODE") ?? ""
+    let passive = x0x_base.app_lifecycle.is_passive_launch(collect_args(), demo_env)
+    let data_dir = if passive { "" } else { x0x_dead_drop_arcade.live.daemon_data_dir() }
     let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { ui.WindowHost, http.DnsLookup, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(cfg) } {
-        let lifecycle = x0x_base.app_lifecycle.startup_with_version("dead_drop_arcade", "0.1.6", 1, demo_env)
-        let ep_opt: Option<x0x_base.daemon.Endpoint> = if demo_env { .None } else { x0x_dead_drop_arcade.live.locate_daemon() }
+        let lifecycle = x0x_base.app_lifecycle.startup_with_version("dead_drop_arcade", "0.1.6", 1, passive)
         let feed = std.sync.Channel.new<Reading>(16)
         defer std.sync.Channel.release(move feed)
         scope {
-            let reader = fork { watch(ep_opt.clone(), feed, demo_env) }
+            let reader = fork { watch(data_dir.clone(), feed, passive) }
             let r = ui.app.Runner.open<ui.app.Main, x0x_dead_drop_arcade.view.Msg>()
             defer r.close()
             let s = x0x_dead_drop_arcade.view.State {
                 game: x0x_dead_drop_arcade.chess.Game.new()
                 live_connected: false
-                daemon_status: if demo_env { "Demo · Local Hotseat" } else { "Connecting to x0xd…" }
-                demo_mode: demo_env
+                daemon_status: if passive { "Demo · Local Hotseat" } else { "Connecting to x0xd…" }
+                demo_mode: passive
                 app_version: "0.1.6"
                 app_update: lifecycle.update
             }
@@ -72,27 +150,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 { mut s, move msg, mut cmds =>
                     if msg is .Tick {
                         while feed.try_recv() is .Ok(got) {
-                            match move got {
-                                .Snapshot(snap) => {
-                                    if !s.demo_mode {
-                                        let raw_ver = (snap.health.version ?? "").trim()
-                                        let ver = x0x_base.text.clean(raw_ver, 20)
-                                        let n = snap.contacts.len()
-                                        s.live_connected = true
-                                        s.daemon_status = if ver.is_empty() {
-                                            "x0xd live · $n contacts"
-                                        } else {
-                                            "x0xd v$ver · $n contacts"
-                                        }
-                                    }
-                                }
-                                .Offline(_) => {
-                                    if !s.demo_mode {
-                                        s.live_connected = false
-                                        s.daemon_status = "x0xd offline · Hotseat"
-                                    }
-                                }
-                            }
+                            apply_reading(mut s, move got)
                         }
                     }
                     x0x_dead_drop_arcade.view.on(mut s, msg, mut cmds)

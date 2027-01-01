@@ -1,0 +1,1096 @@
+namespace x0x_constellation
+
+// ── Pure unit tests for event & resync refresh masks and CLI options ─────────
+
+test "mask_for_event routes targeted events and returns all-false for unrelated events" {
+    // Unrelated events (including direct.request* and grant.data_changed) trigger zero x0xd reads.
+    for ev in [
+        "",
+        "kv:changed",
+        "direct_message",
+        "connected",
+        "pong",
+        "unknown.event",
+        "group",
+        "file",
+        "grant",
+        "grant.data_changed",
+        "direct.request",
+        "direct.request.accepted",
+        "direct.request.dropped",
+    ] {
+        let m = mask_for_event(ev)
+        assert !m.any()
+        assert m == RefreshMask {}
+    }
+
+    // Presence / status / health / network_resume -> sky, wires, gossip.
+    for ev in ["presence.online", "presence.offline", "status", "system.health_verdict", "system.network_resume"] {
+        let m = mask_for_event(ev)
+        assert m == RefreshMask { sky: true, wires: true, gossip: true }
+        assert m.any()
+    }
+
+    // Owner / names / key_move -> sky only.
+    for ev in ["owner.synced", "names.updated", "key_move.completed"] {
+        assert mask_for_event(ev) == RefreshMask { sky: true }
+    }
+
+    // Identity revocation -> sky, grants.
+    assert mask_for_event("identity.revoked") == RefreshMask { sky: true, grants: true }
+
+    // Group gossip-bearing events -> spaces, gossip.
+    for ev in ["group.secure_message", "group.discovered", "group.updated"] {
+        assert mask_for_event(ev) == RefreshMask { spaces: true, gossip: true }
+    }
+
+    // Other group.* events -> spaces only.
+    for ev in ["group.created", "group.member_joined", "group.join_request"] {
+        assert mask_for_event(ev) == RefreshMask { spaces: true }
+    }
+
+    // Grant lifecycle events -> grants only.
+    for ev in ["grant.issued", "grant.renewed", "grant.received", "grant.revoked"] {
+        assert mask_for_event(ev) == RefreshMask { grants: true }
+    }
+
+    // File complete -> transfers, file_requests, wires; file progress -> transfers, wires.
+    assert mask_for_event("file:complete") == RefreshMask { transfers: true, file_requests: true, wires: true }
+    assert mask_for_event("file:progress") == RefreshMask { transfers: true, wires: true }
+
+    // Other file:* events -> transfers, file_requests.
+    for ev in ["file:offer", "file:accepted", "file:rejected"] {
+        assert mask_for_event(ev) == RefreshMask { transfers: true, file_requests: true }
+    }
+
+    // Upgrade state -> upgrade only.
+    assert mask_for_event("system.upgrade_state") == RefreshMask { upgrade: true }
+}
+
+test "mask_for_resync scopes targeted streams, ignores unused streams, and falls back to full resync" {
+    for unused in ["direct_send", "a2a", "topic", "grant.data_changed", "direct.request"] {
+        let m = mask_for_resync(unused)
+        assert !m.any()
+        assert m == RefreshMask {}
+    }
+    assert mask_for_resync("group.join_request") == RefreshMask { spaces: true }
+    assert mask_for_resync("identity.revoked") == RefreshMask { sky: true, grants: true }
+
+    for full in ["", "broadcast", "unknown.stream"] {
+        let m = mask_for_resync(full)
+        assert m == RefreshMask.all()
+        assert m.sky && m.wires && m.gossip && m.spaces && m.grants && m.transfers && m.file_requests && m.contact_requests && m.upgrade
+    }
+}
+
+test "mask_for_resync_streams folds distinct streams without losing any target and fails safe on empty" {
+    let empty: Vec<x0x_base.push.ResyncStream> = []
+    assert mask_for_resync_streams(empty) == RefreshMask.all()
+
+    let two: Vec<x0x_base.push.ResyncStream> = [
+        x0x_base.push.ResyncStream { stream: "group.join_request" },
+        x0x_base.push.ResyncStream { stream: "identity.revoked" },
+    ]
+    let m_two = mask_for_resync_streams(two)
+    assert m_two == RefreshMask { sky: true, spaces: true, grants: true }
+    assert m_two != RefreshMask.all()
+
+    let ignored_plus_spaces: Vec<x0x_base.push.ResyncStream> = [
+        x0x_base.push.ResyncStream { stream: "direct.request" },
+        x0x_base.push.ResyncStream { stream: "group.join_request" },
+    ]
+    assert mask_for_resync_streams(ignored_plus_spaces) == RefreshMask { spaces: true }
+
+    let with_broadcast: Vec<x0x_base.push.ResyncStream> = [
+        x0x_base.push.ResyncStream { stream: "direct.request" },
+        x0x_base.push.ResyncStream { stream: "broadcast" },
+    ]
+    assert mask_for_resync_streams(with_broadcast) == RefreshMask.all()
+}
+
+test "RefreshMask.union combines category flags cleanly" {
+    let a = RefreshMask { sky: true, wires: true }
+    let b = RefreshMask { spaces: true, upgrade: true }
+    let u = a.union(b)
+    assert u == RefreshMask { sky: true, wires: true, spaces: true, upgrade: true }
+    assert !u.gossip && !u.grants && !u.transfers && !u.file_requests && !u.contact_requests
+}
+
+test "parse_options recognizes --help and -h without altering data dir" {
+    let o1 = parse_options(["--help"], "/default/dir", "/default/fleet", "/default/gh")
+    assert o1.help && o1.dir == "/default/dir"
+    let o2 = parse_options(["-h"], "/default/dir", "/default/fleet", "/default/gh")
+    assert o2.help && o2.dir == "/default/dir"
+    let o3 = parse_options(["/custom/dir", "--traffic"], "/default/dir", "/default/fleet", "/default/gh")
+    assert !o3.help && o3.dir == "/custom/dir" && o3.pane == .Traffic
+}
+
+// ── Live local loopback fake x0xd WebSocket + HTTP server helpers ────────────
+
+const PUSH_TEST_TOKEN: str = "constellation-push-test-token"
+const AGENT_ME: str = "a000000000000000000000000000000000000000000000000000000000000001"
+const MACH_ME: str = "b000000000000000000000000000000000000000000000000000000000000001"
+const PEER_1: str = "b100000000000000000000000000000000000000000000000000000000000002"
+const GROUP_1: str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+const GROUP_2: str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+
+struct PushFakeConn {
+    fd: i32
+    is_ws: bool = false
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    done: bool = false
+}
+
+struct PushFakeState {
+    stop: bool = false
+    drop_ws: bool = false
+    saw_requests: Vec<str> = []
+    outgoing_ws: Vec<str> = []
+    extra_group: bool = false
+    upgrade_ready: bool = false
+    extra_grant: bool = false
+    wire_reads: u64 = 0u64
+    gossip_reads: u64 = 0u64
+}
+
+priv fn push_http_reply(status: u16, content_type: str, body: str) -> str {
+    "HTTP/1.1 $status OK\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn route_fake_reply(
+    target: str,
+    extra_group: bool,
+    upgrade_ready: bool,
+    extra_grant: bool,
+    wire_seq: u64,
+    gossip_seq: u64,
+) -> (u16, str, str) {
+    if target == "/health" {
+        return (200u16, "application/json", r#"{"ok":true,"status":"healthy","version":"0.73.0","peers":1,"send_ready_peers":1,"uptime_secs":120}"#)
+    }
+    if target == "/agent" {
+        return (200u16, "application/json", "{\"agent_id\":\"$AGENT_ME\",\"machine_id\":\"$MACH_ME\",\"display_name\":\"PushTest\",\"human_name\":null,\"user_id\":null}")
+    }
+    if target == "/agents/discovered" {
+        return (200u16, "application/json", r#"{"agents":[]}"#)
+    }
+    if target == "/contacts" {
+        return (200u16, "application/json", r#"{"contacts":[]}"#)
+    }
+    if target == "/direct/connections" {
+        return (200u16, "application/json", r#"{"connections":[]}"#)
+    }
+    if target == "/machines/discovered" {
+        return (200u16, "application/json", r#"{"machines":[]}"#)
+    }
+    if target == "/network/status" {
+        return (200u16, "application/json", r#"{"connected_peers":1,"uptime_secs":120}"#)
+    }
+    if target == "/owner/agents" {
+        return (200u16, "application/json", r#"{"agents":[]}"#)
+    }
+    if target == "/owner/machines" {
+        return (200u16, "application/json", r#"{"machines":[]}"#)
+    }
+    if target == "/peers" {
+        return (200u16, "application/json", r#"{"ok":true,"peers":[]}"#)
+    }
+    if target == "/diagnostics/connectivity" {
+        let rx_b = 1000u64 + wire_seq * 4000u64
+        let tx_b = 2000u64 + wire_seq * 3000u64
+        return (
+            200u16,
+            "application/json",
+            "{\"per_peer_transport\":[{\"peer_id\":\"$PEER_1\",\"generation\":1,\"rtt_ms\":24,\"packet_loss_rate\":0.02,\"windowed_packet_loss_rate\":0.02,\"window_sent_packets\":500,\"current_mtu\":1350,\"udp_rx_bytes\":$rx_b,\"udp_tx_bytes\":$tx_b}]}",
+        )
+    }
+    if target == "/diagnostics/gossip" {
+        let eager_b = 5000u64 + gossip_seq * 10000u64
+        let in_b = 2000u64 + gossip_seq * 6000u64
+        return (
+            200u16,
+            "application/json",
+            "{\"uptime_secs\":120,\"upload_cap\":{\"enabled\":false,\"cap_bytes_per_sec\":0},\"subscribed_topics\":[{\"name\":\"x0x/caps/v1\",\"topic_id_hex8\":\"0000000000000001\"}],\"outbound_by_topic_named\":[{\"name\":\"x0x/caps/v1\",\"topic_id_hex8\":\"0000000000000001\",\"outbound\":{\"eager\":{\"bytes\":$eager_b}}}],\"inbound_by_topic\":{\"caps\":{\"eager\":{\"bytes\":$in_b}}}}",
+        )
+    }
+    if target == "/groups" {
+        if extra_group {
+            return (200u16, "application/json", "{\"groups\":[{\"group_id\":\"$GROUP_1\"},{\"group_id\":\"$GROUP_2\"}]}")
+        }
+        return (200u16, "application/json", "{\"groups\":[{\"group_id\":\"$GROUP_1\"}]}")
+    }
+    if target == "/groups/$GROUP_1" {
+        return (200u16, "application/json", "{\"group_id\":\"$GROUP_1\",\"name\":\"Garden club\",\"member_count\":1,\"policy\":{\"confidentiality\":\"mls_encrypted\",\"discoverability\":\"hidden\",\"read_access\":\"members_only\"},\"members\":[{\"agent_id\":\"$AGENT_ME\",\"state\":\"active\"}]}")
+    }
+    if target == "/groups/$GROUP_2" && extra_group {
+        return (200u16, "application/json", "{\"group_id\":\"$GROUP_2\",\"name\":\"Harbour watch\",\"member_count\":2,\"policy\":{\"confidentiality\":\"signed_public\",\"discoverability\":\"public_directory\",\"read_access\":\"public\"},\"members\":[{\"agent_id\":\"$AGENT_ME\",\"state\":\"active\"}]}")
+    }
+    if target == "/groups/discover" {
+        return (200u16, "application/json", r#"{"groups":[]}"#)
+    }
+    if target == "/grants/received" {
+        if extra_grant {
+            return (200u16, "application/json", r#"{"ok":true,"grants":[{"grant_id":"g1","owner":"o1","status":"active","expiry":0},{"grant_id":"g2","owner":"o2","status":"active","expiry":0}]}"#)
+        }
+        return (200u16, "application/json", r#"{"ok":true,"grants":[{"grant_id":"g1","owner":"o1","status":"active","expiry":0}]}"#)
+    }
+    if target == "/files/transfers" {
+        return (200u16, "application/json", r#"{"ok":true,"transfers":[]}"#)
+    }
+    if target == "/files/requests" {
+        return (200u16, "application/json", r#"{"ok":true,"requests":[]}"#)
+    }
+    if target == "/contact-requests" {
+        return (200u16, "application/json", r#"{"ok":true,"requests":[]}"#)
+    }
+    if target == "/upgrade" {
+        if upgrade_ready {
+            return (200u16, "application/json", r#"{"ok":true,"update_available":true,"current_version":"0.73.0","version":"0.74.0"}"#)
+        }
+        return (200u16, "application/json", r#"{"ok":true,"update_available":false,"current_version":"0.73.0"}"#)
+    }
+    if target == "/constitution" {
+        return (200u16, "text/markdown; charset=utf-8", "# The x0x Constitution\n")
+    }
+    (404u16, "application/json", r#"{"ok":false,"error":"not found"}"#)
+}
+
+priv fn serve_constellation_fake_x0xd(
+    door_raw: i32,
+    shared: std.sync.Shared<std.sync.Mutex<PushFakeState>>,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    let conns: Vec<PushFakeConn> = []
+    let t = http.SocketTransport { listener: 0 }
+    while !std.sync.Shared.with_mutex(shared, { mut st => st.stop }) {
+        let door: std.os.Fd = std.os.from_raw(door_raw)
+        if (try std.sys.Net.accept_nonblocking(door)) is .Ok(fd) {
+            conns.push(PushFakeConn { fd: std.os.into_raw(move fd) })
+        }
+        let _ = std.os.into_raw(move door)
+
+        let to_push: Vec<str> = []
+        let extra_group = false
+        let upgrade_ready = false
+        let extra_grant = false
+        let drop_ws = false
+        std.sync.Shared.with_mutex(shared, { mut st =>
+            to_push = std.mem.take(mut st.outgoing_ws)
+            extra_group = st.extra_group
+            upgrade_ready = st.upgrade_ready
+            extra_grant = st.extra_grant
+            if st.drop_ws {
+                drop_ws = true
+                st.drop_ws = false
+            }
+        })
+
+        for i in 0..conns.len() {
+            if conns[i].is_ws && !conns[i].done {
+                if drop_ws {
+                    conns[i].done = true
+                } else {
+                    for msg in to_push {
+                        http.ws_encode_frame_into(mut conns[i].tx, true, http.WS_OPCODE_TEXT, std.bytes.of_str(msg), .None)
+                    }
+                }
+            }
+
+            if !conns[i].done {
+                if t.read(conns[i].fd, mut conns[i].rx) is .Ended | .Failed {
+                    conns[i].done = true
+                }
+            }
+
+            while !conns[i].done && !conns[i].rx.is_empty() {
+                if !conns[i].is_ws {
+                    let text = conns[i].rx.to_str() ?? break
+                    let at = text.find("\r\n\r\n") ?? break
+                    let head = text[..at].clone()
+                    let lines = head.split("\r\n")
+                    let first = lines[0].split(" ")
+                    let method = first[0].clone()
+                    let target = first[1].clone()
+                    let auth_tok = ""
+                    let ws_key = ""
+                    let has_origin = false
+                    for l in lines {
+                        let low = l.lower()
+                        if low.starts_with("authorization: bearer ") { auth_tok = l[22..].clone() }
+                        if low.starts_with("sec-websocket-key: ") { ws_key = l[19..].clone() }
+                        if low.starts_with("origin:") { has_origin = true }
+                    }
+                    let authed = auth_tok == PUSH_TEST_TOKEN
+                    let mark = "$method $target${if authed { " AUTH" } else { " NOAUTH" }}${if has_origin { " ORIGIN" } else { "" }}"
+                    let w_seq: u64 = 0u64
+                    let g_seq: u64 = 0u64
+                    std.sync.Shared.with_mutex(shared, { mut st =>
+                        st.saw_requests.push(mark)
+                        if target == "/diagnostics/connectivity" {
+                            st.wire_reads += 1u64
+                        }
+                        if target == "/diagnostics/gossip" {
+                            st.gossip_reads += 1u64
+                        }
+                        w_seq = st.wire_reads
+                        g_seq = st.gossip_reads
+                    })
+                    conns[i].rx.clear()
+
+                    if target == "/health" {
+                        let (st_code, ct, body) = route_fake_reply(target, extra_group, upgrade_ready, extra_grant, w_seq, g_seq)
+                        conns[i].tx.push_str(push_http_reply(st_code, ct, body))
+                        conns[i].done = true
+                    } else if !authed {
+                        conns[i].tx.push_str(push_http_reply(401u16, "application/json", r#"{"ok":false,"error":"unauthorized"}"#))
+                        conns[i].done = true
+                    } else if target == "/ws" {
+                        let _ = http.write_websocket_upgrade(mut conns[i].tx, ws_key, "", std.bytes.of_str("Thu, 31 Dec 2026 00:00:00 GMT"))
+                        conns[i].is_ws = true
+                        http.ws_encode_frame_into(
+                            mut conns[i].tx,
+                            true,
+                            http.WS_OPCODE_TEXT,
+                            b"{\"type\":\"connected\",\"session_id\":\"s-constellation\",\"agent_id\":\"a0\"}",
+                            .None,
+                        )
+                    } else {
+                        let (st_code, ct, body) = route_fake_reply(target, extra_group, upgrade_ready, extra_grant, w_seq, g_seq)
+                        conns[i].tx.push_str(push_http_reply(st_code, ct, body))
+                        conns[i].done = true
+                    }
+                    break
+                }
+
+                match http.ws_decode_frame(conns[i].rx, 1_048_576) {
+                    .Frame { frame, consumed } => {
+                        conns[i].rx.consume(consumed)
+                        if frame.opcode == http.WS_OPCODE_CLOSE {
+                            http.ws_encode_frame_into(mut conns[i].tx, true, http.WS_OPCODE_CLOSE, [0x03u8, 0xe8u8], .None)
+                            conns[i].done = true
+                        }
+                    }
+                    .Incomplete => break
+                    _ => {
+                        conns[i].done = true
+                    }
+                }
+            }
+        }
+
+        for i in 0..conns.len() {
+            if conns[i].fd < 0 { continue }
+            if !conns[i].tx.is_empty() {
+                if t.write(conns[i].fd, conns[i].tx, 0) is .Moved { n } {
+                    conns[i].tx.consume(n)
+                }
+            }
+            if conns[i].done && conns[i].tx.is_empty() {
+                t.close(conns[i].fd)
+                conns[i].fd = -1
+            }
+        }
+        conns.retain({ c => c.fd >= 0 })
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(2))
+    }
+    for c in conns { t.close(c.fd) }
+}
+
+priv fn wait_initial_readings(feed: std.sync.Channel<Reading>, timeout_ns: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let got_sky = false
+    let got_wires = false
+    let got_gossip = false
+    let got_spaces = false
+    let got_grants = false
+    let got_transfers = false
+    let got_file_reqs = false
+    let got_contact_reqs = false
+    let got_upgrade = false
+    let got_constitution = false
+
+    let dl = std.sys.Clock.now() + timeout_ns
+    while std.sys.Clock.now() < dl {
+        while feed.try_recv() is .Ok(r) {
+            match move r {
+                .Sky(_) => got_sky = true
+                .Wires(_, _) => got_wires = true
+                .Gossip(_, _) => got_gossip = true
+                .Spaces(list) => if list.len() == 1 { got_spaces = true }
+                .Grants(list) => if list.len() == 1 { got_grants = true }
+                .Transfers(_) => got_transfers = true
+                .FileRequests(_) => got_file_reqs = true
+                .ContactRequests(_) => got_contact_reqs = true
+                .Upgrade(.Some(u)) => if !u.update_available { got_upgrade = true }
+                .ConstitutionLoaded(txt) => if txt.contains("Constitution") { got_constitution = true }
+                _ => {}
+            }
+        }
+        if got_sky && got_wires && got_gossip && got_spaces && got_grants && got_transfers && got_file_reqs && got_contact_reqs && got_upgrade && got_constitution {
+            return true
+        }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+    }
+    false
+}
+
+// ── Live push-only tests ─────────────────────────────────────────────────────
+
+@timeout(ms: 30000)
+test "watch_push connects /ws first, stays idle >1.2s with zero HTTP traffic, shares preflight, and supports targeted events + manual refresh" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: PUSH_TEST_TOKEN }
+
+            let shared = std.sync.Shared.new_mutex<PushFakeState>(PushFakeState {})
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let worker_stop = std.sync.Shared.share(stop_flag)
+            defer std.sync.Shared.release_mutex(move worker_stop)
+
+            let refresh_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move refresh_flag)
+            let worker_refresh = std.sync.Shared.share(refresh_flag)
+            defer std.sync.Shared.release_mutex(move worker_refresh)
+
+            let feed = std.sync.Channel.new<Reading>(64)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let srv = fork { serve_constellation_fake_x0xd(door_raw, srv_state) }
+                let worker = fork {
+                    watch_push_with_controls(
+                        x0x_base.push.LoopConfig {
+                            stream: .Events
+                            read_slice_ms: 40u64
+                            backoff: x0x_base.push.Backoff { initial_ms: 50u64, max_ms: 200u64, healthy_reset_ns: 10_000_000_000u64, attempt: 0u64 }
+                        },
+                        || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
+                        "",
+                        feed,
+                        || -> bool { std.sync.Shared.with_mutex(worker_stop, { mut b => b }) },
+                        || -> bool {
+                            std.sync.Shared.with_mutex(worker_refresh, { mut b =>
+                                let was = b
+                                b = false
+                                was
+                            })
+                        },
+                        || -> str { "" },
+                    )
+                }
+
+                // 1. Wait for initial full resync (all 10 readings).
+                assert wait_initial_readings(feed, 8_000_000_000u64)
+
+                // Verify ordering: /health (NOAUTH) -> /ws (AUTH), and ONE shared /health preflight for all 10 initial reads.
+                let saw_init = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.clone() })
+                assert saw_init.len() >= 3
+                assert saw_init[0] == "GET /health NOAUTH"
+                assert saw_init[1] == "GET /ws AUTH"
+                let init_health_count: u64 = 0u64
+                for r in saw_init {
+                    if r == "GET /health NOAUTH" { init_health_count += 1u64 }
+                }
+                // 1 for WS connect + 1 shared preflight for apply_mask(RefreshMask.all() + constitution) = 2 total.
+                assert init_health_count == 2u64
+
+                // 2. Idle 1300ms window (> old 1s shortest poll) must issue ZERO HTTP requests.
+                let reqs_before_idle = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(1300))
+                let reqs_after_idle = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
+                assert reqs_after_idle == reqs_before_idle
+
+                // 3. Push group.updated -> single /health preflight + /groups* + /diagnostics/gossip.
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.extra_group = true
+                    st.outgoing_ws.push(r#"{"type":"group.updated","data":{}}"#)
+                })
+                let gu_spaces = false
+                let gu_gossip = false
+                let dl_gu = std.sys.Clock.now() + 5_000_000_000u64
+                while std.sys.Clock.now() < dl_gu {
+                    while feed.try_recv() is .Ok(r) {
+                        match move r {
+                            .Spaces(list) => if list.len() == 2 { gu_spaces = true }
+                            .Gossip(_, _) => gu_gossip = true
+                            _ => {}
+                        }
+                    }
+                    if gu_spaces && gu_gossip { break }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                assert gu_spaces && gu_gossip
+                let reqs_after_gu = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.clone() })
+                let gu_health: u64 = 0u64
+                for i in reqs_after_idle..reqs_after_gu.len() {
+                    let req = reqs_after_gu[i].clone()
+                    if req == "GET /health NOAUTH" { gu_health += 1u64 }
+                    assert req == "GET /health NOAUTH" || req.starts_with("GET /groups") || req == "GET /diagnostics/gossip AUTH"
+                }
+                assert gu_health == 1u64
+
+                // 4. User-triggered manual refresh via refresh_flag -> on_idle(.ResyncNow) -> RefreshMask.all().
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.upgrade_ready = true
+                    st.extra_grant = true
+                })
+                std.sync.Shared.with_mutex(refresh_flag, { mut f => f = true })
+                let rf_sky = false
+                let rf_grants = false
+                let rf_upgrade = false
+                let dl_rf = std.sys.Clock.now() + 5_000_000_000u64
+                while std.sys.Clock.now() < dl_rf {
+                    while feed.try_recv() is .Ok(r) {
+                        match move r {
+                            .Sky(_) => rf_sky = true
+                            .Grants(list) => if list.len() == 2 { rf_grants = true }
+                            .Upgrade(.Some(u)) => if u.update_available { rf_upgrade = true }
+                            _ => {}
+                        }
+                    }
+                    if rf_sky && rf_grants && rf_upgrade { break }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                assert rf_sky && rf_grants && rf_upgrade
+
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                worker.join()
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                srv.join()
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+            let saw_all = std.sync.Shared.with_mutex(shared, { mut st => std.mem.take(mut st.saw_requests) })
+            for r in saw_all {
+                assert !r.contains("ORIGIN")
+                assert !r.contains("token=")
+                if r.contains("NOAUTH") { assert r == "GET /health NOAUTH" }
+            }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "default 2s resync cooldown preserves x0xd broadcast-lag burst order and runs RefreshMask.all" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: PUSH_TEST_TOKEN }
+
+            let shared = std.sync.Shared.new_mutex<PushFakeState>(PushFakeState {})
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let worker_stop: Option<std.sync.Shared<std.sync.Mutex<bool>>> = .Some(std.sync.Shared.share(stop_flag))
+            defer {
+                match move worker_stop {
+                    .Some(m) => std.sync.Shared.release_mutex(move m)
+                    .None => {}
+                }
+            }
+
+            let feed = std.sync.Channel.new<Reading>(64)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let srv = fork { serve_constellation_fake_x0xd(door_raw, srv_state) }
+                // Production default resync_cooldown_ns = 2_000_000_000u64 (2 s).
+                let worker = fork {
+                    watch_push(
+                        x0x_base.push.LoopConfig {
+                            stream: .Events
+                            read_slice_ms: 40u64
+                            event_cooldown_ns: 200_000_000u64
+                        },
+                        || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
+                        "",
+                        feed,
+                        worker_stop,
+                    )
+                }
+
+                assert wait_initial_readings(feed, 8_000_000_000u64)
+
+                // Push the exact x0xd broadcast-lag burst order:
+                // direct.request -> group.join_request -> grant.data_changed -> direct_send -> broadcast.
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.extra_group = true
+                    st.extra_grant = true
+                    st.upgrade_ready = true
+                    st.outgoing_ws.push(r#"{"type":"resync","stream":"direct.request"}"#)
+                    st.outgoing_ws.push(r#"{"type":"resync","stream":"group.join_request"}"#)
+                    st.outgoing_ws.push(r#"{"type":"resync","stream":"grant.data_changed"}"#)
+                    st.outgoing_ws.push(r#"{"type":"resync","stream":"direct_send"}"#)
+                    st.outgoing_ws.push(r#"{"type":"resync","stream":"broadcast"}"#)
+                })
+
+                // Trailing-edge cooldown fires after ~2s with all distinct streams preserved
+                // (including "broadcast") -> mask_for_resync_streams returns RefreshMask.all().
+                let got_sky = false
+                let got_wires = false
+                let got_gossip = false
+                let got_spaces = false
+                let got_grants = false
+                let got_transfers = false
+                let got_file_reqs = false
+                let got_contact_reqs = false
+                let got_upgrade = false
+                let dl = std.sys.Clock.now() + 8_000_000_000u64
+                while std.sys.Clock.now() < dl {
+                    while feed.try_recv() is .Ok(r) {
+                        match move r {
+                            .Sky(_) => got_sky = true
+                            .Wires(_, _) => got_wires = true
+                            .Gossip(_, _) => got_gossip = true
+                            .Spaces(list) => if list.len() == 2 { got_spaces = true }
+                            .Grants(list) => if list.len() == 2 { got_grants = true }
+                            .Transfers(_) => got_transfers = true
+                            .FileRequests(_) => got_file_reqs = true
+                            .ContactRequests(_) => got_contact_reqs = true
+                            .Upgrade(.Some(u)) => if u.update_available { got_upgrade = true }
+                            _ => {}
+                        }
+                    }
+                    if got_sky && got_wires && got_gossip && got_spaces && got_grants && got_transfers && got_file_reqs && got_contact_reqs && got_upgrade {
+                        break
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(20))
+                }
+                assert got_sky && got_wires && got_gossip && got_spaces && got_grants
+                assert got_transfers && got_file_reqs && got_contact_reqs && got_upgrade
+
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                worker.join()
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                srv.join()
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "watch_push coalesces rapid event bursts into unioned RefreshMask with bounded HTTP reads" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: PUSH_TEST_TOKEN }
+
+            let shared = std.sync.Shared.new_mutex<PushFakeState>(PushFakeState {})
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let worker_stop: Option<std.sync.Shared<std.sync.Mutex<bool>>> = .Some(std.sync.Shared.share(stop_flag))
+            defer {
+                match move worker_stop {
+                    .Some(m) => std.sync.Shared.release_mutex(move m)
+                    .None => {}
+                }
+            }
+
+            let feed = std.sync.Channel.new<Reading>(64)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let srv = fork { serve_constellation_fake_x0xd(door_raw, srv_state) }
+                let worker = fork {
+                    watch_push(
+                        x0x_base.push.LoopConfig {
+                            stream: .Events
+                            read_slice_ms: 40u64
+                            event_cooldown_ns: 200_000_000u64
+                        },
+                        || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
+                        "",
+                        feed,
+                        worker_stop,
+                    )
+                }
+
+                assert wait_initial_readings(feed, 8_000_000_000u64)
+                let idx_before = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
+
+                // Enqueue a 10-frame mixed burst in one shot.
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.extra_group = true
+                    st.upgrade_ready = true
+                    for _ in 0..5u64 { st.outgoing_ws.push(r#"{"type":"presence.online","data":{}}"#) }
+                    for _ in 0..3u64 { st.outgoing_ws.push(r#"{"type":"group.member_joined","data":{}}"#) }
+                    for _ in 0..2u64 { st.outgoing_ws.push(r#"{"type":"system.upgrade_state","data":{}}"#) }
+                })
+
+                let got_sky = false
+                let got_wires = false
+                let got_gossip = false
+                let got_spaces = false
+                let got_upgrade = false
+                let dl = std.sys.Clock.now() + 5_000_000_000u64
+                while std.sys.Clock.now() < dl {
+                    while feed.try_recv() is .Ok(r) {
+                        match move r {
+                            .Sky(_) => got_sky = true
+                            .Wires(_, _) => got_wires = true
+                            .Gossip(_, _) => got_gossip = true
+                            .Spaces(list) => if list.len() == 2 { got_spaces = true }
+                            .Upgrade(.Some(u)) => if u.update_available { got_upgrade = true }
+                            _ => {}
+                        }
+                    }
+                    if got_sky && got_wires && got_gossip && got_spaces && got_upgrade { break }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                assert got_sky && got_wires && got_gossip && got_spaces && got_upgrade
+
+                // Wait briefly past the 200ms event cooldown to ensure no extra delayed reads fire.
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(300))
+                let saw_burst = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.clone() })
+                let agent_calls: u64 = 0u64
+                let health_calls: u64 = 0u64
+                for i in idx_before..saw_burst.len() {
+                    if saw_burst[i] == "GET /agent AUTH" { agent_calls += 1u64 }
+                    if saw_burst[i] == "GET /health NOAUTH" { health_calls += 1u64 }
+                }
+                // 10 frames coalesced into at most 2 resync passes (immediate + optional trailing flush), never 10.
+                assert agent_calls >= 1u64 && agent_calls <= 2u64
+                assert health_calls >= 1u64 && health_calls <= 2u64
+
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                worker.join()
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                srv.join()
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "watch_push reconnects after server-side WS disconnect and refreshes state" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: PUSH_TEST_TOKEN }
+
+            let shared = std.sync.Shared.new_mutex<PushFakeState>(PushFakeState {})
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let worker_stop: Option<std.sync.Shared<std.sync.Mutex<bool>>> = .Some(std.sync.Shared.share(stop_flag))
+            defer {
+                match move worker_stop {
+                    .Some(m) => std.sync.Shared.release_mutex(move m)
+                    .None => {}
+                }
+            }
+
+            let feed = std.sync.Channel.new<Reading>(64)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let srv = fork { serve_constellation_fake_x0xd(door_raw, srv_state) }
+                let worker = fork {
+                    watch_push(
+                        x0x_base.push.LoopConfig {
+                            stream: .Events
+                            read_slice_ms: 40u64
+                            backoff: x0x_base.push.Backoff { initial_ms: 50u64, max_ms: 200u64, healthy_reset_ns: 10_000_000_000u64, attempt: 0u64 }
+                        },
+                        || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
+                        "",
+                        feed,
+                        worker_stop,
+                    )
+                }
+
+                assert wait_initial_readings(feed, 8_000_000_000u64)
+
+                // Abruptly close the server-side WS socket and mutate state.
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.extra_group = true
+                    st.drop_ws = true
+                })
+
+                let got_trouble = false
+                let reconnected_spaces = false
+                let dl = std.sys.Clock.now() + 8_000_000_000u64
+                while std.sys.Clock.now() < dl {
+                    while feed.try_recv() is .Ok(r) {
+                        match move r {
+                            .Trouble(_) => got_trouble = true
+                            .Spaces(list) => if list.len() == 2 { reconnected_spaces = true }
+                            _ => {}
+                        }
+                    }
+                    if got_trouble && reconnected_spaces { break }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                assert got_trouble && reconnected_spaces
+
+                let saw = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.clone() })
+                let ws_connects: u64 = 0u64
+                for r in saw {
+                    if r == "GET /ws AUTH" { ws_connects += 1u64 }
+                }
+                assert ws_connects >= 2u64
+
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                worker.join()
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                srv.join()
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "watch_push retains backpressured readings including constitution until channel frees up" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            let door_raw = std.os.into_raw(move fd)
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: PUSH_TEST_TOKEN }
+
+            let shared = std.sync.Shared.new_mutex<PushFakeState>(PushFakeState {})
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let worker_stop: Option<std.sync.Shared<std.sync.Mutex<bool>>> = .Some(std.sync.Shared.share(stop_flag))
+            defer {
+                match move worker_stop {
+                    .Some(m) => std.sync.Shared.release_mutex(move m)
+                    .None => {}
+                }
+            }
+
+            // Tiny capacity-2 channel forces 8 of the 10 initial readings into PendingDeliveries.
+            let feed = std.sync.Channel.new<Reading>(2)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let srv = fork { serve_constellation_fake_x0xd(door_raw, srv_state) }
+                let worker = fork {
+                    watch_push(
+                        x0x_base.push.LoopConfig {
+                            stream: .Events
+                            read_slice_ms: 25u64
+                        },
+                        || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
+                        "",
+                        feed,
+                        worker_stop,
+                    )
+                }
+
+                // Wait until the initial resync issues its last HTTP request before snapshotting.
+                let saw_constitution = false
+                let dl = std.sys.Clock.now() + 5_000_000_000u64
+                while !saw_constitution && std.sys.Clock.now() < dl {
+                    saw_constitution = std.sync.Shared.with_mutex(shared, { mut st =>
+                        let found = false
+                        for r in st.saw_requests {
+                            if r == "GET /constitution AUTH" { found = true }
+                        }
+                        found
+                    })
+                    if !saw_constitution {
+                        let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                    }
+                }
+                assert saw_constitution
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(50))
+                let reqs_before_drain = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
+
+                // All 10 readings (including ConstitutionLoaded) must flush cleanly via on_idle with zero extra HTTP calls.
+                assert wait_initial_readings(feed, 5_000_000_000u64)
+                let reqs_after_drain = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
+                assert reqs_after_drain == reqs_before_drain
+
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                worker.join()
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                srv.join()
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "watch_push_with_controls preserves specific daemon locate failure reason in Reading.Trouble" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let worker_stop = std.sync.Shared.share(stop_flag)
+            defer std.sync.Shared.release_mutex(move worker_stop)
+            let locate_err = std.sync.Shared.new_mutex<str>("")
+            defer std.sync.Shared.release_mutex(move locate_err)
+            let worker_err = std.sync.Shared.share(locate_err)
+            defer std.sync.Shared.release_mutex(move worker_err)
+            let feed = std.sync.Channel.new<Reading>(8)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let worker = fork {
+                    watch_push_with_controls(
+                        x0x_base.push.LoopConfig {
+                            stream: .Events
+                            read_slice_ms: 25u64
+                            backoff: x0x_base.push.Backoff { initial_ms: 100u64, max_ms: 200u64, healthy_reset_ns: 10_000_000_000u64, attempt: 0u64 }
+                        },
+                        || -> Option<x0x_base.daemon.Endpoint> {
+                            match try x0x_constellation.daemon.locate("/nonexistent-x0x-dir") {
+                                .Ok(e) => .Some(to_base_ep(e))
+                                .Err(x0x_constellation.daemon.Trouble { why }) => {
+                                    std.sync.Shared.with_mutex(worker_err, { mut s => s = why.clone() })
+                                    .None
+                                }
+                            }
+                        },
+                        "",
+                        feed,
+                        || -> bool { std.sync.Shared.with_mutex(worker_stop, { mut b => b }) },
+                        || -> bool { false },
+                        || -> str { std.sync.Shared.with_mutex(worker_err, { mut s => s.clone() }) },
+                    )
+                }
+
+                let trouble_msg = ""
+                let dl = std.sys.Clock.now() + 3_000_000_000u64
+                while std.sys.Clock.now() < dl {
+                    if feed.try_recv() is .Ok(.Trouble(why)) {
+                        trouble_msg = why
+                        break
+                    }
+                    let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                }
+                assert trouble_msg == "x0xd is not running (no api.port file)"
+
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                worker.join()
+            }
+            assert !std.sync.Shared.with_mutex(locate_err, { mut s => s.is_empty() })
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "watch in passive mode populates traffic.peers with RTT, loss, and rates using two bounded reads and zero /ws calls" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+
+            std.sys.Fs.make_dir_all("/x0x-passive")?
+            std.sys.Fs.write("/x0x-passive/api.port", std.bytes.of_str("127.0.0.1:$port"))?
+            std.sys.Fs.write("/x0x-passive/api-token", std.bytes.of_str(PUSH_TEST_TOKEN))?
+
+            let shared = std.sync.Shared.new_mutex<PushFakeState>(PushFakeState {})
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let feed = std.sync.Channel.new<Reading>(32)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let srv = fork { serve_constellation_fake_x0xd(door_raw, srv_state) }
+                watch("/x0x-passive", "", feed, true, || -> bool { false })
+
+                let got_sky = false
+                let wire_samples: u64 = 0u64
+                let gossip_samples: u64 = 0u64
+                let got_spaces = false
+                let got_grants = false
+                let got_transfers = false
+                let got_file_reqs = false
+                let got_contact_reqs = false
+                let got_upgrade = false
+                let got_constitution = false
+                let traffic = x0x_constellation.traffic.Traffic {}
+
+                while feed.try_recv() is .Ok(r) {
+                    match move r {
+                        .Sky(_) => got_sky = true
+                        .Wires(w, at) => {
+                            wire_samples += 1u64
+                            traffic.wires(w, at)
+                        }
+                        .Gossip(g, at) => {
+                            gossip_samples += 1u64
+                            traffic.gossip(g, at)
+                        }
+                        .Spaces(list) => if list.len() == 1 { got_spaces = true }
+                        .Grants(list) => if list.len() == 1 { got_grants = true }
+                        .Transfers(_) => got_transfers = true
+                        .FileRequests(_) => got_file_reqs = true
+                        .ContactRequests(_) => got_contact_reqs = true
+                        .Upgrade(.Some(u)) => if !u.update_available { got_upgrade = true }
+                        .ConstitutionLoaded(txt) => if txt.contains("Constitution") { got_constitution = true }
+                        _ => {}
+                    }
+                }
+                assert got_sky && wire_samples == 2u64 && gossip_samples == 2u64 && got_spaces && got_grants
+                assert got_transfers && got_file_reqs && got_contact_reqs && got_upgrade && got_constitution
+
+                // Passive mode must produce populated peers, RTT, loss, and live rates for --picture / smoke.py.
+                assert !traffic.peers.is_empty()
+                assert traffic.peers[0].machine == PEER_1
+                assert traffic.peers[0].rtt_ms == .Some(24)
+                assert traffic.peers[0].loss_rate == .Some(0.02)
+                assert traffic.peers[0].rated
+                assert traffic.peers[0].flow.down > 0.0 && traffic.peers[0].flow.up > 0.0
+                assert !traffic.past.is_empty()
+                assert traffic.rated
+
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                srv.join()
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+
+            let saw = std.sync.Shared.with_mutex(shared, { mut st => std.mem.take(mut st.saw_requests) })
+            assert !saw.is_empty()
+            for r in saw {
+                assert !r.contains("/ws")
+                assert !r.contains("ORIGIN")
+                if r.contains("NOAUTH") { assert r == "GET /health NOAUTH" }
+            }
+        }
+    }
+}

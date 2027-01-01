@@ -1,0 +1,706 @@
+namespace x0x_dead_drop_arcade
+
+// ── Unit tests for event filtering & pure state reducer ──────────────────────
+
+test "should_resync_event matches dead_drop_arcade contact, identity, and system events and rejects presence" {
+    for ev in [
+        "owner.synced",
+        "names.changed",
+        "names.updated",
+        "identity.revoked",
+        "direct.request.accepted",
+        "direct.request.dropped",
+        "status",
+        "system.health_verdict",
+        "system.network_resume",
+    ] {
+        assert should_resync_event(ev)
+    }
+
+    for ev in [
+        "",
+        "names",
+        "presence",
+        "presence.online",
+        "presence.offline",
+        "presence.updated",
+        "status.extra",
+        "identity.created",
+        "direct.request.received",
+        "group.discovered",
+        "group.updated",
+        "kv:changed",
+        "file:complete",
+        "direct_message",
+        "connected",
+        "pong",
+    ] {
+        assert !should_resync_event(ev)
+    }
+}
+
+priv fn make_test_snapshot(ver: Option<str>, contact_count: u64) -> x0x_dead_drop_arcade.live.Snapshot {
+    let contacts: Vec<x0x_dead_drop_arcade.live.ContactSummary> = []
+    for i in 0..contact_count {
+        contacts.push(x0x_dead_drop_arcade.live.ContactSummary { agent_id: "a$i" })
+    }
+    x0x_dead_drop_arcade.live.Snapshot {
+        health: x0x_base.daemon.Health { ok: .Some(true), status: .Some("healthy"), version: ver.clone() }
+        agent: x0x_base.daemon.AgentInfo { agent_id: "a1", machine_id: "m1", display_name: .Some("Arcade") }
+        contacts: move contacts
+    }
+}
+
+test "apply_reading updates live status, sanitizes version, handles offline, and preserves demo mode" {
+    let s = x0x_dead_drop_arcade.view.State {
+        live_connected: false
+        daemon_status: "Connecting to x0xd…"
+        demo_mode: false
+    }
+
+    apply_reading(mut s, .Snapshot(make_test_snapshot(.Some(" 0.73.0 "), 2u64)))
+    assert s.live_connected
+    assert s.daemon_status == "x0xd v0.73.0 · 2 contacts"
+
+    apply_reading(mut s, .Snapshot(make_test_snapshot(.None, 0u64)))
+    assert s.live_connected
+    assert s.daemon_status == "x0xd live · 0 contacts"
+
+    apply_reading(mut s, .Snapshot(make_test_snapshot(.Some("0.73\n\t-extra-very-long-version-string"), 3u64)))
+    assert s.live_connected
+    let cleaned = x0x_base.text.clean("0.73\n\t-extra-very-long-version-string", 20)
+    assert s.daemon_status == "x0xd v$cleaned · 3 contacts"
+
+    apply_reading(mut s, .Offline("x0xd answered /contacts with status 500"))
+    assert !s.live_connected
+    assert s.daemon_status == "x0xd offline · Hotseat"
+
+    let demo = x0x_dead_drop_arcade.view.State {
+        live_connected: false
+        daemon_status: "Demo · Local Hotseat"
+        demo_mode: true
+    }
+    apply_reading(mut demo, .Snapshot(make_test_snapshot(.Some("0.73.0"), 5u64)))
+    assert !demo.live_connected
+    assert demo.daemon_status == "Demo · Local Hotseat"
+    apply_reading(mut demo, .Offline("offline"))
+    assert !demo.live_connected
+    assert demo.daemon_status == "Demo · Local Hotseat"
+}
+
+// ── Live local loopback fake x0xd WebSocket + HTTP server helpers ────────────
+
+const FAKE_TOKEN: str = "dead-drop-arcade-push-test-token"
+
+struct FakeConn {
+    fd: i32
+    is_ws: bool = false
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    done: bool = false
+}
+
+struct FakeState {
+    stop: bool = false
+    saw_requests: Vec<str> = []
+    ws_opened: u64 = 0u64
+    outgoing_ws: Vec<str> = []
+    contacts_json: str = r#"{"contacts":[{"agent_id":"a1","label":"Alice"}]}"#
+    fail_agent_once: u64 = 0u64
+    fail_contacts_once: u64 = 0u64
+    drop_ws_now: bool = false
+}
+
+priv fn http_json(status: u16, body: str) -> str {
+    let reason = if status == 200u16 { "OK" } else { "ERR" }
+    "HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn make_contacts_json(count: u64) -> str {
+    let out = "{\"contacts\":["
+    for i in 0..count {
+        if i > 0u64 { out = "$out," }
+        out = "$out{\"agent_id\":\"a$i\"}"
+    }
+    "$out]}"
+}
+
+priv fn serve_fake_x0xd(door_raw: i32, shared: std.sync.Shared<std.sync.Mutex<FakeState>>) needs { std.sys.Net, std.tasks.Tasks } {
+    let conns: Vec<FakeConn> = []
+    let t = http.SocketTransport { listener: 0 }
+    while !std.sync.Shared.with_mutex(shared, { mut st => st.stop }) {
+        let door: std.os.Fd = std.os.from_raw(door_raw)
+        if (try std.sys.Net.accept_nonblocking(door)) is .Ok(fd) {
+            conns.push(FakeConn { fd: std.os.into_raw(move fd) })
+        }
+        let _ = std.os.into_raw(move door)
+
+        let to_push: Vec<str> = []
+        let drop_ws = false
+        std.sync.Shared.with_mutex(shared, { mut st =>
+            to_push = std.mem.take(mut st.outgoing_ws)
+            if st.drop_ws_now {
+                drop_ws = true
+                st.drop_ws_now = false
+            }
+        })
+
+        for i in 0..conns.len() {
+            if conns[i].is_ws && !conns[i].done {
+                if drop_ws {
+                    http.ws_encode_frame_into(mut conns[i].tx, true, http.WS_OPCODE_CLOSE, [0x03u8, 0xe8u8], .None)
+                    conns[i].done = true
+                } else {
+                    for msg in to_push {
+                        http.ws_encode_frame_into(mut conns[i].tx, true, http.WS_OPCODE_TEXT, std.bytes.of_str(msg), .None)
+                    }
+                }
+            }
+
+            if !conns[i].done {
+                if t.read(conns[i].fd, mut conns[i].rx) is .Ended | .Failed {
+                    conns[i].done = true
+                }
+            }
+
+            while !conns[i].done && !conns[i].rx.is_empty() {
+                if !conns[i].is_ws {
+                    let text = conns[i].rx.to_str() ?? break
+                    let at = text.find("\r\n\r\n") ?? break
+                    let head = text[..at].clone()
+                    let lines = head.split("\r\n")
+                    let first = lines[0].split(" ")
+                    let method = first[0].clone()
+                    let target = first[1].clone()
+                    let auth_tok = ""
+                    let ws_key = ""
+                    let has_origin = false
+                    for l in lines {
+                        let low = l.lower()
+                        if low.starts_with("authorization: bearer ") { auth_tok = l[22..].clone() }
+                        if low.starts_with("sec-websocket-key: ") { ws_key = l[19..].clone() }
+                        if low.starts_with("origin:") { has_origin = true }
+                    }
+                    let authed = auth_tok == FAKE_TOKEN
+                    let mark = "$method $target${if authed { " AUTH" } else { " NOAUTH" }}${if has_origin { " ORIGIN" } else { "" }}"
+                    std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.push(mark) })
+                    conns[i].rx.clear()
+
+                    if target == "/health" {
+                        conns[i].tx.push_str(http_json(200u16, r#"{"ok":true,"status":"healthy","version":"0.73.0"}"#))
+                        conns[i].done = true
+                    } else if !authed {
+                        conns[i].tx.push_str(http_json(401u16, r#"{"ok":false,"error":"unauthorized"}"#))
+                        conns[i].done = true
+                    } else if target == "/ws" {
+                        let _ = http.write_websocket_upgrade(mut conns[i].tx, ws_key, "", std.bytes.of_str("Thu, 31 Dec 2026 00:00:00 GMT"))
+                        conns[i].is_ws = true
+                        std.sync.Shared.with_mutex(shared, { mut st => st.ws_opened += 1u64 })
+                        http.ws_encode_frame_into(
+                            mut conns[i].tx,
+                            true,
+                            http.WS_OPCODE_TEXT,
+                            b"{\"type\":\"connected\",\"session_id\":\"s-arcade\",\"agent_id\":\"a1\"}",
+                            .None,
+                        )
+                    } else if target == "/agent" {
+                        let fail_now = std.sync.Shared.with_mutex(shared, { mut st =>
+                            if st.fail_agent_once > 0u64 {
+                                st.fail_agent_once -= 1u64
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        if fail_now {
+                            conns[i].tx.push_str(http_json(500u16, r#"{"ok":false,"error":"injected agent error"}"#))
+                        } else {
+                            conns[i].tx.push_str(http_json(200u16, r#"{"agent_id":"a1","machine_id":"m1","display_name":"Arcade"}"#))
+                        }
+                        conns[i].done = true
+                    } else if target == "/contacts" {
+                        let (fail_now, body) = std.sync.Shared.with_mutex(shared, { mut st =>
+                            if st.fail_contacts_once > 0u64 {
+                                st.fail_contacts_once -= 1u64
+                                (true, "")
+                            } else {
+                                (false, st.contacts_json.clone())
+                            }
+                        })
+                        if fail_now {
+                            conns[i].tx.push_str(http_json(500u16, r#"{"ok":false,"error":"injected contacts error"}"#))
+                        } else {
+                            conns[i].tx.push_str(http_json(200u16, body))
+                        }
+                        conns[i].done = true
+                    } else {
+                        conns[i].tx.push_str(http_json(404u16, r#"{"ok":false,"error":"not found"}"#))
+                        conns[i].done = true
+                    }
+                    break
+                }
+
+                match http.ws_decode_frame(conns[i].rx, 1_048_576) {
+                    .Frame { frame, consumed } => {
+                        conns[i].rx.consume(consumed)
+                        if frame.opcode == http.WS_OPCODE_CLOSE {
+                            http.ws_encode_frame_into(mut conns[i].tx, true, http.WS_OPCODE_CLOSE, [0x03u8, 0xe8u8], .None)
+                            conns[i].done = true
+                        }
+                    }
+                    .Incomplete => break
+                    _ => {
+                        conns[i].done = true
+                    }
+                }
+            }
+        }
+
+        for i in 0..conns.len() {
+            if conns[i].fd < 0 { continue }
+            if !conns[i].tx.is_empty() {
+                if t.write(conns[i].fd, conns[i].tx, 0) is .Moved { n } {
+                    conns[i].tx.consume(n)
+                }
+            }
+            if conns[i].done && conns[i].tx.is_empty() {
+                t.close(conns[i].fd)
+                conns[i].fd = -1
+            }
+        }
+        conns.retain({ c => c.fd >= 0 })
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(2))
+    }
+    for c in conns { t.close(c.fd) }
+}
+
+priv fn wait_reading(feed: std.sync.Channel<Reading>, timeout_ms: u64) -> Option<Reading> needs { std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if feed.try_recv() is .Ok(got) {
+            return .Some(move got)
+        }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+priv fn wait_snapshot(feed: std.sync.Channel<Reading>, timeout_ms: u64) -> Option<x0x_dead_drop_arcade.live.Snapshot> needs { std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if feed.try_recv() is .Ok(got) {
+            match move got {
+                .Snapshot(snap) => return .Some(move snap)
+                .Offline(_) => {}
+            }
+        }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+priv fn wait_offline(feed: std.sync.Channel<Reading>, timeout_ms: u64) -> Option<str> needs { std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if feed.try_recv() is .Ok(got) {
+            match move got {
+                .Offline(why) => return .Some(why)
+                .Snapshot(_) => {}
+            }
+        }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+priv fn wait_req_count(shared: std.sync.Shared<std.sync.Mutex<FakeState>>, want: u64, timeout_ms: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let cur = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
+        if cur >= want { return true }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+    }
+    false
+}
+
+priv fn fast_test_cfg() -> x0x_base.push.LoopConfig {
+    x0x_base.push.LoopConfig {
+        stream: .Events
+        read_slice_ms: 40u64
+        resync_cooldown_ns: 0u64
+        backoff: x0x_base.push.Backoff {
+            initial_ms: 50u64
+            max_ms: 200u64
+            healthy_reset_ns: 10_000_000_000u64
+            attempt: 0u64
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "watch_push connects /health -> /ws, stays idle >= 1100ms with zero HTTP polls, ignores presence, and resyncs on matching events" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+            defer std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: FAKE_TOKEN }
+
+            let shared = std.sync.Shared.new_mutex<FakeState>(FakeState {})
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let worker_stop = std.sync.Shared.share(stop_flag)
+            defer std.sync.Shared.release_mutex(move worker_stop)
+
+            let feed = std.sync.Channel.new<Reading>(16)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let srv = fork { serve_fake_x0xd(door_raw, srv_state) }
+                let worker = fork {
+                    watch_push(
+                        fast_test_cfg(),
+                        || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
+                        feed,
+                        || -> bool { std.sync.Shared.with_mutex(worker_stop, { mut b => b }) },
+                    )
+                }
+                defer std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                defer std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+
+                // 1. Initial connect + resync emits .Snapshot with 1 contact.
+                let s1 = wait_snapshot(feed, 5000u64) ?? {
+                    assert false
+                    return
+                }
+                assert s1.health.version == .Some("0.73.0")
+                assert s1.contacts.len() == 1
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.ws_opened == 1u64 })
+
+                // 2. Idle 1150 ms (>= 1100 ms) must issue ZERO additional HTTP requests.
+                let reqs_before_idle = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(1150))
+                let reqs_after_idle = std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() })
+                assert reqs_after_idle == reqs_before_idle
+                assert feed.try_recv().is_err()
+
+                // 3. Unrelated events (including dropped presence.*) do NOT trigger a resync.
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.outgoing_ws.push(r#"{"type":"group.updated","data":{}}"#)
+                    st.outgoing_ws.push(r#"{"type":"presence.online","data":{}}"#)
+                })
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(150))
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() == reqs_after_idle })
+                assert feed.try_recv().is_err()
+
+                // 4. Pushing owner.synced triggers ONE resync with updated contact count (2).
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.contacts_json = r#"{"contacts":[{"agent_id":"a1","label":"Alice"},{"agent_id":"a2","label":"Bob"}]}"#
+                    st.outgoing_ws.push(r#"{"type":"owner.synced","data":{}}"#)
+                })
+                let s2 = wait_snapshot(feed, 5000u64) ?? {
+                    assert false
+                    return
+                }
+                assert s2.contacts.len() == 2
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() == reqs_after_idle + 3 })
+
+                // 5. Pushing names.changed triggers ONE resync with updated contact count (3).
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.contacts_json = r#"{"contacts":[{"agent_id":"a1"},{"agent_id":"a2"},{"agent_id":"a3"}]}"#
+                    st.outgoing_ws.push(r#"{"type":"names.changed","data":{}}"#)
+                })
+                let s3 = wait_snapshot(feed, 5000u64) ?? {
+                    assert false
+                    return
+                }
+                assert s3.contacts.len() == 3
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() == reqs_after_idle + 6 })
+
+                // 6. Pushing resync triggers ONE resync with updated contact count (4).
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.contacts_json = r#"{"contacts":[{"agent_id":"a1"},{"agent_id":"a2"},{"agent_id":"a3"},{"agent_id":"a4"}]}"#
+                    st.outgoing_ws.push(r#"{"type":"resync","stream":"broadcast"}"#)
+                })
+                let s4 = wait_snapshot(feed, 5000u64) ?? {
+                    assert false
+                    return
+                }
+                assert s4.contacts.len() == 4
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.saw_requests.len() == reqs_after_idle + 9 })
+
+                // Clean shutdown.
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                let _ = worker.join()
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                let _ = srv.join()
+            }
+
+            // Verify ordering & security invariants.
+            let saw = std.sync.Shared.with_mutex(shared, { mut st => std.mem.take(mut st.saw_requests) })
+            assert saw.len() == 14
+            assert saw[0] == "GET /health NOAUTH"
+            assert saw[1] == "GET /ws AUTH"
+            assert saw[2] == "GET /health NOAUTH"
+            assert saw[3] == "GET /agent AUTH"
+            assert saw[4] == "GET /contacts AUTH"
+            let contacts_reads: u64 = 0u64
+            for r in saw {
+                assert !r.contains("ORIGIN")
+                assert !r.contains("token=")
+                if r.contains("NOAUTH") { assert r.starts_with("GET /health ") }
+                if r == "GET /contacts AUTH" { contacts_reads += 1u64 }
+            }
+            assert contacts_reads == 4u64
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "watch_push propagates /contacts and /agent HTTP 500 errors and recovers via backoff without pushed events" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+            defer std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: FAKE_TOKEN }
+
+            // Inject one HTTP 500 on /contacts during initial connect resync.
+            let shared = std.sync.Shared.new_mutex<FakeState>(FakeState { fail_contacts_once: 1u64 })
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let worker_stop = std.sync.Shared.share(stop_flag)
+            defer std.sync.Shared.release_mutex(move worker_stop)
+
+            let feed = std.sync.Channel.new<Reading>(16)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let srv = fork { serve_fake_x0xd(door_raw, srv_state) }
+                let worker = fork {
+                    watch_push(
+                        fast_test_cfg(),
+                        || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
+                        feed,
+                        || -> bool { std.sync.Shared.with_mutex(worker_stop, { mut b => b }) },
+                    )
+                }
+                defer std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                defer std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+
+                // 1. Initial /contacts HTTP 500 must NOT emit 0 contacts; it emits .Offline, then
+                //    recovers automatically via backoff reconnect with NO pushed event.
+                let first = wait_reading(feed, 5000u64) ?? {
+                    assert false
+                    return
+                }
+                assert first is .Offline(_)
+
+                let recovered = wait_snapshot(feed, 5000u64) ?? {
+                    assert false
+                    return
+                }
+                assert recovered.contacts.len() == 1
+                let ws_after_init = std.sync.Shared.with_mutex(shared, { mut st => st.ws_opened })
+                assert ws_after_init >= 2u64
+
+                // Drain any residual offline message emitted right before the backoff succeeded.
+                while feed.try_recv() is .Ok(_) {}
+
+                // 2. Mid-session event-triggered resync hits HTTP 500 once on /agent:
+                //    must NOT emit .Offline (keep last good snapshot) and must close + reconnect
+                //    via backoff without any further pushed event, delivering updated contacts (2).
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.fail_agent_once = 1u64
+                    st.contacts_json = make_contacts_json(2u64)
+                    st.outgoing_ws.push(r#"{"type":"names.changed","data":{}}"#)
+                })
+                let mid = wait_reading(feed, 5000u64) ?? {
+                    assert false
+                    return
+                }
+                match move mid {
+                    .Snapshot(snap) => {
+                        assert snap.contacts.len() == 2
+                    }
+                    .Offline(_) => {
+                        // Mid-session resync failure must keep last good snapshot instead of flickering offline.
+                        assert false
+                    }
+                }
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.ws_opened > ws_after_init })
+
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                let _ = worker.join()
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                let _ = srv.join()
+            }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "watch_push emits Offline on WebSocket disconnect and Snapshot on reconnect" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+            defer std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: FAKE_TOKEN }
+
+            let shared = std.sync.Shared.new_mutex<FakeState>(FakeState {})
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let worker_stop = std.sync.Shared.share(stop_flag)
+            defer std.sync.Shared.release_mutex(move worker_stop)
+
+            let feed = std.sync.Channel.new<Reading>(16)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let srv = fork { serve_fake_x0xd(door_raw, srv_state) }
+                let worker = fork {
+                    watch_push(
+                        fast_test_cfg(),
+                        || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
+                        feed,
+                        || -> bool { std.sync.Shared.with_mutex(worker_stop, { mut b => b }) },
+                    )
+                }
+                defer std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                defer std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+
+                let s1 = wait_snapshot(feed, 5000u64) ?? {
+                    assert false
+                    return
+                }
+                assert s1.contacts.len() == 1
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.ws_opened == 1u64 })
+
+                // Force server-side WS disconnect and bump contacts to 2.
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.contacts_json = make_contacts_json(2u64)
+                    st.drop_ws_now = true
+                })
+
+                let off = wait_offline(feed, 5000u64) ?? {
+                    assert false
+                    return
+                }
+                assert !off.is_empty()
+
+                let s2 = wait_snapshot(feed, 5000u64) ?? {
+                    assert false
+                    return
+                }
+                assert s2.contacts.len() == 2
+                assert std.sync.Shared.with_mutex(shared, { mut st => st.ws_opened >= 2u64 })
+
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                let _ = worker.join()
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                let _ = srv.join()
+            }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "watch_push overfill beyond 16 unread readings retains the newest snapshot" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let port = std.sys.Net.local_port(fd) ?? 0u16
+            assert port > 0u16
+            let door_raw = std.os.into_raw(move fd)
+            defer std.sys.Net.close_quiet(std.os.from_raw(door_raw))
+            let ep = x0x_base.daemon.Endpoint { base: "http://127.0.0.1:$port", token: FAKE_TOKEN }
+
+            let shared = std.sync.Shared.new_mutex<FakeState>(FakeState { contacts_json: make_contacts_json(1u64) })
+            defer std.sync.Shared.release_mutex(move shared)
+            let srv_state = std.sync.Shared.share(shared)
+            defer std.sync.Shared.release_mutex(move srv_state)
+
+            let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move stop_flag)
+            let worker_stop = std.sync.Shared.share(stop_flag)
+            defer std.sync.Shared.release_mutex(move worker_stop)
+
+            let feed = std.sync.Channel.new<Reading>(16)
+            defer std.sync.Channel.release(move feed)
+
+            scope {
+                let srv = fork { serve_fake_x0xd(door_raw, srv_state) }
+                let worker = fork {
+                    watch_push(
+                        fast_test_cfg(),
+                        || -> Option<x0x_base.daemon.Endpoint> { .Some(ep.clone()) },
+                        feed,
+                        || -> bool { std.sync.Shared.with_mutex(worker_stop, { mut b => b }) },
+                    )
+                }
+                defer std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                defer std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+
+                // Wait for initial connect + 1st snapshot (5 requests: /health, /ws, /health, /agent, /contacts)
+                // WITHOUT draining `feed`.
+                assert wait_req_count(shared, 5u64, 5000u64)
+
+                // Push 19 sequential events (20 total snapshots into a 16-slot channel) without draining.
+                let expected_reqs: u64 = 5u64
+                for n in 2..21 {
+                    std.sync.Shared.with_mutex(shared, { mut st =>
+                        st.contacts_json = make_contacts_json(n)
+                        st.outgoing_ws.push(r#"{"type":"names.changed","data":{}}"#)
+                    })
+                    expected_reqs += 3u64
+                    assert wait_req_count(shared, expected_reqs, 5000u64)
+                }
+
+                // Wait briefly for the final send_latest to complete, then stop worker before draining.
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(50))
+                std.sync.Shared.with_mutex(stop_flag, { mut b => b = true })
+                let _ = worker.join()
+                std.sync.Shared.with_mutex(shared, { mut st => st.stop = true })
+                let _ = srv.join()
+            }
+
+            // Drain all readings through apply_reading; channel capacity is 16 and newest (20 contacts) MUST win.
+            let view_state = x0x_dead_drop_arcade.view.State {
+                live_connected: false
+                daemon_status: "Connecting to x0xd…"
+                demo_mode: false
+            }
+            let drained: u64 = 0u64
+            while feed.try_recv() is .Ok(got) {
+                apply_reading(mut view_state, move got)
+                drained += 1u64
+            }
+            assert drained == 16u64
+            assert view_state.live_connected
+            assert view_state.daemon_status == "x0xd v0.73.0 · 20 contacts"
+        }
+    }
+}
