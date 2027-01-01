@@ -146,6 +146,8 @@ scripts/smoke.sh <app>
 
 Create `apps/<name>/` with a `package.blood`, `README.md`, `smoke.py`, and `bundle/{app.env,icon.png}` (with a `1024×1024` RGBA PNG icon). CI discovers workspace members under `apps/*` automatically.
 
+To list an existing app that is not written in Blood, see the [developer guide](docs/developers/listing-a-non-blood-app.md).
+
 ## Release Flow (Apple Signing & Notarization)
 
 Releases are driven per app by `.github/workflows/release.yml`:
