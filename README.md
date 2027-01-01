@@ -5,7 +5,7 @@
 <h1 align="center">x0x applications</h1>
 
 <p align="center">
-  Sovereign, zero-server desktop apps for <a href="https://github.com/saorsa-labs/x0x">x0x</a>, written natively in <a href="https://github.com/anomalyco/blood">Blood</a> (<code>0.0.26</code>).
+  Sovereign, zero-server desktop apps for <a href="https://github.com/saorsa-labs/x0x">x0x</a>, written natively in <a href="https://github.com/anomalyco/blood">Blood</a> (<code>0.0.28</code>).
 </p>
 
 
@@ -109,7 +109,7 @@ offline) and waiting only on the real launch release-key pin for unattended appl
 
 ## Build, Test & Package
 
-You need [Blood](https://github.com/anomalyco/blood) `0.0.26` (pinned in `workspace.blood` and `scripts/toolchain.env`), and Xcode Command Line Tools `16.3` or newer on macOS. `scripts/setup-ci.sh` installs the toolchain on CI runners.
+You need [Blood](https://github.com/anomalyco/blood) `0.0.28` (pinned in `workspace.blood` and `scripts/toolchain.env`), and Xcode Command Line Tools `16.3` or newer on macOS. `scripts/setup-ci.sh` installs the toolchain on CI runners.
 
 After cloning, fetch the workspace dependencies once:
 
@@ -139,8 +139,10 @@ scripts/smoke.sh <app>
 
 `scripts/package.sh` writes platform bundles to `dist/`:
 - **macOS:** `dist/<Name>.app` (converting `bundle/icon.png` into `icon.icns` and ad-hoc signing for local runs)
-- **Linux:** `dist/<app>-<version>-linux-<arch>.tar.gz` (bundling `libwgpu_native.so` and `.desktop` metadata)
+- **Linux:** `dist/<app>-<version>-linux-<arch>.tar.gz` (bundling `libwgpu_native.so`, `<app>-launch`, and `.desktop` metadata)
 - **Windows:** `dist/<app>-<version>-windows-x64.zip`
+
+On Ubuntu/GNOME Wayland sessions where `DISPLAY` is set, the packaged `<app>-launch` script (used by the `.desktop` entry) unsets `WAYLAND_DISPLAY` so windows open via XWayland with a title bar (workaround for [anomalyco/blood#13425](https://github.com/anomalyco/blood/issues/13425)). Other desktops (KDE Plasma, Sway, etc.) stay on Wayland. Note that XWayland provides weaker isolation between X11 clients than native Wayland; set `X0X_APPS_NATIVE_WAYLAND=1` to opt out, or run `env -u WAYLAND_DISPLAY ./<app>` when launching the binary directly on GNOME.
 
 ## Add an App
 

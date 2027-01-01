@@ -101,6 +101,8 @@ linux() {
   rm -rf "$dir"
   mkdir -p "$dir/lib"
   cp "$DIST/$APP_BIN" "$dir/"
+  sed "s/@APP_BIN@/$APP_BIN/g" "$ROOT/scripts/linux-launch.sh.in" > "$dir/$APP_BIN-launch"
+  chmod 755 "$dir/$APP_BIN-launch"
   cp "${WGPU_PREFIX:-/usr/local}/lib/libwgpu_native.so" "$dir/lib/"
   cp "${WGPU_PREFIX:-/usr/local}"/share/wgpu-native/LICENSE* "$dir/lib/" 2>/dev/null || true
   cp "$ICON" "$dir/$APP.png"
@@ -109,7 +111,7 @@ linux() {
 Type=Application
 Name=$APP_NAME
 Comment=$APP_COMMENT
-Exec=$APP_BIN
+Exec=$APP_BIN-launch
 Icon=$APP
 Categories=Network;Monitor;
 DESKTOP

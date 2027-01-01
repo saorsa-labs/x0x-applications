@@ -137,10 +137,10 @@ Per **ADR A13**, voice, video, and screen-share media work is **currently parked
 ## Build, Test, Package & Release
 
 ### Prerequisites
-- [Blood](https://github.com/anomalyco/blood) `0.0.26` on `PATH` (e.g. `export PATH="$HOME/.blood/bin:$PATH"`)
+- [Blood](https://github.com/anomalyco/blood) `0.0.28` on `PATH` (e.g. `export PATH="$HOME/.blood/bin:$PATH"`)
 - **macOS:** Apple Silicon, macOS 15+, Xcode Command Line Tools 16.3+
-- **Linux:** x64 or arm64, glibc 2.39+, Vulkan driver, Wayland or X11 (`scripts/setup-ci.sh` installs build prerequisites)
-- **Windows:** x64, Windows 10+
+- **Linux:** x64 or arm64, glibc 2.39+, Vulkan driver, Wayland or X11 (`scripts/setup-ci.sh` installs build prerequisites). Runtime call audio uses `libopus0` (`libopus.so.0`) and `libpulse0` (`libpulse.so.0`, served by `pipewire-pulse` on Ubuntu 24.04 or PulseAudio on Ubuntu 22.04); both are loaded dynamically with `dlopen` so builds do not require `-dev` headers.
+- **Windows:** x64, Windows 10+. Runtime call audio uses built-in WASAPI shared mode (`ole32`, `uuid`) and dynamically loaded `opus.dll` (or `libopus-0.dll`) placed alongside the executable (release packaging bundling is tracked as a follow-up).
 
 Fetch Blood dependencies once from the repository root:
 
@@ -174,8 +174,10 @@ scripts/package.sh tight
 
 Packaged outputs land in `dist/`:
 - **macOS:** `dist/Tight.app` (ad-hoc signed locally; `scripts/sign-mac.sh` signs/notarizes for distribution)
-- **Linux:** `dist/tight-<version>-linux-<arch>.tar.gz` (bundles `libwgpu_native.so` and `.desktop` entry)
+- **Linux:** `dist/tight-<version>-linux-<arch>.tar.gz` (bundles `libwgpu_native.so`, `tight-launch`, and `.desktop` entry)
 - **Windows:** `dist/tight-<version>-windows-x64.zip`
+
+On GNOME Wayland sessions with XWayland (`DISPLAY` set), `tight-launch` unsets `WAYLAND_DISPLAY` so Tight gets a title bar; set `X0X_APPS_NATIVE_WAYLAND=1` to keep native Wayland, or run `env -u WAYLAND_DISPLAY ./tight` when starting the binary directly.
 
 `scripts/smoke.sh tight` verifies the packaged binary via `apps/tight/smoke.py`.
 

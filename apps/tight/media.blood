@@ -102,6 +102,9 @@ pub struct CallTransition {
     pub release_media: bool = false
     pub release_seq: u64 = 0
     pub hangup_remote: bool = false
+    pub reattach_call_id: str = ""
+    pub reattach_with_video: bool = false
+    pub reattach_seq: u64 = 0
     pub ended_call_id: str = ""
     pub status_banner: str = ""
 }
@@ -178,6 +181,8 @@ pub struct MediaState {
     pub active_updated_at_ms: u64 = 0
     pub call_attempt_seq: u64 = 0
     pub ws_live: bool = false
+    pub needs_media_reattach: bool = false
+    pub audio_bridge_ended: bool = false
     pub ended_call_ids: Vec<str> = []
     pub waiting_incoming: Vec<CallSnapshot> = []
     pub active_call_id_speculative: bool = false
@@ -505,6 +510,8 @@ pub fn MediaState.reset_call_state(mut m: MediaState, note: str = "") {
     m.audio_connected = false
     m.media_connect_elapsed_ms = 0u64
     m.mic_permission_pending = false
+    m.needs_media_reattach = false
+    m.audio_bridge_ended = false
     m.status_note = x0x_tight.model.clean_line_to(note, 96)
 }
 
@@ -531,6 +538,8 @@ pub fn MediaState.begin_outgoing(mut m: MediaState, peer_id: str, with_video: bo
     m.audio_connected = false
     m.media_connect_elapsed_ms = 0u64
     m.mic_permission_pending = false
+    m.needs_media_reattach = false
+    m.audio_bridge_ended = false
     m.status_note = ""
     m.call_attempt_seq
 }
@@ -557,6 +566,8 @@ pub fn MediaState.begin_accept(mut m: MediaState, call_id: str, with_video: bool
     m.audio_connected = false
     m.media_connect_elapsed_ms = 0u64
     m.mic_permission_pending = false
+    m.needs_media_reattach = false
+    m.audio_bridge_ended = false
     m.status_note = ""
     m.call_attempt_seq
 }
@@ -1228,7 +1239,21 @@ pub fn MediaState.apply_calls_resync(mut m: MediaState, calls: Vec<CallSnapshot>
                     if m.active_peer_id.is_empty() && x0x_base.dm.is_64_lower_hex(c.peer_id.clone()) {
                         m.active_peer_id = c.peer_id
                     }
-                    m.try_open_or_retry_media()
+                    if m.needs_media_reattach {
+                        m.needs_media_reattach = false
+                        if m.audio_bridge_ended {
+                            m.audio_bridge_ended = false
+                            CallTransition {
+                                reattach_call_id: c.call_id
+                                reattach_with_video: m.camera_on
+                                reattach_seq: m.call_attempt_seq
+                            }
+                        } else {
+                            m.try_open_or_retry_media()
+                        }
+                    } else {
+                        m.try_open_or_retry_media()
+                    }
                 }
                 .Ringing => {
                     if c.updated_at_ms > m.active_updated_at_ms {
@@ -1339,6 +1364,24 @@ pub fn MediaState.apply_media_probe(mut m: MediaState, ms: MediaState) -> CallTr
     CallTransition {}
 }
 
+/// Immediately closes call state and signals media release when the audio bridge reports
+/// that x0xd ended the call (even if the `/ws` `ended` event was lost).
+pub fn MediaState.apply_audio_call_gone(mut m: MediaState, call_id: str, note: str) -> CallTransition {
+    if m.phase == .Idle || m.active_call_id != call_id {
+        return CallTransition {}
+    }
+    m.remember_ended(call_id.clone())
+    m.call_attempt_seq += 1u64
+    m.reset_call_state(note.clone())
+    let _ = m.promote_next_waiting_incoming()
+    CallTransition {
+        release_media: true
+        release_seq: m.call_attempt_seq
+        ended_call_id: call_id.clone()
+        status_banner: note.clone()
+    }
+}
+
 // ── Push-only WebSocket event loop ──────────────────────────────────────────
 
 priv fn call_reconnect_backoff_ms(attempt: u64) -> u64 {
@@ -1385,7 +1428,7 @@ pub fn run_calls_ws_loop(
     data_dir: str,
     out: std.sync.Channel<CallReading>,
     demo_env: bool,
-) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, tls.Tls } {
     if demo_env { return }
 
     let cached_ep: Option<x0x_base.daemon.Endpoint> = ep_opt.clone()
@@ -1569,7 +1612,7 @@ pub fn run_audio_bridge(
     muted_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     audio_gen: std.sync.Shared<std.sync.Mutex<u64>>,
-) -> str needs { http.Client, voice_box.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) -> str needs { http.Client, voice_box.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } {
     match run_audio_bridge_outcome(ep, call_id, my_gen, muted_flag, stop_flag, audio_gen) {
         .Clean | .NormalClose => ""
         .NotAccepted => calls.words.no(.NotNow, "peer")
@@ -1584,7 +1627,7 @@ pub fn connect_audio_line(
     my_gen: u64,
     stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     audio_gen: std.sync.Shared<std.sync.Mutex<u64>>,
-) -> AudioConnectOutcome needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) -> AudioConnectOutcome needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } {
     if !x0x_base.dm.is_32_lower_hex(call_id.clone()) { return .Ended("invalid call_id") }
     if std.tasks.scope_cancelled()
         || stop_flag.with_mutex({ s => s })
@@ -1631,7 +1674,7 @@ pub fn pump_audio_line(
     muted_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     audio_gen: std.sync.Shared<std.sync.Mutex<u64>>,
-) -> AudioBridgeOutcome needs { voice_box.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) -> AudioBridgeOutcome needs { voice_box.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } {
     let jitter = calls.jitter.Jitter.new()
     let seq: u32 = 0
     let waits_ms: u64 = 0
@@ -1656,6 +1699,12 @@ pub fn pump_audio_line(
                     }
                 }
                 .Closed(code) => {
+                    if !(std.tasks.scope_cancelled()
+                        || stop_flag.with_mutex({ s => s })
+                        || audio_gen.with_mutex({ g => g != my_gen }))
+                    {
+                        voice_box.close()
+                    }
                     if code == 1000u16 {
                         normal_close = true
                         end_note = ""
@@ -1747,7 +1796,7 @@ pub fn run_audio_bridge_outcome(
     muted_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
     audio_gen: std.sync.Shared<std.sync.Mutex<u64>>,
-) -> AudioBridgeOutcome needs { http.Client, voice_box.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) -> AudioBridgeOutcome needs { http.Client, voice_box.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } {
     match connect_audio_line(ep, call_id, my_gen, stop_flag, audio_gen) {
         .Connected(line) => pump_audio_line(move line, my_gen, muted_flag, stop_flag, audio_gen)
         .Clean => .Clean
